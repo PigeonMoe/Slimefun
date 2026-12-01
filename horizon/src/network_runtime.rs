@@ -822,7 +822,7 @@ impl Networks {
                     "Load the matching Paper network block in the active dimension.".into(),
                 );
             }
-            let Some(receipt) = crate::storage::prepare_paired_menu_receipt(host, pos, row, id)?
+            let Some(receipt) = crate::storage::prepare_menu_receipt(host, pos, row, id)?
             else {
                 return Ok(format!(
                     "The Paper inventory for {id} was already restored."

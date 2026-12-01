@@ -496,7 +496,7 @@ fn menu_receipt_key([x, y, z]: [i32; 3]) -> String {
     format!("{x},{y},{z}")
 }
 
-fn paired_menu_signature(row: &toml::Table, id: &str) -> Result<Tag, String> {
+fn menu_signature(row: &toml::Table, id: &str) -> Result<Tag, String> {
     // Hash the validated archived slots, independently of world state or a
     // later DataFixer version. The exporter already normalizes component keys.
     let mut items: Vec<_> = row
@@ -530,7 +530,7 @@ impl PreparedMenuReceipt {
 
 /// Prepare the receipt for a validated menu in the active level. An identical
 /// archive has already been used, so repeat callers leave the block alone.
-pub(crate) fn prepare_paired_menu_receipt(
+pub(crate) fn prepare_menu_receipt(
     host: &mut dyn ServerHost,
     pos: [i32; 3],
     row: &toml::Table,
@@ -542,7 +542,7 @@ pub(crate) fn prepare_paired_menu_receipt(
         .map_err(|_| "Could not read the Paper inventory receipts.")?
         .unwrap_or_default();
     let key = menu_receipt_key(pos);
-    let receipt = paired_menu_signature(row, id)?;
+    let receipt = menu_signature(row, id)?;
     let legacy = Tag::String(id.into());
     if let Some(previous) = entries.get(&key.as_str().into()) {
         return if previous == &receipt || previous == &legacy {
@@ -592,28 +592,13 @@ fn restore_orphan_inventory(
         if !has_restorable_menu(Some(component)) || crate::auto_crafter::is_machine(&id) {
             return Err("This inventory-only Paper menu preset is unsupported.".into());
         }
-        let holder = Holder::Chunk(column(pos));
-        let mut receipts = MENU_RECEIPTS
-            .get_existing(host, holder)
-            .map_err(|_| "Could not read the Paper inventory receipts.")?
-            .unwrap_or_default();
-        let key = menu_receipt_key(pos);
-        let receipt = Tag::String(id.as_str().into());
-        if let Some(previous) = receipts.get(&key.as_str().into()) {
-            return if previous == &receipt {
-                Ok(format!(
-                    "The inventory-only Paper archive for {id} was already restored."
-                ))
-            } else {
-                Err("This position already has a receipt for a different Paper inventory.".into())
-            };
-        }
-
+        let Some(receipt) = prepare_menu_receipt(host, pos, row, &id)? else {
+            return Ok(format!(
+                "The inventory-only Paper archive for {id} was already restored."
+            ));
+        };
         crate::network_runtime::restore_installed_menu(host, level, pos, &id, component, items)?;
-        receipts.insert(key.as_str().into(), receipt);
-        MENU_RECEIPTS
-            .set(host, holder, receipts)
-            .map_err(|_| "Could not save the Paper inventory receipt.")?;
+        receipt.save(host)?;
         Ok(format!(
             "Restored the Paper inventory for the existing {id} block."
         ))
@@ -667,7 +652,7 @@ fn restore_network(
         if !level.in_place(host) {
             return Err("The electric machine is not supported in this level.".into());
         }
-        let Some(receipt) = prepare_paired_menu_receipt(host, pos, row, id)? else {
+        let Some(receipt) = prepare_menu_receipt(host, pos, row, id)? else {
             return Ok(format!(
                 "The Paper inventory for {id} was already restored."
             ));

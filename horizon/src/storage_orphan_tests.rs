@@ -353,6 +353,22 @@ fn an_orphan_gold_pan_without_a_preset_keeps_charge_and_cannot_refill_a_replacem
         crate::network_runtime::charge(&mut host, level, pos),
         Some(68)
     );
+    let mut changed = archive.clone();
+    changed["paper_items"].as_array_mut().unwrap()[0]["slot"] = 20.into();
+    assert!(restore_orphan_inventory(&mut host, level, pos, &changed, &networks)
+        .unwrap_err().contains("different Paper inventory"));
+    assert_eq!(host.0.attachments.to_nbt(), saved_replacement);
+
+    // Older inventory-only imports kept the item ID alone. They still prevent refills.
+    let holder = Holder::Chunk(column(pos));
+    let old = [(menu_receipt_key(pos).as_str().into(), Tag::String(id.into()))].into();
+    MENU_RECEIPTS
+        .set(&mut host as &mut dyn ServerHost, holder, old)
+        .unwrap();
+    let before = host.0.attachments.to_nbt();
+    assert!(restore_orphan_inventory(&mut host, level, pos, &legacy, &networks)
+        .unwrap().contains("already restored"));
+    assert_eq!(host.0.attachments.to_nbt(), before);
 }
 
 #[test]
@@ -440,6 +456,11 @@ fn a_paired_factory_archive_cannot_refill_consumed_or_replaced_inventory() {
         .unwrap()
         .bind_fixture_node(&mut host, level, pos, &id, &replacement, true);
     let before_repeat = host.0.attachments.to_nbt();
+    let mut same_menu = archive.clone();
+    same_menu.remove("metadata");
+    assert!(restore_orphan_inventory(&mut host, level, pos, &same_menu, &networks)
+        .unwrap().contains("already restored"));
+    assert_eq!(host.0.attachments.to_nbt(), before_repeat);
     let repeat = restore_network(&mut host, level, pos, &archive, &networks).unwrap();
     assert!(repeat.contains("already restored"), "{repeat}");
     assert!(restore_network(&mut host, level, pos, &invalid, &networks).is_err());
