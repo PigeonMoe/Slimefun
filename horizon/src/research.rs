@@ -3,16 +3,21 @@
 use std::collections::BTreeSet;
 
 use mod_api::{
-    Compound, ConfigFileError, ConfigPath, GameMode, Host, HostTransaction, Identifier, PlayerRef,
+    Compound, ConfigFileError, ConfigPath, Host, HostTransaction, Identifier, PlayerRef,
     ServerHost, Tag,
 };
 
 use crate::{guide, guide::research_name, recipes::{self, Research}};
 
+#[path = "research_policy.rs"]
+pub(crate) mod policy;
+#[path = "research_command.rs"]
+pub(crate) mod command;
+
 const PERSISTED: &str = "PlayerPersisted";
 
 pub(crate) fn can_use(host: &dyn Host, player: PlayerRef, research: &Research) -> bool {
-    player.game_mode(host) == Some(GameMode::Creative)
+    !policy::registered(research.id)
         || player
             .persistent_data(host)
             .as_ref()
@@ -20,19 +25,20 @@ pub(crate) fn can_use(host: &dyn Host, player: PlayerRef, research: &Research) -
 }
 
 pub(crate) fn unlocked(data: &Compound, research: &Research) -> bool {
-    match data.get(&PERSISTED.into()) {
-        Some(Tag::Compound(saved)) => unlocked_persisted(saved, research),
-        _ => false,
-    }
+    !policy::required(research.id) || matches!(data.get(&PERSISTED.into()),
+        Some(Tag::Compound(saved)) if earned(saved, research))
 }
 
-pub(crate) fn unlocked_persisted(data: &Compound, research: &Research) -> bool {
+pub(crate) fn unlocked_persisted(data: Option<&Compound>, research: &Research) -> bool {
+    !policy::required(research.id) || data.is_some_and(|saved| earned(saved, research))
+}
+
+fn earned(data: &Compound, research: &Research) -> bool {
     let key = format!("slimefun:{}", research.id);
     matches!(data.get(&key.as_str().into()), Some(Tag::Byte(1)))
 }
 
-pub(crate) fn unlock(host: &mut dyn ServerHost, player: PlayerRef, research: &Research) -> String {
-    let free = player.game_mode(host) == Some(GameMode::Creative);
+pub(crate) fn unlock(host: &mut dyn ServerHost, player: PlayerRef, research: &Research, free: bool) -> String {
     match begin(host, player, research, free, false) {
         Ok(()) => format!("已解锁“{}”。", research_name(research.id)),
         Err(message) => message,
@@ -84,7 +90,7 @@ fn apply_bulk_change(data: &mut Compound, change: BulkChange) -> Result<usize, &
     saved.remove(&PENDING.into());
     let current = recipes::researches()
         .chain(guide::research_topics())
-        .filter(|topic| !topic.id.is_empty())
+        .filter(|topic| !topic.id.is_empty() && policy::registered(topic.id))
         .map(|topic| topic.id);
     let mut changed = 0;
     match change {
@@ -98,7 +104,7 @@ fn apply_bulk_change(data: &mut Compound, change: BulkChange) -> Result<usize, &
             let legacy = include_str!("knowledge_researches.tsv")
                 .lines()
                 .filter_map(|row| row.split_once('\t').map(|(id, _)| id));
-            for id in current.chain(legacy) {
+            for id in current.chain(legacy).filter(|id| policy::registered(id)) {
                 let key = format!("slimefun:{id}");
                 changed += usize::from(saved.remove(&key.as_str().into()) == Some(Tag::Byte(1)));
             }
@@ -149,13 +155,14 @@ pub(crate) fn begin(
         let experience = player
             .experience(host)
             .ok_or("远古工艺无法读取你的经验。")?;
-        if experience.level < research.cost {
+        let cost = policy::cost(research);
+        if experience.level < cost {
             return Err(format!(
                 "解锁“{}”需要 {} 级经验。",
-                research_name(research.id), research.cost
+                research_name(research.id), cost
             ));
         }
-        Some(experience.level - research.cost)
+        Some(experience.level - cost)
     };
     host.transaction(|host, _| {
         player
@@ -259,7 +266,6 @@ pub(crate) fn legacy_research_flags(
     let mut flags = read_legacy(host, &owner)?
         .map(|text| {
             legacy_research_ids(&owner, &text)
-                .map(|ids| ids.into_iter().map(str::to_owned).collect())
                 .ok_or("The saved Paper research archive is invalid.")
         })
         .transpose()?;
@@ -414,27 +420,52 @@ pub(crate) fn update_capture(
     profile.guide_issued = true;
     for (id, legacy) in crate::pm_profile::paper_researches() {
         let key = format!("slimefun:{id}");
-        profile.legacy_researches.remove(&legacy);
+        let registered = policy::registered(id);
+        if registered {
+            profile.legacy_researches.remove(&legacy);
+        }
         if saved.is_some_and(|saved| saved.get(&key.as_str().into()) == Some(&Tag::Byte(1))) {
             profile.researches.insert(key);
-        } else {
+        } else if registered {
             profile.researches.remove(&key);
         }
     }
     Ok(())
 }
 
-fn legacy_research_ids<'a>(uuid: &str, text: &'a str) -> Option<Vec<&'a str>> {
+fn legacy_research_ids(uuid: &str, text: &str) -> Option<Vec<String>> {
     let mut lines = text.lines();
-    if lines.next()? != "slimefun-research-import-v1" || lines.next()? != uuid {
+    let has_numbers = match lines.next()? {
+        "slimefun-research-import-v1" => false,
+        "slimefun-research-import-v2" => true,
+        _ => return None,
+    };
+    if lines.next()? != uuid {
         return None;
     }
-    lines
-        .map(|line| {
+    let mut keys = Vec::new();
+    let mut numbers = BTreeSet::new();
+    for line in lines {
+        if has_numbers && let Some(number) = line.strip_prefix("legacy:") {
+            let id = number.parse::<i32>().ok()?;
+            if id.to_string() != number {
+                return None;
+            }
+            numbers.insert(id);
+        } else {
             let id = Identifier::parse(line).ok()?;
-            (id.namespace() == "slimefun" && line.starts_with("slimefun:")).then_some(line)
-        })
-        .collect()
+            if id.namespace() != "slimefun" || !line.starts_with("slimefun:") {
+                return None;
+            }
+            keys.push(line.to_owned());
+        }
+    }
+    if !numbers.is_empty() {
+        keys.extend(crate::pm_profile::paper_researches()
+            .filter(|(id, legacy)| numbers.contains(legacy) && policy::registered(id))
+            .map(|(id, _)| format!("slimefun:{id}")));
+    }
+    Some(keys)
 }
 
 fn merge_import(mut data: Compound, uuid: &str, text: &str) -> Option<Compound> {
@@ -445,7 +476,7 @@ fn merge_import(mut data: Compound, uuid: &str, text: &str) -> Option<Compound> 
     }
     let mut changed = false;
     for line in keys {
-        let old = saved.insert(line.into(), Tag::Byte(1));
+        let old = saved.insert(line.as_str().into(), Tag::Byte(1));
         changed |= old != Some(Tag::Byte(1));
     }
     changed.then_some(data)
@@ -514,6 +545,19 @@ mod tests {
             Some(&Tag::Byte(1))
         );
         assert!(merge_import(merged, ID, IMPORT).is_none());
+    }
+
+    #[test]
+    fn unresolved_paper_numeric_research_matches_every_registered_alias() {
+        let mut aliases = std::collections::BTreeMap::<i32, Vec<String>>::new();
+        for (id, number) in crate::pm_profile::paper_researches() {
+            aliases.entry(number).or_default().push(format!("slimefun:{id}"));
+        }
+        let (number, expected) = aliases.into_iter().find(|(_, keys)| keys.len() > 1).unwrap();
+        let header = format!("slimefun-research-import-v2\n{ID}\n");
+        assert_eq!(legacy_research_ids(ID, &format!("{header}legacy:{number}\n")).unwrap(), expected);
+        assert!(legacy_research_ids(ID, &format!("{header}legacy:+{number}\n")).is_none());
+        assert!(legacy_research_ids(ID, &format!("{IMPORT}legacy:{number}\n")).is_none());
     }
 
     #[test]

@@ -292,7 +292,7 @@ impl ResearchRanks {
         };
         let mut topics = BTreeMap::new();
         for topic in recipes::researches().chain(guide::research_topics()) {
-            if !topic.id.is_empty() {
+            if !topic.id.is_empty() && research::policy::registered(topic.id) {
                 topics.entry(topic.id).or_insert(topic);
             }
         }
@@ -301,7 +301,7 @@ impl ResearchRanks {
         for topic in topics.into_values() {
             let researched = research::unlocked(&data, topic);
             if researched {
-                cost += topic.cost;
+                cost = i32::wrapping_add(cost, research::policy::cost(topic));
             }
             if guide::research_has_enabled_items(topic.id, tickers) {
                 total += 1;

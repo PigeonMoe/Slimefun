@@ -132,6 +132,7 @@ impl<'a> Profile<'a> {
     /// Research definitions. Unknown add-on values remain in the source file.
     pub(crate) fn slimefun_researches(&self) -> BTreeSet<String> {
         paper_researches()
+            .filter(|(id, _)| research::policy::registered(id))
             .filter_map(|(id, legacy)| {
                 let key = format!("slimefun:{id}");
                 (self.researches.contains(&key) || self.legacy_researches.contains(&legacy))
@@ -428,9 +429,14 @@ fn stage_apply_with_decoder(
     mut decode: impl FnMut(&[u8]) -> Option<ItemStack>,
 ) -> Result<StagedProfile, String> {
     let mut profile = Profile::decode(owner, bytes)?;
-    let researches = profile.slimefun_researches();
+    let mut saved_researches = profile.slimefun_researches();
+    // A disabled topic is opaque in transit, but an explicit earned key can
+    // also be retained locally if the administrator later enables the topic.
+    saved_researches.extend(profile.researches.iter().filter(|key| {
+        key.strip_prefix("slimefun:").is_some_and(|id| !research::policy::registered(id))
+    }).cloned());
     let player_data =
-        research::stage_replacement(base_player_data, &researches, profile.guide_issued)?;
+        research::stage_replacement(base_player_data, &saved_researches, profile.guide_issued)?;
 
     let mut backpack_records = BTreeMap::new();
     for (number, slots) in profile.backpacks {
@@ -444,7 +450,7 @@ fn stage_apply_with_decoder(
     }
     // Resolve matches against the full incoming legacy set first, so every
     // registered research sharing a historical number acquires the unlock.
-    for (id, legacy) in paper_researches() {
+    for (id, legacy) in paper_researches().filter(|(id, _)| research::policy::registered(id)) {
         profile.researches.remove(&format!("slimefun:{id}"));
         profile.legacy_researches.remove(&legacy);
     }

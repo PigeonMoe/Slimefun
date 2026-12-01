@@ -235,6 +235,33 @@ def boolean_setting(value, path):
     return str(value).lower()
 
 
+def research_fragment(config):
+    settings = mapping(config.read_text(encoding="utf8"), config)
+    sections = []
+    if "enable-researching" in settings:
+        enabled = boolean_setting(settings["enable-researching"], f"{config}: enable-researching")
+        sections.append(f"[researches]\nenable-researching = {enabled}")
+    topics = settings.get("slimefun", {})
+    if not isinstance(topics, dict):
+        raise ValueError(f"{config}: expected a mapping for the slimefun namespace.")
+    for key, topic in sorted(topics.items(), key=lambda row: str(row[0])):
+        if not isinstance(key, str) or not re.fullmatch(r"[a-z0-9_./-]+", key) or not isinstance(topic, dict):
+            raise ValueError(f"{config}: invalid Slimefun research entry {key!r}.")
+        flags = []
+        if "enabled" in topic:
+            enabled = boolean_setting(topic["enabled"], f"{config}: slimefun.{key}.enabled")
+            flags.append(f"enabled = {enabled}")
+        if "cost" in topic:
+            cost = topic["cost"]
+            if type(cost) is int and 0 <= cost <= 2147483647:
+                flags.append(f"cost = {cost}")
+            elif topic.get("enabled", True):
+                raise ValueError(f"{config}: slimefun.{key}.cost must be a nonnegative Java integer.")
+        if flags:
+            sections.append("\n".join((f"[researches.slimefun.{json.dumps(key)}]", *flags)))
+    return "\n\n".join(sections) + ("\n" if sections else "")
+
+
 def tiered_machine_settings(items, config):
     sections = []
     # Both Paper families default to false independently at each tier.
@@ -436,7 +463,7 @@ def backpack_record(key, bag):
     return {"size": size, **converted}
 
 
-def render(records, universal=None, players=None, geo=None, geo_settings=None, availability=None):
+def render(records, universal=None, players=None, geo=None, geo_settings=None, availability=None, researches=None):
     chunks = defaultdict(list)
     for (dimension, position), record in sorted(records.items()):
         x, _, z = position
@@ -523,15 +550,17 @@ def render(records, universal=None, players=None, geo=None, geo_settings=None, a
         ))
     if availability is not None:
         yield "settings-item-availability.toml", availability
+    if researches is not None:
+        yield "settings-researches.toml", researches
 
 
 def publish(output, records, universal=None, players=None, geo=None, geo_settings=None,
-            availability=None):
+            availability=None, researches=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".storage-import-", dir=output.parent) as temp:
         stage = Path(temp) / "snapshot"
         stage.mkdir()
-        for name, text in render(records, universal, players, geo, geo_settings, availability):
+        for name, text in render(records, universal, players, geo, geo_settings, availability, researches):
             data = text.encode("utf-8")
             if len(data) > DATA_FILE_MAX:
                 raise ValueError(f"Import chunk {name} exceeds Horizon's 64 MiB data file limit.")
@@ -600,6 +629,8 @@ def main():
                         help="explicitly replace the source Players directory with an exported snapshot")
     parser.add_argument("--resources-config", type=Path, metavar="RESOURCES_YML",
                         help="export the stock Paper GEO resource toggles as a TOML section")
+    parser.add_argument("--research-config", type=Path, metavar="RESEARCHES_YML",
+                        help="export Paper Researches.yml topic enable and cost overrides")
     parser.add_argument("--item-config", type=Path, metavar="ITEMS_YML",
                         help="convert Paper Items.yml availability, enchanting policies and machine settings")
     parser.add_argument("--world-settings", type=Path, metavar="WORLD_SETTINGS_DIRECTORY",
@@ -632,7 +663,8 @@ def main():
             universal = collect_universal(root)
             players = collect_backpacks(root, profiles)
             geo = collect_geo(root, worlds)
-        publish(output, records, universal, players, geo, geo_settings, availability)
+        research_settings = research_fragment(args.research_config) if args.research_config else None
+        publish(output, records, universal, players, geo, geo_settings, availability, research_settings)
     except (OSError, ValueError, BadZipFile, yaml.YAMLError) as error:
         parser.error(str(error))
     print(f"Prepared an import with {len(records)} block or inventory locations, "
@@ -643,6 +675,9 @@ def main():
               "into slimefun-server.toml.")
     if availability is not None:
         print(f"Merge the stock item, machine and world settings in {output / 'settings-item-availability.toml'} "
+              "into slimefun-server.toml.")
+    if research_settings is not None:
+        print(f"Merge the research overrides in {output / 'settings-researches.toml'} "
               "into slimefun-server.toml.")
 
 

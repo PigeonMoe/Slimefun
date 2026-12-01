@@ -177,7 +177,8 @@ fn owner_flags(host: &dyn ServerHost, uuid: u128) -> Result<BTreeSet<String>, &'
         .flatten()
         .map(|id| id.to_string())
         .chain(imported.into_iter().flatten())
-        .filter(|id| TOPICS.contains_key(id))
+        .filter(|id| TOPICS.contains_key(id)
+            && id.strip_prefix("slimefun:").is_some_and(research::policy::required))
         .collect())
 }
 

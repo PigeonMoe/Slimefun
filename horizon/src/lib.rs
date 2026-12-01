@@ -288,6 +288,7 @@ impl Slimefun {
         if fresh {
             ticker_policy::load(true, None);
             availability::configure(&toml::Table::new());
+            research::policy::configure(None);
             geo_deposits::load_config(true, None);
             *settings = Settings::default();
             self.guide.configure_machine_display(*settings);
@@ -313,6 +314,7 @@ impl Slimefun {
         }
         geo_deposits::load_config(fresh, table.get("geo-resources"));
         output_chest::configure(&table);
+        research::policy::configure(table.get("researches"));
         self.guide.configure(table.get("guide"), table.get("researches"));
         self.guide.configure_languages(table.get("options"));
         self.research_ranks.configure(table.get("research-ranks"));
@@ -572,7 +574,7 @@ impl Hooks for Slimefun {
             "slimefun",
             ConfigKind::Server,
             &format!("{}{}{}{}{}{}{}{}{}{}",
-            "double-ores = true\ncrucible-allow-water-in-nether = false\nlegacy-ore-washer = false\nlegacy-dust-washer = false\nlegacy-ore-grinder = true\nelectric-gold-pan-override-output-limit = [false, false, false]\nfreezer-use-vanilla-ratios = [false, false, false]\nfire-breaking-chance = 34\noutput-chest-enabled = true\ndrop-from-golems = true\ngolem-drop-chance = 75\n\n[options]\nenable-armor-effects = true\narmor-update-interval = 10\nrainbow-armor-update-interval = 3\nenable-radiation = true\nradiation-update-interval = 1\nradiation-grace-period = 15\nlanguage = \"en\"\nchat-prefix = \"&a&lSlimefun 5&7> \"\nenable-translations = true\nauto-detect-language = true\ndrop-excess-sf-give-items = false\ndrop-block-creative = true\n\n[guide]\nshow-vanilla-recipes = true\nreceive-on-first-join = true\nshow-hidden-item-groups-in-search = false\n\n[researches]\nfree-in-creative-mode = true\nenable-fireworks = true\ndisable-learning-animation = false\n\n[URID]\nenable-tickers = true\ncustom-ticker-delay = 10\n\n[networks]\nmax-size = 200\nenable-visualizer = true\ncargo-ticker-delay = 0\ndelete-excess-items = false\n\n[wind-staff]\npower = 4\n\n[book-binder]\nbypass-vanilla-max-level = false\nhas-custom-max-level = false\ncustom-max-level = 15\n\n[solar-generator-4]\nother-dimensions-use-night-energy = false\n\n[portable-teleporter]\nteleportation-cost = 10\n\n[produce-collector]\nrange = 2\n\n[pickaxe-of-vein-mining]\nmax-blocks = 16\n\n[pickaxe-of-the-seeker]\nmax-range = 5\n\n[blade-of-vampires]\nchance = 45\n\n[reinforced-spawner]\nallow-spawn-eggs = true\n\n[ancient-altar]\nstep-delay = 8\n\n[miner-android]\nreduced-block-updates = true\n\n[industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n\n[advanced-industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n",
+            "double-ores = true\ncrucible-allow-water-in-nether = false\nlegacy-ore-washer = false\nlegacy-dust-washer = false\nlegacy-ore-grinder = true\nelectric-gold-pan-override-output-limit = [false, false, false]\nfreezer-use-vanilla-ratios = [false, false, false]\nfire-breaking-chance = 34\noutput-chest-enabled = true\ndrop-from-golems = true\ngolem-drop-chance = 75\n\n[options]\nenable-armor-effects = true\narmor-update-interval = 10\nrainbow-armor-update-interval = 3\nenable-radiation = true\nradiation-update-interval = 1\nradiation-grace-period = 15\nlanguage = \"en\"\nchat-prefix = \"&a&lSlimefun 5&7> \"\nenable-translations = true\nauto-detect-language = true\ndrop-excess-sf-give-items = false\ndrop-block-creative = true\n\n[guide]\nshow-vanilla-recipes = true\nreceive-on-first-join = true\nshow-hidden-item-groups-in-search = false\n\n[researches]\nenable-researching = true\nfree-in-creative-mode = true\nenable-fireworks = true\ndisable-learning-animation = false\n\n[URID]\nenable-tickers = true\ncustom-ticker-delay = 10\n\n[networks]\nmax-size = 200\nenable-visualizer = true\ncargo-ticker-delay = 0\ndelete-excess-items = false\n\n[wind-staff]\npower = 4\n\n[book-binder]\nbypass-vanilla-max-level = false\nhas-custom-max-level = false\ncustom-max-level = 15\n\n[solar-generator-4]\nother-dimensions-use-night-energy = false\n\n[portable-teleporter]\nteleportation-cost = 10\n\n[produce-collector]\nrange = 2\n\n[pickaxe-of-vein-mining]\nmax-blocks = 16\n\n[pickaxe-of-the-seeker]\nmax-range = 5\n\n[blade-of-vampires]\nchance = 45\n\n[reinforced-spawner]\nallow-spawn-eggs = true\n\n[ancient-altar]\nstep-delay = 8\n\n[miner-android]\nreduced-block-updates = true\n\n[industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n\n[advanced-industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n",
                 enchantment_machines::default_config(),
                 beheading::DEFAULT_CONFIG,
                 explosive_tools::DEFAULT_CONFIG,
@@ -1110,12 +1112,8 @@ impl Hooks for Slimefun {
             Command::op("sf timings [flags:text]", 1),
             Command::new("slimefun recipe <item:text>"),
             Command::new("sf recipe <item:text>"),
-            Command::new("slimefun research <key:word>"),
-            Command::new("sf research <key:word>"),
-            Command::op("slimefun research all <player:word>", 2),
-            Command::op("sf research all <player:word>", 2),
-            Command::op("slimefun research clear <player:word>", 2),
-            Command::op("sf research clear <player:word>", 2),
+            Command::new("slimefun research [key:word] [operation:text]"),
+            Command::new("sf research [key:word] [operation:text]"),
             Command::new("slimefun restore-backpack"),
             Command::new("sf restore-backpack"),
             Command::op("slimefun backpack <owner:word> <id:word>", 2),
@@ -1200,6 +1198,12 @@ impl Hooks for Slimefun {
             Some("give") => {
                 let drop_excess = self.settings.lock().unwrap().drop_excess_command_items;
                 vec![admin_commands::give(host, event.source, event.command, drop_excess)]
+            }
+            Some("stats" | "research") if !research::policy::enabled() => {
+                let language = self.guide.command_language(host, event.source);
+                let label = language.command_message("researching-is-disabled");
+                self.guide.command_feedback(host, event.source, label);
+                return Flow::Cancel;
             }
             Some("stats") => self.research_ranks.stats(host, event.source, event.command),
             Some("timings") => {
@@ -1327,34 +1331,14 @@ impl Hooks for Slimefun {
                 _ => return Flow::Continue,
             },
             Some("research") => {
-                if let Some(action @ ("all" | "clear")) = path.next() {
-                    let Some(CommandArgumentValue::String(name)) = event.command.argument("player") else {
-                        return Flow::Continue;
-                    };
-                    let message = if event.source.permission().level() < 2 {
-                        "批量管理研究需要二级管理员权限。".to_owned()
-                    } else if let Some(player) = host.players().player_by_name(name) {
-                        let change = if action == "all" { research::BulkChange::UnlockAll } else { research::BulkChange::Clear };
-                        match research::bulk_change(host, player, change) {
-                            Ok(changed) => {
-                                self.guide.cancel_research_animation(player);
-                                let name = player.name(host).unwrap_or_else(|| name.to_owned());
-                                match change {
-                                    research::BulkChange::UnlockAll => format!("已为 {name} 解锁全部研究，新增 {changed} 项。"),
-                                    research::BulkChange::Clear => format!("已为 {name} 清除研究，共 {changed} 项。"),
-                                }
-                            }
-                            Err(error) => error.to_owned(),
-                        }
-                    } else {
-                        format!("玩家 {name} 当前不在线。")
-                    };
-                    let _ = host.commands().feedback(Text::literal(message));
+                let Some(CommandArgumentValue::String(id)) = event.command.argument("key") else {
+                    research::command::usage(&self.guide, host, event.source);
+                    return Flow::Cancel;
+                };
+                if let Some(CommandArgumentValue::String(operation)) = event.command.argument("operation") {
+                    research::command::manage(&self.guide, host, event.source, id, operation);
                     return Flow::Cancel;
                 }
-                let Some(CommandArgumentValue::String(id)) = event.command.argument("key") else {
-                    return Flow::Continue;
-                };
                 let tickers = ticker_policy::Tickers::current();
                 let dimension = host.dimension().to_owned();
                 let available = || {
@@ -1366,7 +1350,7 @@ impl Hooks for Slimefun {
                     return Flow::Cancel;
                 };
                 match *event.source {
-                    CommandSource::Player { player, .. } => vec![research::unlock(host, player, research)],
+                    CommandSource::Player { player, .. } => vec![self.guide.unlock_research(host, player, research)],
                     _ => vec!["研究必须由玩家本人解锁。".into()],
                 }
             }

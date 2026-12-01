@@ -61,7 +61,9 @@ def main():
         messages = files["messages"]
         commands = messages.get("commands", {})
         command_pack = {name: messages.get("messages", {}).get(name)
-                        for name in ("no-permission", "not-researched", "only-players")}
+                        for name in ("no-permission", "not-researched", "only-players", "researching-is-disabled",
+                                     "give-research", "invalid-research", "not-online", "usage")}
+        command_pack["research.reset"] = commands.get("research", {}).get("reset")
         command_pack["villagers.no-trading"] = messages.get("villagers", {}).get("no-trading")
         for rune, keys_to_import in [
             ("enchantment-rune", ("fail", "no-enchantment", "success")),

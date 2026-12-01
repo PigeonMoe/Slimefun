@@ -16,7 +16,7 @@
 - 操作员可用 `/sf debug` 查看当前诊断项目，选择项目后在服务端日志中查看信息。`/sf debug_fish` 发放原版调试鱼，可查看或清除方块的远古工艺数据。
 - 将橡木栅栏放在朝上的发射器上方，装入素材后对栅栏点右键。磨石包含原分支的 26 条默认配方，包括烈焰棒、下界疣、末影之眼和小麦。
 - 将工作台放在发射器上方，在发射器内排列 3×3 配方后对工作台点右键。增强工作台包含四条魔法块及末影块升级配方和一条海带饼干配方。
-- `/sf research lumps` 和 `/sf research kelp_cookie` 分别花费 3 级和 4 级经验。创造模式可免费使用。研究解锁保存在 Horizon 玩家的持久数据中。
+- `/sf research lumps` 和 `/sf research kelp_cookie` 分别花费 3 级和 4 级经验。创造模式默认可免费学习。研究解锁保存在 Horizon 玩家的持久数据中。
 - 在线操作员可运行 `/sf charge` 将主手的可充电远古工艺物品充满。操作员和受信服务端命令源可运行 `/sf give <玩家名> <物品 ID> [数量]` 给在线玩家发放物品。发放会优先合并同组件的未满堆，再使用空槽。`[options]` 下的 `drop-excess-sf-give-items` 默认关闭，开启后会在玩家处掉落放不进背包的部分。
 - `/sf stats` 查看自己的研究称号、进度和已解锁研究的经验等级合计。`/sf stats <玩家名>` 供在线操作员和控制台查询指定在线玩家。称号沿用 Paper 默认顺序，可用配置文件顶层的 `research-ranks` 数组覆盖。
 - 操作员可用 `/sf versions` 查看当前 Horizon、Minecraft、远古工艺和已加载附属插件的版本。附属插件通过其声明的必需或可选依赖识别，反馈链接来自各自的清单。
@@ -74,7 +74,9 @@ Java 版源码和原有构建指令位于仓库根目录。
 
 Horizon 会读取 Paper 玩家档案保存的学习动画选项。开启时，点击锁定物品只扣一次经验等级，在屏幕中央显示研究名称和进度条。第 100 刻解锁，短暂显示完成后返回指南。退出或重启后从最后保存的进度继续。
 
-二级及以上管理员和控制台可使用 `/sf research all <玩家名>` 解锁指定在线玩家的全部研究，或用 `/sf research clear <玩家名>` 清除其研究和正在进行的解锁。两条命令都不会改变经验等级。
+在 `slimefun-server.toml` 的 `[researches]` 中设置 `enable-researching = false`，所有研究物品即开放使用，服主以后可重新开启研究并沿用玩家原来学过的项目。要单独开放某一项，可在 `[researches.slimefun.energy_connectors]` 设置 `enabled = false`。要保留解锁流程并更改费用，可在该表设置 `enabled = true` 和 `cost = 0` 或其他非负经验等级。指南与研究统计采用当前费用。迁移时给 `horizon/tools/import-block-storage.py` 加上 `--research-config <Researches.yml>`，将生成的 `settings-researches.toml` 按同名键合并后重启。
+
+管理员和控制台可用 Paper 命令 `/sf research <在线玩家> <all|reset|slimefun:研究编号>` 免费授予全部研究、清空研究或授予单项研究。例如 `/sf research Alex slimefun:grind_stone`。单项授予和重置会通知目标玩家，全部授予还会向发送者逐项报告新增的研究。Horizon 原有的 `/sf research <研究编号>` 仍供玩家付费学习，二级及以上管理员仍可使用 `/sf research all <玩家名>` 和 `/sf research clear <玩家名>`。
 
 `[researches]` 的 `free-in-creative-mode` 默认为 `true`，创造模式玩家可立即免费学习。`disable-learning-animation = true` 会为整个服务器关闭学习动画。解锁研究时默认发射 Paper 研究烟花。玩家可以在指南设置里关闭烟花，服主可以设置 `enable-fireworks = false`。旧 Paper 玩家档案里的烟花设置仍然可用。研究烟花保留爆裂效果并免除爆裂伤害。
 
@@ -142,7 +144,7 @@ python3 horizon/tools/import-research.py probe-horizon-catalog.json \
   /path/to/horizon-world/horizon-mod-data/slimefun/research-import
 ```
 
-匹配同一 UUID 的玩家进入 Horizon 后会合并研究记录。导入保留已有研究和其他持久数据，重复导入不会扣除经验。下方列出了背包恢复步骤，以及启用 PM-Sync 的服务器如何导出同步档案中的背包和研究。
+匹配同一 UUID 的玩家进入 Horizon 后会合并研究记录。导入保留已有研究和其他持久数据，重复导入不会扣除经验。Paper 停用的原版研究会保留其名称键。仅有旧数字编号且原服未注册该编号时，导入器保留编号，玩家进入 Horizon 时按当时已启用的研究匹配。下方列出了背包恢复步骤，以及启用 PM-Sync 的服务器如何导出同步档案中的背包和研究。
 
 ### 从砾石到输出箱
 
