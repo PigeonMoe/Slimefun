@@ -1584,9 +1584,10 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
+        let dimension = network_runtime::dimension_name(&event.click.dimension);
         if event.click.hand == Hand::Main
             && let Some(level) = player.entity().level(host)
-            && refuses_placed_use(&self.guide, host, player, level, event.click.pos)
+            && refuses_placed_use(&self.guide, host, player, level, event.click.pos, dimension)
         {
             *event.cancellation_result = InteractionResult::Fail;
             return Flow::Cancel;
@@ -1698,7 +1699,7 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if network_runtime::use_node(&self.networks, host, player, level, event.click.pos, &self.guide) {
+        if network_runtime::use_node(&self.networks, host, player, level, event.click.pos, dimension, &self.guide) {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
@@ -2497,23 +2498,23 @@ fn refuses_placed_use(
     player: mod_api::PlayerRef,
     level: mod_api::LevelRef,
     pos: [i32; 3],
+    dimension: &str,
 ) -> bool {
-    let dimension = level.dimension().id(host).unwrap_or_else(|| host.dimension().to_owned());
     let denied = if let Some(id) = network_runtime::placed_id(host, level, pos) {
-        let denied = availability::use_denial(&dimension, &id);
+        let denied = availability::use_denial(dimension, &id);
         if denied.is_none() && network_runtime::energy_or_cargo_device(&id) {
             return guide.refuses_item_research(host, player, &id);
         }
         denied
-    } else if !availability::has_use_restrictions(&dimension) {
+    } else if !availability::has_use_restrictions(dimension) {
         None
     } else if let Some(id) = rainbow::placed::placed_id(host, level, pos) {
-        availability::use_denial(&dimension, id)
+        availability::use_denial(dimension, id)
     } else if let Some(entity) = host.block_entity(level, pos) {
         if output_chest::live_marker(host, entity) {
-            availability::use_denial(&dimension, items::OUTPUT_CHEST.id())
+            availability::use_denial(dimension, items::OUTPUT_CHEST.id())
         } else if block_placer::marked(host, entity) {
-            availability::use_denial(&dimension, block_placer::BLOCK_PLACER.id())
+            availability::use_denial(dimension, block_placer::BLOCK_PLACER.id())
         } else {
             None
         }

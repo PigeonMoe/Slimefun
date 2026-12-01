@@ -31,6 +31,7 @@ pub(crate) fn use_node(
     player: PlayerRef,
     level: LevelRef,
     pos: Position,
+    dimension: &str,
     guide: &crate::guide::Guide,
 ) -> bool {
     let Some(mut data) = block_data(host, level, pos) else {
@@ -45,11 +46,9 @@ pub(crate) fn use_node(
             return true;
         }
         Component::EnergyConnector | Component::CargoConnector => {
-            let connected = level.dimension().id(host).is_some_and(|dimension| {
-                networks.lock().unwrap().discoveries
-                    .get(&dimension)
-                    .is_some_and(|discovery| discovery.connects_to(component.family(), pos))
-            });
+            let connected = networks.lock().unwrap().discoveries
+                .get(dimension)
+                .is_some_and(|discovery| discovery.connects_to(component.family(), pos));
             if component == Component::EnergyConnector {
                 let message = if connected {
                     "&7Connected: &2✔"
@@ -88,12 +87,10 @@ pub(crate) fn use_node(
         }
         _ => {}
     }
-    let (Some(block), Some(dimension)) =
-        (host.block_entity(level, pos), level.dimension().id(host))
-    else {
+    let Some(block) = host.block_entity(level, pos) else {
         return false;
     };
-    let Ok(nodes) = networks.lock().unwrap().nodes(host, &dimension) else {
+    let Ok(nodes) = networks.lock().unwrap().nodes(host, dimension) else {
         return false;
     };
     let Some(node) = nodes.get(&pos).filter(|node| node.id == data.id) else {
@@ -143,7 +140,7 @@ pub(crate) fn use_node(
         networks.lock().unwrap().menus.insert(
             uuid,
             Session {
-                dimension,
+                dimension: dimension.to_owned(),
                 level,
                 block,
                 pos,
@@ -791,15 +788,16 @@ mod paper_archive_tests {
         host.players.join(1, 100, level);
         let player = (&host as &dyn ServerHost).player(1).unwrap();
         let networks = Mutex::new(Networks::default());
-        assert!(crate::refuses_placed_use(&guide, &mut host, player, level, pos));
+        let dimension = "minecraft:overworld";
+        assert!(crate::refuses_placed_use(&guide, &mut host, player, level, pos, dimension));
         assert!(host.players.get(1).unwrap().action_bar.is_empty());
 
         host.players.get_mut(1).unwrap().persistent_data.insert(
             "PlayerPersisted".into(),
             Tag::compound([("slimefun:cargo_basics", Tag::Byte(1))]),
         );
-        assert!(!crate::refuses_placed_use(&guide, &mut host, player, level, pos));
-        assert!(!use_node(&networks, &mut host, player, level, pos, &guide));
+        assert!(!crate::refuses_placed_use(&guide, &mut host, player, level, pos, dimension));
+        assert!(!use_node(&networks, &mut host, player, level, pos, dimension, &guide));
         let root = Node {
             id: "CARGO_MANAGER".into(),
             component: Component::CargoManager,
@@ -807,10 +805,10 @@ mod paper_archive_tests {
             passes_unfiltered: true,
         };
         networks.lock().unwrap().discoveries
-            .entry(level.dimension().id(&host).unwrap())
+            .entry(dimension.to_owned())
             .or_default()
             .discover(&BTreeMap::from([(manager, (&root, 0))]), 1, |_| true);
-        assert!(!use_node(&networks, &mut host, player, level, pos, &guide));
+        assert!(!use_node(&networks, &mut host, player, level, pos, dimension, &guide));
         assert_eq!(host.players.get(1).unwrap().action_bar, [
             colored_label("&4未连接！"),
             colored_label("&2已连接！"),
