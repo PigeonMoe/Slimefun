@@ -8,7 +8,7 @@ use mod_api::{
     ServerHost, Tag, Text, Transaction,
 };
 
-use crate::hologram_projector::colored_lore;
+use crate::hologram_projector::{colored_label, colored_lore};
 
 use super::{
     Component, FILTER_SLOTS, NETWORK_STATE, Networks, Node, Position, block_data,
@@ -45,19 +45,26 @@ pub(crate) fn use_node(
             return true;
         }
         Component::EnergyConnector | Component::CargoConnector => {
-            let energy = component == Component::EnergyConnector;
-            let family = if energy { super::Network::Energy } else { super::Network::Cargo };
             let connected = level.dimension().id(host).is_some_and(|dimension| {
-                networks.lock().unwrap().discoveries.get(&dimension)
-                    .is_some_and(|discovery| discovery.connects_to(family, pos))
+                networks.lock().unwrap().discoveries
+                    .get(&dimension)
+                    .is_some_and(|discovery| discovery.connects_to(component.family(), pos))
             });
-            if energy {
-                let message = if connected { "&7Connected: &2✔" } else { "&7Connected: &4✘" };
-                let _ = player.tell(host, crate::hologram_projector::colored_label(message));
+            if component == Component::EnergyConnector {
+                let message = if connected {
+                    "&7Connected: &2✔"
+                } else {
+                    "&7Connected: &4✘"
+                };
+                let _ = player.tell(host, colored_label(message));
             } else {
-                let key = if connected { "machines.CARGO_NODES.connected" } else { "machines.CARGO_NODES.not-connected" };
+                let key = if connected {
+                    "machines.CARGO_NODES.connected"
+                } else {
+                    "machines.CARGO_NODES.not-connected"
+                };
                 let message = guide.player_language(host, player).command_message(key);
-                let _ = player.action_bar(host, crate::hologram_projector::colored_label(message));
+                let _ = player.action_bar(host, colored_label(message));
             }
             // Neither Paper handler cancels use of the item in the player's hand.
             return false;
@@ -779,7 +786,7 @@ mod paper_archive_tests {
             ..Default::default()
         }).unwrap();
         let guide = crate::guide::Guide::default();
-        let settings: toml::Table = "language = 'zh-CN'".parse().unwrap();
+        let settings: toml::Table = "language = 'zh-CN'\nauto-detect-language = false".parse().unwrap();
         guide.configure_languages(Some(&toml::Value::Table(settings)));
         host.players.join(1, 100, level);
         let player = host.player(1).unwrap();
@@ -799,12 +806,14 @@ mod paper_archive_tests {
             channel: 0,
             passes_unfiltered: true,
         };
-        networks.lock().unwrap().discoveries.entry(level.dimension().id(&host).unwrap()).or_default()
+        networks.lock().unwrap().discoveries
+            .entry(level.dimension().id(&host).unwrap())
+            .or_default()
             .discover(&BTreeMap::from([(manager, (&root, 0))]), 1, |_| true);
         assert!(!use_node(&networks, &mut host, player, level, pos, &guide));
         assert_eq!(host.players.get(1).unwrap().action_bar, [
-            crate::hologram_projector::colored_label("&4未连接！"),
-            crate::hologram_projector::colored_label("&2已连接！"),
+            colored_label("&4未连接！"),
+            colored_label("&2已连接！"),
         ]);
     }
 

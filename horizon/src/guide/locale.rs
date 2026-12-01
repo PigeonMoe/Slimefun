@@ -559,6 +559,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn network_and_rune_messages_fall_back_to_the_server_language_then_english() {
+        let finnish = Language::new("fi");
+        let finnish_on_chinese_server = Language {
+            fallback: Some(Language::CHINESE.code),
+            ..finnish
+        };
+        for key in [
+            "machines.CARGO_NODES.connected",
+            "machines.CARGO_NODES.not-connected",
+            "machines.CARGO_NODES.must-be-placed",
+            "enchantment-rune.fail",
+            "enchantment-rune.no-enchantment",
+            "enchantment-rune.success",
+            "soulbound-rune.fail",
+            "soulbound-rune.success",
+        ] {
+            assert!(COMMANDS["fi"][key].is_null());
+            let english = Language::ENGLISH.command_message(key);
+            let chinese = Language::CHINESE.command_message(key);
+            assert!(!english.is_empty() && !chinese.is_empty());
+            assert_ne!(english, chinese);
+            assert_eq!(finnish_on_chinese_server.command_message(key), chinese);
+            assert_eq!(finnish.command_message(key), english);
+        }
+    }
+
+    #[test]
     fn the_picker_only_offers_embedded_paper_presets() {
         let choices: Vec<_> = Language::all().collect();
         assert_eq!(choices.len(), 40);
