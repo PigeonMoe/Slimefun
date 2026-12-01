@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::BTreeSet;
-
 use mod_api::{CommandSource, PlayerRef, ServerHost, Text};
 
 use super::{BulkChange, UPDATE_ERROR, bulk_change, grant_shared, policy};
@@ -80,7 +78,7 @@ pub(crate) fn manage(
                 .replace("%research%", action);
             return guide.command_feedback(host, source, &message);
         };
-        BTreeSet::from([format!("slimefun:{id}")])
+        vec![format!("slimefun:{id}")]
     };
     let granted = match grant(host, target, &keys) {
         Ok(granted) => granted,
@@ -112,7 +110,7 @@ pub(crate) fn manage(
 fn grant(
     host: &mut dyn ServerHost,
     target: PlayerRef,
-    keys: &BTreeSet<String>,
+    keys: &[String],
 ) -> Result<Vec<String>, &'static str> {
     let mut data = target.persistent_data(host).ok_or(UPDATE_ERROR)?;
     let added = grant_shared(&mut data, keys)?;
@@ -376,6 +374,21 @@ mod tests {
         assert!(host.game.commands.feedback.is_empty());
         host.messages.clear();
         run(&mut host, &console, "Learner", "ALL");
+        // Paper iterates its registration list. Each recipient sees the newly
+        // granted topics in that order, including the translated display names.
+        for (index, id) in ["walking_sticks", "portable_crafter", "fortune_cookie"]
+            .into_iter()
+            .enumerate()
+        {
+            let name = chinese.research(id);
+            let report = english
+                .command_message("give-research")
+                .replace("%player%", "Learner")
+                .replace("%research%", name);
+            let unlocked = "&b成功解锁研究 &7\"%research%\"".replace("%research%", name);
+            assert_eq!(host.game.commands.feedback[index], console_notice(&report));
+            assert_eq!(host.messages[index], (target, prefix(&unlocked)));
+        }
         let count = pm_profile::paper_researches().count() - 1;
         assert_eq!(host.messages.len(), count);
         assert_eq!(host.game.commands.feedback.len(), count);

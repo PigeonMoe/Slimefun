@@ -227,9 +227,9 @@ fn advance_saved(data: &mut Compound, research: &Research, step: usize, next: Op
 
 /// Merge a settled donor's recognized research flags without sharing their
 /// settings or pending study. A matching paid study is now complete.
-pub(crate) fn grant_shared(
+pub(crate) fn grant_shared<'a>(
     data: &mut Compound,
-    known: &BTreeSet<String>,
+    known: impl IntoIterator<Item = &'a String>,
 ) -> Result<Vec<String>, &'static str> {
     let active = pending(data).map(|(id, _)| format!("slimefun:{id}"));
     let saved = saved_data(data).ok_or(UPDATE_ERROR)?;

@@ -1205,7 +1205,22 @@ impl Hooks for Slimefun {
                 self.guide.command_feedback(host, event.source, label);
                 return Flow::Cancel;
             }
-            Some("stats") => self.research_ranks.stats(host, event.source, event.command),
+            Some("stats") => {
+                let language = self.guide.command_language(host, event.source);
+                match self.research_ranks.stats(host, event.source, event.command, language) {
+                    Ok(lines) => {
+                        for line in lines {
+                            let message = match event.source {
+                                CommandSource::Player { .. } => hologram_projector::colored_label(&line),
+                                _ => Text::literal(hologram_projector::plain_label(&line)),
+                            };
+                            let _ = host.commands().feedback(message);
+                        }
+                    }
+                    Err(message) => self.guide.command_feedback(host, event.source, &message),
+                }
+                return Flow::Cancel;
+            }
             Some("timings") => {
                 let interval = self.settings.lock().unwrap().block_ticker_delay;
                 self.profiler.report(host, event.source, event.command, interval)

@@ -261,7 +261,8 @@ impl ResearchRanks {
         host: &dyn ServerHost,
         source: &CommandSource,
         command: &CommandInvocation,
-    ) -> Vec<String> {
+        language: guide::Language,
+    ) -> Result<Vec<String>, String> {
         let player = match command.argument("target") {
             Some(CommandArgumentValue::String(target)) => {
                 let authorized = match *source {
@@ -270,26 +271,29 @@ impl ResearchRanks {
                     _ => false,
                 };
                 if !authorized {
-                    return vec!["你没有权限查看其他玩家的研究统计。".into()];
+                    return Err(language.command_message("no-permission").into());
                 }
                 let Some(player) = host.players().player_by_name(target) else {
-                    return vec![format!("玩家 {target} 当前不在线。")];
+                    return Err(language
+                        .command_message("not-online")
+                        .replace("%player%", target));
                 };
                 player
             }
             _ => {
                 let CommandSource::Player { player, .. } = *source else {
-                    return vec!["用法：/sf stats <玩家名>".into()];
+                    return Err(language.command_message("only-players").into());
                 };
                 player
             }
         };
-        let Some(name) = player.name(host) else {
-            return vec!["无法读取玩家的研究统计。".into()];
+        let unavailable = if language == guide::Language::CHINESE {
+            "无法读取玩家的研究统计。"
+        } else {
+            "Could not read the player's research statistics."
         };
-        let Some(data) = player.persistent_data(host) else {
-            return vec!["无法读取玩家的研究统计。".into()];
-        };
+        let name = player.name(host).ok_or(unavailable)?;
+        let data = player.persistent_data(host).ok_or(unavailable)?;
         let mut topics = BTreeMap::new();
         for topic in recipes::researches().chain(guide::research_topics()) {
             if !topic.id.is_empty() && research::policy::registered(topic.id) {
@@ -311,14 +315,41 @@ impl ResearchRanks {
         let percent = if total == 0 {
             0.0
         } else {
-            unlocked as f64 * 100.0 / total as f64
+            ((unlocked as f32 * 100.0 / total as f32) * 100.0).round() / 100.0
         };
-        vec![
-            format!("玩家 {name} 的研究统计"),
-            format!("称号：{}", self.title(unlocked, total)),
-            format!("研究进度：{percent:.2}%（{unlocked} / {total}）"),
-            format!("已解锁研究的经验等级合计：{cost}"),
-        ]
+        let color = match percent as u32 {
+            0..16 => "&4",
+            16..32 => "&c",
+            32..48 => "&6",
+            48..64 => "&e",
+            64..80 => "&2",
+            _ => "&a",
+        };
+        let title = self.title(unlocked, total);
+        let lines = if language == guide::Language::CHINESE {
+            [
+                format!("&7玩家 &b{name} &7的研究统计"),
+                format!("&7称号：&b{title}"),
+                format!("&7研究进度：{color}{percent:.2}&r%&e（{unlocked} / {total}）"),
+                format!("&7已解锁研究的经验等级合计：&b{cost}"),
+            ]
+        } else {
+            [
+                format!("&7Statistics for Player: &b{name}"),
+                format!("&7Title: &b{title}"),
+                format!("&7Research Progress: {color}{percent:?} &r% &e({unlocked} / {total})"),
+                format!("&7Total XP Levels spent: &b{cost}"),
+            ]
+        };
+        let [name, title, progress, cost] = lines;
+        Ok(vec![
+            String::new(),
+            name,
+            String::new(),
+            title,
+            progress,
+            cost,
+        ])
     }
 }
 
@@ -376,16 +407,6 @@ mod tests {
                     &console,
                     "用法：/sf give <玩家名> <物品 ID> [数量]",
                 ),
-                ("stats", vec![], &console, "用法：/sf stats <玩家名>"),
-                (
-                    "stats",
-                    vec![CommandArgument::new(
-                        "target".into(),
-                        CommandArgumentValue::String("Someone".into()),
-                    )],
-                    &function,
-                    "你没有权限查看其他玩家的研究统计。",
-                ),
             ] {
                 let command = CommandInvocation::new(
                     vec![alias.into(), subcommand.into()],
@@ -403,6 +424,43 @@ mod tests {
                 );
                 assert_eq!(outcome, Flow::Cancel);
                 assert_eq!(host.commands.feedback.pop(), Some(Text::literal(feedback)));
+            }
+            for (arguments, source, reason) in [
+                (vec![], &console, "only-players"),
+                (
+                    vec![CommandArgument::new(
+                        "target".into(),
+                        CommandArgumentValue::String("Someone".into()),
+                    )],
+                    &function,
+                    "no-permission",
+                ),
+            ] {
+                let command = CommandInvocation::new(
+                    vec![alias.into(), "stats".into()],
+                    arguments,
+                    dimension,
+                    [0.0; 3],
+                );
+                slimefun.run_mod_command(
+                    &mut host,
+                    &mut RunModCommandEvent {
+                        source,
+                        command: &command,
+                        cancelled: false,
+                    },
+                );
+                let message = format!(
+                    "{}{}",
+                    slimefun.guide.chat_prefix(),
+                    guide::Language::ENGLISH.command_message(reason)
+                );
+                assert_eq!(
+                    host.commands.feedback.pop(),
+                    Some(Text::literal(crate::hologram_projector::plain_label(
+                        &message
+                    )))
+                );
             }
         }
     }
