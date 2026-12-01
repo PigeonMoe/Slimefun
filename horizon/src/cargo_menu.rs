@@ -16,8 +16,9 @@ use super::{
     network_item, network_visuals, read_stack, trash,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Session {
+    dimension: String,
     level: LevelRef,
     block: BlockEntityRef,
     pos: Position,
@@ -118,6 +119,7 @@ pub(crate) fn use_node(
         networks.lock().unwrap().menus.insert(
             uuid,
             Session {
+                dimension,
                 level,
                 block,
                 pos,
@@ -133,12 +135,16 @@ pub(crate) fn menu_click(
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
 ) {
-    let session = networks.lock().unwrap().menus.get(&event.uuid).copied();
+    let session = networks.lock().unwrap().menus.get(&event.uuid).cloned();
     let Some(session) = session.filter(|menu| menu.window == event.window) else {
         return;
     };
     let Session {
-        level, block, pos, ..
+        dimension,
+        level,
+        block,
+        pos,
+        ..
     } = session;
     let active = host
         .player(event.uuid)
@@ -148,9 +154,6 @@ pub(crate) fn menu_click(
         return;
     }
     let Some(mut data) = block_data(host, level, pos) else {
-        return;
-    };
-    let Some(dimension) = level.dimension().id(host) else {
         return;
     };
     let Ok(nodes) = networks.lock().unwrap().nodes(host, &dimension) else {
@@ -176,14 +179,16 @@ pub(crate) fn menu_click(
     }
     let cargo = data.cargo.expect("calculated this session's settings");
     // Rebuild other viewers of this same block, since the inventory and controls are shared.
-    let viewers: Vec<_> = networks
-        .lock()
-        .unwrap()
-        .menus
-        .iter()
-        .filter(|(_, other)| other.block == block)
-        .map(|(&uuid, viewer)| (uuid, viewer.window))
-        .collect();
+    let viewers: Vec<_> = {
+        let mut networks = networks.lock().unwrap();
+        networks.invalidate_cargo_filter(&dimension, pos, block);
+        networks
+            .menus
+            .iter()
+            .filter(|(_, other)| other.block == block)
+            .map(|(&uuid, viewer)| (uuid, viewer.window))
+            .collect()
+    };
     for (uuid, window) in viewers {
         let _ = host.menu_set_items(uuid, window, view(host, node, &cargo));
     }
@@ -195,8 +200,9 @@ pub(crate) fn menu_closed(networks: &Mutex<Networks>, event: &MenuClosedEvent) {
         .menus
         .get(&event.uuid)
         .is_some_and(|other| other.window == event.window)
+        && let Some(session) = networks.menus.remove(&event.uuid)
     {
-        networks.menus.remove(&event.uuid);
+        networks.invalidate_cargo_filter(&session.dimension, session.pos, session.block);
     }
 }
 

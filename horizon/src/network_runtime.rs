@@ -694,6 +694,34 @@ impl Networks {
         self.discoveries.get_mut(dimension)?.cargo_cursors(root)
     }
 
+    fn cargo_filter(
+        &mut self,
+        (dimension, root): (&str, Position),
+        pos: Position,
+        block: mod_api::BlockEntityRef,
+        imported_paper: bool,
+        snapshot: impl FnOnce() -> Option<cargo_topology::Filter>,
+    ) -> Option<Arc<cargo_topology::Filter>> {
+        self.discoveries.get_mut(dimension)?.cargo_filter(
+            root,
+            pos,
+            block,
+            imported_paper,
+            snapshot,
+        )
+    }
+
+    fn invalidate_cargo_filter(
+        &mut self,
+        dimension: &str,
+        pos: Position,
+        block: mod_api::BlockEntityRef,
+    ) {
+        if let Some(discovery) = self.discoveries.get_mut(dimension) {
+            discovery.invalidate_cargo_filter(pos, block);
+        }
+    }
+
     pub(crate) fn installed_menu(
         &mut self,
         host: &mut dyn ServerHost,

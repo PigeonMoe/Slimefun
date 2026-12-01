@@ -3,9 +3,10 @@
 use std::{collections::BTreeMap, ops::Range, sync::Mutex};
 
 use mod_api::{
-    AttachmentError, BlockEntityItemError, BlockItemPlacePreEvent, Compound, HostTransaction,
-    ITEMS, ItemKey, ItemResource, ItemStack, LevelRef, ServerHost, StackWriteError, Tag, Text,
-    Transaction, UseOnEvent, java_double_to_string, java_float_to_string,
+    AttachmentError, BlockEntityItemError, BlockEntityRef, BlockItemPlacePreEvent, Compound,
+    HostTransaction, ITEMS, ItemKey, ItemResource, ItemStack, LevelRef, ServerHost,
+    StackWriteError, Tag, Text, Transaction, UseOnEvent, java_double_to_string,
+    java_float_to_string,
 };
 
 use super::{
@@ -634,21 +635,14 @@ fn similar(host: &dyn ServerHost, a: &ItemStack, b: &ItemStack, check_lore: bool
             ))
 }
 
-struct Filter {
+pub(super) struct Filter {
     items: Vec<ItemStack>,
     blacklist: bool,
     lore: bool,
 }
 
 impl Filter {
-    fn new(host: &dyn ServerHost, node: &Node, filter: &CargoSettings) -> Option<Self> {
-        if !node.filters_items() {
-            return Some(Self {
-                items: Vec::new(),
-                blacklist: true,
-                lore: false,
-            });
-        }
+    fn new(host: &dyn ServerHost, filter: &CargoSettings) -> Option<Self> {
         let items = filter
             .filters
             .values()
@@ -671,6 +665,7 @@ impl Filter {
 
 #[derive(Clone, Copy)]
 enum InventoryKind {
+    Unavailable,
     Ordinary,
     Chest,
     TrashCan,
@@ -703,7 +698,7 @@ impl InventoryKind {
     fn extract(self, size: usize) -> Range<usize> {
         match self {
             Self::Ordinary | Self::Chest => 0..size,
-            Self::TrashCan => 0..0,
+            Self::Unavailable | Self::TrashCan => 0..0,
             Self::ReactorPort => 6.min(size)..7.min(size),
             Self::ExperienceCollector => 0..3.min(size),
             Self::GeoMiner => 0..size,
@@ -727,7 +722,7 @@ impl InventoryKind {
                     0..3.min(size)
                 }
             }
-            Self::ExperienceCollector | Self::GeoMiner => 0..0,
+            Self::Unavailable | Self::ExperienceCollector | Self::GeoMiner => 0..0,
             Self::InputOnly => 0..size,
             Self::Assembler(spec) => {
                 let carrier = stack.item().id(host);
@@ -808,11 +803,7 @@ fn furnace_input_slots(size: usize, fuel: bool, is_log: impl FnOnce() -> bool) -
     }
 }
 
-fn attached_inventory(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    mut pos: Position,
-) -> Option<(Position, InventoryKind)> {
+fn attached_block(host: &mut dyn ServerHost, level: LevelRef, mut pos: Position) -> Option<Position> {
     let (axis, delta) = match level.block_property(host, pos, "facing")?.as_str() {
         "north" => (2, 1),
         "south" => (2, -1),
@@ -821,30 +812,34 @@ fn attached_inventory(
         _ => return None,
     };
     pos[axis] = pos[axis].checked_add(delta)?;
+    Some(pos)
+}
+
+fn inventory_kind(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> Option<InventoryKind> {
     if super::trash::registered(host, level, pos) {
-        return Some((pos, InventoryKind::TrashCan));
+        return Some(InventoryKind::TrashCan);
     }
     if let Some(id) = factory_identity(host, level, pos) {
         if crate::auto_crafter::is_machine(&id) {
             return None;
         }
         if id == crate::factory::experience_collector::XP_COLLECTOR.id() {
-            return Some((pos, InventoryKind::ExperienceCollector));
+            return Some(InventoryKind::ExperienceCollector);
         }
         if id == crate::geology::GEO_MINER.id() {
-            return Some((pos, InventoryKind::GeoMiner));
+            return Some(InventoryKind::GeoMiner);
         }
         if id == crate::factory::tree_growth::TREE_GROWTH_ACCELERATOR.id()
             || crate::factory::animal_machines::machine(&id).is_some()
             || crate::factory::crop_growth::machine(&id).is_some()
         {
-            return Some((pos, InventoryKind::InputOnly));
+            return Some(InventoryKind::InputOnly);
         }
         if let Some(spec) = crate::factory::assemblers::by_id(&id) {
-            return Some((pos, InventoryKind::Assembler(spec)));
+            return Some(InventoryKind::Assembler(spec));
         }
         if id == crate::factory::reactors::REACTOR_ACCESS_PORT.id() {
-            return Some((pos, InventoryKind::ReactorPort));
+            return Some(InventoryKind::ReactorPort);
         }
         if crate::factory::reactors::reactor(&id).is_some() {
             return None;
@@ -853,25 +848,43 @@ fn attached_inventory(
             id.as_str(),
             "HEATED_PRESSURE_CHAMBER" | "HEATED_PRESSURE_CHAMBER_2"
         ) {
-            return Some((pos, InventoryKind::HeatedPressure));
+            return Some(InventoryKind::HeatedPressure);
         }
         let smeltery = crate::factory::ElectricMachine::for_item(&id)
             .is_some_and(crate::factory::ElectricMachine::is_smeltery);
-        return Some((pos, InventoryKind::Factory { smeltery }));
+        return Some(InventoryKind::Factory { smeltery });
     }
     let state = level.block_state(host, pos)?;
-    Some((pos, InventoryKind::from_block(&state.block().id(host))?))
+    InventoryKind::from_block(&state.block().id(host))
 }
 
-fn terminal(
+fn terminal<'a>(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
     node: &Node,
     options: CargoSettings,
-) -> Option<Terminal> {
-    let (inventory, kind) = attached_inventory(host, level, pos)?;
-    let filter = Filter::new(host, node, &options)?;
+    networks: &'a Mutex<Networks>,
+    network: (&'a str, Position),
+) -> Option<Terminal<'a>> {
+    let inventory = attached_block(host, level, pos)?;
+    let kind = match inventory_kind(host, level, inventory) {
+        Some(kind) => kind,
+        // Paper checks an advanced node's filter before inspecting its destination inventory.
+        None if matches!(node.component, Component::CargoOutput { advanced: true }) => {
+            InventoryKind::Unavailable
+        }
+        None => return None,
+    };
+    let filter = if node.filters_items() {
+        Some(FilterSource {
+            networks,
+            network,
+            block: host.block_entity(level, pos)?,
+        })
+    } else {
+        None
+    };
     Some(Terminal {
         pos,
         inventory,
@@ -908,7 +921,7 @@ pub(super) fn tick(
         // Paper builds a fresh location map from its persistent input set.
         // An unattached input still affects the fresh map's bucket order.
         input_map.insert(world_uuid, pos);
-        let target = terminal(host, level, pos, node, options);
+        let target = terminal(host, level, pos, node, options, networks, network);
         let elapsed = host.server_monotonic_nanos().saturating_sub(started);
         input_elapsed = input_elapsed.saturating_add(elapsed);
         profile.record(&node.id, pos, elapsed);
@@ -925,13 +938,13 @@ pub(super) fn tick(
         output_channels
             .entry(options.channel)
             .or_default()
-            .push(terminal(host, level, pos, node, options));
+            .push(terminal(host, level, pos, node, options, networks, network));
     }
     for (id, input) in input_map.iter().filter_map(|pos| input_terminals.get(&pos)) {
         let (_, elapsed) = profile.measure(host, id, input.pos, |host| {
-            let Some(outputs) = output_channels.get(&input.options.channel) else {
-                return;
-            };
+            let outputs = output_channels
+                .get(&input.options.channel)
+                .map_or(&[][..], Vec::as_slice);
             let cursor = if input.options.round_robin {
                 networks
                     .lock()
@@ -975,12 +988,35 @@ pub(super) fn tick(
     input_elapsed
 }
 
-struct Terminal {
+struct FilterSource<'a> {
+    networks: &'a Mutex<Networks>,
+    network: (&'a str, Position),
+    block: BlockEntityRef,
+}
+
+struct Terminal<'a> {
     pos: Position,
     inventory: Position,
     kind: InventoryKind,
     options: CargoSettings,
-    filter: Filter,
+    filter: Option<FilterSource<'a>>,
+}
+
+impl Terminal<'_> {
+    fn accepts(&self, host: &dyn ServerHost, stack: &ItemStack) -> bool {
+        let Some(source) = &self.filter else {
+            return true;
+        };
+        // Paper takes a snapshot on the first real filter check, including with a menu open.
+        let snapshot = source.networks.lock().unwrap().cargo_filter(
+            source.network,
+            self.pos,
+            source.block,
+            self.options.imported_paper,
+            || Filter::new(host, &self.options),
+        );
+        snapshot.is_some_and(|filter| filter.accepts(host, stack))
+    }
 }
 
 struct Withdrawal {
@@ -993,8 +1029,8 @@ struct Withdrawal {
 fn route_with_overflow(
     host: &mut dyn ServerHost,
     level: LevelRef,
-    input: &Terminal,
-    outputs: &[Option<Terminal>],
+    input: &Terminal<'_>,
+    outputs: &[Option<Terminal<'_>>],
     cursor: usize,
     delete_excess_items: bool,
     mut permit: impl FnMut(&mut dyn ServerHost, Position, Position, &ItemStack) -> bool,
@@ -1005,7 +1041,7 @@ fn route_with_overflow(
     let withdrawal = input.kind.extract(size).find_map(|slot| {
         let resource = source.resource(host, slot)?;
         let stack = resource.to_stack(source.amount(host, slot))?;
-        let accepts = input.filter.accepts(host, &stack);
+        let accepts = input.accepts(host, &stack);
         crate::developer_commands::log(crate::developer_commands::CARGO_INPUT_TESTING, || {
             format!("ItemFilter#test({}): {accepts}", stack.item().id(host))
         });
@@ -1022,6 +1058,10 @@ fn route_with_overflow(
             stack,
         })
     })?;
+    if outputs.is_empty() {
+        // Paper checks the source filter even with no destination on its current channel.
+        return None;
+    }
     let original_holder = host.block_entity(level, withdrawal.position);
     let furnace = original_holder.filter(|holder| {
         matches!(input.kind, InventoryKind::Smelter)
@@ -1212,10 +1252,10 @@ fn restore_furnace(
 
 fn distribute(
     host: &mut dyn ServerHost,
-    outputs: &[Option<Terminal>],
+    outputs: &[Option<Terminal<'_>>],
     cursor: usize,
     mut stack: ItemStack,
-    mut deliver: impl FnMut(&mut dyn ServerHost, &Terminal, &ItemStack) -> u32,
+    mut deliver: impl FnMut(&mut dyn ServerHost, &Terminal<'_>, &ItemStack) -> u32,
 ) -> (Option<usize>, Option<ItemStack>) {
     // Paper skips rotation when this channel has shrunk past the saved cursor.
     // Its running index still starts at the old cursor.
@@ -1225,7 +1265,7 @@ fn distribute(
         let Some(output) = &outputs[index] else {
             continue;
         };
-        if !output.filter.accepts(host, &stack) {
+        if !output.accepts(host, &stack) || matches!(output.kind, InventoryKind::Unavailable) {
             continue;
         }
         let moved = deliver(host, output, &stack);
@@ -1249,8 +1289,8 @@ fn distribute(
 fn route(
     host: &mut dyn ServerHost,
     level: LevelRef,
-    input: &Terminal,
-    outputs: &[Option<Terminal>],
+    input: &Terminal<'_>,
+    outputs: &[Option<Terminal<'_>>],
     cursor: usize,
     permit: impl FnMut(&mut dyn ServerHost, Position, Position, &ItemStack) -> bool,
 ) -> Option<usize> {
@@ -1319,9 +1359,9 @@ enum TransferSource {
 fn move_to_first(
     host: &mut dyn ServerHost,
     level: LevelRef,
-    input: &Terminal,
+    input: &Terminal<'_>,
     origin: TransferSource,
-    output: &Terminal,
+    output: &Terminal<'_>,
     stack: &ItemStack,
     mut permit: impl FnMut(&mut dyn ServerHost, Position, Position, &ItemStack) -> bool,
 ) -> u32 {
@@ -1506,7 +1546,11 @@ fn insert_direct_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mod_api::{Identifier, prelude::ItemsHost, testing::FakeHost};
+    use mod_api::{
+        Identifier,
+        prelude::{BlockEntitiesHost, ItemsHost},
+        testing::FakeHost,
+    };
 
     #[test]
     fn cargo_terminal_placement_requires_air_at_the_resolved_position() {
@@ -1527,19 +1571,13 @@ mod tests {
     }
 
     fn restored_filter(host: &dyn ServerHost, stack: &ItemStack) -> Filter {
-        let node = Node {
-            id: "CARGO_NODE_INPUT".to_owned(),
-            component: Component::CargoInput,
-            channel: 0,
-            passes_unfiltered: false,
-        };
         let mut settings = CargoSettings::legacy(0, false);
         settings.lore = true;
         settings.imported_paper = true;
         settings
             .filters
             .insert(FILTER_SLOTS[0], stack.to_nbt(host).unwrap());
-        Filter::new(host, &node, &CargoSettings::load(&settings.save()).unwrap()).unwrap()
+        Filter::new(host, &CargoSettings::load(&settings.save()).unwrap()).unwrap()
     }
 
     #[test]
@@ -1565,7 +1603,7 @@ mod tests {
         assert_eq!(channel(&"frequency = 1".parse().unwrap()), Ok(0));
     }
 
-    fn round_robin_fixture() -> (FakeHost, ItemKey, Terminal, [Option<Terminal>; 3]) {
+    fn round_robin_fixture<'a>() -> (FakeHost, ItemKey, Terminal<'a>, [Option<Terminal<'a>>; 3]) {
         let mut host = FakeHost::new();
         let material = Identifier::parse("minecraft:stone").unwrap();
         let dirt = Identifier::parse("minecraft:dirt").unwrap();
@@ -1581,11 +1619,7 @@ mod tests {
                 inventory: pos,
                 kind: InventoryKind::Ordinary,
                 options: CargoSettings::legacy(0, true),
-                filter: Filter {
-                    items: Vec::new(),
-                    blacklist: true,
-                    lore: false,
-                },
+                filter: None,
             }
         };
         let input = terminal(0);
@@ -1603,6 +1637,138 @@ mod tests {
             .slots[0]
             .as_ref()
             .map_or(0, ItemStack::count)
+    }
+
+    #[test]
+    fn cargo_routes_with_a_lazy_filter_snapshot_until_configuration_is_invalidated() {
+        let (mut host, stone, mut input, mut outputs) = round_robin_fixture();
+        let dirt = host
+            .item_key(&Identifier::parse("minecraft:dirt").unwrap())
+            .unwrap();
+        let level = host.level.level();
+        let dimension = "minecraft:overworld";
+        let root = [0, 70, 1];
+        let network = (dimension, root);
+        let networks = Mutex::new(Networks::default());
+        let output = outputs[0].as_mut().unwrap();
+        let manager = super::super::imported("CARGO_MANAGER", &toml::Table::new())
+            .unwrap()
+            .0;
+        let source = super::super::imported("CARGO_NODE_INPUT", &toml::Table::new())
+            .unwrap()
+            .0;
+        let target = super::super::imported("CARGO_NODE_OUTPUT_ADVANCED", &toml::Table::new())
+            .unwrap()
+            .0;
+        let active = BTreeMap::from([
+            (root, (&manager, 0)),
+            (input.pos, (&source, 0)),
+            (output.pos, (&target, 0)),
+        ]);
+        networks
+            .lock()
+            .unwrap()
+            .discoveries
+            .entry(dimension.to_owned())
+            .or_default()
+            .discover(&active, 200, |_| true);
+        for terminal in [&mut input, output] {
+            terminal.filter = Some(FilterSource {
+                networks: &networks,
+                network,
+                block: host.block_entity(level, terminal.pos).unwrap(),
+            });
+            terminal.options.blacklist = false;
+        }
+        let replace_rule = |host: &FakeHost, terminal: &mut Terminal<'_>, item| {
+            terminal
+                .options
+                .filters
+                .insert(FILTER_SLOTS[0], ItemStack::of(item).to_nbt(host).unwrap());
+        };
+        let put = |host: &mut FakeHost, pos, item: Option<ItemKey>| {
+            host.level.block_entity(pos).items.as_mut().unwrap().slots[0] = item.map(ItemStack::of);
+        };
+        let try_to_ship =
+            |host: &mut FakeHost, input: &Terminal<'_>, outputs: &[Option<Terminal<'_>>], item| {
+                let destination = outputs[0].as_ref().unwrap().inventory;
+                put(host, destination, None);
+                put(host, input.inventory, Some(item));
+                let moved = route(host, level, input, outputs, 0, |_, from, to, _| {
+                    assert_eq!((from, to), (input.inventory, destination));
+                    true
+                })
+                .is_some();
+                assert_eq!(cargo_test_count(host, input.inventory), u32::from(!moved));
+                assert_eq!(cargo_test_count(host, destination), u32::from(moved));
+                moved
+            };
+
+        // An empty source does not initialize either filter prematurely.
+        assert_eq!(
+            route(&mut host, level, &input, &outputs[..1], 0, |_, _, _, _| {
+                true
+            }),
+            None
+        );
+        replace_rule(&host, &mut input, stone);
+        put(&mut host, input.inventory, Some(stone));
+        assert_eq!(
+            route(&mut host, level, &input, &[], 0, |_, _, _, _| {
+                panic!("cargo cannot move without a destination")
+            }),
+            None
+        );
+        assert_eq!(cargo_test_count(&host, input.inventory), 1);
+        replace_rule(&host, &mut input, dirt);
+
+        let output = outputs[0].as_mut().unwrap();
+        replace_rule(&host, output, stone);
+        output.kind = InventoryKind::Unavailable;
+        assert_eq!(
+            route(&mut host, level, &input, &outputs[..1], 0, |_, _, _, _| {
+                panic!("cargo cannot move into an unavailable destination")
+            }),
+            None
+        );
+        assert_eq!(cargo_test_count(&host, input.inventory), 1);
+
+        let output = outputs[0].as_mut().unwrap();
+        replace_rule(&host, output, dirt);
+        output.kind = InventoryKind::Ordinary;
+        let [input_pos, output_pos] = [input.pos, output.pos];
+        let [input_block, output_block] = [
+            input.filter.as_ref().unwrap().block,
+            output.filter.as_ref().unwrap().block,
+        ];
+        assert!(try_to_ship(&mut host, &input, &outputs[..1], stone));
+        assert!(!try_to_ship(&mut host, &input, &outputs[..1], dirt));
+
+        networks
+            .lock()
+            .unwrap()
+            .invalidate_cargo_filter(dimension, input_pos, input_block);
+        assert!(!try_to_ship(&mut host, &input, &outputs[..1], stone));
+        assert!(!try_to_ship(&mut host, &input, &outputs[..1], dirt));
+        networks
+            .lock()
+            .unwrap()
+            .invalidate_cargo_filter(dimension, output_pos, output_block);
+        assert!(try_to_ship(&mut host, &input, &outputs[..1], dirt));
+
+        // A replacement takes a fresh snapshot even if discovery has the same classification.
+        let output = outputs[0].as_mut().unwrap();
+        replace_rule(&host, output, stone);
+        output.filter.as_mut().unwrap().block =
+            mod_api::__private::game::block_entity_ref(level, output_pos, 1);
+        assert!(!try_to_ship(&mut host, &input, &outputs[..1], dirt));
+        let output = outputs[0].as_mut().unwrap();
+        replace_rule(&host, output, dirt);
+        networks
+            .lock()
+            .unwrap()
+            .invalidate_cargo_filter(dimension, output_pos, output_block);
+        assert!(!try_to_ship(&mut host, &input, &outputs[..1], dirt));
     }
 
     #[test]
@@ -2506,11 +2672,7 @@ mod tests {
             inventory: pos,
             kind,
             options: CargoSettings::legacy(0, true),
-            filter: Filter {
-                items: Vec::new(),
-                blacklist: true,
-                lore: false,
-            },
+            filter: None,
         };
         let input = terminal(source, InventoryKind::Ordinary);
         let output = terminal(target, InventoryKind::HeatedPressure);
@@ -2591,11 +2753,7 @@ mod tests {
             inventory: pos,
             kind: InventoryKind::Ordinary,
             options: CargoSettings::legacy(0, true),
-            filter: Filter {
-                items: Vec::new(),
-                blacklist: true,
-                lore: false,
-            },
+            filter: None,
         };
         let input = terminal(source);
         let mut smart_input = terminal(source);
@@ -2810,11 +2968,7 @@ mod tests {
             inventory: pos,
             kind: InventoryKind::Ordinary,
             options: CargoSettings::legacy(0, true),
-            filter: Filter {
-                items: Vec::new(),
-                blacklist: true,
-                lore: false,
-            },
+            filter: None,
         };
         let (input, output) = (terminal(source), terminal(target));
         let stack = ItemStack::new(item, 3).unwrap();

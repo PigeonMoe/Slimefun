@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
-use super::{Component, Network, Node, Position, network_paper_order::PaperLocations};
+use mod_api::BlockEntityRef;
+
+use super::{
+    Component, Network, Node, Position, cargo_topology::Filter, network_paper_order::PaperLocations,
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Role {
@@ -231,6 +238,42 @@ impl Discovery {
             .map(|graph| &mut graph.cargo_cursors)
     }
 
+    pub(super) fn cargo_filter(
+        &mut self,
+        root: Position,
+        pos: Position,
+        block: BlockEntityRef,
+        imported_paper: bool,
+        snapshot: impl FnOnce() -> Option<Filter>,
+    ) -> Option<Arc<Filter>> {
+        let filters = &mut self.graphs.get_mut(&root)?.cargo_filters;
+        // A Paper inventory restore can write directly without a menu session.
+        if let Some((cached_block, cached_import, filter)) = filters.get(&pos)
+            && *cached_block == block
+            && *cached_import == imported_paper
+        {
+            return Some(filter.clone());
+        }
+        let Some(filter) = snapshot().map(Arc::new) else {
+            filters.remove(&pos);
+            return None;
+        };
+        filters.insert(pos, (block, imported_paper, filter.clone()));
+        Some(filter)
+    }
+
+    pub(super) fn invalidate_cargo_filter(&mut self, pos: Position, block: BlockEntityRef) {
+        for graph in self.graphs.values_mut() {
+            if graph
+                .cargo_filters
+                .get(&pos)
+                .is_some_and(|(cached, _, _)| *cached == block)
+            {
+                graph.cargo_filters.remove(&pos);
+            }
+        }
+    }
+
     fn update(&mut self, topology: Topology) {
         let placements = std::mem::take(&mut self.placements);
         if self.topology == topology {
@@ -273,6 +316,7 @@ impl Discovery {
                         .any(|(changed, _)| changed == family)
                 {
                     graph.members.remove(&pos);
+                    graph.cargo_filters.remove(&pos);
                     graph.remove_from_order(self.world_uuid, pos);
                     graph.queue(pos);
                 }
@@ -295,6 +339,7 @@ struct Graph {
     cargo_elapsed: u32,
     // A rebuilt CargoNet starts again at the first output for each input.
     cargo_cursors: BTreeMap<Position, usize>,
+    cargo_filters: BTreeMap<Position, (BlockEntityRef, bool, Arc<Filter>)>,
 }
 
 impl Graph {
@@ -307,6 +352,7 @@ impl Graph {
             order: Default::default(),
             cargo_elapsed: 0,
             cargo_cursors: BTreeMap::new(),
+            cargo_filters: BTreeMap::new(),
         }
     }
 
