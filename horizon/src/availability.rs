@@ -31,6 +31,7 @@ impl Denied {
 #[derive(Debug, Default)]
 struct Rules {
     disabled_items: BTreeSet<String>,
+    hidden_in_guide: BTreeSet<String>,
     worlds: BTreeMap<String, World>,
 }
 
@@ -45,14 +46,21 @@ static RULES: LazyLock<RwLock<Rules>> = LazyLock::new(|| RwLock::new(Rules::defa
 
 impl Rules {
     fn read(table: &toml::Table) -> Self {
-        let disabled_items = table
-            .get("item-settings")
-            .and_then(toml::Value::as_table)
+        let item_settings = table.get("item-settings").and_then(toml::Value::as_table);
+        let disabled_items = item_settings
             .into_iter()
             .flatten()
             .filter(|(id, value)| {
                 id.as_str() != "FILLED_FLASK_OF_KNOWLEDGE"
                     && value.get("enabled").and_then(toml::Value::as_bool) == Some(false)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let hidden_in_guide = item_settings
+            .into_iter()
+            .flatten()
+            .filter(|(_, value)| {
+                value.get("hide-in-guide").and_then(toml::Value::as_bool) == Some(true)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -91,6 +99,7 @@ impl Rules {
             .collect();
         Self {
             disabled_items,
+            hidden_in_guide,
             worlds,
         }
     }
@@ -125,6 +134,10 @@ pub(crate) fn configure(table: &toml::Table) {
 /// an existing ticker ID from Paper's global registry.
 pub(crate) fn globally_enabled(id: &str) -> bool {
     !RULES.read().unwrap().disabled_items.contains(id)
+}
+
+pub(crate) fn hidden_in_guide(id: &str) -> bool {
+    RULES.read().unwrap().hidden_in_guide.contains(id)
 }
 
 pub(crate) fn world_enabled(dimension: &str) -> bool {
@@ -214,6 +227,7 @@ mod tests {
             enabled = false
             [item-settings.CARGO_NODE_OUTPUT]
             enabled = true
+            hide-in-guide = true
             [item-settings.FILLED_FLASK_OF_KNOWLEDGE]
             enabled = false
             [worlds."minecraft:overworld".items]
@@ -238,6 +252,7 @@ mod tests {
             Some(Denied::World)
         );
         assert_eq!(rules.use_denial(enabled, nether, "CARGO_NODE_OUTPUT"), None);
+        assert!(rules.hidden_in_guide.contains("CARGO_NODE_OUTPUT"));
         assert!(rules.world_enabled(overworld));
         assert!(!rules.world_enabled("minecraft:the_end"));
         assert!(rules.world_enabled(nether));

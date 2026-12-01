@@ -58,6 +58,10 @@ pub(crate) fn configure(config: &toml::Table) {
     *AVAILABILITY.write().unwrap() = Availability::read(config);
 }
 
+pub(crate) fn globally_enabled() -> bool {
+    AVAILABILITY.read().unwrap().enabled
+}
+
 pub(crate) fn enabled(dimension: &str) -> bool {
     AVAILABILITY.read().unwrap().allows(dimension)
 }

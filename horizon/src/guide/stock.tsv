@@ -1,24 +1,557 @@
-weapons	GRANDMAS_WALKING_STICK GRANDPAS_WALKING_STICK SWORD_OF_BEHEADING BLADE_OF_VAMPIRES SEISMIC_AXE SOULBOUND_SWORD SOULBOUND_TRIDENT SOULBOUND_BOW EXPLOSIVE_BOW ICY_BOW
-usefulItems	PORTABLE_CRAFTER PORTABLE_DUSTBIN RAG BANDAGE SPLINT VITAMINS MEDICINE SMALL_BACKPACK MEDIUM_BACKPACK LARGE_BACKPACK WOVEN_BACKPACK GILDED_BACKPACK RADIANT_BACKPACK RESTORED_BACKPACK COOLER TAPE_MEASURE
-basicMachines	OUTPUT_CHEST ENHANCED_CRAFTING_TABLE GRIND_STONE ARMOR_FORGE ORE_CRUSHER COMPRESSOR MAKESHIFT_SMELTERY SMELTERY IGNITION_CHAMBER PRESSURE_CHAMBER MAGIC_WORKBENCH ORE_WASHER TABLE_SAW COMPOSTER AUTOMATED_PANNING_MACHINE INDUSTRIAL_MINER ADVANCED_INDUSTRIAL_MINER CRUCIBLE JUICER ENHANCED_FURNACE ENHANCED_FURNACE_2 ENHANCED_FURNACE_3 ENHANCED_FURNACE_4 ENHANCED_FURNACE_5 ENHANCED_FURNACE_6 ENHANCED_FURNACE_7 ENHANCED_FURNACE_8 ENHANCED_FURNACE_9 ENHANCED_FURNACE_10 ENHANCED_FURNACE_11 REINFORCED_FURNACE CARBONADO_EDGED_FURNACE BLOCK_PLACER
-tools	GOLD_PAN NETHER_GOLD_PAN GRAPPLING_HOOK SMELTERS_PICKAXE LUMBER_AXE PICKAXE_OF_CONTAINMENT EXPLOSIVE_PICKAXE EXPLOSIVE_SHOVEL PICKAXE_OF_THE_SEEKER COBALT_PICKAXE PICKAXE_OF_VEIN_MINING CLIMBING_PICK SOULBOUND_PICKAXE SOULBOUND_AXE SOULBOUND_SHOVEL SOULBOUND_HOE
-resources	REINFORCED_ALLOY_INGOT HARDENED_METAL_INGOT DAMASCUS_STEEL_INGOT STEEL_INGOT BRONZE_INGOT DURALUMIN_INGOT BILLON_INGOT BRASS_INGOT ALUMINUM_BRASS_INGOT ALUMINUM_BRONZE_INGOT CORINTHIAN_BRONZE_INGOT SOLDER_INGOT SYNTHETIC_SAPPHIRE SYNTHETIC_DIAMOND RAW_CARBONADO NICKEL_INGOT COBALT_INGOT CARBONADO FERROSILICON IRON_DUST GOLD_DUST COPPER_DUST TIN_DUST SILVER_DUST LEAD_DUST ALUMINUM_DUST ZINC_DUST MAGNESIUM_DUST COPPER_INGOT TIN_INGOT SILVER_INGOT LEAD_INGOT ALUMINUM_INGOT ZINC_INGOT MAGNESIUM_INGOT SULFATE CARBON COMPRESSED_CARBON CARBON_CHUNK GOLD_24K GOLD_22K GOLD_20K GOLD_18K GOLD_16K GOLD_14K GOLD_12K GOLD_10K GOLD_8K GOLD_6K GOLD_4K SILICON GILDED_IRON SYNTHETIC_EMERALD URANIUM REDSTONE_ALLOY MAGNESIUM_SALT BUCKET_OF_OIL BUCKET_OF_FUEL NETHER_ICE BLISTERING_INGOT BLISTERING_INGOT_2 BLISTERING_INGOT_3 ENRICHED_NETHER_ICE NEPTUNIUM PLUTONIUM BOOSTED_URANIUM
-food	FORTUNE_COOKIE DIET_COOKIE BEEF_JERKY PORK_JERKY CHICKEN_JERKY MUTTON_JERKY RABBIT_JERKY FISH_JERKY KELP_COOKIE MAGIC_SUGAR MONSTER_JERKY APPLE_JUICE CARROT_JUICE MELON_JUICE PUMPKIN_JUICE SWEET_BERRY_JUICE GOLDEN_APPLE_JUICE ENCHANTED_GOLDEN_APPLE GLOW_BERRY_JUICE
-armor	DAMASCUS_STEEL_HELMET DAMASCUS_STEEL_CHESTPLATE DAMASCUS_STEEL_LEGGINGS DAMASCUS_STEEL_BOOTS REINFORCED_ALLOY_HELMET REINFORCED_ALLOY_CHESTPLATE REINFORCED_ALLOY_LEGGINGS REINFORCED_ALLOY_BOOTS CACTUS_HELMET CACTUS_CHESTPLATE CACTUS_LEGGINGS CACTUS_BOOTS CHAIN_HELMET CHAIN_CHESTPLATE CHAIN_LEGGINGS CHAIN_BOOTS GILDED_IRON_HELMET GILDED_IRON_CHESTPLATE GILDED_IRON_LEGGINGS GILDED_IRON_BOOTS SCUBA_HELMET HAZMAT_CHESTPLATE HAZMAT_LEGGINGS RUBBER_BOOTS GOLD_12K_HELMET GOLD_12K_CHESTPLATE GOLD_12K_LEGGINGS GOLD_12K_BOOTS
-magicalResources	MAGIC_LUMP_1 MAGIC_LUMP_2 MAGIC_LUMP_3 ENDER_LUMP_1 ENDER_LUMP_2 ENDER_LUMP_3 MAGICAL_BOOK_COVER MAGICAL_GLASS LAVA_CRYSTAL COMMON_TALISMAN NECROTIC_SKULL ESSENCE_OF_AFTERLIFE SYNTHETIC_SHULKER_SHELL BROKEN_SPAWNER BLANK_RUNE ANCIENT_RUNE_AIR ANCIENT_RUNE_EARTH ANCIENT_RUNE_FIRE ANCIENT_RUNE_WATER ANCIENT_RUNE_ENDER ANCIENT_RUNE_LIGHTNING ANCIENT_RUNE_RAINBOW ANCIENT_RUNE_SOULBOUND ANCIENT_RUNE_ENCHANTMENT ANCIENT_RUNE_VILLAGERS STRANGE_NETHER_GOO RAINBOW_LEATHER
-magicalArmor	ENDER_HELMET ENDER_CHESTPLATE ENDER_LEGGINGS ENDER_BOOTS SLIME_HELMET SLIME_CHESTPLATE SLIME_LEGGINGS SLIME_BOOTS GLOWSTONE_HELMET GLOWSTONE_CHESTPLATE GLOWSTONE_LEGGINGS GLOWSTONE_BOOTS RAINBOW_HELMET RAINBOW_CHESTPLATE RAINBOW_LEGGINGS RAINBOW_BOOTS SLIME_STEEL_HELMET SLIME_STEEL_CHESTPLATE SLIME_STEEL_LEGGINGS SLIME_STEEL_BOOTS FARMER_SHOES BOOTS_OF_THE_STOMPER SOULBOUND_HELMET SOULBOUND_CHESTPLATE SOULBOUND_LEGGINGS SOULBOUND_BOOTS BEE_HELMET BEE_WINGS BEE_LEGGINGS BEE_BOOTS ELYTRA_CAP
-misc	SIFTED_ORE WHEAT_FLOUR STEEL_PLATE CHAIN HOOK STONE_CHUNK SALT HEAVY_CREAM CHEESE BUTTER CRUSHED_ORE PULVERIZED_ORE PURE_ORE_CLUSTER TINY_URANIUM SMALL_URANIUM CLOTH CAN GOLD_24K_BLOCK REINFORCED_PLATE DUCT_TAPE ORGANIC_FOOD_WHEAT ORGANIC_FOOD_CARROT ORGANIC_FOOD_POTATO ORGANIC_FOOD_SEEDS ORGANIC_FOOD_BEETROOT ORGANIC_FOOD_MELON ORGANIC_FOOD_APPLE ORGANIC_FOOD_SWEET_BERRIES ORGANIC_FOOD_KELP ORGANIC_FOOD_COCOA ORGANIC_FOOD_SEAGRASS FERTILIZER_WHEAT FERTILIZER_CARROT FERTILIZER_POTATO FERTILIZER_SEEDS FERTILIZER_BEETROOT FERTILIZER_MELON FERTILIZER_APPLE FERTILIZER_SWEET_BERRIES FERTILIZER_KELP FERTILIZER_COCOA FERTILIZER_SEAGRASS
-technicalComponents	BASIC_CIRCUIT_BOARD ADVANCED_CIRCUIT_BOARD BATTERY STEEL_THRUSTER POWER_CRYSTAL SOLAR_PANEL REINFORCED_CLOTH MAGNET ELECTRO_MAGNET ELECTRIC_MOTOR HEATING_COIL COPPER_WIRE HARDENED_GLASS COOLING_UNIT WITHER_PROOF_OBSIDIAN PLASTIC_SHEET ANDROID_MEMORY_CORE WITHER_PROOF_GLASS REACTOR_COLLANT_CELL NETHER_ICE_COOLANT_CELL
-magicalGadgets	ENDER_BACKPACK MAGIC_EYE_OF_ENDER STAFF_ELEMENTAL STAFF_ELEMENTAL_WIND STAFF_ELEMENTAL_WATER STAFF_ELEMENTAL_FIRE STAFF_ELEMENTAL_STORM MAGICAL_ZOMBIE_PILLS INFUSED_MAGNET BOUND_BACKPACK REINFORCED_SPAWNER SCROLL_OF_DIMENSIONAL_TELEPOSITION TOME_OF_KNOWLEDGE_SHARING FLASK_OF_KNOWLEDGE FILLED_FLASK_OF_KNOWLEDGE ANCIENT_PEDESTAL ANCIENT_ALTAR INFERNAL_BONEMEAL ELYTRA_SCALE ELYTRA INFUSED_ELYTRA SOULBOUND_ELYTRA TRIDENT TOTEM_OF_UNDYING RAINBOW_WOOL RAINBOW_GLASS RAINBOW_GLASS_PANE RAINBOW_CLAY RAINBOW_CONCRETE RAINBOW_GLAZED_TERRACOTTA INFUSED_HOPPER
-technicalGadgets	DURALUMIN_JETPACK SOLDER_JETPACK BILLON_JETPACK STEEL_JETPACK DAMASCUS_STEEL_JETPACK REINFORCED_ALLOY_JETPACK CARBONADO_JETPACK ARMORED_JETPACK PARACHUTE HOLOGRAM_PROJECTOR DURALUMIN_MULTI_TOOL SOLDER_MULTI_TOOL BILLON_MULTI_TOOL STEEL_MULTI_TOOL DAMASCUS_STEEL_MULTI_TOOL REINFORCED_ALLOY_MULTI_TOOL CARBONADO_MULTI_TOOL SOLAR_HELMET NIGHT_VISION_GOGGLES DURALUMIN_JETBOOTS SOLDER_JETBOOTS BILLON_JETBOOTS STEEL_JETBOOTS DAMASCUS_STEEL_JETBOOTS REINFORCED_ALLOY_JETBOOTS CARBONADO_JETBOOTS ARMORED_JETBOOTS MULTIMETER
-electricity	ENERGY_REGULATOR ENERGY_CONNECTOR SMALL_CAPACITOR MEDIUM_CAPACITOR BIG_CAPACITOR LARGE_CAPACITOR CARBONADO_EDGED_CAPACITOR ENERGIZED_CAPACITOR SOLAR_GENERATOR SOLAR_GENERATOR_2 SOLAR_GENERATOR_3 SOLAR_GENERATOR_4 CHARGING_BENCH ELECTRIC_FURNACE ELECTRIC_FURNACE_2 ELECTRIC_FURNACE_3 ELECTRIC_GOLD_PAN ELECTRIC_GOLD_PAN_2 ELECTRIC_GOLD_PAN_3 ELECTRIC_DUST_WASHER ELECTRIC_DUST_WASHER_2 ELECTRIC_DUST_WASHER_3 ELECTRIC_INGOT_FACTORY ELECTRIC_INGOT_FACTORY_2 ELECTRIC_INGOT_FACTORY_3 ELECTRIFIED_CRUCIBLE ELECTRIFIED_CRUCIBLE_2 ELECTRIFIED_CRUCIBLE_3 ELECTRIC_ORE_GRINDER ELECTRIC_ORE_GRINDER_2 ELECTRIC_ORE_GRINDER_3 HEATED_PRESSURE_CHAMBER HEATED_PRESSURE_CHAMBER_2 ELECTRIC_INGOT_PULVERIZER COAL_GENERATOR COAL_GENERATOR_2 BIO_REACTOR AUTO_DRIER AUTO_BREWER ELECTRIC_PRESS ELECTRIC_PRESS_2 MAGNESIUM_GENERATOR AUTO_ENCHANTER AUTO_ENCHANTER_2 AUTO_DISENCHANTER AUTO_DISENCHANTER_2 AUTO_ANVIL AUTO_ANVIL_2 BOOK_BINDER REFINERY LAVA_GENERATOR LAVA_GENERATOR_2 COMBUSTION_REACTOR FOOD_FABRICATOR FOOD_FABRICATOR_2 AUTO_BREEDER ANIMAL_GROWTH_ACCELERATOR TREE_GROWTH_ACCELERATOR XP_COLLECTOR FOOD_COMPOSTER FOOD_COMPOSTER_2 CROP_GROWTH_ACCELERATOR CROP_GROWTH_ACCELERATOR_2 FREEZER FREEZER_2 FREEZER_3 NUCLEAR_REACTOR NETHERSTAR_REACTOR FLUID_PUMP CARBON_PRESS CARBON_PRESS_2 CARBON_PRESS_3 ELECTRIC_SMELTERY ELECTRIC_SMELTERY_2 IRON_GOLEM_ASSEMBLER WITHER_ASSEMBLER PRODUCE_COLLECTOR
-androids	ANDROID_INTERFACE_ITEMS ANDROID_INTERFACE_FUEL PROGRAMMABLE_ANDROID PROGRAMMABLE_ANDROID_MINER PROGRAMMABLE_ANDROID_FARMER PROGRAMMABLE_ANDROID_WOODCUTTER PROGRAMMABLE_ANDROID_FISHERMAN PROGRAMMABLE_ANDROID_BUTCHER PROGRAMMABLE_ANDROID_2 PROGRAMMABLE_ANDROID_2_FISHERMAN PROGRAMMABLE_ANDROID_2_BUTCHER PROGRAMMABLE_ANDROID_2_FARMER PROGRAMMABLE_ANDROID_3 PROGRAMMABLE_ANDROID_3_FISHERMAN PROGRAMMABLE_ANDROID_3_BUTCHER
-cargo	CARGO_MOTOR CARGO_MANAGER CARGO_NODE CARGO_NODE_INPUT CARGO_NODE_OUTPUT CARGO_NODE_OUTPUT_ADVANCED REACTOR_ACCESS_PORT TRASH_CAN_BLOCK CRAFTING_MOTOR VANILLA_AUTO_CRAFTER ENHANCED_AUTO_CRAFTER ARMOR_AUTO_CRAFTER
-talismans	ANVIL_TALISMAN MINER_TALISMAN FARMER_TALISMAN HUNTER_TALISMAN LAVA_TALISMAN WATER_TALISMAN ANGEL_TALISMAN FIRE_TALISMAN MAGICIAN_TALISMAN TRAVELLER_TALISMAN WARRIOR_TALISMAN KNIGHT_TALISMAN CAVEMAN_TALISMAN WISE_TALISMAN WHIRLWIND_TALISMAN WIZARD_TALISMAN
-ender_talismans	ENDER_ANVIL_TALISMAN ENDER_MINER_TALISMAN ENDER_FARMER_TALISMAN ENDER_HUNTER_TALISMAN ENDER_LAVA_TALISMAN ENDER_WATER_TALISMAN ENDER_ANGEL_TALISMAN ENDER_FIRE_TALISMAN ENDER_MAGICIAN_TALISMAN ENDER_TRAVELLER_TALISMAN ENDER_WARRIOR_TALISMAN ENDER_KNIGHT_TALISMAN ENDER_CAVEMAN_TALISMAN ENDER_WISE_TALISMAN ENDER_WHIRLWIND_TALISMAN ENDER_WIZARD_TALISMAN
-gps	GPS_TRANSMITTER GPS_TRANSMITTER_2 GPS_TRANSMITTER_3 GPS_TRANSMITTER_4 GPS_CONTROL_PANEL GPS_MARKER_TOOL GPS_EMERGENCY_TRANSMITTER GPS_GEO_SCANNER PORTABLE_GEO_SCANNER OIL_PUMP GEO_MINER GPS_TELEPORTER_PYLON GPS_TELEPORTATION_MATRIX PORTABLE_TELEPORTER GPS_ACTIVATION_DEVICE_SHARED GPS_ACTIVATION_DEVICE_PERSONAL ELEVATOR_PLATE
-christmas	CHRISTMAS_MILK CHRISTMAS_CHOCOLATE_MILK CHRISTMAS_EGG_NOG CHRISTMAS_APPLE_CIDER CHRISTMAS_COOKIE CHRISTMAS_FRUIT_CAKE CHRISTMAS_APPLE_PIE CHRISTMAS_HOT_CHOCOLATE CHRISTMAS_CAKE CHRISTMAS_CARAMEL CHRISTMAS_CARAMEL_APPLE CHRISTMAS_CHOCOLATE_APPLE CHRISTMAS_PRESENT RAINBOW_WOOL_XMAS RAINBOW_GLASS_XMAS RAINBOW_GLASS_PANE_XMAS RAINBOW_CLAY_XMAS RAINBOW_CONCRETE_XMAS RAINBOW_GLAZED_TERRACOTTA_XMAS
-valentinesDay	RAINBOW_WOOL_VALENTINE RAINBOW_GLASS_VALENTINE RAINBOW_GLASS_PANE_VALENTINE RAINBOW_CLAY_VALENTINE RAINBOW_CONCRETE_VALENTINE RAINBOW_GLAZED_TERRACOTTA_VALENTINE
-easter	CARROT_PIE EASTER_APPLE_PIE EASTER_EGG
-birthday	BIRTHDAY_CAKE
-halloween	RAINBOW_WOOL_HALLOWEEN RAINBOW_GLASS_HALLOWEEN RAINBOW_GLASS_PANE_HALLOWEEN RAINBOW_CLAY_HALLOWEEN RAINBOW_CONCRETE_HALLOWEEN RAINBOW_GLAZED_TERRACOTTA_HALLOWEEN
+# Slimefun f6d16b6457a0e2454ad7b3a4de9deefd4742ef79, Paper 26.2 build 132 (5ab560a769c1ab413cb7f637dd0dc697974571f2db0a667cfbac511422e51b26)
+# Enabled registry order. Fields are ID, guide category, hidden status and original search name.
+GRANDMAS_WALKING_STICK	weapons	false	Grandmas Walking Stick
+GRANDPAS_WALKING_STICK	weapons	false	Grandpas Walking Stick
+PORTABLE_CRAFTER	usefulItems	false	Portable Crafter
+FORTUNE_COOKIE	food	false	Fortune Cookie
+DIET_COOKIE	food	false	Diet Cookie
+OUTPUT_CHEST	basicMachines	false	Output Chest
+ENHANCED_CRAFTING_TABLE	basicMachines	false	Enhanced Crafting Table
+PORTABLE_DUSTBIN	usefulItems	false	Portable Dustbin
+BEEF_JERKY	food	false	Beef Jerky
+PORK_JERKY	food	false	Pork Jerky
+CHICKEN_JERKY	food	false	Chicken Jerky
+MUTTON_JERKY	food	false	Mutton Jerky
+RABBIT_JERKY	food	false	Rabbit Jerky
+FISH_JERKY	food	false	Fish Jerky
+KELP_COOKIE	food	false	Kelp Cookie
+GRIND_STONE	basicMachines	false	Grind Stone
+ARMOR_FORGE	basicMachines	false	Armor Forge
+ORE_CRUSHER	basicMachines	false	Ore Crusher
+COMPRESSOR	basicMachines	false	Compressor
+MAGIC_LUMP_1	magicalResources	false	Magical Lump - I
+MAGIC_LUMP_2	magicalResources	false	Magical Lump - II
+MAGIC_LUMP_3	magicalResources	false	Magical Lump - III
+ENDER_LUMP_1	magicalResources	false	Ender Lump - I
+ENDER_LUMP_2	magicalResources	false	Ender Lump - II
+ENDER_LUMP_3	magicalResources	false	Ender Lump - III
+ENDER_BACKPACK	magicalGadgets	false	Ender Backpack
+ENDER_HELMET	magicalArmor	false	Ender Helmet
+ENDER_CHESTPLATE	magicalArmor	false	Ender Chestplate
+ENDER_LEGGINGS	magicalArmor	false	Ender Leggings
+ENDER_BOOTS	magicalArmor	false	Ender Boots
+MAGIC_EYE_OF_ENDER	magicalGadgets	false	Magic Eye of Ender
+MAGIC_SUGAR	food	false	Magic Sugar
+MONSTER_JERKY	food	false	Monster Jerky
+SLIME_HELMET	magicalArmor	false	Slime Helmet
+SLIME_CHESTPLATE	magicalArmor	false	Slime Chestplate
+SLIME_LEGGINGS	magicalArmor	false	Slime Leggings
+SLIME_BOOTS	magicalArmor	false	Slime Boots
+SWORD_OF_BEHEADING	weapons	false	Sword of Beheading
+MAGICAL_BOOK_COVER	magicalResources	false	Magical Book Cover
+MAGICAL_GLASS	magicalResources	false	Magical Glass
+BASIC_CIRCUIT_BOARD	technicalComponents	false	Basic Circuit Board
+ADVANCED_CIRCUIT_BOARD	technicalComponents	false	Advanced Circuit Board
+GOLD_PAN	tools	false	Gold Pan
+NETHER_GOLD_PAN	tools	false	Nether Gold Pan
+SIFTED_ORE	misc	false	Sifted Ore
+MAKESHIFT_SMELTERY	basicMachines	false	Makeshift Smeltery
+SMELTERY	basicMachines	false	Smeltery
+IGNITION_CHAMBER	basicMachines	false	Automatic Ignition Chamber
+PRESSURE_CHAMBER	basicMachines	false	Pressure Chamber
+BATTERY	technicalComponents	false	Battery
+GLOWSTONE_HELMET	magicalArmor	false	Glowstone Helmet
+GLOWSTONE_CHESTPLATE	magicalArmor	false	Glowstone Chestplate
+GLOWSTONE_LEGGINGS	magicalArmor	false	Glowstone Leggings
+GLOWSTONE_BOOTS	magicalArmor	false	Glowstone Boots
+RAINBOW_HELMET	magicalArmor	false	Rainbow Helmet
+RAINBOW_CHESTPLATE	magicalArmor	false	Rainbow Chestplate
+RAINBOW_LEGGINGS	magicalArmor	false	Rainbow Leggings
+RAINBOW_BOOTS	magicalArmor	false	Rainbow Boots
+DAMASCUS_STEEL_HELMET	armor	false	Damascus Steel Helmet
+DAMASCUS_STEEL_CHESTPLATE	armor	false	Damascus Steel Chestplate
+DAMASCUS_STEEL_LEGGINGS	armor	false	Damascus Steel Leggings
+DAMASCUS_STEEL_BOOTS	armor	false	Damascus Steel Boots
+REINFORCED_ALLOY_HELMET	armor	false	Reinforced Helmet
+REINFORCED_ALLOY_CHESTPLATE	armor	false	Reinforced Chestplate
+REINFORCED_ALLOY_LEGGINGS	armor	false	Reinforced Leggings
+REINFORCED_ALLOY_BOOTS	armor	false	Reinforced Boots
+CACTUS_HELMET	armor	false	Cactus Helmet
+CACTUS_CHESTPLATE	armor	false	Cactus Chestplate
+CACTUS_LEGGINGS	armor	false	Cactus Leggings
+CACTUS_BOOTS	armor	false	Cactus Boots
+REINFORCED_ALLOY_INGOT	resources	false	Reinforced Alloy Ingot
+HARDENED_METAL_INGOT	resources	false	Hardened Metal
+DAMASCUS_STEEL_INGOT	resources	false	Damascus Steel Ingot
+STEEL_INGOT	resources	false	Steel Ingot
+BRONZE_INGOT	resources	false	Bronze Ingot
+DURALUMIN_INGOT	resources	false	Duralumin Ingot
+BILLON_INGOT	resources	false	Billon Ingot
+BRASS_INGOT	resources	false	Brass Ingot
+ALUMINUM_BRASS_INGOT	resources	false	Aluminum Brass Ingot
+ALUMINUM_BRONZE_INGOT	resources	false	Aluminum Bronze Ingot
+CORINTHIAN_BRONZE_INGOT	resources	false	Corinthian Bronze Ingot
+SOLDER_INGOT	resources	false	Solder Ingot
+SYNTHETIC_SAPPHIRE	resources	false	Synthetic Sapphire
+SYNTHETIC_DIAMOND	resources	false	Synthetic Diamond
+RAW_CARBONADO	resources	false	Raw Carbonado
+NICKEL_INGOT	resources	false	Nickel Ingot
+COBALT_INGOT	resources	false	Cobalt Ingot
+CARBONADO	resources	false	Carbonado
+FERROSILICON	resources	false	Ferrosilicon
+IRON_DUST	resources	false	Iron Dust
+GOLD_DUST	resources	false	Gold Dust
+COPPER_DUST	resources	false	Copper Dust
+TIN_DUST	resources	false	Tin Dust
+SILVER_DUST	resources	false	Silver Dust
+LEAD_DUST	resources	false	Lead Dust
+ALUMINUM_DUST	resources	false	Aluminum Dust
+ZINC_DUST	resources	false	Zinc Dust
+MAGNESIUM_DUST	resources	false	Magnesium
+COPPER_INGOT	resources	false	Copper Ingot
+TIN_INGOT	resources	false	Tin Ingot
+SILVER_INGOT	resources	false	Silver Ingot
+LEAD_INGOT	resources	false	Lead Ingot
+ALUMINUM_INGOT	resources	false	Aluminum Ingot
+ZINC_INGOT	resources	false	Zinc Ingot
+MAGNESIUM_INGOT	resources	false	Magnesium Ingot
+SULFATE	resources	false	Sulfate
+CARBON	resources	false	Carbon
+WHEAT_FLOUR	misc	false	Wheat Flour
+STEEL_PLATE	misc	false	Steel Plate
+COMPRESSED_CARBON	resources	false	Compressed Carbon
+CARBON_CHUNK	resources	false	Carbon Chunk
+STEEL_THRUSTER	technicalComponents	false	Steel Thruster
+POWER_CRYSTAL	technicalComponents	false	Power Crystal
+DURALUMIN_JETPACK	technicalGadgets	false	Electric Jetpack - I
+SOLDER_JETPACK	technicalGadgets	false	Electric Jetpack - II
+BILLON_JETPACK	technicalGadgets	false	Electric Jetpack - III
+STEEL_JETPACK	technicalGadgets	false	Electric Jetpack - IV
+DAMASCUS_STEEL_JETPACK	technicalGadgets	false	Electric Jetpack - V
+REINFORCED_ALLOY_JETPACK	technicalGadgets	false	Electric Jetpack - VI
+CARBONADO_JETPACK	technicalGadgets	false	Electric Jetpack - VII
+ARMORED_JETPACK	technicalGadgets	false	Armored Jetpack
+PARACHUTE	technicalGadgets	false	Parachute
+HOLOGRAM_PROJECTOR	technicalGadgets	false	Hologram Projector
+CHAIN	misc	false	Chain
+HOOK	misc	false	Hook
+GRAPPLING_HOOK	tools	false	Grappling Hook
+MAGIC_WORKBENCH	basicMachines	false	Magic Workbench
+STAFF_ELEMENTAL	magicalGadgets	false	Elemental Staff
+STAFF_ELEMENTAL_WIND	magicalGadgets	false	Elemental Staff - Wind
+STAFF_ELEMENTAL_WATER	magicalGadgets	false	Elemental Staff - Water
+STAFF_ELEMENTAL_FIRE	magicalGadgets	false	Elemental Staff - Fire
+DURALUMIN_MULTI_TOOL	technicalGadgets	false	Multi Tool - I
+SOLDER_MULTI_TOOL	technicalGadgets	false	Multi Tool - II
+BILLON_MULTI_TOOL	technicalGadgets	false	Multi Tool - III
+STEEL_MULTI_TOOL	technicalGadgets	false	Multi Tool - IV
+DAMASCUS_STEEL_MULTI_TOOL	technicalGadgets	false	Multi Tool - V
+REINFORCED_ALLOY_MULTI_TOOL	technicalGadgets	false	Multi Tool - VI
+CARBONADO_MULTI_TOOL	technicalGadgets	false	Multi Tool - VII
+ORE_WASHER	basicMachines	false	Ore Washer
+GOLD_24K	resources	false	Gold Ingot (24-Carat)
+GOLD_22K	resources	false	Gold Ingot (22-Carat)
+GOLD_20K	resources	false	Gold Ingot (20-Carat)
+GOLD_18K	resources	false	Gold Ingot (18-Carat)
+GOLD_16K	resources	false	Gold Ingot (16-Carat)
+GOLD_14K	resources	false	Gold Ingot (14-Carat)
+GOLD_12K	resources	false	Gold Ingot (12-Carat)
+GOLD_10K	resources	false	Gold Ingot (10-Carat)
+GOLD_8K	resources	false	Gold Ingot (8-Carat)
+GOLD_6K	resources	false	Gold Ingot (6-Carat)
+GOLD_4K	resources	false	Gold Ingot (4-Carat)
+STONE_CHUNK	misc	false	Stone Chunk
+SILICON	resources	false	Silicon
+SOLAR_PANEL	technicalComponents	false	Photovoltaic Cell
+SOLAR_HELMET	technicalGadgets	false	Solar Helmet
+LAVA_CRYSTAL	magicalResources	false	Lava Crystal
+STAFF_ELEMENTAL_STORM	magicalGadgets	false	Elemental Staff - Storm
+MAGICAL_ZOMBIE_PILLS	magicalGadgets	false	Magical Zombie Pills
+SMELTERS_PICKAXE	tools	false	Smelter's Pickaxe
+COMMON_TALISMAN	magicalResources	false	Common Talisman
+ANVIL_TALISMAN	talismans	false	Talisman of the Anvil
+ENDER_ANVIL_TALISMAN	ender_talismans	false	Ender Talisman of the Anvil
+MINER_TALISMAN	talismans	false	Talisman of the Miner
+ENDER_MINER_TALISMAN	ender_talismans	false	Ender Talisman of the Miner
+FARMER_TALISMAN	talismans	false	Talisman of the Farmer
+ENDER_FARMER_TALISMAN	ender_talismans	false	Ender Talisman of the Farmer
+HUNTER_TALISMAN	talismans	false	Talisman of the Hunter
+ENDER_HUNTER_TALISMAN	ender_talismans	false	Ender Talisman of the Hunter
+LAVA_TALISMAN	talismans	false	Talisman of the Lava Walker
+ENDER_LAVA_TALISMAN	ender_talismans	false	Ender Talisman of the Lava Walker
+WATER_TALISMAN	talismans	false	Talisman of the Water Breather
+ENDER_WATER_TALISMAN	ender_talismans	false	Ender Talisman of the Water Breather
+ANGEL_TALISMAN	talismans	false	Talisman of the Angel
+ENDER_ANGEL_TALISMAN	ender_talismans	false	Ender Talisman of the Angel
+FIRE_TALISMAN	talismans	false	Talisman of the Firefighter
+ENDER_FIRE_TALISMAN	ender_talismans	false	Ender Talisman of the Firefighter
+MAGICIAN_TALISMAN	talismans	false	Talisman of the Magician
+ENDER_MAGICIAN_TALISMAN	ender_talismans	false	Ender Talisman of the Magician
+TRAVELLER_TALISMAN	talismans	false	Talisman of the Traveller
+ENDER_TRAVELLER_TALISMAN	ender_talismans	false	Ender Talisman of the Traveller
+WARRIOR_TALISMAN	talismans	false	Talisman of the Warrior
+ENDER_WARRIOR_TALISMAN	ender_talismans	false	Ender Talisman of the Warrior
+KNIGHT_TALISMAN	talismans	false	Talisman of the Knight
+ENDER_KNIGHT_TALISMAN	ender_talismans	false	Ender Talisman of the Knight
+CAVEMAN_TALISMAN	talismans	false	Talisman of the Caveman
+ENDER_CAVEMAN_TALISMAN	ender_talismans	false	Ender Talisman of the Caveman
+WISE_TALISMAN	talismans	false	Talisman of the Wise
+ENDER_WISE_TALISMAN	ender_talismans	false	Ender Talisman of the Wise
+GILDED_IRON	resources	false	Gilded Iron
+SYNTHETIC_EMERALD	resources	false	Synthetic Emerald
+CHAIN_HELMET	armor	false	Chainmail Helmet
+CHAIN_CHESTPLATE	armor	false	Chainmail Chestplate
+CHAIN_LEGGINGS	armor	false	Chainmail Leggings
+CHAIN_BOOTS	armor	false	Chainmail Boots
+WHIRLWIND_TALISMAN	talismans	false	Talisman of the Whirlwind
+ENDER_WHIRLWIND_TALISMAN	ender_talismans	false	Ender Talisman of the Whirlwind
+WIZARD_TALISMAN	talismans	false	Talisman of the Wizard
+ENDER_WIZARD_TALISMAN	ender_talismans	false	Ender Talisman of the Wizard
+LUMBER_AXE	tools	false	Lumber Axe
+SALT	misc	false	Salt
+HEAVY_CREAM	misc	false	Heavy Cream
+CHEESE	misc	false	Cheese
+BUTTER	misc	false	Butter
+GILDED_IRON_HELMET	armor	false	Gilded Iron Helmet
+GILDED_IRON_CHESTPLATE	armor	false	Gilded Iron Chestplate
+GILDED_IRON_LEGGINGS	armor	false	Gilded Iron Leggings
+GILDED_IRON_BOOTS	armor	false	Gilded Iron Boots
+REINFORCED_CLOTH	technicalComponents	false	Reinforced Cloth
+SCUBA_HELMET	armor	false	Scuba Helmet
+HAZMAT_CHESTPLATE	armor	false	Hazmat Suit
+HAZMAT_LEGGINGS	armor	false	Hazmat Suit Leggings
+RUBBER_BOOTS	armor	false	Hazmat Boots
+CRUSHED_ORE	misc	false	Crushed Ore
+PULVERIZED_ORE	misc	false	Pulverized Ore
+PURE_ORE_CLUSTER	misc	false	Pure Ore Cluster
+TINY_URANIUM	misc	false	Tiny Pile of Uranium
+SMALL_URANIUM	misc	false	Small Chunk of Uranium
+URANIUM	resources	false	Uranium
+REDSTONE_ALLOY	resources	false	Redstone Alloy Ingot
+GOLD_12K_HELMET	armor	false	Golden Helmet (12-Carat)
+GOLD_12K_CHESTPLATE	armor	false	Golden Chestplate (12-Carat)
+GOLD_12K_LEGGINGS	armor	false	Golden Leggings (12-Carat)
+GOLD_12K_BOOTS	armor	false	Golden Boots (12-Carat)
+CLOTH	misc	false	Cloth
+RAG	usefulItems	false	Rag
+BANDAGE	usefulItems	false	Bandage
+SPLINT	usefulItems	false	Splint
+CAN	misc	false	Tin Can
+VITAMINS	usefulItems	false	Vitamins
+MEDICINE	usefulItems	false	Medicine
+NIGHT_VISION_GOGGLES	technicalGadgets	false	Night Vision Goggles
+PICKAXE_OF_CONTAINMENT	tools	false	Pickaxe of Containment
+TABLE_SAW	basicMachines	false	Table Saw
+SLIME_STEEL_HELMET	magicalArmor	false	Slime Helmet
+SLIME_STEEL_CHESTPLATE	magicalArmor	false	Slime Chestplate
+SLIME_STEEL_LEGGINGS	magicalArmor	false	Slime Leggings
+SLIME_STEEL_BOOTS	magicalArmor	false	Slime Boots
+BLADE_OF_VAMPIRES	weapons	false	Blade of Vampires
+GOLD_24K_BLOCK	misc	false	Gold Block (24-Carat)
+COMPOSTER	basicMachines	false	Composter
+FARMER_SHOES	magicalArmor	false	Farmer Shoes
+EXPLOSIVE_PICKAXE	tools	false	Explosive Pickaxe
+EXPLOSIVE_SHOVEL	tools	false	Explosive Shovel
+AUTOMATED_PANNING_MACHINE	basicMachines	false	Automated Panning Machine
+INDUSTRIAL_MINER	basicMachines	false	Industrial Miner
+ADVANCED_INDUSTRIAL_MINER	basicMachines	false	Advanced Industrial Miner
+BOOTS_OF_THE_STOMPER	magicalArmor	false	Boots of the Stomper
+PICKAXE_OF_THE_SEEKER	tools	false	Pickaxe of the Seeker
+SMALL_BACKPACK	usefulItems	false	Small Backpack
+MEDIUM_BACKPACK	usefulItems	false	Backpack
+LARGE_BACKPACK	usefulItems	false	Large Backpack
+WOVEN_BACKPACK	usefulItems	false	Woven Backpack
+CRUCIBLE	basicMachines	false	Crucible
+GILDED_BACKPACK	usefulItems	false	Gilded Backpack
+RADIANT_BACKPACK	usefulItems	false	Radiant Backpack
+RESTORED_BACKPACK	usefulItems	true	Restored Backpack
+MAGNET	technicalComponents	false	Magnet
+INFUSED_MAGNET	magicalGadgets	false	Infused Magnet
+COBALT_PICKAXE	tools	false	Cobalt Pickaxe
+NECROTIC_SKULL	magicalResources	false	Necrotic Skull
+ESSENCE_OF_AFTERLIFE	magicalResources	false	Essence of Afterlife
+SYNTHETIC_SHULKER_SHELL	magicalResources	false	Synthetic Shulker Shell
+BOUND_BACKPACK	magicalGadgets	false	Soulbound Backpack
+DURALUMIN_JETBOOTS	technicalGadgets	false	Jet Boots - I
+SOLDER_JETBOOTS	technicalGadgets	false	Jet Boots - II
+BILLON_JETBOOTS	technicalGadgets	false	Jet Boots - III
+STEEL_JETBOOTS	technicalGadgets	false	Jet Boots - IV
+DAMASCUS_STEEL_JETBOOTS	technicalGadgets	false	Jet Boots - V
+REINFORCED_ALLOY_JETBOOTS	technicalGadgets	false	Jet Boots - VI
+CARBONADO_JETBOOTS	technicalGadgets	false	Jet Boots - VII
+ARMORED_JETBOOTS	technicalGadgets	false	Armored Jet Boots
+SEISMIC_AXE	weapons	false	Seismic Axe
+PICKAXE_OF_VEIN_MINING	tools	false	Pickaxe of Vein Mining
+CLIMBING_PICK	tools	false	Climbing Pick
+SOULBOUND_SWORD	weapons	false	Soulbound Sword
+SOULBOUND_TRIDENT	weapons	false	Soulbound Trident
+SOULBOUND_BOW	weapons	false	Soulbound Bow
+SOULBOUND_PICKAXE	tools	false	Soulbound Pickaxe
+SOULBOUND_AXE	tools	false	Soulbound Axe
+SOULBOUND_SHOVEL	tools	false	Soulbound Shovel
+SOULBOUND_HOE	tools	false	Soulbound Hoe
+SOULBOUND_HELMET	magicalArmor	false	Soulbound Helmet
+SOULBOUND_CHESTPLATE	magicalArmor	false	Soulbound Chestplate
+SOULBOUND_LEGGINGS	magicalArmor	false	Soulbound Leggings
+SOULBOUND_BOOTS	magicalArmor	false	Soulbound Boots
+JUICER	basicMachines	false	Juicer
+APPLE_JUICE	food	false	Apple Juice
+CARROT_JUICE	food	false	Carrot Juice
+MELON_JUICE	food	false	Melon Juice
+PUMPKIN_JUICE	food	false	Pumpkin Juice
+SWEET_BERRY_JUICE	food	false	Sweet Berry Juice
+GOLDEN_APPLE_JUICE	food	false	Golden Apple Juice
+ENCHANTED_GOLDEN_APPLE	food	false	Enchanted Golden Apple
+BROKEN_SPAWNER	magicalResources	false	Broken Spawner
+REINFORCED_SPAWNER	magicalGadgets	false	Reinforced Spawner
+ENHANCED_FURNACE	basicMachines	false	Enhanced Furnace - I
+ENHANCED_FURNACE_2	basicMachines	false	Enhanced Furnace - II
+ENHANCED_FURNACE_3	basicMachines	false	Enhanced Furnace - III
+ENHANCED_FURNACE_4	basicMachines	false	Enhanced Furnace - IV
+ENHANCED_FURNACE_5	basicMachines	false	Enhanced Furnace - V
+ENHANCED_FURNACE_6	basicMachines	false	Enhanced Furnace - VI
+ENHANCED_FURNACE_7	basicMachines	false	Enhanced Furnace - VII
+ENHANCED_FURNACE_8	basicMachines	false	Enhanced Furnace - VIII
+ENHANCED_FURNACE_9	basicMachines	false	Enhanced Furnace - IX
+ENHANCED_FURNACE_10	basicMachines	false	Enhanced Furnace - X
+ENHANCED_FURNACE_11	basicMachines	false	Enhanced Furnace - XI
+REINFORCED_FURNACE	basicMachines	false	Reinforced Furnace
+CARBONADO_EDGED_FURNACE	basicMachines	false	Carbonado Edged Furnace
+ELECTRO_MAGNET	technicalComponents	false	Electromagnet
+ELECTRIC_MOTOR	technicalComponents	false	Electric Motor
+HEATING_COIL	technicalComponents	false	Heating Coil
+COPPER_WIRE	technicalComponents	false	Copper Wire
+BLOCK_PLACER	basicMachines	false	Block Placer
+SCROLL_OF_DIMENSIONAL_TELEPOSITION	magicalGadgets	false	Scroll of Dimensional Teleposition
+EXPLOSIVE_BOW	weapons	false	Explosive Bow
+ICY_BOW	weapons	false	Icy Bow
+TOME_OF_KNOWLEDGE_SHARING	magicalGadgets	false	Tome of Knowledge Sharing
+FLASK_OF_KNOWLEDGE	magicalGadgets	false	Flask of Knowledge
+FILLED_FLASK_OF_KNOWLEDGE	magicalGadgets	true	Flask of Knowledge
+BIRTHDAY_CAKE	birthday	false	Birthday Cake
+CHRISTMAS_MILK	christmas	false	Glass of Milk
+CHRISTMAS_CHOCOLATE_MILK	christmas	false	Chocolate Milk
+CHRISTMAS_EGG_NOG	christmas	false	Egg Nog
+CHRISTMAS_APPLE_CIDER	christmas	false	Apple Cider
+CHRISTMAS_COOKIE	christmas	false	Christmas Cookie
+CHRISTMAS_FRUIT_CAKE	christmas	false	Fruit Cake
+CHRISTMAS_APPLE_PIE	christmas	false	Apple Pie
+CHRISTMAS_HOT_CHOCOLATE	christmas	false	Hot Chocolate
+CHRISTMAS_CAKE	christmas	false	Christmas Cake
+CHRISTMAS_CARAMEL	christmas	false	Caramel
+CHRISTMAS_CARAMEL_APPLE	christmas	false	Caramel Apple
+CHRISTMAS_CHOCOLATE_APPLE	christmas	false	Chocolate Apple
+CHRISTMAS_PRESENT	christmas	false	Christmas Present
+CARROT_PIE	easter	false	Carrot Pie
+EASTER_APPLE_PIE	easter	false	Apple Pie
+EASTER_EGG	easter	false	Easter Egg
+REINFORCED_PLATE	misc	false	Reinforced Plate
+HARDENED_GLASS	technicalComponents	false	Hardened Glass
+COOLING_UNIT	technicalComponents	false	Cooling Unit
+COOLER	usefulItems	false	Cooler
+WITHER_PROOF_OBSIDIAN	technicalComponents	false	Wither-Proof Obsidian
+ANCIENT_PEDESTAL	magicalGadgets	false	Ancient Pedestal
+ANCIENT_ALTAR	magicalGadgets	false	Ancient Altar
+ENERGY_REGULATOR	electricity	false	Energy Regulator
+ENERGY_CONNECTOR	electricity	false	Energy Connector
+DUCT_TAPE	misc	false	Duct Tape
+SMALL_CAPACITOR	electricity	false	Small Energy Capacitor
+MEDIUM_CAPACITOR	electricity	false	Medium Energy Capacitor
+BIG_CAPACITOR	electricity	false	Big Energy Capacitor
+LARGE_CAPACITOR	electricity	false	Large Energy Capacitor
+CARBONADO_EDGED_CAPACITOR	electricity	false	Carbonado Edged Energy Capacitor
+ENERGIZED_CAPACITOR	electricity	false	Energized Energy Capacitor
+SOLAR_GENERATOR	electricity	false	Solar Generator
+SOLAR_GENERATOR_2	electricity	false	Advanced Solar Generator
+SOLAR_GENERATOR_3	electricity	false	Carbonado Solar Generator
+SOLAR_GENERATOR_4	electricity	false	Energized Solar Generator
+CHARGING_BENCH	electricity	false	Charging Bench
+ELECTRIC_FURNACE	electricity	false	Electric Furnace
+ELECTRIC_FURNACE_2	electricity	false	Electric Furnace - II
+ELECTRIC_FURNACE_3	electricity	false	Electric Furnace - III
+ELECTRIC_GOLD_PAN	electricity	false	Electric Gold Pan
+ELECTRIC_GOLD_PAN_2	electricity	false	Electric Gold Pan (II)
+ELECTRIC_GOLD_PAN_3	electricity	false	Electric Gold Pan (III)
+ELECTRIC_DUST_WASHER	electricity	false	Electric Dust Washer
+ELECTRIC_DUST_WASHER_2	electricity	false	Electric Dust Washer (II)
+ELECTRIC_DUST_WASHER_3	electricity	false	Electric Dust Washer (III)
+ELECTRIC_INGOT_FACTORY	electricity	false	Electric Ingot Factory
+ELECTRIC_INGOT_FACTORY_2	electricity	false	Electric Ingot Factory (II)
+ELECTRIC_INGOT_FACTORY_3	electricity	false	Electric Ingot Factory (III)
+ELECTRIFIED_CRUCIBLE	electricity	false	Electrified Crucible
+ELECTRIFIED_CRUCIBLE_2	electricity	false	Electrified Crucible - II
+ELECTRIFIED_CRUCIBLE_3	electricity	false	Electrified Crucible - III
+ELECTRIC_ORE_GRINDER	electricity	false	Electric Ore Grinder
+ELECTRIC_ORE_GRINDER_2	electricity	false	Electric Ore Grinder (II)
+ELECTRIC_ORE_GRINDER_3	electricity	false	Electric Ore Grinder (III)
+HEATED_PRESSURE_CHAMBER	electricity	false	Heated Pressure Chamber
+HEATED_PRESSURE_CHAMBER_2	electricity	false	Heated Pressure Chamber - II
+ELECTRIC_INGOT_PULVERIZER	electricity	false	Electric Ingot Pulverizer
+COAL_GENERATOR	electricity	false	Coal Generator
+COAL_GENERATOR_2	electricity	false	Coal Generator (II)
+BIO_REACTOR	electricity	false	Bio Reactor
+AUTO_DRIER	electricity	false	Auto Drier
+AUTO_BREWER	electricity	false	Auto Brewer
+ELECTRIC_PRESS	electricity	false	Electric Press
+ELECTRIC_PRESS_2	electricity	false	Electric Press - II
+MAGNESIUM_SALT	resources	false	Magnesium Salt
+MAGNESIUM_GENERATOR	electricity	false	Magnesium-powered Generator
+AUTO_ENCHANTER	electricity	false	Auto Enchanter
+AUTO_ENCHANTER_2	electricity	false	Auto Enchanter - II
+AUTO_DISENCHANTER	electricity	false	Auto Disenchanter
+AUTO_DISENCHANTER_2	electricity	false	Auto Disenchanter - II
+AUTO_ANVIL	electricity	false	Auto Anvil
+AUTO_ANVIL_2	electricity	false	Auto Anvil Mk.II
+BOOK_BINDER	electricity	false	Book Binder
+MULTIMETER	technicalGadgets	false	Multimeter
+PLASTIC_SHEET	technicalComponents	false	Plastic Sheet
+ANDROID_MEMORY_CORE	technicalComponents	false	Android Memory Core
+GPS_TRANSMITTER	gps	false	GPS Transmitter
+GPS_TRANSMITTER_2	gps	false	Advanced GPS Transmitter
+GPS_TRANSMITTER_3	gps	false	Carbonado GPS Transmitter
+GPS_TRANSMITTER_4	gps	false	Energized GPS Transmitter
+GPS_CONTROL_PANEL	gps	false	GPS Control Panel
+GPS_MARKER_TOOL	gps	false	GPS Marker Tool
+GPS_EMERGENCY_TRANSMITTER	gps	false	GPS Emergency Transmitter
+ANDROID_INTERFACE_ITEMS	androids	false	Android Interface (Items)
+ANDROID_INTERFACE_FUEL	androids	false	Android Interface (Fuel)
+PROGRAMMABLE_ANDROID	androids	false	Programmable Android (Normal)
+PROGRAMMABLE_ANDROID_MINER	androids	false	Programmable Android (Miner)
+PROGRAMMABLE_ANDROID_FARMER	androids	false	Programmable Android (Farmer)
+PROGRAMMABLE_ANDROID_WOODCUTTER	androids	false	Programmable Android (Woodcutter)
+PROGRAMMABLE_ANDROID_FISHERMAN	androids	false	Programmable Android (Fisherman)
+PROGRAMMABLE_ANDROID_BUTCHER	androids	false	Programmable Android (Butcher)
+PROGRAMMABLE_ANDROID_2	androids	false	Advanced Programmable Android (Normal)
+PROGRAMMABLE_ANDROID_2_FISHERMAN	androids	false	Advanced Programmable Android (Fisherman)
+PROGRAMMABLE_ANDROID_2_BUTCHER	androids	false	Advanced Programmable Android (Butcher)
+PROGRAMMABLE_ANDROID_2_FARMER	androids	false	Advanced Programmable Android (Farmer)
+PROGRAMMABLE_ANDROID_3	androids	false	Empowered Programmable Android (Normal)
+PROGRAMMABLE_ANDROID_3_FISHERMAN	androids	false	Empowered Programmable Android (Fisherman)
+PROGRAMMABLE_ANDROID_3_BUTCHER	androids	false	Empowered Programmable Android (Butcher)
+BLANK_RUNE	magicalResources	false	Blank Rune
+ANCIENT_RUNE_AIR	magicalResources	false	Ancient Rune [Air]
+ANCIENT_RUNE_EARTH	magicalResources	false	Ancient Rune [Earth]
+ANCIENT_RUNE_FIRE	magicalResources	false	Ancient Rune [Fire]
+ANCIENT_RUNE_WATER	magicalResources	false	Ancient Rune [Water]
+ANCIENT_RUNE_ENDER	magicalResources	false	Ancient Rune [Ender]
+ANCIENT_RUNE_LIGHTNING	magicalResources	false	Ancient Rune [Lightning]
+ANCIENT_RUNE_RAINBOW	magicalResources	false	Ancient Rune [Rainbow]
+ANCIENT_RUNE_SOULBOUND	magicalResources	false	Ancient Rune [Soulbound]
+ANCIENT_RUNE_ENCHANTMENT	magicalResources	false	Ancient Rune [Enchantment]
+INFERNAL_BONEMEAL	magicalGadgets	false	Infernal Bonemeal
+ELYTRA_SCALE	magicalGadgets	false	Elytra Scale
+ELYTRA	magicalGadgets	false	Elytra
+INFUSED_ELYTRA	magicalGadgets	false	Infused Elytra
+SOULBOUND_ELYTRA	magicalGadgets	false	Soulbound Elytra
+TRIDENT	magicalGadgets	false	Trident
+TOTEM_OF_UNDYING	magicalGadgets	false	Totem of Undying
+RAINBOW_WOOL	magicalGadgets	false	Rainbow Wool
+RAINBOW_GLASS	magicalGadgets	false	Rainbow Glass
+RAINBOW_GLASS_PANE	magicalGadgets	false	Rainbow Glass Pane
+RAINBOW_CLAY	magicalGadgets	false	Rainbow Clay
+RAINBOW_CONCRETE	magicalGadgets	false	Rainbow Concrete
+RAINBOW_GLAZED_TERRACOTTA	magicalGadgets	false	Rainbow Glazed Terracotta
+RAINBOW_WOOL_XMAS	christmas	false	Rainbow Wool (Christmas)
+RAINBOW_GLASS_XMAS	christmas	false	Rainbow Glass (Christmas)
+RAINBOW_GLASS_PANE_XMAS	christmas	false	Rainbow Glass Pane (Christmas)
+RAINBOW_CLAY_XMAS	christmas	false	Rainbow Clay (Christmas)
+RAINBOW_CONCRETE_XMAS	christmas	false	Rainbow Concrete (Christmas)
+RAINBOW_GLAZED_TERRACOTTA_XMAS	christmas	false	Rainbow Glazed Terracotta (Christmas)
+RAINBOW_WOOL_VALENTINE	valentinesDay	false	Rainbow Wool (Valentine's Day)
+RAINBOW_GLASS_VALENTINE	valentinesDay	false	Rainbow Glass (Valentine's Day)
+RAINBOW_GLASS_PANE_VALENTINE	valentinesDay	false	Rainbow Glass Pane (Valentine's Day)
+RAINBOW_CLAY_VALENTINE	valentinesDay	false	Rainbow Clay (Valentine's Day)
+RAINBOW_CONCRETE_VALENTINE	valentinesDay	false	Rainbow Concrete (Valentine's Day)
+RAINBOW_GLAZED_TERRACOTTA_VALENTINE	valentinesDay	false	Rainbow Glazed Terracotta (Valentine's Day)
+RAINBOW_WOOL_HALLOWEEN	halloween	false	Rainbow Wool (Halloween)
+RAINBOW_GLASS_HALLOWEEN	halloween	false	Rainbow Glass (Halloween)
+RAINBOW_GLASS_PANE_HALLOWEEN	halloween	false	Rainbow Glass Pane (Halloween)
+RAINBOW_CLAY_HALLOWEEN	halloween	false	Rainbow Clay (Halloween)
+RAINBOW_CONCRETE_HALLOWEEN	halloween	false	Rainbow Concrete (Halloween)
+RAINBOW_GLAZED_TERRACOTTA_HALLOWEEN	halloween	false	Rainbow Glazed Terracotta (Halloween)
+WITHER_PROOF_GLASS	technicalComponents	false	Wither-Proof Glass
+GPS_GEO_SCANNER	gps	false	GPS Geo-Scanner
+PORTABLE_GEO_SCANNER	gps	false	Portable Geo-Scanner
+OIL_PUMP	gps	false	Oil Pump
+GEO_MINER	gps	false	GEO Miner
+BUCKET_OF_OIL	resources	false	Bucket of Oil
+BUCKET_OF_FUEL	resources	false	Bucket of Fuel
+NETHER_ICE	resources	false	Nether Ice
+REFINERY	electricity	false	Refinery
+LAVA_GENERATOR	electricity	false	Lava Generator
+LAVA_GENERATOR_2	electricity	false	Lava Generator (II)
+COMBUSTION_REACTOR	electricity	false	Combustion Reactor
+GPS_TELEPORTER_PYLON	gps	false	GPS Teleporter Pylon
+GPS_TELEPORTATION_MATRIX	gps	false	GPS Teleporter Matrix
+PORTABLE_TELEPORTER	gps	false	Portable Teleporter
+GPS_ACTIVATION_DEVICE_SHARED	gps	false	GPS Activation Device (Shared)
+GPS_ACTIVATION_DEVICE_PERSONAL	gps	false	GPS Activation Device (Personal)
+INFUSED_HOPPER	magicalGadgets	false	Infused Hopper
+BLISTERING_INGOT	resources	false	Blistering Ingot (33%)
+BLISTERING_INGOT_2	resources	false	Blistering Ingot (66%)
+BLISTERING_INGOT_3	resources	false	Blistering Ingot
+ENRICHED_NETHER_ICE	resources	false	Enriched Nether Ice
+ELEVATOR_PLATE	gps	false	Elevator Plate
+FOOD_FABRICATOR	electricity	false	Food Fabricator
+FOOD_FABRICATOR_2	electricity	false	Food Fabricator (II)
+ORGANIC_FOOD_WHEAT	misc	false	Organic Food
+ORGANIC_FOOD_CARROT	misc	false	Organic Food
+ORGANIC_FOOD_POTATO	misc	false	Organic Food
+ORGANIC_FOOD_SEEDS	misc	false	Organic Food
+ORGANIC_FOOD_BEETROOT	misc	false	Organic Food
+ORGANIC_FOOD_MELON	misc	false	Organic Food
+ORGANIC_FOOD_APPLE	misc	false	Organic Food
+ORGANIC_FOOD_SWEET_BERRIES	misc	false	Organic Food
+ORGANIC_FOOD_KELP	misc	false	Organic Food
+ORGANIC_FOOD_COCOA	misc	false	Organic Food
+ORGANIC_FOOD_SEAGRASS	misc	false	Organic Food
+AUTO_BREEDER	electricity	false	Auto-Breeder
+ANIMAL_GROWTH_ACCELERATOR	electricity	false	Animal Growth Accelerator
+TREE_GROWTH_ACCELERATOR	electricity	false	Tree Growth Accelerator
+XP_COLLECTOR	electricity	false	EXP Collector
+FOOD_COMPOSTER	electricity	false	Food Composter
+FOOD_COMPOSTER_2	electricity	false	Food Composter (II)
+FERTILIZER_WHEAT	misc	false	Organic Fertilizer
+FERTILIZER_CARROT	misc	false	Organic Fertilizer
+FERTILIZER_POTATO	misc	false	Organic Fertilizer
+FERTILIZER_SEEDS	misc	false	Organic Fertilizer
+FERTILIZER_BEETROOT	misc	false	Organic Fertilizer
+FERTILIZER_MELON	misc	false	Organic Fertilizer
+FERTILIZER_APPLE	misc	false	Organic Fertilizer
+FERTILIZER_SWEET_BERRIES	misc	false	Organic Fertilizer
+FERTILIZER_KELP	misc	false	Organic Fertilizer
+FERTILIZER_COCOA	misc	false	Organic Fertilizer
+FERTILIZER_SEAGRASS	misc	false	Organic Fertilizer
+CROP_GROWTH_ACCELERATOR	electricity	false	Crop Growth Accelerator
+CROP_GROWTH_ACCELERATOR_2	electricity	false	Crop Growth Accelerator (II)
+FREEZER	electricity	false	Freezer
+FREEZER_2	electricity	false	Freezer (II)
+FREEZER_3	electricity	false	Freezer (III)
+REACTOR_COLLANT_CELL	technicalComponents	false	Reactor Coolant Cell
+NETHER_ICE_COOLANT_CELL	technicalComponents	false	Nether Ice Coolant Cell
+NEPTUNIUM	resources	false	Neptunium
+PLUTONIUM	resources	false	Plutonium
+BOOSTED_URANIUM	resources	false	Boosted Uranium
+NUCLEAR_REACTOR	electricity	false	Nuclear Reactor
+NETHERSTAR_REACTOR	electricity	false	Nether Star Reactor
+CARGO_MOTOR	cargo	false	Cargo Motor
+CARGO_MANAGER	cargo	false	Cargo Manager
+CARGO_NODE	cargo	false	Cargo Node (Connector)
+CARGO_NODE_INPUT	cargo	false	Cargo Node (Input)
+CARGO_NODE_OUTPUT	cargo	false	Cargo Node (Output)
+CARGO_NODE_OUTPUT_ADVANCED	cargo	false	Advanced Cargo Node (Output)
+REACTOR_ACCESS_PORT	cargo	false	Reactor Access Port
+FLUID_PUMP	electricity	false	Fluid Pump
+TRASH_CAN_BLOCK	cargo	false	Trash Can
+CARBON_PRESS	electricity	false	Carbon Press
+CARBON_PRESS_2	electricity	false	Carbon Press - II
+CARBON_PRESS_3	electricity	false	Carbon Press - III
+ELECTRIC_SMELTERY	electricity	false	Electric Smeltery
+ELECTRIC_SMELTERY_2	electricity	false	Electric Smeltery - II
+IRON_GOLEM_ASSEMBLER	electricity	false	Iron Golem Assembler
+WITHER_ASSEMBLER	electricity	false	Wither Assembler
+TAPE_MEASURE	usefulItems	false	Tape Measure
+BEE_HELMET	magicalArmor	false	Bee Helmet
+BEE_WINGS	magicalArmor	false	Bee Wings
+BEE_LEGGINGS	magicalArmor	false	Bee Leggings
+BEE_BOOTS	magicalArmor	false	Bee Boots
+ANCIENT_RUNE_VILLAGERS	magicalResources	false	Ancient Rune [Villagers]
+STRANGE_NETHER_GOO	magicalResources	false	Strange Nether Goo
+GLOW_BERRY_JUICE	food	false	Glow Berry Juice
+ELYTRA_CAP	magicalArmor	false	Elytra Cap
+RAINBOW_LEATHER	magicalResources	false	Rainbow Leather
+CRAFTING_MOTOR	cargo	false	Crafting Motor
+VANILLA_AUTO_CRAFTER	cargo	false	Auto-Crafter (Vanilla)
+ENHANCED_AUTO_CRAFTER	cargo	false	Auto-Crafter (Enhanced)
+ARMOR_AUTO_CRAFTER	cargo	false	Auto-Crafter (Armor Forge)
+PRODUCE_COLLECTOR	electricity	false	Produce Collector

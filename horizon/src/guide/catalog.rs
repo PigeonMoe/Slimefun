@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::LazyLock,
+};
 
 use crate::{
     advanced_processing, ancient_altar, armor_forge,
@@ -301,10 +304,34 @@ pub(super) fn blocks_vanilla_station(id: &str) -> bool {
 }
 
 fn listed_stock_item(id: &str) -> bool {
-    crate::rainbow::item(id).is_some()
-        || include_str!("stock.tsv").lines().any(|line| {
-            line.split_once('\t')
-                .is_some_and(|(_, items)| items.split_ascii_whitespace().any(|item| item == id))
+    crate::rainbow::item(id).is_some() || is_stock_id(id)
+}
+
+pub(crate) fn is_stock_id(id: &str) -> bool {
+    static STOCK_IDS: LazyLock<HashSet<&'static str>> =
+        LazyLock::new(|| stock_items().map(|item| item.id).collect());
+    STOCK_IDS.contains(id)
+}
+
+struct StockItem {
+    id: &'static str,
+    group: &'static str,
+    hidden: bool,
+    name: &'static str,
+}
+
+fn stock_items() -> impl Iterator<Item = StockItem> {
+    include_str!("stock.tsv")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.splitn(4, '\t');
+            Some(StockItem {
+                id: fields.next()?,
+                group: fields.next()?,
+                hidden: fields.next()? == "true",
+                name: fields.next()?,
+            })
         })
 }
 
@@ -326,19 +353,17 @@ pub(super) fn research_topic(id: &str) -> Option<&'static Research> {
 }
 
 pub(super) fn group_entries(group: &Group) -> impl Iterator<Item = &'static Entry> {
-    named_group_entries(group).map(|(_, entry)| entry)
+    stock_items()
+        .filter(move |item| !item.hidden && item.group == group.key)
+        .filter_map(|item| lookup(item.id))
 }
 
-pub(super) fn named_group_entries(
-    group: &Group,
-) -> impl Iterator<Item = (&'static str, &'static Entry)> {
-    include_str!("stock.tsv")
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .find(|(key, _)| *key == group.key)
-        .into_iter()
-        .flat_map(|(_, ids)| ids.split_ascii_whitespace())
-        .filter_map(|id| Some((id, lookup(id)?)))
+pub(super) fn search_entries()
+-> impl Iterator<Item = (&'static Group, &'static str, &'static str, &'static Entry)> {
+    stock_items().filter(|item| !item.hidden).filter_map(|item| {
+        let group = GROUPS.iter().find(|group| group.key == item.group)?;
+        Some((group, item.id, item.name, lookup(item.id)?))
+    })
 }
 
 const GRIND_STONE: Research = Research {
@@ -882,13 +907,10 @@ mod tests {
 
     #[test]
     fn paper_lists_every_stock_guide_item_except_its_two_hidden_items() {
-        let missing: Vec<_> = include_str!("stock.tsv")
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .flat_map(|(_, ids)| ids.split_ascii_whitespace())
-            .filter(|id| lookup(id).is_none())
-            .collect();
-        assert_eq!(missing, ["RESTORED_BACKPACK", "FILLED_FLASK_OF_KNOWLEDGE"]);
+        let hidden: Vec<_> = stock_items().filter(|item| item.hidden).map(|item| item.id).collect();
+        assert_eq!(hidden, ["RESTORED_BACKPACK", "FILLED_FLASK_OF_KNOWLEDGE"]);
+        let visible: std::collections::BTreeSet<_> = search_entries().map(|(_, id, _, _)| id).collect();
+        assert_eq!(visible.len(), 553);
     }
 
     #[test]

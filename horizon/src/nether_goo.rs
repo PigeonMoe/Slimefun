@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{
-    collections::HashSet,
-    sync::{
-        LazyLock,
-        atomic::{AtomicU32, Ordering},
-    },
-};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use mod_api::{
     ActiveEffect, Compound, EntityInteractEvent, GameMode, Host, InteractionResult, ItemStack,
@@ -73,14 +67,7 @@ fn rolled(chance: u32, roll: u32) -> bool {
 }
 
 pub(crate) fn is_stock_item(stack: &ItemStack) -> bool {
-    static STOCK_IDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-        include_str!("guide/stock.tsv")
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .flat_map(|(_, ids)| ids.split_ascii_whitespace())
-            .collect()
-    });
-    item_id(stack).is_some_and(|id| STOCK_IDS.contains(id.as_str()))
+    item_id(stack).is_some_and(|id| crate::guide::is_stock_id(&id))
 }
 
 pub(crate) fn stop_sign_use(

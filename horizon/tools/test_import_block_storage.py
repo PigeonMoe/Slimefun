@@ -35,6 +35,8 @@ CARGO_MANAGER:
 ENERGY_REGULATOR:
   enabled: true
   capacity: 256
+PORTABLE_CRAFTER:
+  hide-in-guide: true
 """, encoding="utf-8")
             world = directory / "world-settings"
             world.mkdir()
@@ -57,6 +59,7 @@ another-addon:
                 "item-settings": {
                     "CARGO_MANAGER": {"enabled": False},
                     "ENERGY_REGULATOR": {"enabled": True},
+                    "PORTABLE_CRAFTER": {"hide-in-guide": True},
                 },
                 "worlds": {
                     "test:creative": {

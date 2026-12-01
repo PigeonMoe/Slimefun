@@ -30,7 +30,8 @@ mod learning;
 mod locale;
 mod processing;
 mod vanilla;
-use catalog::{Entry, GROUPS, Group, MultiblockItem, group_entries, lookup, named_group_entries};
+use catalog::{Entry, GROUPS, Group, MultiblockItem, group_entries, lookup, search_entries};
+pub(crate) use catalog::is_stock_id;
 use learning::Preference;
 pub(crate) use learning::launch_random_fireworks;
 pub(crate) use locale::{Language, localize_item_components};
@@ -995,6 +996,7 @@ fn learned(host: &dyn Host, player: PlayerRef, topic: &Research) -> bool {
 #[derive(Clone, Copy)]
 struct Availability<'a> {
     output_chest: bool,
+    global_output_chest: bool,
     tickers: Tickers,
     dimension: Option<&'a str>,
     machine_settings: crate::machine::Settings,
@@ -1007,6 +1009,7 @@ impl<'a> Availability<'a> {
     fn for_dimension(dimension: &'a str) -> Self {
         Self {
             output_chest: crate::output_chest::enabled(dimension),
+            global_output_chest: crate::output_chest::globally_enabled(),
             tickers: Tickers::current(),
             dimension: Some(dimension),
             machine_settings: crate::machine::Settings::default(),
@@ -1023,7 +1026,12 @@ impl<'a> Availability<'a> {
 
     fn allows_search(self, entry: &Entry) -> bool {
         // Paper searches its enabled global registry, unlike its group pages.
-        Self { dimension: None, ..self }.allows(entry)
+        (self.global_output_chest || entry.item.kind != crate::items::OUTPUT_CHEST)
+            && availability::visible(self.tickers, None, entry.id)
+    }
+
+    fn lists(self, entry: &Entry) -> bool {
+        self.allows_search(entry) && !availability::hidden_in_guide(entry.id)
     }
 }
 
@@ -1038,6 +1046,7 @@ fn render(
 ) -> Menu {
     let language = availability.language;
     let visible_entry = |entry: &&Entry| availability.allows(entry);
+    let catalogued_entry = |entry: &&Entry| availability.lists(entry);
     let mut menu = Menu {
         slots: vec![None; 54],
         actions: std::array::from_fn(|_| None),
@@ -1081,7 +1090,7 @@ fn render(
             for (slot, group) in GROUPS
                 .iter()
                 .filter(|group| cheat || group.in_season(month))
-                .filter(|group| cheat || group_entries(group).any(|entry| visible_entry(&entry)))
+                .filter(|group| cheat || group_entries(group).filter(catalogued_entry).any(|entry| visible_entry(&entry)))
                 .enumerate()
             {
                 let locked_parent = group
@@ -1090,6 +1099,7 @@ fn render(
                     .filter(|parent| {
                         !cheat &&
                         !group_entries(parent)
+                            .filter(catalogued_entry)
                             .filter(visible_entry)
                             .all(|entry| unlocked(saved, entry))
                     });
@@ -1117,9 +1127,7 @@ fn render(
             }
         }
         Page::Group(group, page) => {
-            let entries: Vec<_> = group_entries(group)
-                .filter(|entry| cheat || visible_entry(entry))
-                .collect();
+            let entries: Vec<_> = group_entries(group).filter(catalogued_entry).collect();
             let pages = entries.len().div_ceil(DISCOVERY_SLOTS).max(1);
             let page = (*page).min(pages);
             for (slot, entry) in entries
@@ -1254,21 +1262,11 @@ fn render(
             for (slot, (group, entry)) in
                 search_matches(query, month, show_hidden, availability).enumerate()
             {
-                let mut item = entry_icon(host, entry, 1, language);
-                let group = colored_lore(&format!("&8⇨ &f{}", language.category(group.key, group.name)));
-                if let Some(item) = &mut item {
-                    let lore_key = "minecraft:lore".into();
-                    let mut lore = match item
-                        .components()
-                        .and_then(|patch| patch.as_nbt().get(&lore_key))
-                    {
-                        Some(Tag::List(lines)) => lines.clone(),
-                        _ => Vec::new(),
-                    };
-                    lore.extend([Tag::String("".into()), group]);
-                    let _ = item.apply_components(&Compound::from([(lore_key, Tag::List(lore))]));
-                }
-                menu.set(9 + slot, item, Some(entry_action(entry, cheat)));
+                menu.set(
+                    9 + slot,
+                    search_result_icon(host, entry, group, language),
+                    Some(entry_action(entry, cheat)),
+                );
             }
         }
     }
@@ -1320,25 +1318,12 @@ fn search_matches(
     availability: Availability<'_>,
 ) -> impl Iterator<Item = (&'static Group, &'static Entry)> {
     let query = strip_colors(query).to_lowercase();
-    let id_query = query.replace(' ', "_");
-    GROUPS
-        .iter()
-        .filter(move |group| show_hidden || group.in_season(month))
-        .flat_map(|group| named_group_entries(group).map(move |(id, entry)| (group, id, entry)))
-        .filter(move |(_, _, entry)| availability.allows_search(entry))
-        .filter_map(move |(group, id, entry)| {
-            (id.to_ascii_lowercase().contains(&id_query)
-                || strip_colors(
-                    entry.multiblock.map_or_else(
-                        || match entry.item.kind {
-                            Kind::Slimefun(item) => item.name,
-                            Kind::Vanilla(_) | Kind::Potion(_) => entry.id,
-                        },
-                        |item| item.name,
-                    ),
-                )
-                    .to_lowercase()
-                    .contains(&query)
+    search_entries()
+        .filter(move |(group, _, _, _)| show_hidden || group.in_season(month))
+        .filter(move |(_, _, _, entry)| availability.lists(entry))
+        .filter_map(move |(group, id, name, entry)| {
+            (id.to_ascii_lowercase().contains(&query)
+                || name.to_lowercase().contains(&query)
                 || strip_colors(&entry_name(entry, availability.language))
                     .to_lowercase()
                     .contains(&query))
@@ -1678,6 +1663,67 @@ fn entry_icon(host: &dyn Host, entry: &Entry, count: u32, language: Language) ->
         stack.apply_components(&components).ok()?;
     }
     Some(stack)
+}
+
+fn search_result_icon(
+    host: &dyn Host,
+    entry: &Entry,
+    group: &Group,
+    language: Language,
+) -> Option<ItemStack> {
+    let mut icon = entry_icon(host, entry, 1, language)?;
+    let category = language.category(group.key, group.name);
+    let lore = Tag::List(vec![
+        Tag::String("".into()),
+        colored_lore(&format!("&8⇨ &f{category}")),
+    ]);
+
+    // These are Paper's HIDE_ATTRIBUTES, HIDE_ENCHANTS and HIDE_ADDITIONAL_TOOLTIP.
+    // Apply them only to the search preview and keep any flags the item already had.
+    let tooltip_key = "minecraft:tooltip_display".into();
+    let mut tooltip = match icon.components().and_then(|patch| patch.as_nbt().get(&tooltip_key)) {
+        Some(Tag::Compound(display)) => display.clone(),
+        _ => Compound::new(),
+    };
+    let hidden_key = "hidden_components".into();
+    let mut hidden = match tooltip.remove(&hidden_key) {
+        Some(Tag::List(components)) => components,
+        _ => Vec::new(),
+    };
+    for id in [
+        "minecraft:attribute_modifiers",
+        "minecraft:enchantments",
+        "minecraft:banner_patterns",
+        "minecraft:bees",
+        "minecraft:block_entity_data",
+        "minecraft:block_state",
+        "minecraft:bundle_contents",
+        "minecraft:charged_projectiles",
+        "minecraft:container",
+        "minecraft:container_loot",
+        "minecraft:firework_explosion",
+        "minecraft:fireworks",
+        "minecraft:instrument",
+        "minecraft:jukebox_playable",
+        "minecraft:map_id",
+        "minecraft:painting_variant",
+        "minecraft:pot_decorations",
+        "minecraft:potion_contents",
+        "minecraft:tropical_fish_pattern",
+        "minecraft:written_book_content",
+    ] {
+        let component = Tag::String(id.into());
+        if !hidden.contains(&component) {
+            hidden.push(component);
+        }
+    }
+    tooltip.insert(hidden_key, Tag::List(hidden));
+    icon.apply_components(&Compound::from([
+        ("minecraft:lore".into(), lore),
+        (tooltip_key, Tag::Compound(tooltip)),
+    ]))
+    .ok()?;
+    Some(icon)
 }
 
 fn language_icon(host: &dyn Host, flag: HeadTexture, name: &str, lore: &[&str]) -> Option<ItemStack> {
@@ -2413,15 +2459,34 @@ mod tests {
         let recipe = render(&host, None, &Page::Recipe(entry), 1, false, available(), false);
         let output = recipe.slots[RECIPE_OUTPUT_SLOT].as_ref().unwrap();
         assert_eq!(output.count(), 8);
-        let lore = colored_lore("&d在彩虹的各个颜色之间循环切换！");
-        for stack in [listed, output] {
-            let Tag::List(lines) = stack.components().unwrap().as_nbt()
-                .get(&"minecraft:lore".into()).unwrap()
-            else {
-                panic!("missing lore");
-            };
-            assert!(lines.contains(&lore));
+        let listed_parts = listed.components().unwrap().as_nbt();
+        assert_eq!(
+            listed_parts.get(&"minecraft:lore".into()),
+            Some(&Tag::List(vec![
+                Tag::String("".into()),
+                colored_lore("&8⇨ &f魔法道具"),
+            ]))
+        );
+        let Some(Tag::List(hidden)) = listed_parts
+            .get(&"minecraft:tooltip_display".into())
+            .and_then(|display| display.get("hidden_components"))
+        else {
+            panic!("missing Paper item flags");
+        };
+        for component in [
+            "minecraft:attribute_modifiers",
+            "minecraft:enchantments",
+            "minecraft:potion_contents",
+            "minecraft:container",
+        ] {
+            assert!(hidden.contains(&Tag::String(component.into())));
         }
+        let output_parts = output.components().unwrap().as_nbt();
+        let Some(Tag::List(lore)) = output_parts.get(&"minecraft:lore".into()) else {
+            panic!("missing recipe output lore");
+        };
+        assert!(lore.contains(&colored_lore("&d在彩虹的各个颜色之间循环切换！")));
+        assert!(!output_parts.contains_key(&"minecraft:tooltip_display".into()));
     }
 
     #[test]
@@ -2926,25 +2991,86 @@ mod tests {
                     .any(|(_, entry)| std::ptr::eq(entry, craft))
             );
         }
-        assert_eq!(search_matches("", 1, false, available()).count(), 35);
+        let first_page: Vec<_> = search_matches("", 1, false, available())
+            .map(|(_, entry)| entry.id)
+            .collect();
+        assert_eq!(first_page.len(), 35);
+        assert_eq!(
+            &first_page[..8],
+            &[
+                "GRANDMAS_WALKING_STICK",
+                "GRANDPAS_WALKING_STICK",
+                "PORTABLE_CRAFTER",
+                "FORTUNE_COOKIE",
+                "DIET_COOKIE",
+                "OUTPUT_CHEST",
+                "ENHANCED_CRAFTING_TABLE",
+                "PORTABLE_DUSTBIN",
+            ]
+        );
         assert_eq!(
             search_matches("does not exist", 1, false, available()).count(),
             0
         );
         assert!(search_matches("output_chest", 1, false, available()).count() > 0);
+        let cargo_node = |query| {
+            search_matches(query, 1, false, available())
+                .any(|(_, entry)| entry.id == "CARGO_NODE_OUTPUT")
+        };
+        assert!(cargo_node("cargo_node_output"));
+        assert!(cargo_node("cargo node (output)"));
+        assert!(!cargo_node("cargo node output"));
         assert_eq!(
             search_matches(
                 "output_chest",
                 1,
                 false,
                 Availability {
-                    output_chest: false,
+                    global_output_chest: false,
                     ..available()
                 }
             )
             .count(),
             0
         );
+    }
+
+    #[test]
+    fn group_pages_keep_the_paper_boundary_when_a_world_disables_an_item() {
+        struct RestoreConfig;
+        impl Drop for RestoreConfig {
+            fn drop(&mut self) {
+                availability::configure(&toml::Table::new());
+            }
+        }
+
+        let _restore = RestoreConfig;
+        availability::configure(&r#"
+            [worlds."test:guide_pagination".items]
+            REINFORCED_ALLOY_INGOT = false
+        "#.parse().unwrap());
+        let settings = Availability {
+            dimension: Some("test:guide_pagination"),
+            output_chest: false,
+            ..available()
+        };
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let resources = GROUPS.iter().find(|group| group.key == "resources").unwrap();
+        let mut host = FakeHost::new();
+        let materials = group_entries(resources)
+            .map(|entry| entry.item.kind.material())
+            .chain(["minecraft:lime_stained_glass_pane"])
+            .map(|material| Identifier::parse(material).unwrap());
+        host.registries.resolve_items(materials).unwrap();
+        let first = render(&host, None, &Page::Group(resources, 1), 1, false, settings, true);
+        assert!(matches!(&first.actions[9], Some(Action::Grant(entry)) if entry.id == "HARDENED_METAL_INGOT"));
+        assert!(matches!(&first.actions[43], Some(Action::Grant(entry)) if entry.id == "SULFATE"));
+        assert!(first.actions[44].is_none());
+        assert!(matches!(&first.actions[52], Some(Action::Replace(Page::Group(_, 2)))));
+        let second = render(&host, None, &Page::Group(resources, 2), 1, false, settings, true);
+        assert!(matches!(&second.actions[9], Some(Action::Grant(entry)) if entry.id == "CARBON"));
+        assert!(search_matches("output_chest", 1, false, settings).next().is_some());
     }
 
     #[test]
@@ -2969,6 +3095,7 @@ mod tests {
     fn available() -> Availability<'static> {
         Availability {
             output_chest: true,
+            global_output_chest: true,
             tickers: Tickers::default(),
             dimension: None,
             machine_settings: crate::machine::Settings::default(),

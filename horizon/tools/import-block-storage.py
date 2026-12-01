@@ -240,10 +240,14 @@ def availability_fragment(item_config, world_settings, mappings):
     if item_config is not None:
         items = mapping(item_config.read_text(encoding="utf-8"), item_config)
         for item, data in sorted(items.items(), key=lambda row: str(row[0])):
-            if (isinstance(item, str) and PAPER_ITEM_ID.fullmatch(item)
-                    and isinstance(data, dict) and "enabled" in data):
-                enabled = boolean_setting(data["enabled"], f"{item_config}: {item}.enabled")
-                sections.append(f"[item-settings.{item}]\nenabled = {enabled}")
+            if not isinstance(item, str) or not PAPER_ITEM_ID.fullmatch(item) or not isinstance(data, dict):
+                continue
+            flags = [
+                f"{flag} = {boolean_setting(data[flag], f'{item_config}: {item}.{flag}')}"
+                for flag in ("enabled", "hide-in-guide") if flag in data
+            ]
+            if flags:
+                sections.append("\n".join((f"[item-settings.{item}]", *flags)))
     if world_settings is not None:
         if not world_settings.is_dir():
             raise ValueError(f"{world_settings} must be the Paper world-settings directory.")
