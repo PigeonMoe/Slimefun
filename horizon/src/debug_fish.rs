@@ -415,7 +415,7 @@ fn erase(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {
     let viewers = entity
         .and_then(|entity| entity.viewers(host))
         .unwrap_or_default();
-    if erase_saved_data(host, pos, entity.is_some()).is_err() {
+    if erase_saved_data(host, level, pos, entity.is_some()).is_err() {
         return false;
     }
 
@@ -432,10 +432,12 @@ fn erase(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {
 
 fn erase_saved_data(
     host: &mut dyn ServerHost,
+    level: LevelRef,
     pos: Position,
     has_entity: bool,
 ) -> Result<(), mod_api::AttachmentError> {
     host.transaction(|host, _| {
+        crate::network_runtime::discard_saved_energy(host, level, pos)?;
         if has_entity {
             let holder = Holder::BlockEntity(pos);
             for &key in ENTITY_STATE {
@@ -684,7 +686,7 @@ mod tests {
             .unwrap();
         let carrier = level.block_state(&host, pos);
 
-        erase_saved_data(&mut host, pos, true).unwrap();
+        erase_saved_data(&mut host, level, pos, true).unwrap();
 
         assert!(!MARK.has(&mut host as &mut dyn ServerHost, tile).unwrap());
         let saved = factory::PLAIN_INVENTORIES

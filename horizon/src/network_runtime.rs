@@ -28,6 +28,8 @@ use crate::{
     storage::{coordinates, encoded_dimension},
 };
 
+#[path = "network_energy_store.rs"]
+mod energy_store;
 #[path = "cargo_menu.rs"]
 mod cargo_menu;
 #[path = "cargo_topology.rs"]
@@ -44,6 +46,10 @@ mod plain_network;
 #[path = "trash.rs"]
 pub(crate) mod trash;
 
+pub(crate) use energy_store::{
+    clear_removals as clear_energy_removals, discard_here as discard_saved_energy,
+    flush_retired as flush_retired_energy, observe_removed as observe_energy_removal,
+};
 pub(crate) use cargo_menu::{menu_click, menu_closed, register as register_cargo, use_node};
 use cargo_topology::{CargoSettings, FILTER_SLOTS};
 use network_discovery::{Discovery, Order};
@@ -61,6 +67,8 @@ type Nodes = BTreeMap<Position, Node>;
 struct BlockData {
     id: String,
     charge: u32,
+    energy_generation: i64,
+    energy_revision: i64,
     cargo: Option<CargoSettings>,
     cargo_visualizer_disabled: bool,
     reactor_production: bool,
@@ -92,6 +100,12 @@ static NETWORK_STATE: AttachmentType<BlockData> = AttachmentType {
                 ("id".into(), Tag::String(value.id.as_str().into())),
                 ("charge".into(), Tag::Int(charge)),
             ]);
+            if value.energy_generation != 0 {
+                data.insert("energy_generation".into(), Tag::Long(value.energy_generation));
+            }
+            if value.energy_revision != 0 {
+                data.insert("energy_revision".into(), Tag::Long(value.energy_revision));
+            }
             if let Some(cargo) = &value.cargo {
                 data.insert("cargo".into(), Tag::Compound(cargo.save()));
             }
@@ -123,6 +137,16 @@ static NETWORK_STATE: AttachmentType<BlockData> = AttachmentType {
             Ok(BlockData {
                 id,
                 charge: u32::try_from(*charge).map_err(|_| AttachmentError::Decode)?,
+                energy_generation: match data.get(&"energy_generation".into()) {
+                    None => 0,
+                    Some(Tag::Long(n)) if *n >= 0 => *n,
+                    _ => return Err(AttachmentError::Decode),
+                },
+                energy_revision: match data.get(&"energy_revision".into()) {
+                    None => 0,
+                    Some(Tag::Long(n)) if *n >= 0 => *n,
+                    _ => return Err(AttachmentError::Decode),
+                },
                 cargo: match data.get(&"cargo".into()) {
                     None => None,
                     Some(Tag::Compound(cargo)) => Some(CargoSettings::load(cargo)?),
@@ -786,12 +810,15 @@ impl Networks {
         metadata: &toml::Table,
         marked: bool,
     ) {
-        let (node, data) = imported(id, metadata).unwrap();
+        let (node, mut data) = imported(id, metadata).unwrap();
         let dimension = level.dimension().id(host).unwrap();
-        Arc::make_mut(self.levels.entry(dimension).or_default()).insert(pos, node);
         if marked {
-            write_data(host, pos, data).unwrap();
+            if energy_store::tracked(node.component) {
+                energy_store::create(host, &energy_store::key(&dimension, pos), &mut data).unwrap();
+            }
+            write_data(host, level, pos, data).unwrap();
         }
+        Arc::make_mut(self.levels.entry(dimension).or_default()).insert(pos, node);
     }
 
     pub(crate) fn restore(
@@ -887,6 +914,7 @@ impl Networks {
         if old.as_ref().is_some_and(|old| old.id != data.id) {
             return Err("A different Slimefun network node is registered there.".into());
         }
+        let fresh_energy = old.is_none() && energy_store::tracked(component);
         let fresh_regulator = node.regulator() && old.is_none();
         let fresh_cargo_node = old.is_none() && matches!(component, Component::CargoInput | Component::CargoOutput { .. });
         let current = self.nodes(host, &dimension)?;
@@ -902,18 +930,32 @@ impl Networks {
             next
         });
         host.transaction(|host, _| {
-            if let Some(marker) = marker {
+            if let Some(mut marker) = marker {
+                if fresh_energy {
+                    energy_store::create(host, &energy_store::key(&dimension, pos), &mut marker)
+                        .map_err(|_| "The world could not initialize this energy node.")?;
+                } else if energy_store::tracked(component) {
+                    energy_store::reconcile(host, &energy_store::key(&dimension, pos), &mut marker)
+                        .map_err(|_| "The existing energy balance could not be read.")?;
+                }
                 if let Component::Capacitor(capacity) = component {
                     set_capacitor_profile(host, level, pos, marker.charge, capacity);
                 }
-                write_data(host, pos, marker)
-                    .map_err(|_| "The block entity could not store its Slimefun network marker.")?;
+                if fresh_energy {
+                    write_marker(host, pos, marker)
+                } else {
+                    write_data(host, level, pos, marker)
+                }
+                .map_err(|_| "The block entity could not store its Slimefun network marker.")?;
             }
             if let Some(next) = &next {
                 save(host, &dimension, next)?;
             }
             Ok::<_, String>(())
         })?;
+        if fresh_energy {
+            energy_store::placed(&energy_store::key(&dimension, pos));
+        }
         if let Some(discovery) = self.discoveries.get_mut(&dimension) {
             if fresh_cargo_node {
                 // A replacement can retain its predecessor's classification until the next scan.
@@ -984,7 +1026,7 @@ pub(crate) fn restore_installed_menu(
                 .as_mut()
                 .ok_or("The existing cargo node has no saved settings.")?;
             if cargo.import_filters(filters)? {
-                write_data(host, pos, data)
+                write_data(host, level, pos, data)
                     .map_err(|_| "Could not save the Paper cargo filters.")?;
             }
             Ok(())
@@ -1360,7 +1402,7 @@ pub(crate) fn rename_elevator(
     let Some(mut data) = elevator_data(host, level, pos) else {
         return false;
     };
-    data.rename_floor(owner, name) && write_data(host, pos, data).is_ok()
+    data.rename_floor(owner, name) && write_data(host, level, pos, data).is_ok()
 }
 
 pub(crate) fn gps_device_at(
@@ -1598,25 +1640,74 @@ pub(crate) fn placed_kind(
 }
 
 fn block_data(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> Option<BlockData> {
+    read_data(host, level, pos, false)
+}
+
+fn read_data(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    sync: bool,
+) -> Option<BlockData> {
     if !level.in_place(host) {
         return None;
     }
+    let mut data = raw_block_data(host, level, pos)?;
+    if let Some(component) = Component::for_item(&data.id).filter(|&kind| energy_store::tracked(kind))
+    {
+        let charge = data.charge;
+        let name = energy_store::level_key(host, level, pos).ok()?;
+        let action = energy_store::reconcile(host, &name, &mut data).ok()?;
+        if sync {
+            match action {
+                energy_store::Checkpoint::WriteAccount => {
+                    energy_store::checkpoint(host, &name, &data).ok()?;
+                }
+                energy_store::Checkpoint::WriteMarker => {
+                    write_marker(host, pos, data.clone()).ok()?;
+                    if let Component::Capacitor(capacity) = component
+                        && capacitor_tier(data.charge, capacity) != capacitor_tier(charge, capacity)
+                    {
+                        set_capacitor_profile(host, level, pos, data.charge, capacity);
+                    }
+                }
+                energy_store::Checkpoint::Equal => {}
+            }
+            energy_store::witness(host, &name, data.energy_generation).ok()?;
+        }
+    }
+    Some(data)
+}
+
+fn raw_block_data(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> Option<BlockData> {
     if level
         .block(host, pos)
         .is_some_and(|actual| is_plain_carrier(&actual.id(host)))
     {
-        return plain_network::read(host, level, pos);
+        plain_network::read(host, level, pos)
+    } else {
+        host.block_entity(level, pos)?;
+        NETWORK_STATE.get_existing(host, Holder::BlockEntity(pos)).ok()?
     }
-    if host.block_entity(level, pos).is_none() {
-        return None;
-    }
-    NETWORK_STATE
-        .get_existing(host, Holder::BlockEntity(pos))
-        .ok()
-        .flatten()
 }
 
 fn write_data(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    mut data: BlockData,
+) -> Result<(), AttachmentError> {
+    if Component::for_item(&data.id).is_some_and(energy_store::tracked) {
+        return host.transaction(|host, _| {
+            let name = energy_store::level_key(host, level, pos)?;
+            energy_store::persist(host, &name, &mut data)?;
+            write_marker(host, pos, data)
+        });
+    }
+    write_marker(host, pos, data)
+}
+
+fn write_marker(
     host: &mut dyn ServerHost,
     pos: Position,
     data: BlockData,
@@ -1661,7 +1752,7 @@ pub(crate) fn toggle_reactor_focus(host: &mut dyn ServerHost, level: LevelRef, p
         && reactors::reactor(&state.id).is_some()
     {
         state.reactor_production = !state.reactor_production;
-        let _ = write_data(host, pos, state);
+        let _ = write_data(host, level, pos, state);
     }
 }
 
@@ -1705,6 +1796,36 @@ pub(crate) fn tick_enhanced_furnaces(
     }
 }
 
+// Only the regulator's electricity bookkeeping can reach unloaded terminals.
+// Machines, inventories and normal item ticks use the independently collected live set.
+fn connected_nodes<'a>(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    nodes: &'a Nodes,
+    active: &BTreeMap<Position, (&'a Node, u32)>,
+    mut is_loaded: impl FnMut(&dyn ServerHost, Position) -> bool,
+) -> BTreeMap<Position, (&'a Node, u32)> {
+    let mut connected = active.clone();
+    for (&pos, node) in nodes.iter() {
+        if active.contains_key(&pos) || !energy_store::tracked(node.component) {
+            continue;
+        }
+        if is_loaded(host, pos) {
+            // An old registration file can outlive a block removed before the last save.
+            if !node.accepts_block(host, level, pos)
+                || matches!(read_registration_marker(host, pos, node.component), Ok(None))
+            {
+                let _ = energy_store::discard_missing(host, level, pos, &node.id);
+            }
+        } else if let Ok(name) = energy_store::level_key(host, level, pos)
+            && let Some(charge) = energy_store::offline_charge(host, &name, &node.id)
+        {
+            connected.insert(pos, (node, charge));
+        }
+    }
+    connected
+}
+
 pub(crate) fn tick(
     networks: &Mutex<Networks>,
     host: &mut dyn ServerHost,
@@ -1717,6 +1838,7 @@ pub(crate) fn tick(
     if !level.in_place(host) {
         return;
     }
+    energy_store::flush_retired(host);
     crate::factory::discard_removed_operations(host);
     plain_network::clean_level(host, level);
     let Some(profile) = profile else {
@@ -1734,7 +1856,7 @@ pub(crate) fn tick(
         .iter()
         .filter_map(|(&pos, node)| {
             node.accepts_block(host, level, pos)
-                .then(|| block_data(host, level, pos))
+                .then(|| read_data(host, level, pos, true))
                 .flatten()
                 .filter(|data| data.id == node.id)
                 .map(|data| (pos, (node, data.charge)))
@@ -1786,12 +1908,23 @@ pub(crate) fn tick(
         }
     }
     let mut loaded_chunks = BTreeMap::new();
+    let connected = connected_nodes(host, level, &nodes, &active, |host, pos| {
+        let chunk = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
+        *loaded_chunks
+            .entry(chunk)
+            .or_insert_with(|| level.is_loaded(host, pos))
+    });
     let world_uuid = level.world_uuid(host);
     let (groups, world_uuid) = {
         let mut networks = networks.lock().unwrap();
         let discovery = networks.discoveries.entry(dimension.clone()).or_default();
         let world_uuid = discovery.set_world_uuid(world_uuid);
-        let groups = discovery.discover(&active, settings.network_discovery_budget, |pos| {
+        let groups = discovery.discover(&connected, settings.network_discovery_budget, |pos| {
+            // A missing tracked entry was retired or could not be verified. Do not
+            // let a previously seen but removed relay continue bridging the graph.
+            if nodes.get(&pos).is_some_and(|node| energy_store::tracked(node.component)) {
+                return true;
+            }
             let column = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
             *loaded_chunks
                 .entry(column)
@@ -1813,7 +1946,7 @@ pub(crate) fn tick(
             Network::Energy => {
                 let started = host.server_monotonic_nanos();
                 let mut generators = 0;
-                let status = if group.iter().all(|pos| active[pos].0.regulator()) {
+                let status = if group.iter().all(|pos| connected[pos].0.regulator()) {
                     Some(Status::EnergyEmpty)
                 } else {
                     let ordered = {
@@ -1828,6 +1961,7 @@ pub(crate) fn tick(
                         host,
                         level,
                         &dimension,
+                        &connected,
                         &active,
                         &ordered,
                         rolls,
@@ -1894,7 +2028,7 @@ pub(crate) fn tick(
         labels.insert(start, status);
         for pos in group
             .into_iter()
-            .filter(|&pos| pos != start && active[&pos].0.regulator())
+            .filter(|&pos| pos != start && connected[&pos].0.regulator())
         {
             labels.insert(pos, Some(conflict));
         }
@@ -1919,7 +2053,7 @@ pub(crate) fn tick(
                     let mut data = block_data(host, level, pos).ok_or(())?;
                     let owner = data.owner.ok_or(())?;
                     data.charge = data.charge.checked_sub(transmitter.cost).ok_or(())?;
-                    write_data(host, pos, data).map_err(|_| ())?;
+                    write_data(host, level, pos, data).map_err(|_| ())?;
                     Ok::<_, ()>((owner, transmitter.strength(pos[1])))
                 })
             }).0
@@ -1936,7 +2070,7 @@ pub(crate) fn tick(
                         let mut data = block_data(host, level, pos).ok_or(())?;
                         data.charge = data.charge.checked_sub(spec.cost).ok_or(())?;
                         let spawn = assemblers::stage(host, tx, level, pos, spec).ok_or(())?;
-                        write_data(host, pos, data).map_err(|_| ())?;
+                        write_data(host, level, pos, data).map_err(|_| ())?;
                         Ok::<_, ()>(spawn)
                     });
                     if let Ok(spawn) = spawn {
@@ -1949,7 +2083,7 @@ pub(crate) fn tick(
                         let mut data = block_data(host, level, pos).ok_or(())?;
                         data.charge = data.charge.checked_sub(cost).ok_or(())?;
                         crate::auto_crafter::stage(host, tx, level, pos, &node.id)?;
-                        write_data(host, pos, data).map_err(|_| ())
+                        write_data(host, level, pos, data).map_err(|_| ())
                     });
                     if crafted.is_ok() {
                         crate::auto_crafter::complete(host, level, pos);
@@ -1961,7 +2095,7 @@ pub(crate) fn tick(
                         let mut data = block_data(host, level, pos).ok_or(())?;
                         data.charge = data.charge.checked_sub(machine.cost).ok_or(())?;
                         let feeding = machine.stage(host, tx, level, pos)?;
-                        write_data(host, pos, data).map_err(|_| ())?;
+                        write_data(host, level, pos, data).map_err(|_| ())?;
                         feeding.apply(host)?;
                         Ok::<_, ()>(feeding)
                     });
@@ -1975,7 +2109,7 @@ pub(crate) fn tick(
                         let mut data = block_data(host, level, pos).ok_or(())?;
                         data.charge = data.charge.checked_sub(machine.cost).ok_or(())?;
                         let growth = machine.stage(host, tx, level, pos)?;
-                        write_data(host, pos, data).map_err(|_| ())?;
+                        write_data(host, level, pos, data).map_err(|_| ())?;
                         growth.apply(host, level)?;
                         Ok::<_, ()>(growth)
                     });
@@ -1989,7 +2123,7 @@ pub(crate) fn tick(
                         let mut data = block_data(host, level, pos).ok_or(())?;
                         data.charge = data.charge.checked_sub(tree_growth::COST).ok_or(())?;
                         let target = tree_growth::stage(host, tx, level, pos).ok_or(())?;
-                        write_data(host, pos, data).map_err(|_| ())?;
+                        write_data(host, level, pos, data).map_err(|_| ())?;
                         Ok::<_, ()>(target)
                     });
                     if let Ok(target) = target {
@@ -2008,7 +2142,7 @@ pub(crate) fn tick(
                     if node.id == fluid_pump::FLUID_PUMP.id() {
                         data.charge = data.charge.checked_sub(fluid_pump::COST).ok_or(())?;
                         let drain = fluid_pump::stage(host, tx, level, pos, rolls)?;
-                        write_data(host, pos, data).map_err(|_| ())?;
+                        write_data(host, level, pos, data).map_err(|_| ())?;
                         return drain.map_or(Ok(()), |drain| drain.apply(host, level));
                     }
                     if node.id == experience_collector::XP_COLLECTOR.id() {
@@ -2020,7 +2154,7 @@ pub(crate) fn tick(
                             data.stored_experience,
                             data.charge,
                         )?;
-                        return write_data(host, pos, data).map_err(|_| ());
+                        return write_data(host, level, pos, data).map_err(|_| ());
                     }
                     if let Some(charge) = crate::factory::tick(
                         host,
@@ -2033,7 +2167,7 @@ pub(crate) fn tick(
                         &machine_recipes.furnaces,
                     ) {
                         data.charge = charge;
-                        write_data(host, pos, data).map_err(|_| ())?;
+                        write_data(host, level, pos, data).map_err(|_| ())?;
                     }
                     Ok::<_, ()>(())
                 });
@@ -2141,6 +2275,7 @@ fn tick_energy(
     level: LevelRef,
     dimension: &str,
     active: &BTreeMap<Position, (&Node, u32)>,
+    loaded: &BTreeMap<Position, (&Node, u32)>,
     group: &[Position],
     rolls: &Rolls,
     solar_night_in_other_dimensions: bool,
@@ -2222,19 +2357,7 @@ fn tick_energy(
                 available = add_power(available, energy);
                 surviving.push(pos);
             }
-            for (pos, stored) in capacity_updates(available, active, &surviving) {
-                let mut data = block_data(host, level, pos).ok_or(())?;
-                if data.id != active[&pos].0.id {
-                    return Err(());
-                }
-                if let Component::Capacitor(capacity) = active[&pos].0.component
-                    && capacitor_tier(data.charge, capacity) != capacitor_tier(stored, capacity)
-                {
-                    set_capacitor_profile(host, level, pos, stored, capacity);
-                }
-                data.charge = stored;
-                write_data(host, pos, data).map_err(|_| ())?;
-            }
+            distribute_charge(host, level, dimension, active, loaded, available, &surviving)?;
             Ok::<_, ()>((
                 Status::Energy {
                     supply: u64::from(available),
@@ -2301,6 +2424,38 @@ fn set_capacitor_profile(
         ),
     ]);
     let _ = skull.merge_data(host, Compound::from([("profile".into(), profile)]));
+}
+
+// Called inside the regulator transaction. A rejected debit rolls back its paired credit.
+fn distribute_charge(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    dimension: &str,
+    connected: &BTreeMap<Position, (&Node, u32)>,
+    loaded: &BTreeMap<Position, (&Node, u32)>,
+    available: u32,
+    group: &[Position],
+) -> Result<(), ()> {
+    for (pos, stored) in capacity_updates(available, connected, group) {
+        let (node, previous) = connected[&pos];
+        if !loaded.contains_key(&pos) {
+            energy_store::update_offline(host, &energy_store::key(dimension, pos), &node.id, previous, stored)
+                .map_err(|_| ())?;
+            continue;
+        }
+        let mut data = block_data(host, level, pos).ok_or(())?;
+        if data.id != node.id || data.charge != previous {
+            return Err(());
+        }
+        if let Component::Capacitor(capacity) = node.component
+            && capacitor_tier(data.charge, capacity) != capacitor_tier(stored, capacity)
+        {
+            set_capacitor_profile(host, level, pos, stored, capacity);
+        }
+        data.charge = stored;
+        write_data(host, level, pos, data).map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 fn capacity_updates(
@@ -2529,7 +2684,7 @@ mod tests {
         .unwrap();
         host.level.block_entity(pos);
         let (node, marker) = imported(id, &metadata).unwrap();
-        write_data(&mut host, pos, marker).unwrap();
+        write_marker(&mut host, pos, marker).unwrap();
         let component = node.component;
         let material = Identifier::parse("minecraft:stone").unwrap();
         host.registries.resolve_items([material.clone()]).unwrap();
@@ -2749,14 +2904,14 @@ mod tests {
 
         let pos = [451, -23, -801];
         let mut host = FakeHost::new();
-        write_data(&mut host, pos, data).unwrap();
+        write_marker(&mut host, pos, data).unwrap();
         host.attachments = mod_api::Attachments::from_nbt(host.attachments.to_nbt());
         let mut loaded = plain_network::read_persisted(&mut host, pos).unwrap();
         assert_eq!(loaded.owner, Some(owner));
         assert_eq!(loaded.elevator_floor.as_deref(), Some("§b旧大厅"));
         assert!(!loaded.rename_floor(owner + 1, "Foreign name"));
         assert!(loaded.rename_floor(owner, "&6大厅"));
-        write_data(&mut host, pos, loaded).unwrap();
+        write_marker(&mut host, pos, loaded).unwrap();
         let stored = plain_network::read_persisted(&mut host, pos).unwrap();
         assert_eq!(stored.elevator_floor.as_deref(), Some("&6大厅"));
     }
@@ -2804,7 +2959,7 @@ mod tests {
             let (node, data) = imported(kind.id(), &toml::Table::new()).unwrap();
             assert!(is_plain_node(node.component));
             assert_eq!(network_item(kind.id()), Some(kind));
-            write_data(&mut host, pos, data).unwrap();
+            write_marker(&mut host, pos, data).unwrap();
             let mut marker = || plain_network::read_persisted(&mut host, pos);
             assert!(blast_resistant_marker(marker(), kind.material(), false));
             assert_eq!(
@@ -2831,7 +2986,7 @@ mod tests {
             let (node, data) = imported(id, &toml::Table::new()).unwrap();
             assert!(!is_plain_node(node.component));
             host.level.block_entity(pos);
-            write_data(&mut host, pos, data).unwrap();
+            write_marker(&mut host, pos, data).unwrap();
             let mut marker = || {
                 NETWORK_STATE
                     .get_existing(&mut host as &mut dyn ServerHost, Holder::BlockEntity(pos))
@@ -2882,7 +3037,7 @@ mod tests {
             assert!(is_plain_node(node.component));
             assert!(accepts_carrier(node.component, material));
             assert_eq!(data.owner, parse_uuid(id));
-            write_data(&mut host, position, data).unwrap();
+            write_marker(&mut host, position, data).unwrap();
         }
         let mut reopened = FakeHost::new();
         reopened.attachments = mod_api::Attachments::from_nbt(host.attachments.to_nbt());

@@ -641,6 +641,7 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerDestroyedBlockEvent,
     ) {
+        network_runtime::flush_retired_energy(host);
         self.spawners.destroyed(host, event);
         let drop_block_creative = self.settings.lock().unwrap().drop_block_creative;
         self.smelters_pickaxes
@@ -787,6 +788,7 @@ impl Hooks for Slimefun {
 
     fn block_changed(&self, level: &dyn LevelHost, event: &mut mod_api::BlockChangedEvent) {
         factory::observe_removed_machine(level, event);
+        network_runtime::observe_energy_removal(level, event);
         network_runtime::observe_plain_change(level, event);
         self.crucibles.anchor_changed(level, event);
         hologram_projector::observe_change(level, event);
@@ -2403,7 +2405,8 @@ impl Hooks for Slimefun {
         rainbow::placed::loaded(host, event.dimension, event.chunk);
     }
 
-    fn chunk_unload(&self, _: &mut dyn ServerHost, event: &mut mod_api::ChunkUnloadEvent<'_>) {
+    fn chunk_unload(&self, host: &mut dyn ServerHost, event: &mut mod_api::ChunkUnloadEvent<'_>) {
+        network_runtime::flush_retired_energy(host);
         rainbow::placed::unloaded(event.dimension, event.chunk);
     }
 
@@ -2448,6 +2451,8 @@ impl Hooks for Slimefun {
     }
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _: &mut ServerStoppingEvent) {
+        network_runtime::flush_retired_energy(host);
+        network_runtime::clear_energy_removals();
         self.debug_fish.clear();
         self.profiler.clear();
         self.item_clicks.clear();

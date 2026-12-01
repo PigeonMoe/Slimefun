@@ -429,7 +429,7 @@ mod tests {
         host.level.block_entity(pos);
         let entity = host.block_entity(level, pos).unwrap();
         let (_, state) = super::super::imported(TRASH_CAN_BLOCK.id(), &toml::Table::new()).unwrap();
-        super::super::write_data(&mut host, pos, state).unwrap();
+        super::super::write_marker(&mut host, pos, state).unwrap();
         let archive: toml::Table = "inventory_preset = 'TRASH_CAN_BLOCK'\npaper_inventory = []\npaper_items = []\ninventory_slots = 0".parse().unwrap();
         restore(&mut host, pos, &archive).unwrap();
 
@@ -471,7 +471,7 @@ mod tests {
         let entity = host.block_entity(level, pos).unwrap();
         let holder = Holder::BlockEntity(pos);
         let (_, state) = super::super::imported(TRASH_CAN_BLOCK.id(), &toml::Table::new()).unwrap();
-        super::super::write_data(&mut host, pos, state).unwrap();
+        super::super::write_marker(&mut host, pos, state).unwrap();
         host.registries
             .resolve_items(
                 ["minecraft:stone", "minecraft:diamond_sword"]
