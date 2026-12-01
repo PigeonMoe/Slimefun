@@ -632,6 +632,7 @@ pub(crate) struct Networks {
     menus: BTreeMap<u128, cargo_menu::Session>,
     discoveries: BTreeMap<String, Discovery>,
     gps_signals: BTreeMap<String, BTreeMap<Position, (u128, u32)>>,
+    assembler_phases: BTreeMap<&'static str, assemblers::TickerPhase>,
     pylon_phase: crate::rainbow::placed::Phase,
     machine_recipes: Arc<MachineRecipes>,
 }
@@ -678,6 +679,7 @@ impl Networks {
         self.menus.clear();
         self.discoveries.clear();
         self.gps_signals.clear();
+        self.assembler_phases.clear();
         self.pylon_phase = crate::rainbow::placed::Phase::default();
         self.machine_recipes = Arc::default();
         plain_network::clear();
@@ -685,6 +687,13 @@ impl Networks {
 
     pub(crate) fn unload_level(&mut self, dimension: &str) {
         self.discoveries.remove(dimension);
+    }
+
+    fn assembler_due(&mut self, assembler: &assemblers::Assembler, round: i64) -> bool {
+        self.assembler_phases
+            .entry(assembler.item.id())
+            .or_default()
+            .due(round)
     }
 
     fn cargo_cursors(
@@ -1876,6 +1885,7 @@ pub(crate) fn tick(
         }
     }
     let mut gps_signals = BTreeMap::new();
+    let round = profile.round;
     for (&pos, &(node, _)) in &active {
         if !crate::availability::globally_enabled(&node.id) {
             continue;
@@ -1897,6 +1907,9 @@ pub(crate) fn tick(
         if let Component::ElectricMachine { .. } = node.component {
             profile.measure(host, &node.id, pos, |host| {
                 if let Some(spec) = assemblers::by_id(&node.id) {
+                    if !networks.lock().unwrap().assembler_due(spec, round) {
+                        return;
+                    }
                     let spawn = host.transaction(|host, tx| {
                         let mut data = block_data(host, level, pos).ok_or(())?;
                         data.charge = data.charge.checked_sub(spec.cost).ok_or(())?;
@@ -2404,6 +2417,44 @@ mod tests {
 
     fn node(id: &str) -> Node {
         imported(id, &toml::Table::new()).unwrap().0
+    }
+
+    #[test]
+    fn assembler_period_is_sixty_device_rounds_shared_by_blocks_of_the_same_type() {
+        let mut networks = Networks::default();
+        let golem = assemblers::by_id("IRON_GOLEM_ASSEMBLER").unwrap();
+        let wither = assemblers::by_id("WITHER_ASSEMBLER").unwrap();
+        let mut golem_due_rounds = Vec::new();
+        let mut wither_due_rounds = Vec::new();
+        for sample in 1..=120 {
+            let round = sample * 11;
+            let first_golem = networks.assembler_due(golem, round);
+            let second_golem = networks.assembler_due(golem, round);
+            assert_eq!(first_golem, second_golem);
+            if first_golem {
+                golem_due_rounds.push(round);
+            }
+            // The wither assembler is loaded for half of the device rounds.
+            if sample % 2 == 0 && networks.assembler_due(wither, round) {
+                wither_due_rounds.push(round);
+            }
+        }
+        assert_eq!(golem_due_rounds, [660, 1320]);
+        assert_eq!(wither_due_rounds, [1320]);
+    }
+
+    #[test]
+    fn an_assembler_resumes_its_ticker_after_level_unload_and_resets_on_server_clear() {
+        let mut networks = Networks::default();
+        let golem = assemblers::by_id("IRON_GOLEM_ASSEMBLER").unwrap();
+        for sample in 1..60 {
+            assert!(!networks.assembler_due(golem, sample * 11));
+        }
+        networks.unload_level("minecraft:overworld");
+        // No loaded golem assemblers run between these device rounds.
+        assert!(networks.assembler_due(golem, 6_611));
+        networks.clear();
+        assert!(!networks.assembler_due(golem, 6_611));
     }
 
     #[test]

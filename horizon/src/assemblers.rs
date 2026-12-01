@@ -89,7 +89,7 @@ pub(crate) const CAPACITY: u32 = 4_096;
 pub(crate) const MENU_SLOTS: &[usize] = &[19, 28, 25, 34];
 pub(crate) const HEAD: std::ops::Range<usize> = 0..2;
 pub(crate) const BODY: std::ops::Range<usize> = 2..4;
-const COOLDOWN: i64 = 600;
+const TICKER_PERIOD: u8 = 60;
 const ENABLED: &str = "assembler_enabled";
 const OFFSET: &str = "assembler_offset_tenths";
 const PAPER_CONTROLS: &str = "paper_assembler_controls";
@@ -99,6 +99,23 @@ const DISABLED_TITLE: &str = "§7Enabled: §4✘";
 const DISABLED_LORE: &[&str] = &["", "§e> Click to enable this Machine"];
 const OFFSET_TITLE: &str = "§7Offset: §3";
 const OFFSET_LORE: &[&str] = &["", "§fLeft Click: §7+0.1", "§fRight Click: §7-0.1"];
+
+#[derive(Default)]
+pub(crate) struct TickerPhase {
+    round: Option<i64>,
+    elapsed: u8,
+}
+
+impl TickerPhase {
+    pub(crate) fn due(&mut self, round: i64) -> bool {
+        // Paper's uniqueTick advances before the first loaded block of this item ticks.
+        if self.round != Some(round) {
+            self.round = Some(round);
+            self.elapsed = (self.elapsed + 1) % TICKER_PERIOD;
+        }
+        self.elapsed == 0
+    }
+}
 
 pub(super) fn only_controls(data: &Compound) -> bool {
     data.len()
@@ -440,9 +457,6 @@ pub(crate) fn stage(
     pos: [i32; 3],
     spec: &'static Assembler,
 ) -> Option<Spawn> {
-    if level.game_time(host)? % COOLDOWN != 0 {
-        return None;
-    }
     let storage = super::ElectricMachine::for_item(spec.item.id())?.storage(level, pos);
     let data = super::data_at(host, storage)?;
     let controls = Controls::read(&data);
