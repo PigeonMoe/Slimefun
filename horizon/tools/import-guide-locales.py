@@ -63,6 +63,16 @@ def main():
         command_pack = {name: messages.get("messages", {}).get(name)
                         for name in ("no-permission", "not-researched", "only-players")}
         command_pack["villagers.no-trading"] = messages.get("villagers", {}).get("no-trading")
+        for rune, keys_to_import in [
+            ("enchantment-rune", ("fail", "no-enchantment", "success")),
+            ("soulbound-rune", ("fail", "success")),
+        ]:
+            outcomes = messages.get("messages", {}).get(rune, {})
+            for key in keys_to_import:
+                command_pack[f"{rune}.{key}"] = outcomes.get(key)
+        cargo_nodes = messages.get("machines", {}).get("CARGO_NODES", {})
+        for key in ("connected", "not-connected", "must-be-placed"):
+            command_pack[f"machines.CARGO_NODES.{key}"] = cargo_nodes.get(key)
         for name, command in commands.items():
             if isinstance(command, str) and name in sources["en"]["messages"]["commands"]:
                 command_pack[name] = command

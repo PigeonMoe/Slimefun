@@ -235,19 +235,74 @@ def boolean_setting(value, path):
     return str(value).lower()
 
 
+def tiered_machine_settings(items, config):
+    sections = []
+    # Both Paper families default to false independently at each tier.
+    for family, flag, setting in (
+        ("FREEZER", "use-vanilla-ratios", "freezer-use-vanilla-ratios"),
+        ("ELECTRIC_GOLD_PAN", "override-output-limit", "electric-gold-pan-override-output-limit"),
+    ):
+        ids = [family, family + "_2", family + "_3"]
+        tiers = [items.get(item) for item in ids]
+        if any(isinstance(tier, dict) and flag in tier for tier in tiers):
+            values = [boolean_setting(tier[flag], f"{config}: {item}.{flag}")
+                      if isinstance(tier, dict) and flag in tier else "false"
+                      for item, tier in zip(ids, tiers)]
+            sections.append(f"{setting} = [{', '.join(values)}]")
+    return sections
+
+
+def machine_section(item, data, config):
+    if item in ("AUTO_ENCHANTER", "AUTO_ENCHANTER_2", "AUTO_DISENCHANTER", "AUTO_DISENCHANTER_2"):
+        section = f"enchantment-machines.{item}"
+        flags = ["use-enchant-level-limit", "use-max-enchants", "use-ignored-lores"]
+        if item in ("AUTO_ENCHANTER", "AUTO_ENCHANTER_2"):
+            flags.append("override-existing-enchants-lvl")
+        bounds = {"enchant-level-limit": (0, 32767), "max-enchants": (0, 32767)}
+    elif item == "BOOK_BINDER":
+        section, flags = "book-binder", ("bypass-vanilla-max-level", "has-custom-max-level")
+        bounds = {"custom-max-level": (0, 2147483647)}
+    elif item == "PRODUCE_COLLECTOR":
+        section, flags, bounds = "produce-collector", (), {"range": (1, 32)}
+    elif item == "SOLAR_GENERATOR_4":
+        section, flags, bounds = "solar-generator-4", ("other-dimensions-use-night-energy",), {}
+    else:
+        return None
+    lines = [f"{flag} = {boolean_setting(data[flag], f'{config}: {item}.{flag}')}"
+             for flag in flags if flag in data]
+    for key, (minimum, maximum) in bounds.items():
+        if key in data:
+            value = data[key]
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{config}: {item}.{key} must be an integer in {minimum}..{maximum}.")
+            lines.append(f"{key} = {value}")
+    if "use-ignored-lores" in flags and "ignored-lores" in data:
+        lore = data["ignored-lores"]
+        if not isinstance(lore, list) or any(not isinstance(line, str) for line in lore):
+            raise ValueError(f"{config}: {item}.ignored-lores must be a list of strings.")
+        quoted = json.dumps(lore, ensure_ascii=False).replace("\x7f", "\\u007f")
+        lines.append(f"ignored-lores = {quoted}")
+    return "\n".join((f"[{section}]", *lines)) if lines else None
+
+
 def availability_fragment(item_config, world_settings, mappings):
     sections = []
     if item_config is not None:
         items = mapping(item_config.read_text(encoding="utf-8"), item_config)
+        sections.extend(tiered_machine_settings(items, item_config))
         for item, data in sorted(items.items(), key=lambda row: str(row[0])):
             if not isinstance(item, str) or not PAPER_ITEM_ID.fullmatch(item) or not isinstance(data, dict):
                 continue
             flags = [
                 f"{flag} = {boolean_setting(data[flag], f'{item_config}: {item}.{flag}')}"
-                for flag in ("enabled", "hide-in-guide") if flag in data
+                for flag in ("enabled", "hide-in-guide", "allow-enchanting", "allow-disenchanting")
+                if flag in data
             ]
             if flags:
                 sections.append("\n".join((f"[item-settings.{item}]", *flags)))
+            machine = machine_section(item, data, item_config)
+            if machine:
+                sections.append(machine)
     if world_settings is not None:
         if not world_settings.is_dir():
             raise ValueError(f"{world_settings} must be the Paper world-settings directory.")
@@ -546,7 +601,7 @@ def main():
     parser.add_argument("--resources-config", type=Path, metavar="RESOURCES_YML",
                         help="export the stock Paper GEO resource toggles as a TOML section")
     parser.add_argument("--item-config", type=Path, metavar="ITEMS_YML",
-                        help="export the Paper Items.yml global availability flags")
+                        help="convert Paper Items.yml availability, enchanting policies and machine settings")
     parser.add_argument("--world-settings", type=Path, metavar="WORLD_SETTINGS_DIRECTORY",
                         help="export the Paper stock Slimefun world and item availability flags")
     args = parser.parse_args()
@@ -587,7 +642,7 @@ def main():
         print(f"Merge the stock GEO resource settings in {output / 'settings-geo.toml'} "
               "into slimefun-server.toml.")
     if availability is not None:
-        print(f"Merge the stock availability settings in {output / 'settings-item-availability.toml'} "
+        print(f"Merge the stock item, machine and world settings in {output / 'settings-item-availability.toml'} "
               "into slimefun-server.toml.")
 
 

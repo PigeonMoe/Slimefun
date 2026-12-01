@@ -74,7 +74,7 @@ impl Limit {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ItemRules {
     enchant: Option<bool>,
     disenchant: Option<bool>,
@@ -170,7 +170,7 @@ impl Rules {
                 ignored_lore,
             }
         });
-        let items = config
+        let mut items: BTreeMap<String, ItemRules> = config
             .get("item-settings")
             .and_then(toml::Value::as_table)
             .into_iter()
@@ -190,6 +190,21 @@ impl Rules {
                 })
             })
             .collect();
+        // Older Horizon configs stored the rune's Paper option under [items.<id>].
+        if let Some(legacy) = config.get("items").and_then(toml::Value::as_table) {
+            for (id, section) in legacy {
+                if let Some(value) = section
+                    .get("allow-enchanting")
+                    .and_then(toml::Value::as_bool)
+                {
+                    items
+                        .entry(id.clone())
+                        .or_default()
+                        .enchant
+                        .get_or_insert(value);
+                }
+            }
+        }
         Self { machines, items }
     }
 

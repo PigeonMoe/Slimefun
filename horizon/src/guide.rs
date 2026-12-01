@@ -453,10 +453,16 @@ impl Guide {
         let Some(id) = crate::items::item_id(stack) else {
             return false;
         };
-        let Some(entry) = lookup(&id).filter(|entry| entry.id == id && entry.multiblock.is_some())
-        else {
-            return false;
-        };
+        lookup(&id).is_some_and(|entry| {
+            entry.id == id && entry.multiblock.is_some() && self.refuses_research(host, player, entry)
+        })
+    }
+
+    pub(crate) fn refuses_item_research(&self, host: &mut dyn ServerHost, player: PlayerRef, id: &str) -> bool {
+        lookup(id).is_some_and(|entry| entry.id == id && self.refuses_research(host, player, entry))
+    }
+
+    fn refuses_research(&self, host: &mut dyn ServerHost, player: PlayerRef, entry: &Entry) -> bool {
         let Some(topic) = entry.research else {
             return false;
         };

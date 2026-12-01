@@ -158,7 +158,7 @@ struct Slimefun {
     rolls: Rolls,
     networks: Arc<Mutex<network_runtime::Networks>>,
     gps: gps_controls::Controls,
-    guide: guide::Guide,
+    guide: Arc<guide::Guide>,
     debug_fish: debug_fish::Fish,
     research_ranks: admin_commands::ResearchRanks,
     versions: versions::Versions,
@@ -208,7 +208,7 @@ impl Default for Slimefun {
             rolls: Rolls::default(),
             networks: Arc::default(),
             gps: gps_controls::Controls::default(),
-            guide: guide::Guide::default(),
+            guide: Arc::default(),
             debug_fish: debug_fish::Fish::default(),
             research_ranks: admin_commands::ResearchRanks::default(),
             versions: versions::Versions::default(),
@@ -304,7 +304,6 @@ impl Slimefun {
             self.industrial_miners.configure(None);
             self.beheading.configure(None);
             ancient_altar::configure(None);
-            self.soulbound_rituals.configure(None);
         }
         let Ok(table) = config.text.parse::<toml::Table>() else {
             return;
@@ -321,7 +320,6 @@ impl Slimefun {
         self.grapple.configure(table.get("grappling-hook"));
         self.multi_tools.configure(table.get("multi-tool"));
         self.talismans.configure(&table);
-        self.soulbound_rituals.configure(table.get("items"));
         self.teleposition_scroll
             .configure(table.get("scroll-of-dimensional-teleposition"));
         self.explosive_tools.configure(&table);
@@ -542,7 +540,10 @@ impl Hooks for Slimefun {
             let key = registrar.item_key(id);
             registrar.item_part(
                 key,
-                network_runtime::NetworkPlacement(self.networks.clone()),
+                network_runtime::NetworkPlacement {
+                    networks: self.networks.clone(),
+                    guide: self.guide.clone(),
+                },
             );
         }
         let skull = registrar.item_key("minecraft:player_head");
@@ -1585,9 +1586,8 @@ impl Hooks for Slimefun {
         }
         if event.click.hand == Hand::Main
             && let Some(level) = player.entity().level(host)
-            && let Some(denied) = placed_use_denial(host, level, event.click.pos)
+            && refuses_placed_use(&self.guide, host, player, level, event.click.pos)
         {
-            denied.tell(host, player);
             *event.cancellation_result = InteractionResult::Fail;
             return Flow::Cancel;
         }
@@ -1698,7 +1698,7 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if network_runtime::use_node(&self.networks, host, player, level, event.click.pos) {
+        if network_runtime::use_node(&self.networks, host, player, level, event.click.pos, &self.guide) {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
@@ -1848,7 +1848,7 @@ impl Hooks for Slimefun {
     }
 
     fn item_toss(&self, host: &mut dyn ServerHost, event: &mut mod_api::ItemTossEvent) -> Flow {
-        self.soulbound_rituals.tossed(host, event);
+        self.soulbound_rituals.tossed(host, event, &self.guide);
         Flow::Continue
     }
 
@@ -2391,7 +2391,7 @@ impl Hooks for Slimefun {
                 );
                 self.profiler.collect(cycle);
             }
-            self.soulbound_rituals.tick(host, event.level);
+            self.soulbound_rituals.tick(host, event.level, &self.guide);
             self.elevators.tick_pre(host, event.level);
             self.block_placers.tick(host, event.level, &self.networks);
             self.debug_fish.tick(host, event.level);
@@ -2427,7 +2427,7 @@ impl Hooks for Slimefun {
         self.jet_boots.due(event);
         self.jetpacks.due(event);
         self.smelters_pickaxes.due(host, event);
-        self.soulbound_rituals.due(host, event);
+        self.soulbound_rituals.due(host, event, &self.guide);
         self.anvil_repairs.due(host, event.owner, event.id);
         self.elevators.due(host, event);
         self.block_placers.due(host, event, &self.networks);
@@ -2491,28 +2491,40 @@ fn vanilla_station_blocks(host: &dyn mod_api::Host, item: &mod_api::ItemStack) -
     guide::blocks_vanilla_station(item) || guide::is_guide_book(host, item)
 }
 
-fn placed_use_denial(
+fn refuses_placed_use(
+    guide: &guide::Guide,
     host: &mut dyn ServerHost,
+    player: mod_api::PlayerRef,
     level: mod_api::LevelRef,
     pos: [i32; 3],
-) -> Option<availability::Denied> {
-    if !availability::has_use_restrictions(host.dimension()) {
-        return None;
-    }
-    if let Some(id) = network_runtime::placed_id(host, level, pos) {
-        return availability::use_denial(host.dimension(), &id);
-    }
-    if let Some(id) = rainbow::placed::placed_id(host, level, pos) {
-        return availability::use_denial(host.dimension(), id);
-    }
-    let entity = host.block_entity(level, pos)?;
-    if output_chest::live_marker(host, entity) {
-        availability::use_denial(host.dimension(), items::OUTPUT_CHEST.id())
-    } else if block_placer::marked(host, entity) {
-        availability::use_denial(host.dimension(), block_placer::BLOCK_PLACER.id())
+) -> bool {
+    let restrictions = availability::has_use_restrictions(host.dimension());
+    let denied = if let Some(id) = network_runtime::placed_id(host, level, pos) {
+        let denied = restrictions.then(|| availability::use_denial(host.dimension(), &id)).flatten();
+        if denied.is_none() && network_runtime::energy_or_cargo_device(&id) {
+            return guide.refuses_item_research(host, player, &id);
+        }
+        denied
+    } else if !restrictions {
+        None
+    } else if let Some(id) = rainbow::placed::placed_id(host, level, pos) {
+        availability::use_denial(host.dimension(), id)
+    } else if let Some(entity) = host.block_entity(level, pos) {
+        if output_chest::live_marker(host, entity) {
+            availability::use_denial(host.dimension(), items::OUTPUT_CHEST.id())
+        } else if block_placer::marked(host, entity) {
+            availability::use_denial(host.dimension(), block_placer::BLOCK_PLACER.id())
+        } else {
+            None
+        }
     } else {
         None
+    };
+    if let Some(denied) = denied {
+        denied.tell(host, player);
+        return true;
     }
+    false
 }
 
 fn describe_recipe(id: &str, settings: Settings) -> Vec<String> {

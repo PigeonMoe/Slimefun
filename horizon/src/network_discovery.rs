@@ -209,6 +209,16 @@ impl Discovery {
         groups
     }
 
+    pub(super) fn connects_to(&self, family: Network, pos: Position) -> bool {
+        let roots = match family {
+            Network::Energy => &self.energy_order,
+            Network::Cargo => &self.cargo_order,
+            Network::Independent => return false,
+        };
+        // Paper records positions when it queues them, before it classifies the block.
+        roots.iter().any(|root| self.graphs[root].seen.contains(&pos))
+    }
+
     pub(super) fn retire_regulator(&mut self, pos: Position) {
         self.graphs.remove(&pos);
         self.energy_order.retain(|&root| root != pos);
@@ -439,6 +449,28 @@ mod tests {
             channel: 0,
             passes_unfiltered: true,
         }
+    }
+
+    #[test]
+    fn connector_status_uses_queued_positions_in_its_own_registered_network() {
+        let energy = node("ENERGY_REGULATOR");
+        let cargo = node("CARGO_MANAGER");
+        let root = [0, 70, 0];
+        let manager = [20, 70, 0];
+        let near_energy = [1, 70, 0];
+        let near_cargo = [19, 70, 0];
+        let active = BTreeMap::from([(root, (&energy, 0)), (manager, (&cargo, 0))]);
+        let mut discovery = Discovery::default();
+        assert!(!discovery.connects_to(Network::Cargo, near_cargo));
+        discovery.discover(&active, 1, |_| true);
+        assert!(discovery.connects_to(Network::Energy, near_energy));
+        assert!(discovery.connects_to(Network::Cargo, near_cargo));
+        assert!(!discovery.connects_to(Network::Cargo, near_energy));
+        assert!(!discovery.connects_to(Network::Energy, near_cargo));
+        assert!(!discovery.connects_to(Network::Energy, [1, 70, 1]));
+        discovery.retire_regulator(manager);
+        assert!(!discovery.connects_to(Network::Cargo, near_cargo));
+        assert!(discovery.connects_to(Network::Energy, near_energy));
     }
 
     #[test]

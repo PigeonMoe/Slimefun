@@ -155,7 +155,7 @@ struct Viewer {
     view: ViewState,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 struct ViewState {
     progress: Option<u32>,
     enchantment_warning: Option<i32>,
@@ -2377,9 +2377,7 @@ pub(crate) fn restore_paper_assembler_controls(
     id: &str,
     metadata: &toml::Table,
 ) -> Result<(), String> {
-    if assemblers::by_id(id).is_none()
-        || !(metadata.contains_key("enabled") || metadata.contains_key("offset"))
-    {
+    if assemblers::by_id(id).is_none() {
         return Ok(());
     }
     let controls = assemblers::Controls::from_paper(metadata)?;

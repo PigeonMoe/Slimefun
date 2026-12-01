@@ -2,7 +2,7 @@
 
 use mod_api::{
     Compound, Host, ItemResource, ItemStack, LevelRef, ServerHost, SoundSource, SpawnReason, Tag,
-    Text, Transaction,
+    Text, Transaction, java_double_to_string,
 };
 
 use crate::{
@@ -91,7 +91,8 @@ pub(crate) const HEAD: std::ops::Range<usize> = 0..2;
 pub(crate) const BODY: std::ops::Range<usize> = 2..4;
 const TICKER_PERIOD: u8 = 60;
 const ENABLED: &str = "assembler_enabled";
-const OFFSET: &str = "assembler_offset_tenths";
+const OFFSET: &str = "assembler_offset";
+const LEGACY_TENTHS: &str = "assembler_offset_tenths";
 const PAPER_CONTROLS: &str = "paper_assembler_controls";
 const ENABLED_TITLE: &str = "§7Enabled: §2✔";
 const ENABLED_LORE: &[&str] = &["", "§e> Click to disable this Machine"];
@@ -119,7 +120,7 @@ impl TickerPhase {
 
 pub(super) fn only_controls(data: &Compound) -> bool {
     data.len()
-        == [ENABLED, OFFSET, PAPER_CONTROLS]
+        == [ENABLED, OFFSET, LEGACY_TENTHS, PAPER_CONTROLS]
             .into_iter()
             .filter(|&key| data.contains_key(&key.into()))
             .count()
@@ -190,38 +191,55 @@ pub(crate) fn by_id(id: &str) -> Option<&'static Assembler> {
         .find(|assembler| assembler.item.id() == id)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Controls {
-    enabled: bool,
-    offset_tenths: i32,
+    enabled: Option<bool>,
+    offset: Option<f64>,
 }
 
 impl Controls {
     pub(super) fn read(data: &Compound) -> Self {
+        // Paper writes both defaults on placement. A legacy import may lack either field.
+        let imported = data.contains_key(&PAPER_CONTROLS.into());
         Self {
-            enabled: matches!(data.get(&ENABLED.into()), Some(Tag::Byte(1))),
-            offset_tenths: match data.get(&OFFSET.into()) {
-                Some(Tag::Int(offset)) => *offset,
-                _ => 30,
+            enabled: match data.get(&ENABLED.into()) {
+                Some(Tag::Byte(value)) => Some(*value == 1),
+                _ => (!imported).then_some(false),
+            },
+            offset: match (data.get(&OFFSET.into()), data.get(&LEGACY_TENTHS.into())) {
+                (Some(Tag::Double(bits)), _) => Some(f64::from_bits(*bits)),
+                (_, Some(Tag::Int(tenths))) => Some(f64::from(*tenths) / 10.0),
+                _ => (!imported).then_some(3.0),
             },
         }
     }
 
     pub(super) fn write(self, data: &mut Compound) {
-        data.insert(ENABLED.into(), Tag::Byte(i8::from(self.enabled)));
-        data.insert(OFFSET.into(), Tag::Int(self.offset_tenths));
+        if let Some(enabled) = self.enabled {
+            data.insert(ENABLED.into(), Tag::Byte(i8::from(enabled)));
+        } else {
+            data.remove(&ENABLED.into());
+        }
+        data.remove(&LEGACY_TENTHS.into());
+        if let Some(offset) = self.offset {
+            data.insert(OFFSET.into(), Tag::Double(offset.to_bits()));
+        } else {
+            data.remove(&OFFSET.into());
+        }
     }
 
     pub(super) fn click(self, slot: i32, button: i32) -> Option<Self> {
         match slot {
             22 => Some(Self {
-                enabled: !self.enabled,
+                enabled: Some(!self.enabled.unwrap_or(false)),
                 ..self
             }),
             31 => {
-                let change = if button == 1 { -1 } else { 1 };
+                // Paper adds a float literal to the double, then reparses DecimalFormat("#.##").
+                let change = if button == 1 { -0.1_f32 } else { 0.1_f32 };
+                let offset = self.offset? + f64::from(change);
                 Some(Self {
-                    offset_tenths: self.offset_tenths.checked_add(change)?,
+                    offset: Some(format!("{offset:.2}").parse().ok()?),
                     ..self
                 })
             }
@@ -230,35 +248,32 @@ impl Controls {
     }
 
     pub(super) fn from_paper(paper: &toml::Table) -> Result<Self, String> {
-        let enabled = match paper.get("enabled").and_then(toml::Value::as_str) {
-            None | Some("false") => false,
-            Some("true") => true,
-            Some(_) => return Err("Invalid Paper assembler enabled value.".into()),
-        };
-        let offset_tenths = match paper.get("offset").and_then(toml::Value::as_str) {
-            Some(value) => {
-                let tenths = value
+        let enabled = paper
+            .get("enabled")
+            .and_then(toml::Value::as_str)
+            .map(|value| value != "false");
+        let offset = paper
+            .get("offset")
+            .and_then(toml::Value::as_str)
+            .map(|value| {
+                let value = value.trim_matches(|c: char| c <= ' ');
+                value
+                    .strip_suffix(['f', 'F', 'd', 'D'])
+                    .unwrap_or(value)
                     .parse::<f64>()
-                    .map_err(|_| "Invalid Paper assembler offset.")?
-                    * 10.0;
-                let rounded = tenths.round();
-                if !rounded.is_finite()
-                    || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded)
-                {
-                    return Err("Invalid Paper assembler offset.".into());
-                }
-                rounded as i32
-            }
-            None => 30,
-        };
-        Ok(Self {
-            enabled,
-            offset_tenths,
-        })
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .ok_or("Invalid Paper assembler offset.")
+            })
+            .transpose()?;
+        Ok(Self { enabled, offset })
     }
 
     pub(super) fn restore(self, data: &mut Compound) -> bool {
-        if data.contains_key(&ENABLED.into()) || data.contains_key(&PAPER_CONTROLS.into()) {
+        if [ENABLED, OFFSET, LEGACY_TENTHS, PAPER_CONTROLS]
+            .iter()
+            .any(|key| data.contains_key(&(*key).into()))
+        {
             return false;
         }
         self.write(data);
@@ -335,20 +350,9 @@ fn paper_offset(title: &str) -> bool {
     else {
         return false;
     };
-    let (mantissa, exponent) = value.split_once('E').unwrap_or((value, "1"));
-    let exponent = exponent.strip_prefix('-').unwrap_or(exponent);
-    let mantissa = mantissa.strip_prefix('-').unwrap_or(mantissa);
-    let Some((whole, fraction)) = mantissa.split_once('.') else {
-        return false;
-    };
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|ch| ch.is_ascii_digit());
-    digits(whole)
-        && (whole == "0" || !whole.starts_with('0'))
-        && digits(fraction)
-        && (fraction.len() == 1 || !fraction.ends_with('0'))
-        && digits(exponent)
-        && !exponent.starts_with('0')
-        && value.parse::<f64>().is_ok_and(f64::is_finite)
+    value
+        .parse::<f64>()
+        .is_ok_and(|offset| offset.is_finite() && java_double_to_string(offset) == value)
 }
 
 pub(super) fn menu_title(spec: &Assembler) -> Text {
@@ -378,25 +382,10 @@ fn paper_icon(
     Some(item)
 }
 
-fn display_offset(tenths: i32) -> String {
-    let offset = f64::from(tenths) / 10.0;
-    if offset.abs() < 10_000_000.0 {
-        return format!("{offset:.1}");
-    }
-    // Java's Double.toString includes a fractional digit in scientific notation.
-    let scientific = format!("{offset:E}");
-    let (mantissa, exponent) = scientific.split_once('E').expect("scientific notation");
-    if mantissa.contains('.') {
-        scientific
-    } else {
-        format!("{mantissa}.0E{exponent}")
-    }
-}
-
 pub(super) fn menu(host: &dyn Host, data: &Compound, spec: &Assembler) -> Vec<Option<ItemStack>> {
     let mut items = vec![paper_icon(host, _UI_BACKGROUND, 1, " ", &[]); 45];
     let controls = Controls::read(data);
-    let (toggle, label, lore) = if controls.enabled {
+    let (toggle, label, lore) = if controls.enabled.unwrap_or(false) {
         ("minecraft:redstone", ENABLED_TITLE, ENABLED_LORE)
     } else {
         ("minecraft:gunpowder", DISABLED_TITLE, DISABLED_LORE)
@@ -425,7 +414,7 @@ pub(super) fn menu(host: &dyn Host, data: &Compound, spec: &Assembler) -> Vec<Op
         1,
         &format!(
             "{OFFSET_TITLE}{} Block(s)",
-            display_offset(controls.offset_tenths)
+            java_double_to_string(controls.offset.unwrap_or(3.0))
         ),
         OFFSET_LORE,
     );
@@ -460,7 +449,8 @@ pub(crate) fn stage(
     let storage = super::ElectricMachine::for_item(spec.item.id())?.storage(level, pos);
     let data = super::data_at(host, storage)?;
     let controls = Controls::read(&data);
-    if !controls.enabled {
+    // Paper only skips a tick when the stored string is exactly "false".
+    if controls.enabled == Some(false) {
         return None;
     }
     for (range, required) in [(BODY, spec.body), (HEAD, spec.head)] {
@@ -488,19 +478,21 @@ pub(crate) fn stage(
     }
     Some(Spawn {
         spec,
-        y_offset: f64::from(controls.offset_tenths) / 10.0,
+        y_offset: controls.offset,
     })
 }
 
 pub(crate) struct Spawn {
     spec: &'static Assembler,
-    y_offset: f64,
+    y_offset: Option<f64>,
 }
 
 impl Spawn {
     pub(crate) fn apply(self, host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
         let [x, y, z] = pos.map(f64::from);
-        let center = [x + 0.5, y + self.y_offset, z + 0.5];
+        // Paper reads the offset after it has consumed the ingredients and energy.
+        let Some(offset) = self.y_offset else { return };
+        let center = [x + 0.5, y + offset, z + 0.5];
         if self.spec.item == IRON_GOLEM_ASSEMBLER {
             let _ = level.play_sound(
                 host,
@@ -553,8 +545,8 @@ mod tests {
                 "Iron Golem Assembler",
                 "gold",
                 Controls {
-                    enabled: false,
-                    offset_tenths: 27,
+                    enabled: Some(false),
+                    offset: Some(2.7),
                 },
                 (
                     "minecraft:carved_pumpkin",
@@ -578,8 +570,8 @@ mod tests {
                 "Wither Assembler",
                 "dark_purple",
                 Controls {
-                    enabled: true,
-                    offset_tenths: 34,
+                    enabled: Some(true),
+                    offset: Some(3.4),
                 },
                 (
                     "minecraft:wither_skeleton_skull",
@@ -654,9 +646,6 @@ mod tests {
             assert!(paper_control(&host, 22, menu[22].as_ref().unwrap()));
             assert!(paper_control(&host, 31, menu[31].as_ref().unwrap()));
         }
-        assert_eq!(display_offset(-1), "-0.1");
-        assert_eq!(display_offset(100_000_000), "1.0E7");
-        assert_eq!(display_offset(i32::MIN), "-2.147483648E8");
     }
 
     fn check_icon(
@@ -704,9 +693,115 @@ mod tests {
         changed.write(&mut data);
         assert!(!controls.restore(&mut data));
         let active = Controls::read(&data);
-        assert!(!active.enabled);
-        assert_eq!(active.offset_tenths, 40);
+        assert_eq!(active.enabled, Some(false));
+        assert_eq!(active.offset, Some(4.0));
         assert_eq!(MENU_SLOTS, [19, 28, 25, 34]);
         assert!(Controls::from_paper(&"offset = 'NaN'".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn old_horizon_tenths_upgrade_on_edit_and_reimports_leave_them_alone() {
+        let mut stored = Compound::from([
+            (ENABLED.into(), Tag::Byte(1)),
+            (LEGACY_TENTHS.into(), Tag::Int(-21)),
+        ]);
+        let old = Controls::read(&stored);
+        assert_eq!(old.offset, Some(-2.1));
+        assert!(
+            !Controls::from_paper(&toml::Table::new())
+                .unwrap()
+                .restore(&mut stored)
+        );
+        let edited = old.click(31, 0).unwrap();
+        edited.write(&mut stored);
+        assert!(only_controls(&stored));
+        assert!(!stored.contains_key(&LEGACY_TENTHS.into()));
+        assert_eq!(
+            stored.get(&OFFSET.into()),
+            Some(&Tag::Double((-2.0_f64).to_bits()))
+        );
+        assert_eq!(Controls::read(&stored), edited);
+    }
+
+    #[test]
+    fn imported_offsets_keep_the_original_double_until_a_paper_menu_click() {
+        // Expected values from AbstractEntityAssembler's Double.toString and
+        // NumberUtils.reparseDouble(double +/- 0.1F), including ties either side of zero.
+        for (raw, name, left, right) in [
+            ("3.14159", "3.14159", 3.24, 3.04),
+            ("-2.345", "-2.345", -2.24, -2.45),
+            ("1.125", "1.125", 1.23, 1.02),
+            ("0.005", "0.005", 0.11, -0.1),
+            ("-0.0", "-0.0", 0.1, -0.1),
+            ("4.0E-9", "4.0E-9", 0.1, -0.1),
+            ("3.4028235E15", "3.4028235E15", 3.4028235e15, 3.4028235e15),
+        ] {
+            let paper = format!("offset = '{raw}'").parse().unwrap();
+            let mut data = Compound::new();
+            assert!(Controls::from_paper(&paper).unwrap().restore(&mut data));
+            let controls = Controls::read(&data);
+            let offset = controls.offset.unwrap();
+            assert_eq!(offset.to_bits(), raw.parse::<f64>().unwrap().to_bits());
+            assert_eq!(java_double_to_string(offset), name);
+            assert!(paper_offset(&format!("{OFFSET_TITLE}{name} Block(s)")));
+            assert_eq!(controls.click(31, 0).unwrap().offset, Some(left));
+            assert_eq!(controls.click(31, 1).unwrap().offset, Some(right));
+        }
+        for noncanonical in ["3.00", "01.0", "3.2E1", "0.000000004"] {
+            assert!(!paper_offset(&format!(
+                "{OFFSET_TITLE}{noncanonical} Block(s)"
+            )));
+        }
+    }
+
+    #[test]
+    fn missing_paper_controls_stay_distinct_from_fresh_placement_across_restart() {
+        let fresh = Controls::read(&Compound::new());
+        assert_eq!(
+            fresh,
+            Controls {
+                enabled: Some(false),
+                offset: Some(3.0)
+            }
+        );
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let pos = [1, 64, 1];
+        let machine = super::super::ElectricMachine::for_item("IRON_GOLEM_ASSEMBLER").unwrap();
+        let storage = machine.storage(level, pos);
+        super::super::restore_paper_assembler_controls(
+            &mut host,
+            level,
+            pos,
+            machine.id,
+            &toml::Table::new(),
+        )
+        .unwrap();
+        let data = super::super::data_at(&mut host, storage).unwrap();
+        let missing = Controls::read(&data);
+        assert_eq!(
+            missing,
+            Controls {
+                enabled: None,
+                offset: None
+            }
+        );
+        assert_eq!(missing.click(22, 0).unwrap().enabled, Some(true));
+        assert!(missing.click(31, 0).is_none());
+
+        for (raw, expected) in [
+            ("false", false),
+            ("FALSE", true),
+            ("0", true),
+            ("", true),
+            ("true", true),
+        ] {
+            let paper = format!("enabled = '{raw}'").parse().unwrap();
+            let mut data = Compound::new();
+            assert!(Controls::from_paper(&paper).unwrap().restore(&mut data));
+            let loaded = Controls::read(&data);
+            assert_eq!(loaded.enabled, Some(expected));
+            assert_eq!(loaded.click(22, 0).unwrap().enabled, Some(!expected));
+        }
     }
 }

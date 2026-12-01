@@ -17,6 +17,10 @@ mod settings;
 use settings::{MachineRules, Rules};
 pub(crate) use settings::{configure, default_config};
 
+pub(crate) fn allows_enchanting(stack: &ItemStack) -> bool {
+    settings::with_rules(|rules| rules.allows_item(stack, Family::AutoEnchanter))
+}
+
 item!(
     AUTO_ENCHANTER,
     "enchanting_table",
@@ -835,6 +839,23 @@ max-enchants = -1
             (defaults.level_limit(), defaults.count_limit()),
             (Some(10), Some(10))
         );
+    }
+
+    #[test]
+    fn imported_item_permissions_and_old_rune_settings_resolve_per_flag() {
+        let host = host();
+        let staff = crate::elemental_staves::STAFF_ELEMENTAL_FIRE
+            .stack(&host, 1)
+            .unwrap();
+        let old = "[items.STAFF_ELEMENTAL_FIRE]\nallow-enchanting = false\n";
+        let migrated =
+            format!("{old}[item-settings.STAFF_ELEMENTAL_FIRE]\nallow-disenchanting = true");
+        let rules = config(&migrated);
+        assert!(!rules.allows_item(&staff, Family::AutoEnchanter));
+        assert!(rules.allows_item(&staff, Family::AutoDisenchanter));
+        let override_rules = config(&format!("{migrated}\nallow-enchanting = true"));
+        assert!(override_rules.allows_item(&staff, Family::AutoEnchanter));
+        assert!(rules.allows_item(&BOOK.stack(&host, 1).unwrap(), Family::AutoEnchanter));
     }
 
     #[test]

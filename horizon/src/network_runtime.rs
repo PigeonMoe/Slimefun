@@ -310,7 +310,10 @@ pub(crate) fn read_stack(
     Some(stack)
 }
 
-pub(crate) struct NetworkPlacement(pub Arc<Mutex<Networks>>);
+pub(crate) struct NetworkPlacement {
+    pub(crate) networks: Arc<Mutex<Networks>>,
+    pub(crate) guide: Arc<crate::guide::Guide>,
+}
 
 #[mod_api::horizon_part]
 impl ItemPart for NetworkPlacement {
@@ -371,7 +374,7 @@ impl ItemPart for NetworkPlacement {
                 || crate::composter::refuses_placement(host, event)
                 || crate::auto_crafter::refuses_placement(host, event)
                 || crate::elevator::refuses_placement(host, event)
-                || cargo_topology::deny_unresearched_cargo(host, event)
+                || cargo_topology::deny_unresearched_node(&self.guide, host, event)
             {
                 return Some(InteractionResult::Fail);
             }
@@ -384,7 +387,7 @@ impl ItemPart for NetworkPlacement {
         host: &mut dyn ServerHost,
         event: &mut BlockItemPlacePreEvent<'_>,
     ) -> Flow {
-        if cargo_topology::deny_cargo_placement(host, event) {
+        if cargo_topology::deny_cargo_placement(&self.guide, host, event) {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -427,7 +430,7 @@ impl ItemPart for NetworkPlacement {
             if android && !crate::android_machine::init(host, level, event.pos, player) {
                 return Err("Could not initialize the Programmable Android.".to_owned());
             }
-            let mut networks = self.0.lock().unwrap();
+            let mut networks = self.networks.lock().unwrap();
             if !geo && let Some(dimension) = level.dimension().id(host) {
                 replaced_geo = networks.nodes(host, &dimension).is_ok_and(|nodes| {
                     nodes
@@ -538,34 +541,7 @@ impl Node {
     }
 
     fn family(&self) -> Network {
-        match self.component {
-            Component::EnergyRegulator
-            | Component::EnergyConnector
-            | Component::Capacitor(_)
-            | Component::ElectricMachine { .. }
-            | Component::GpsTransmitter { .. }
-            | Component::FuelGenerator { .. }
-            | Component::SolarGenerator { .. } => Network::Energy,
-            Component::GeoScanner
-            | Component::GpsControlPanel
-            | Component::GpsEmergencyTransmitter
-            | Component::GpsDevice(_)
-            | Component::Android
-            | Component::AndroidInterface
-            | Component::TrashCan
-            | Component::ManualCrucible
-            | Component::ManualComposter
-            | Component::IgnitionChamber
-            | Component::IngredientHead
-            | Component::DecorativeHead
-            | Component::EnhancedFurnace
-            | Component::InfusedHopper
-            | Component::DuctTape
-            | Component::DecorativeGold
-            | Component::BlastResistant(_)
-            | Component::ReactorPort => Network::Independent,
-            _ => Network::Cargo,
-        }
+        self.component.family()
     }
 
     fn regulator(&self) -> bool {
@@ -635,6 +611,46 @@ pub(crate) struct Networks {
     assembler_phases: BTreeMap<&'static str, assemblers::TickerPhase>,
     pylon_phase: crate::rainbow::placed::Phase,
     machine_recipes: Arc<MachineRecipes>,
+}
+
+pub(crate) fn energy_or_cargo_device(id: &str) -> bool {
+    Component::for_item(id).is_some_and(|component| {
+        component.family() != Network::Independent
+            || matches!(component, Component::ReactorPort | Component::TrashCan)
+    })
+}
+
+impl Component {
+    fn family(self) -> Network {
+        match self {
+            Component::EnergyRegulator
+            | Component::EnergyConnector
+            | Component::Capacitor(_)
+            | Component::ElectricMachine { .. }
+            | Component::GpsTransmitter { .. }
+            | Component::FuelGenerator { .. }
+            | Component::SolarGenerator { .. } => Network::Energy,
+            Component::GeoScanner
+            | Component::GpsControlPanel
+            | Component::GpsEmergencyTransmitter
+            | Component::GpsDevice(_)
+            | Component::Android
+            | Component::AndroidInterface
+            | Component::TrashCan
+            | Component::ManualCrucible
+            | Component::ManualComposter
+            | Component::IgnitionChamber
+            | Component::IngredientHead
+            | Component::DecorativeHead
+            | Component::EnhancedFurnace
+            | Component::InfusedHopper
+            | Component::DuctTape
+            | Component::DecorativeGold
+            | Component::BlastResistant(_)
+            | Component::ReactorPort => Network::Independent,
+            _ => Network::Cargo,
+        }
+    }
 }
 
 impl Networks {

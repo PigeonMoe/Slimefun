@@ -5,16 +5,16 @@ use std::{collections::BTreeMap, sync::Mutex};
 use mod_api::{
     Compound, ExplosionCalculator, ExplosionInteraction, ExplosionSettings, Host, HostTransaction,
     ItemEntityRef, ItemStack, ItemTossEvent, LevelRef, RandomSource, ScheduledTaskEvent,
-    ServerHost, SoundSource, Tag, TaskId, Text, text::TextStyle,
+    ServerHost, SoundSource, Tag, TaskId,
 };
 
 use crate::{
     availability,
     enchantment_rune::{self, ANCIENT_RUNE_ENCHANTMENT},
+    guide::Guide,
     items::{Kind, item, text},
     random::Rolls,
     recipes::Research,
-    research,
 };
 
 item!(
@@ -33,14 +33,12 @@ pub(crate) const RESEARCH: Research = Research {
 
 const MARKER: &str = "slimefun:soulbound";
 const RANGE: f64 = 1.5;
-const FAILED: &str = "You can only bind one item to your soul at a time.";
-const SUCCEEDED: &str =
-    "You have successfully bound this item to your soul! You will keep it when you die.";
+const FAILED: &str = "soulbound-rune.fail";
+const SUCCEEDED: &str = "soulbound-rune.success";
 
 #[derive(Default)]
 pub(crate) struct Rituals {
     queue: Mutex<Queue>,
-    enchanting: Mutex<enchantment_rune::Rules>,
     rolls: Rolls,
 }
 
@@ -86,13 +84,6 @@ impl Rune {
         }
     }
 
-    fn research(self) -> &'static Research {
-        match self {
-            Self::Soulbound => &RESEARCH,
-            Self::Enchantment => &crate::talismans::GLASS_RESEARCH,
-        }
-    }
-
     fn accepts(self, host: &dyn Host, item: ItemEntityRef, stack: &ItemStack) -> bool {
         if self.kind().matches(host, stack) {
             return false;
@@ -115,11 +106,7 @@ enum Stage {
 }
 
 impl Rituals {
-    pub(crate) fn configure(&self, section: Option<&toml::Value>) {
-        *self.enchanting.lock().unwrap() = enchantment_rune::Rules::from_config(section);
-    }
-
-    pub(crate) fn tossed(&self, host: &mut dyn ServerHost, event: &ItemTossEvent) {
+    pub(crate) fn tossed(&self, host: &mut dyn ServerHost, event: &ItemTossEvent, guide: &Guide) {
         let Some(stack) = event.item.stack(host) else {
             return;
         };
@@ -138,18 +125,7 @@ impl Rituals {
         let Some(player) = host.player(event.player) else {
             return;
         };
-        let topic = kind.research();
-        if !player
-            .persistent_data(host)
-            .as_ref()
-            .is_some_and(|saved| research::unlocked(saved, topic))
-        {
-            tell(
-                host,
-                event.player,
-                &format!("Unlock this research with /sf research {}.", topic.id),
-                "red",
-            );
+        if guide.refuses_item_research(host, player, kind.kind().id()) {
             return;
         }
         let Some(level) = player.entity().level(host) else {
@@ -174,21 +150,26 @@ impl Rituals {
         }
     }
 
-    pub(crate) fn due(&self, host: &mut dyn ServerHost, event: &ScheduledTaskEvent<'_>) {
+    pub(crate) fn due(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &ScheduledTaskEvent<'_>,
+        guide: &Guide,
+    ) {
         if event.owner != "slimefun" {
             return;
         }
         let ritual = self.queue.lock().unwrap().pending.remove(&event.id);
         if let Some(ritual) = ritual {
             if ritual.level.in_place(host) {
-                self.advance(host, ritual);
+                self.advance(host, ritual, guide);
             } else {
                 self.queue.lock().unwrap().ready.push(ritual);
             }
         }
     }
 
-    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef) {
+    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef, guide: &Guide) {
         let ready: Vec<_> = self
             .queue
             .lock()
@@ -197,12 +178,12 @@ impl Rituals {
             .extract_if(.., |ritual| ritual.level == level)
             .collect();
         for ritual in ready {
-            self.advance(host, ritual);
+            self.advance(host, ritual, guide);
         }
     }
 
-    fn advance(&self, host: &mut dyn ServerHost, ritual: Ritual) {
-        if let Some(ritual) = ritual.advance(host, &self.enchanting, &self.rolls) {
+    fn advance(&self, host: &mut dyn ServerHost, ritual: Ritual, guide: &Guide) {
+        if let Some(ritual) = ritual.advance(host, &self.rolls, guide) {
             self.schedule(host, 10, ritual);
         }
     }
@@ -231,12 +212,7 @@ impl Rituals {
 }
 
 impl Ritual {
-    fn advance(
-        mut self,
-        host: &mut dyn ServerHost,
-        enchanting: &Mutex<enchantment_rune::Rules>,
-        rolls: &Rolls,
-    ) -> Option<Self> {
+    fn advance(mut self, host: &mut dyn ServerHost, rolls: &Rolls, guide: &Guide) -> Option<Self> {
         match self.stage {
             Stage::Search => {
                 if !self.live_rune(host) {
@@ -246,17 +222,16 @@ impl Ritual {
                 let (target, original) = nearby_item(host, self.level, origin, self.kind)?;
                 let output = match self.kind {
                     Rune::Soulbound => (original.count() == 1).then_some(None).ok_or(FAILED),
-                    Rune::Enchantment => enchanting
-                        .lock()
-                        .unwrap()
-                        .apply(host, self.level, &original, rolls)
-                        .map(Some)
-                        .map_err(enchantment_rune::Failure::message),
+                    Rune::Enchantment => {
+                        enchantment_rune::apply(host, self.level, &original, rolls)
+                            .map(Some)
+                            .map_err(enchantment_rune::Failure::message_key)
+                    }
                 };
                 let result = match output {
                     Ok(output) => output,
                     Err(message) => {
-                        tell(host, self.player, message, "red");
+                        tell(host, self.player, guide, message);
                         return None;
                     }
                 };
@@ -296,9 +271,9 @@ impl Ritual {
                             enchantment_rune::SUCCESS
                         }
                     };
-                    tell(host, self.player, message, "green");
+                    tell(host, self.player, guide, message);
                 } else if self.kind == Rune::Soulbound {
-                    tell(host, self.player, FAILED, "red");
+                    tell(host, self.player, guide, FAILED);
                 }
                 None
             }
@@ -411,11 +386,11 @@ fn nearby_item(
         })
 }
 
-fn tell(host: &mut dyn ServerHost, player: u128, message: &str, color: &str) {
+fn tell(host: &mut dyn ServerHost, player: u128, guide: &Guide, key: &str) {
     if let Some(player) = host.player(player) {
-        let mut style = TextStyle::default();
-        style.color = Some(color.into());
-        let _ = player.tell(host, Text::literal(message).with_style(style));
+        let language = guide.player_language(host, player);
+        let message = guide.prefixed_message(language.command_message(key));
+        let _ = player.tell(host, message);
     }
 }
 

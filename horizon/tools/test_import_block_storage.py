@@ -76,6 +76,43 @@ another-addon:
             with self.assertRaisesRegex(ValueError, "slimefun.ENERGY_REGULATOR must be a boolean"):
                 IMPORT.availability_fragment(items, world, mappings)
 
+    def test_machine_settings_survive_migration_with_per_tier_rules_and_original_lore(self):
+        lore = ['&7保留 "充能" ⚡', "§c第二行", "", "§c第二行", "§7𠀀"]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            items = directory / "Items.yml"
+            data = {
+                "ELECTRIC_GOLD_PAN_2": {"override-output-limit": True},
+                "FREEZER": {"use-vanilla-ratios": True},
+                "FREEZER_3": {"use-vanilla-ratios": False},
+                "SOLAR_GENERATOR_4": {"other-dimensions-use-night-energy": True},
+                "BOOK_BINDER": {"has-custom-max-level": True, "custom-max-level": 0},
+                "PRODUCE_COLLECTOR": {"range": 32},
+                "AUTO_DISENCHANTER_2": {"use-ignored-lores": True, "ignored-lores": lore},
+                "AUTO_ENCHANTER": {"enchant-level-limit": 32767, "override-existing-enchants-lvl": True},
+                "STAFF_ELEMENTAL_FIRE": {"allow-enchanting": False, "allow-disenchanting": True},
+                "MY_ADDON_MACHINE": {"override-output-limit": True},
+            }
+            items.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+            result = tomllib.loads(IMPORT.availability_fragment(items, None, IMPORT.WORLDS))
+            self.assertEqual(result, {
+                "electric-gold-pan-override-output-limit": [False, True, False],
+                "freezer-use-vanilla-ratios": [True, False, False],
+                "solar-generator-4": data["SOLAR_GENERATOR_4"],
+                "book-binder": data["BOOK_BINDER"],
+                "produce-collector": data["PRODUCE_COLLECTOR"],
+                "enchantment-machines": {item: data[item] for item in ("AUTO_DISENCHANTER_2", "AUTO_ENCHANTER")},
+                "item-settings": {"STAFF_ELEMENTAL_FIRE": data["STAFF_ELEMENTAL_FIRE"]},
+            })
+            for item, key, invalid in (("FREEZER_2", "use-vanilla-ratios", "false"),
+                                       ("AUTO_DISENCHANTER", "ignored-lores", ["ok", 1]),
+                                       ("PRODUCE_COLLECTOR", "range", True),
+                                       ("AUTO_ENCHANTER_2", "enchant-level-limit", 32768)):
+                with self.subTest(item=item, key=key):
+                    items.write_text(yaml.safe_dump({item: {key: invalid}}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, f"{item}\\.{key}"):
+                        IMPORT.availability_fragment(items, None, IMPORT.WORLDS)
+
     def test_imports_only_stock_geo_switches_without_removing_saved_reserves(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

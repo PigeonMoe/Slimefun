@@ -31,6 +31,7 @@ pub(crate) fn use_node(
     player: PlayerRef,
     level: LevelRef,
     pos: Position,
+    guide: &crate::guide::Guide,
 ) -> bool {
     let Some(mut data) = block_data(host, level, pos) else {
         return false;
@@ -43,14 +44,30 @@ pub(crate) fn use_node(
             trash::open(host, player, level, pos);
             return true;
         }
+        Component::EnergyConnector | Component::CargoConnector => {
+            let energy = component == Component::EnergyConnector;
+            let family = if energy { super::Network::Energy } else { super::Network::Cargo };
+            let connected = level.dimension().id(host).is_some_and(|dimension| {
+                networks.lock().unwrap().discoveries.get(&dimension)
+                    .is_some_and(|discovery| discovery.connects_to(family, pos))
+            });
+            if energy {
+                let message = if connected { "&7Connected: &2✔" } else { "&7Connected: &4✘" };
+                let _ = player.tell(host, crate::hologram_projector::colored_label(message));
+            } else {
+                let key = if connected { "machines.CARGO_NODES.connected" } else { "machines.CARGO_NODES.not-connected" };
+                let message = guide.player_language(host, player).command_message(key);
+                let _ = player.action_bar(host, crate::hologram_projector::colored_label(message));
+            }
+            // Neither Paper handler cancels use of the item in the player's hand.
+            return false;
+        }
         Component::SolarGenerator { .. } => return true,
         Component::ElectricMachine { .. }
         | Component::FuelGenerator { .. }
         | Component::EnergyRegulator
-        | Component::EnergyConnector
         | Component::Capacitor(_)
-        | Component::EnhancedFurnace
-        | Component::CargoConnector => return false,
+        | Component::EnhancedFurnace => return false,
         Component::CargoManager => {
             data.cargo_visualizer_disabled = !data.cargo_visualizer_disabled;
             let disabled = data.cargo_visualizer_disabled;
@@ -747,6 +764,49 @@ mod paper_archive_tests {
     use super::*;
     use mod_api::{Identifier, testing::FakeHost};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn cargo_connector_reports_the_players_language_and_keeps_normal_item_use() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let pos = [2, 64, 0];
+        let manager = [0, 64, 0];
+        host.level.block_entity(pos);
+        NETWORK_STATE.set(&mut host, Holder::BlockEntity(pos), super::super::BlockData {
+            id: "CARGO_NODE".into(),
+            ..Default::default()
+        }).unwrap();
+        let guide = crate::guide::Guide::default();
+        let settings: toml::Table = "language = 'zh-CN'".parse().unwrap();
+        guide.configure_languages(Some(&toml::Value::Table(settings)));
+        host.players.join(1, 100, level);
+        let player = host.player(1).unwrap();
+        let networks = Mutex::new(Networks::default());
+        assert!(crate::refuses_placed_use(&guide, &mut host, player, level, pos));
+        assert!(host.players.get(1).unwrap().action_bar.is_empty());
+
+        host.players.get_mut(1).unwrap().persistent_data.insert(
+            "PlayerPersisted".into(),
+            Tag::compound([("slimefun:cargo_basics", Tag::Byte(1))]),
+        );
+        assert!(!crate::refuses_placed_use(&guide, &mut host, player, level, pos));
+        assert!(!use_node(&networks, &mut host, player, level, pos, &guide));
+        let root = Node {
+            id: "CARGO_MANAGER".into(),
+            component: Component::CargoManager,
+            channel: 0,
+            passes_unfiltered: true,
+        };
+        networks.lock().unwrap().discoveries.entry(level.dimension().id(&host).unwrap()).or_default()
+            .discover(&BTreeMap::from([(manager, (&root, 0))]), 1, |_| true);
+        assert!(!use_node(&networks, &mut host, player, level, pos, &guide));
+        assert_eq!(host.players.get(1).unwrap().action_bar, [
+            crate::hologram_projector::colored_label("&4未连接！"),
+            crate::hologram_projector::colored_label("&2已连接！"),
+        ]);
+    }
 
     fn button(
         host: &FakeHost,

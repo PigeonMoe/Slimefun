@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::BTreeSet;
-
 use mod_api::{
     ComponentId, Host, ItemResource, ItemStack, LevelRef, ParticleOptions, ServerHost, SoundSource,
     Tag,
@@ -10,7 +8,7 @@ use mod_api::{
 use crate::{
     ancient_altar::{ANCIENT_RUNE_AIR, ANCIENT_RUNE_WATER},
     enchantment_machines,
-    items::{Kind, MAGIC_LUMP_3, item, item_id, text},
+    items::{Kind, MAGIC_LUMP_3, item, text},
     random::Rolls,
     recipes::{CraftingRecipe, Research, Stack},
     talismans::{GLASS_RESEARCH, MAGICAL_GLASS},
@@ -90,90 +88,69 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) fn message_key(self) -> &'static str {
         match self {
-            Self::InvalidItem => "You cannot enchant this item.",
-            Self::NoEnchantment => "Couldn't find any applicable enchantment for this item.",
+            Self::InvalidItem => "enchantment-rune.fail",
+            Self::NoEnchantment => "enchantment-rune.no-enchantment",
         }
     }
 }
 
-pub(crate) const SUCCESS: &str =
-    "You have successfully applied a random applicable enchantment to this item.";
+pub(crate) const SUCCESS: &str = "enchantment-rune.success";
 
-#[derive(Default)]
-pub(crate) struct Rules(BTreeSet<String>);
-
-impl Rules {
-    pub(crate) fn from_config(section: Option<&toml::Value>) -> Self {
-        Self(
-            section
-                .and_then(toml::Value::as_table)
-                .into_iter()
-                .flat_map(|items| items.iter())
-                .filter(|(_, item)| {
-                    item.get("allow-enchanting").and_then(toml::Value::as_bool) == Some(false)
-                })
-                .map(|(id, _)| id.clone())
-                .collect(),
+pub(crate) fn apply(
+    host: &dyn Host,
+    level: LevelRef,
+    item: &ItemStack,
+    rolls: &Rolls,
+) -> Result<ItemStack, Failure> {
+    if !enchantment_machines::allows_enchanting(item) {
+        return Err(Failure::InvalidItem);
+    }
+    let mut current =
+        enchantment_machines::levels(host, item, DIRECT).ok_or(Failure::InvalidItem)?;
+    let previous = current
+        .keys()
+        .filter_map(|id| id.to_string().ok())
+        .collect::<Vec<_>>();
+    let possibilities = candidates(
+        host.enchantment_keys().into_iter().filter_map(|key| {
+            let id = key.id(host);
+            let max = host.enchantment_max_level(&id)?;
+            Some((id, max))
+        }),
+        |id| host.enchantment_supports(id, item.item()),
+        |id| {
+            previous
+                .iter()
+                .all(|old| old != id && host.enchantments_compatible(old, id))
+        },
+    );
+    if possibilities.is_empty() {
+        return Err(Failure::NoEnchantment);
+    }
+    let index = rolls
+        .next(host, level, possibilities.len() as u32)
+        .ok_or(Failure::InvalidItem)? as usize;
+    let (id, max) = &possibilities[index];
+    let amount = if *max == 1 {
+        1
+    } else {
+        rolls.next(host, level, *max).ok_or(Failure::InvalidItem)? + 1
+    };
+    if item.count() != 1 {
+        return Err(Failure::InvalidItem);
+    }
+    current.insert(id.as_str().into(), Tag::Int(amount as i32));
+    ItemResource::of(item)
+        .with_component(
+            host,
+            &ComponentId::new(DIRECT).ok_or(Failure::InvalidItem)?,
+            Tag::Compound(current),
         )
-    }
-
-    pub(crate) fn apply(
-        &self,
-        host: &dyn Host,
-        level: LevelRef,
-        item: &ItemStack,
-        rolls: &Rolls,
-    ) -> Result<ItemStack, Failure> {
-        if item_id(item).is_some_and(|id| self.0.contains(&id)) {
-            return Err(Failure::InvalidItem);
-        }
-        let mut current =
-            enchantment_machines::levels(host, item, DIRECT).ok_or(Failure::InvalidItem)?;
-        let previous = current
-            .keys()
-            .filter_map(|id| id.to_string().ok())
-            .collect::<Vec<_>>();
-        let possibilities = candidates(
-            host.enchantment_keys().into_iter().filter_map(|key| {
-                let id = key.id(host);
-                let max = host.enchantment_max_level(&id)?;
-                Some((id, max))
-            }),
-            |id| host.enchantment_supports(id, item.item()),
-            |id| {
-                previous
-                    .iter()
-                    .all(|old| old != id && host.enchantments_compatible(old, id))
-            },
-        );
-        if possibilities.is_empty() {
-            return Err(Failure::NoEnchantment);
-        }
-        let index = rolls
-            .next(host, level, possibilities.len() as u32)
-            .ok_or(Failure::InvalidItem)? as usize;
-        let (id, max) = &possibilities[index];
-        let amount = if *max == 1 {
-            1
-        } else {
-            rolls.next(host, level, *max).ok_or(Failure::InvalidItem)? + 1
-        };
-        if item.count() != 1 {
-            return Err(Failure::InvalidItem);
-        }
-        current.insert(id.as_str().into(), Tag::Int(amount as i32));
-        ItemResource::of(item)
-            .with_component(
-                host,
-                &ComponentId::new(DIRECT).ok_or(Failure::InvalidItem)?,
-                Tag::Compound(current),
-            )
-            .ok()
-            .and_then(|result| result.to_stack(1))
-            .ok_or(Failure::InvalidItem)
-    }
+        .ok()
+        .and_then(|result| result.to_stack(1))
+        .ok_or(Failure::InvalidItem)
 }
 
 fn candidates(

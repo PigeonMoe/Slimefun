@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Mutex};
 use mod_api::{
     AttachmentError, BlockEntityItemError, BlockEntityRef, BlockItemPlacePreEvent, Compound,
     HostTransaction, ITEMS, ItemKey, ItemResource, ItemStack, LevelRef, ServerHost,
-    StackWriteError, Tag, Text, Transaction, UseOnEvent, java_double_to_string,
+    StackWriteError, Tag, Transaction, UseOnEvent, java_double_to_string,
     java_float_to_string,
 };
 
@@ -48,11 +48,12 @@ impl CargoSettings {
         // ticker routes other strings on channel zero.
         let channel = match field("frequency") {
             Some(value) if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                // CargoNet ignores inputs above 15, so destinations above 15 are
+                // unreachable. The Paper selector displays all of them as channel 17.
                 value
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|value| *value <= 16)
-                    .ok_or("Invalid Paper cargo frequency.")?
+                    .parse::<i32>()
+                    .map_err(|_| "Invalid Paper cargo frequency.")?
+                    .min(16) as u8
             }
             _ => 0,
         };
@@ -187,37 +188,20 @@ impl CargoSettings {
     }
 }
 
-pub(super) fn deny_unresearched_cargo(host: &mut dyn ServerHost, event: &UseOnEvent<'_>) -> bool {
-    let Some(component) = item_id(event.stack).and_then(|id| Component::for_item(&id)) else {
+pub(super) fn deny_unresearched_node(
+    guide: &crate::guide::Guide,
+    host: &mut dyn ServerHost,
+    event: &UseOnEvent<'_>,
+) -> bool {
+    let Some(id) = item_id(event.stack) else {
         return false;
     };
-    let required = match component {
-        Component::CargoManager | Component::CargoConnector => {
-            &crate::network_recipes::CARGO_BASICS
-        }
-        Component::CargoInput | Component::CargoOutput { advanced: false } => {
-            &crate::network_recipes::CARGO_NODES
-        }
-        Component::CargoOutput { advanced: true } => &crate::network_recipes::ADVANCED_OUTPUT_NODE,
-        _ => return false,
-    };
-    let Some(player) = host.player(event.player) else {
-        return false;
-    };
-    if crate::research::can_use(host, player, required) {
-        return false;
-    }
-    let _ = player.tell(
-        host,
-        Text::literal(format!(
-            "Unlock {} with /sf research {}.",
-            required.name, required.id
-        )),
-    );
-    true
+    super::energy_or_cargo_device(&id)
+        && host.player(event.player).is_some_and(|player| guide.refuses_item_research(host, player, &id))
 }
 
 pub(super) fn deny_cargo_placement(
+    guide: &crate::guide::Guide,
     host: &mut dyn ServerHost,
     event: &BlockItemPlacePreEvent<'_>,
 ) -> bool {
@@ -237,10 +221,8 @@ pub(super) fn deny_cargo_placement(
     if cargo_terminal_can_replace(event.pos, event.clicked_pos, replaced.as_deref()) {
         return false;
     }
-    let _ = event.player.tell(
-        host,
-        crate::hologram_projector::colored_label("&4货运节点必须放置在箱子或机器上!"),
-    );
+    let message = guide.player_language(host, event.player).command_message("machines.CARGO_NODES.must-be-placed");
+    let _ = event.player.tell(host, guide.prefixed_message(message));
     true
 }
 
@@ -1594,7 +1576,10 @@ mod tests {
             ("０", Ok(0)),
             ("03", Ok(3)),
             ("16", Ok(16)),
-            ("17", Err("Invalid Paper cargo frequency.")),
+            ("17", Ok(16)),
+            ("0256", Ok(16)),
+            ("2147483647", Ok(16)),
+            ("2147483648", Err("Invalid Paper cargo frequency.")),
             ("99999999999", Err("Invalid Paper cargo frequency.")),
         ] {
             let metadata = toml::Table::from_iter([("frequency".into(), frequency.into())]);
