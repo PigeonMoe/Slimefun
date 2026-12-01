@@ -781,7 +781,7 @@ mod paper_archive_tests {
         let pos = [2, 64, 0];
         let manager = [0, 64, 0];
         host.level.block_entity(pos);
-        NETWORK_STATE.set(&mut host, Holder::BlockEntity(pos), super::super::BlockData {
+        NETWORK_STATE.set(&mut host.attachments, Holder::BlockEntity(pos), super::super::BlockData {
             id: "CARGO_NODE".into(),
             ..Default::default()
         }).unwrap();
@@ -789,7 +789,7 @@ mod paper_archive_tests {
         let settings: toml::Table = "language = 'zh-CN'\nauto-detect-language = false".parse().unwrap();
         guide.configure_languages(Some(&toml::Value::Table(settings)));
         host.players.join(1, 100, level);
-        let player = host.player(1).unwrap();
+        let player = (&host as &dyn ServerHost).player(1).unwrap();
         let networks = Mutex::new(Networks::default());
         assert!(crate::refuses_placed_use(&guide, &mut host, player, level, pos));
         assert!(host.players.get(1).unwrap().action_bar.is_empty());
