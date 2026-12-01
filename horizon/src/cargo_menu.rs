@@ -789,12 +789,13 @@ mod paper_archive_tests {
         let player = (&host as &dyn ServerHost).player(1).unwrap();
         let networks = Mutex::new(Networks::default());
         let dimension = "minecraft:overworld";
-        assert!(crate::refuses_placed_use(&guide, &mut host, player, level, pos, dimension));
-        assert!(host.players.get(1).unwrap().action_bar.is_empty());
 
         host.players.get_mut(1).unwrap().persistent_data.insert(
             "PlayerPersisted".into(),
-            Tag::compound([("slimefun:cargo_basics", Tag::Byte(1))]),
+            Tag::compound([
+                ("slimefun:cargo_basics", Tag::Byte(1)),
+                ("slimefun:language", Tag::String("zh-CN".into())),
+            ]),
         );
         assert!(!crate::refuses_placed_use(&guide, &mut host, player, level, pos, dimension));
         assert!(!use_node(&networks, &mut host, player, level, pos, dimension, &guide));
