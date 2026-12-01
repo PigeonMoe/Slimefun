@@ -2498,21 +2498,22 @@ fn refuses_placed_use(
     level: mod_api::LevelRef,
     pos: [i32; 3],
 ) -> bool {
+    let dimension = level.dimension().id(host).unwrap_or_else(|| host.dimension().to_owned());
     let denied = if let Some(id) = network_runtime::placed_id(host, level, pos) {
-        let denied = availability::use_denial(host.dimension(), &id);
+        let denied = availability::use_denial(&dimension, &id);
         if denied.is_none() && network_runtime::energy_or_cargo_device(&id) {
             return guide.refuses_item_research(host, player, &id);
         }
         denied
-    } else if !availability::has_use_restrictions(host.dimension()) {
+    } else if !availability::has_use_restrictions(&dimension) {
         None
     } else if let Some(id) = rainbow::placed::placed_id(host, level, pos) {
-        availability::use_denial(host.dimension(), id)
+        availability::use_denial(&dimension, id)
     } else if let Some(entity) = host.block_entity(level, pos) {
         if output_chest::live_marker(host, entity) {
-            availability::use_denial(host.dimension(), items::OUTPUT_CHEST.id())
+            availability::use_denial(&dimension, items::OUTPUT_CHEST.id())
         } else if block_placer::marked(host, entity) {
-            availability::use_denial(host.dimension(), block_placer::BLOCK_PLACER.id())
+            availability::use_denial(&dimension, block_placer::BLOCK_PLACER.id())
         } else {
             None
         }
