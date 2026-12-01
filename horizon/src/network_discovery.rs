@@ -272,15 +272,43 @@ impl Discovery {
         Some(filter)
     }
 
-    pub(super) fn invalidate_cargo_filter(&mut self, pos: Position, block: BlockEntityRef) {
+    pub(super) fn cargo_target(
+        &mut self,
+        root: Position,
+        pos: Position,
+        block: BlockEntityRef,
+        facing_target: impl FnOnce() -> Option<Position>,
+    ) -> Option<Position> {
+        let targets = &mut self.graphs.get_mut(&root)?.cargo_targets;
+        if let Some((holder, target)) = targets.get_mut(&pos) {
+            // Chunk unloading keeps Paper's network alive. Refresh the host handle
+            // so a stale menu cannot invalidate a newly attached block entity.
+            *holder = block;
+            return Some(*target);
+        }
+        let target = facing_target()?;
+        targets.insert(pos, (block, target));
+        Some(target)
+    }
+
+    pub(super) fn forget_cargo_target(&mut self, pos: Position) {
         for graph in self.graphs.values_mut() {
-            if graph
-                .cargo_filters
-                .get(&pos)
-                .is_some_and(|(cached, _, _)| *cached == block)
-            {
-                graph.cargo_filters.remove(&pos);
-            }
+            graph.cargo_targets.remove(&pos);
+        }
+    }
+
+    pub(super) fn invalidate_cargo_configuration(&mut self, pos: Position, block: BlockEntityRef) {
+        // A menu update targets the first registered CargoNet connected to this position.
+        let Some(root) = self.cargo_order.iter().copied()
+            .find(|root| self.graphs[root].seen.contains(&pos)) else {
+            return;
+        };
+        let graph = self.graphs.get_mut(&root).expect("registered cargo network");
+        if graph.cargo_targets.get(&pos).is_some_and(|(holder, _)| *holder == block) {
+            graph.cargo_targets.remove(&pos);
+        }
+        if graph.cargo_filters.get(&pos).is_some_and(|(cached, _, _)| *cached == block) {
+            graph.cargo_filters.remove(&pos);
         }
     }
 
@@ -327,6 +355,7 @@ impl Discovery {
                 {
                     graph.members.remove(&pos);
                     graph.cargo_filters.remove(&pos);
+                    graph.cargo_targets.remove(&pos);
                     graph.remove_from_order(self.world_uuid, pos);
                     graph.queue(pos);
                 }
@@ -350,6 +379,7 @@ struct Graph {
     // A rebuilt CargoNet starts again at the first output for each input.
     cargo_cursors: BTreeMap<Position, usize>,
     cargo_filters: BTreeMap<Position, (BlockEntityRef, bool, Arc<Filter>)>,
+    cargo_targets: BTreeMap<Position, (BlockEntityRef, Position)>,
 }
 
 impl Graph {
@@ -363,6 +393,7 @@ impl Graph {
             cargo_elapsed: 0,
             cargo_cursors: BTreeMap::new(),
             cargo_filters: BTreeMap::new(),
+            cargo_targets: BTreeMap::new(),
         }
     }
 

@@ -23,6 +23,7 @@ pub(super) struct Session {
     block: BlockEntityRef,
     pos: Position,
     window: i32,
+    filters_items: bool,
 }
 
 pub(crate) fn use_node(
@@ -145,6 +146,7 @@ pub(crate) fn use_node(
                 block,
                 pos,
                 window,
+                filters_items: node.filters_items(),
             },
         );
     }
@@ -202,7 +204,9 @@ pub(crate) fn menu_click(
     // Rebuild other viewers of this same block, since the inventory and controls are shared.
     let viewers: Vec<_> = {
         let mut networks = networks.lock().unwrap();
-        networks.invalidate_cargo_filter(&dimension, pos, block);
+        if node.filters_items() {
+            networks.invalidate_cargo_configuration(&dimension, pos, block);
+        }
         networks
             .menus
             .iter()
@@ -222,8 +226,9 @@ pub(crate) fn menu_closed(networks: &Mutex<Networks>, event: &MenuClosedEvent) {
         .get(&event.uuid)
         .is_some_and(|other| other.window == event.window)
         && let Some(session) = networks.menus.remove(&event.uuid)
+        && session.filters_items
     {
-        networks.invalidate_cargo_filter(&session.dimension, session.pos, session.block);
+        networks.invalidate_cargo_configuration(&session.dimension, session.pos, session.block);
     }
 }
 
@@ -768,6 +773,61 @@ mod paper_archive_tests {
     use super::*;
     use mod_api::{Identifier, testing::FakeHost};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn cargo_facing_survives_rotation_and_basic_output_menu_but_refreshes_after_filter_menu_and_replacement() {
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let dimension = "minecraft:overworld";
+        let root = [-1, 70, 0];
+        let pos = [1, 70, 0];
+        let south = [1, 70, 1];
+        let west = [0, 70, 0];
+        host.level.block_entity(pos);
+        let block = (&host as &dyn ServerHost).block_entity(level, pos).unwrap();
+
+        for id in ["CARGO_NODE_INPUT", "CARGO_NODE_OUTPUT_ADVANCED", "CARGO_NODE_OUTPUT"] {
+            let manager = super::super::imported("CARGO_MANAGER", &toml::Table::new()).unwrap().0;
+            let node = super::super::imported(id, &toml::Table::new()).unwrap().0;
+            let active = BTreeMap::from([(root, (&manager, 0)), (pos, (&node, 0))]);
+            let networks = Mutex::new(Networks::default());
+            let target = |face| networks.lock().unwrap().discoveries.get_mut(dimension).unwrap()
+                .cargo_target(root, pos, block, || face);
+            networks.lock().unwrap().discoveries.entry(dimension.to_owned()).or_default()
+                .discover(&active, 200, |_| true);
+            assert_eq!(target(None), None);
+            assert_eq!(target(Some(south)), Some(south));
+            assert_eq!(target(Some(west)), Some(south));
+
+            let session = Session {
+                dimension: dimension.into(), level, block, pos, window: 27,
+                filters_items: node.filters_items(),
+            };
+            networks.lock().unwrap().menus.insert(1, session.clone());
+            menu_closed(&networks, &MenuClosedEvent { uuid: 1, window: 26 });
+            assert_eq!(target(Some(west)), Some(south));
+            menu_closed(&networks, &MenuClosedEvent { uuid: 1, window: 27 });
+            assert_eq!(target(Some(west)), Some(if node.filters_items() { west } else { south }));
+
+            let mut guard = networks.lock().unwrap();
+            let discovery = guard.discoveries.get_mut(dimension).unwrap();
+            // A temporary chunk unload keeps the location-to-face lookup, including
+            // after Horizon hands out a fresh block-entity handle on reload.
+            discovery.discover(&BTreeMap::from([(root, (&manager, 0))]), 200, |p| p != pos);
+            discovery.discover(&active, 200, |_| true);
+            let reloaded = mod_api::__private::game::block_entity_ref(level, pos, 1);
+            let before = if node.filters_items() { west } else { south };
+            assert_eq!(discovery.cargo_target(root, pos, reloaded, || None), Some(before));
+            discovery.invalidate_cargo_configuration(pos, block);
+            assert_eq!(discovery.cargo_target(root, pos, reloaded, || None), Some(before));
+            discovery.forget_cargo_target(pos);
+            assert_eq!(discovery.cargo_target(root, pos, reloaded, || Some(west)), Some(west));
+
+            discovery.discover(&BTreeMap::from([(root, (&manager, 0))]), 200, |_| true);
+            discovery.discover(&active, 200, |_| true);
+            assert_eq!(discovery.cargo_target(root, pos, reloaded, || None), None);
+        }
+    }
 
     #[test]
     fn cargo_connector_reports_the_players_language_and_keeps_normal_item_use() {

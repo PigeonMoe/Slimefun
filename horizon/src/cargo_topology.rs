@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{collections::BTreeMap, ops::Range, sync::Mutex};
+use std::{cell::OnceCell, collections::BTreeMap, ops::Range, sync::Mutex};
 
 use mod_api::{
     AttachmentError, BlockEntityItemError, BlockEntityRef, BlockItemPlacePreEvent, Compound,
@@ -849,7 +849,10 @@ fn terminal<'a>(
     networks: &'a Mutex<Networks>,
     network: (&'a str, Position),
 ) -> Option<Terminal<'a>> {
-    let inventory = attached_block(host, level, pos)?;
+    let block = host.block_entity(level, pos)?;
+    let inventory = networks.lock().unwrap().discoveries.get_mut(network.0)?.cargo_target(
+        network.1, pos, block, || attached_block(host, level, pos),
+    )?;
     let kind = match inventory_kind(host, level, inventory) {
         Some(kind) => kind,
         // Paper checks an advanced node's filter before inspecting its destination inventory.
@@ -862,7 +865,7 @@ fn terminal<'a>(
         Some(FilterSource {
             networks,
             network,
-            block: host.block_entity(level, pos)?,
+            block,
         })
     } else {
         None
@@ -888,14 +891,12 @@ pub(super) fn tick(
     profile: &mut crate::timings::Cycle,
 ) -> u64 {
     let mut input_map = PaperLocations::default();
-    let mut input_terminals = BTreeMap::new();
-    let mut input_elapsed: u64 = 0;
+    let mut input_settings = BTreeMap::new();
     for &pos in inputs {
         let node = active[&pos].0;
         if node.component != Component::CargoInput {
             continue;
         }
-        let started = host.server_monotonic_nanos();
         let options = node.cargo_settings(host, level, pos);
         if options.channel >= 16 {
             continue;
@@ -903,11 +904,7 @@ pub(super) fn tick(
         // Paper builds a fresh location map from its persistent input set.
         // An unattached input still affects the fresh map's bucket order.
         input_map.insert(world_uuid, pos);
-        let target = terminal(host, level, pos, node, options, networks, network);
-        let elapsed = host.server_monotonic_nanos().saturating_sub(started);
-        input_elapsed = input_elapsed.saturating_add(elapsed);
-        profile.record(&node.id, pos, elapsed);
-        input_terminals.extend(target.map(|terminal| (pos, (&node.id, terminal))));
+        input_settings.insert(pos, (node, options));
     }
     let mut output_channels = BTreeMap::<u8, Vec<_>>::new();
     for &pos in outputs {
@@ -920,10 +917,15 @@ pub(super) fn tick(
         output_channels
             .entry(options.channel)
             .or_default()
-            .push(terminal(host, level, pos, node, options, networks, network));
+            .push((pos, node, options, OnceCell::new()));
     }
-    for (id, input) in input_map.iter().filter_map(|pos| input_terminals.get(&pos)) {
-        let (_, elapsed) = profile.measure(host, id, input.pos, |host| {
+    let mut input_elapsed: u64 = 0;
+    for pos in input_map.iter() {
+        let (node, options) = input_settings.remove(&pos).expect("registered cargo input");
+        let (_, elapsed) = profile.measure(host, &node.id, pos, |host| {
+            let Some(input) = terminal(host, level, pos, node, options, networks, network) else {
+                return;
+            };
             let outputs = output_channels
                 .get(&input.options.channel)
                 .map_or(&[][..], Vec::as_slice);
@@ -941,8 +943,14 @@ pub(super) fn tick(
             let next = route_with_overflow(
                 host,
                 level,
-                input,
+                &input,
                 outputs,
+                |host, (pos, node, options, resolved)| {
+                    // An output never visited by Paper must not cache its facing.
+                    resolved.get_or_init(|| {
+                        terminal(host, level, *pos, node, options.clone(), networks, network)
+                    }).as_ref()
+                },
                 cursor,
                 delete_excess_items,
                 |host, from, to, stack| level.allow_inventory_transfer(host, from, to, stack),
@@ -1008,11 +1016,12 @@ struct Withdrawal {
     stack: ItemStack,
 }
 
-fn route_with_overflow(
+fn route_with_overflow<'a, O>(
     host: &mut dyn ServerHost,
     level: LevelRef,
     input: &Terminal<'_>,
-    outputs: &[Option<Terminal<'_>>],
+    outputs: &'a [O],
+    mut resolve: impl FnMut(&mut dyn ServerHost, &'a O) -> Option<&'a Terminal<'a>>,
     cursor: usize,
     delete_excess_items: bool,
     mut permit: impl FnMut(&mut dyn ServerHost, Position, Position, &ItemStack) -> bool,
@@ -1063,6 +1072,7 @@ fn route_with_overflow(
         return distribute(
             host,
             outputs,
+            &mut resolve,
             cursor,
             withdrawal.stack,
             |host, output, stack| {
@@ -1087,6 +1097,7 @@ fn route_with_overflow(
         let (next, remainder) = distribute(
             host,
             outputs,
+            &mut resolve,
             cursor,
             withdrawal.stack,
             |host, output, stack| {
@@ -1232,9 +1243,10 @@ fn restore_furnace(
     Ok(Some(remainder))
 }
 
-fn distribute(
+fn distribute<'a, O>(
     host: &mut dyn ServerHost,
-    outputs: &[Option<Terminal<'_>>],
+    outputs: &'a [O],
+    mut resolve: impl FnMut(&mut dyn ServerHost, &'a O) -> Option<&'a Terminal<'a>>,
     cursor: usize,
     mut stack: ItemStack,
     mut deliver: impl FnMut(&mut dyn ServerHost, &Terminal<'_>, &ItemStack) -> u32,
@@ -1244,7 +1256,7 @@ fn distribute(
     let start = if cursor < outputs.len() { cursor } else { 0 };
     for offset in 0..outputs.len() {
         let index = (start + offset) % outputs.len();
-        let Some(output) = &outputs[index] else {
+        let Some(output) = resolve(host, &outputs[index]) else {
             continue;
         };
         if !output.accepts(host, &stack) || matches!(output.kind, InventoryKind::Unavailable) {
@@ -1281,6 +1293,7 @@ fn route(
         level,
         input,
         outputs,
+        |_, output| output.as_ref(),
         cursor,
         false,
         permit,
@@ -1625,6 +1638,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cargo_delivery_caches_only_the_output_facings_it_actually_visits() {
+        let (mut host, item, input, outputs) = round_robin_fixture();
+        let level = host.level.level();
+        let mut visited = Vec::new();
+        let mut attempt = |host: &mut FakeHost| {
+            route_with_overflow(host, level, &input, &outputs, |_, output| {
+                let t = output.as_ref()?;
+                visited.push(t.pos);
+                Some(t)
+            }, 0, false, |_, _, _, _| true, |_, _| Err(()));
+            std::mem::take(&mut visited)
+        };
+        assert!(attempt(&mut host).is_empty());
+        let first = outputs[0].as_ref().unwrap();
+        let second = outputs[1].as_ref().unwrap();
+        host.level.block_entity(input.inventory).items.as_mut().unwrap().slots[0] = Some(ItemStack::of(item));
+        assert_eq!(attempt(&mut host), [first.pos]);
+        host.level.block_entity(first.inventory).items.as_mut().unwrap().slots[0] =
+            ItemResource::of(&ItemStack::of(item)).to_stack(64);
+        host.level.block_entity(input.inventory).items.as_mut().unwrap().slots[0] = Some(ItemStack::of(item));
+        assert_eq!(attempt(&mut host), [first.pos, second.pos]);
+    }
+
+    #[test]
     fn cargo_routes_with_a_lazy_filter_snapshot_until_configuration_is_invalidated() {
         let (mut host, stone, mut input, mut outputs) = round_robin_fixture();
         let dirt = host
@@ -1632,7 +1669,8 @@ mod tests {
             .unwrap();
         let level = host.level.level();
         let dimension = "minecraft:overworld";
-        let root = [0, 70, 1];
+        // Both terminals sit on this manager's scan axis.
+        let root = [-1, 70, 0];
         let network = (dimension, root);
         let networks = Mutex::new(Networks::default());
         let output = outputs[0].as_mut().unwrap();
@@ -1732,13 +1770,13 @@ mod tests {
         networks
             .lock()
             .unwrap()
-            .invalidate_cargo_filter(dimension, input_pos, input_block);
+            .invalidate_cargo_configuration(dimension, input_pos, input_block);
         assert!(!try_to_ship(&mut host, &input, &outputs[..1], stone));
         assert!(!try_to_ship(&mut host, &input, &outputs[..1], dirt));
         networks
             .lock()
             .unwrap()
-            .invalidate_cargo_filter(dimension, output_pos, output_block);
+            .invalidate_cargo_configuration(dimension, output_pos, output_block);
         assert!(try_to_ship(&mut host, &input, &outputs[..1], dirt));
 
         // A replacement takes a fresh snapshot even if discovery has the same classification.
@@ -1752,7 +1790,7 @@ mod tests {
         networks
             .lock()
             .unwrap()
-            .invalidate_cargo_filter(dimension, output_pos, output_block);
+            .invalidate_cargo_configuration(dimension, output_pos, output_block);
         assert!(!try_to_ship(&mut host, &input, &outputs[..1], dirt));
     }
 
@@ -1935,6 +1973,7 @@ mod tests {
                     level,
                     &input,
                     &outputs[..1],
+                    |_, output| output.as_ref(),
                     0,
                     delete_excess,
                     |host, from, to, _| {
@@ -1977,6 +2016,7 @@ mod tests {
                 level,
                 &input,
                 &outputs[..1],
+                |_, output| output.as_ref(),
                 0,
                 false,
                 |host, _, _, _| occupy_checkout(host, level, position, &blocker_resource),
@@ -1995,6 +2035,7 @@ mod tests {
                 level,
                 &input,
                 &outputs[..1],
+                |_, output| output.as_ref(),
                 0,
                 false,
                 |host, _, _, _| {
@@ -2041,6 +2082,7 @@ mod tests {
                 level,
                 &input,
                 &outputs[..1],
+                |_, output| output.as_ref(),
                 0,
                 false,
                 |host, _, _, _| occupy_checkout(host, level, position, &blocker_resource),

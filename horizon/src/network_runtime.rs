@@ -736,14 +736,14 @@ impl Networks {
         )
     }
 
-    fn invalidate_cargo_filter(
+    fn invalidate_cargo_configuration(
         &mut self,
         dimension: &str,
         pos: Position,
         block: mod_api::BlockEntityRef,
     ) {
         if let Some(discovery) = self.discoveries.get_mut(dimension) {
-            discovery.invalidate_cargo_filter(pos, block);
+            discovery.invalidate_cargo_configuration(pos, block);
         }
     }
 
@@ -888,6 +888,7 @@ impl Networks {
             return Err("A different Slimefun network node is registered there.".into());
         }
         let fresh_regulator = node.regulator() && old.is_none();
+        let fresh_cargo_node = old.is_none() && matches!(component, Component::CargoInput | Component::CargoOutput { .. });
         let current = self.nodes(host, &dimension)?;
         let saved_node = current.get(&pos);
         let node = saved_node
@@ -914,6 +915,10 @@ impl Networks {
             Ok::<_, String>(())
         })?;
         if let Some(discovery) = self.discoveries.get_mut(&dimension) {
+            if fresh_cargo_node {
+                // A replacement can retain its predecessor's classification until the next scan.
+                discovery.forget_cargo_target(pos);
+            }
             if fresh_regulator {
                 discovery.retire_regulator(pos);
             }
