@@ -1712,6 +1712,7 @@ pub(crate) fn tick(
     if !level.in_place(host) {
         return;
     }
+    crate::factory::discard_removed_operations(host);
     plain_network::clean_level(host, level);
     let Some(profile) = profile else {
         return;

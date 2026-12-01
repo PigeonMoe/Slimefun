@@ -784,6 +784,7 @@ impl Hooks for Slimefun {
     }
 
     fn block_changed(&self, level: &dyn LevelHost, event: &mut mod_api::BlockChangedEvent) {
+        factory::observe_removed_machine(level, event);
         network_runtime::observe_plain_change(level, event);
         self.crucibles.anchor_changed(level, event);
         hologram_projector::observe_change(level, event);

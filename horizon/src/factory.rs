@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
 use mod_api::{
-    AttachmentCodec, AttachmentType, BlockDropsEvent, BlockEntityRef, BlockPart, BlockUpdateFlags,
-    CanDropFromExplosionEvent, ComponentId, Compound, Holder, Host, HostTransaction, ITEMS,
-    Identifier, ItemDrop, ItemKey, ItemPlace, ItemResource, ItemStack, LevelHost, LevelRef,
-    MenuClosedEvent, MenuReplace, MenuSlotPlace, OnBlockExplodedEvent, OnMobBlockBreakEvent,
-    PlayerRef, ResourceHandler, ServerHost, Tag, Text, Transaction,
+    AttachmentCodec, AttachmentForm, AttachmentPolicy, AttachmentType, AttachmentWrite,
+    BlockDropsEvent, BlockEntityRef, BlockPart, BlockUpdateFlags, CanDropFromExplosionEvent,
+    ComponentId, Compound, Holder, Host, HostTransaction, ITEMS, Identifier, ItemDrop, ItemKey,
+    ItemPlace, ItemResource, ItemStack, LevelHost, LevelRef, MenuClosedEvent, MenuReplace,
+    MenuSlotPlace, OnBlockExplodedEvent, OnMobBlockBreakEvent, PlayerRef, ResourceHandler,
+    ServerHost, Tag, Text, Transaction,
 };
 
 use crate::recipes::{
@@ -66,6 +67,14 @@ const REMAINING: &str = "remaining";
 const TOTAL: &str = "total";
 const RETURNS_BUCKET: &str = "returns_bucket";
 const IMPORT: &str = "paper_inventory_import";
+const RUNNING: &str = "has_machine_operation";
+const OPERATION_FIELDS: [&str; 5] = [
+    PENDING,
+    REMAINING,
+    TOTAL,
+    RETURNS_BUCKET,
+    reactors::OPERATION,
+];
 const MENU_SLOTS: [usize; 8] = [19, 20, 24, 25, 10, 11, 28, 29];
 const BACKGROUND: &[usize] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 31, 36, 37, 38, 39, 40, 41, 42, 43, 44,
@@ -284,6 +293,7 @@ impl FactoryViewers {
     }
 
     pub fn clear(&self) {
+        REMOVED_OPERATIONS.lock().unwrap().clear();
         self.0.lock().unwrap().clear();
     }
 
@@ -1238,7 +1248,90 @@ fn drop_slots(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>, saved: &Co
     }
 }
 
+// On Paper the menu is saved with the block, while MachineProcessor owns its
+// operation for the lifetime of the server. A server holder also survives a
+// chunk unload. The marker on the original block prevents a replacement at the
+// same coordinates from inheriting a discarded machine's operation.
+fn operation_key(host: &dyn Host, storage: Storage) -> Option<String> {
+    // A level's DimensionKey is interned for this server process. The position
+    // and the game's canonical dimension name identify the same Paper block.
+    let dimension = storage.level.dimension();
+    let name = match dimension {
+        mod_api::DimensionKey::OVERWORLD => "minecraft:overworld",
+        mod_api::DimensionKey::NETHER => "minecraft:the_nether",
+        mod_api::DimensionKey::END => "minecraft:the_end",
+        custom => return Some(operation_name(&custom.id(host)?, storage.pos)),
+    };
+    Some(operation_name(name, storage.pos))
+}
+
+fn operation_name(dimension: &str, [x, y, z]: Position) -> String {
+    format!("operation/{}/{x}/{y}/{z}", dimension.replace(':', "/"))
+}
+
+static REMOVED_OPERATIONS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+pub(crate) fn observe_removed_machine(level: &dyn LevelHost, event: &mod_api::BlockChangedEvent) {
+    let old = level.state_block(event.old);
+    if old != level.state_block(event.new)
+        && matches!(
+            old,
+            Some(
+                "minecraft:furnace"
+                    | "minecraft:smoker"
+                    | "minecraft:enchanting_table"
+                    | "minecraft:player_head"
+                    | "minecraft:player_wall_head"
+            )
+        )
+    {
+        // The block entity (including its menu) is gone. Plain carriers are already
+        // retired by plain_network::clean_level, which calls clear_plain_data.
+        let name = operation_name(
+            network_runtime::dimension_name(&event.dimension),
+            [event.pos.x, event.pos.y, event.pos.z],
+        );
+        REMOVED_OPERATIONS.lock().unwrap().insert(name);
+    }
+}
+
+pub(crate) fn discard_removed_operations(host: &mut dyn ServerHost) {
+    for name in std::mem::take(&mut *REMOVED_OPERATIONS.lock().unwrap()) {
+        let _ = host
+            .attachments()
+            .discard(Holder::Server, "slimefun", &name, false);
+    }
+}
+
+fn take_operation(data: &mut Compound) -> Compound {
+    OPERATION_FIELDS
+        .iter()
+        .filter_map(|&name| {
+            let key = name.into();
+            data.remove(&key).map(|value| (key, value))
+        })
+        .collect()
+}
+
 fn data_at(host: &mut dyn ServerHost, storage: Storage) -> Option<Compound> {
+    let mut data = saved_inventory(host, storage)?;
+    // Old Horizon versions saved the operation itself. Its input has already
+    // been consumed, just as it has in a Paper save made during processing.
+    take_operation(&mut data);
+    if data.remove(&RUNNING.into()).is_some() {
+        let key = operation_key(host, storage)?;
+        if let Some(value) = host
+            .attachments()
+            .decoded(Holder::Server, "slimefun", &key)
+            .ok()?
+        {
+            data.extend(value.downcast_ref::<Compound>()?.clone());
+        }
+    }
+    Some(data)
+}
+
+fn saved_inventory(host: &mut dyn ServerHost, storage: Storage) -> Option<Compound> {
     if !storage.level.in_place(host) {
         return None;
     }
@@ -1259,7 +1352,44 @@ fn data_at(host: &mut dyn ServerHost, storage: Storage) -> Option<Compound> {
         .map(Option::unwrap_or_default)
 }
 
-fn save(host: &mut dyn ServerHost, storage: Storage, data: Compound) -> bool {
+fn save(host: &mut dyn ServerHost, storage: Storage, mut data: Compound) -> bool {
+    if !storage.level.in_place(host) {
+        return false;
+    }
+    let Some(key) = operation_key(host, storage) else {
+        return false;
+    };
+    let operation = take_operation(&mut data);
+    let store = host.attachments();
+    if operation.is_empty() && matches!(store.holds(Holder::Server, "slimefun", &key), Ok(false)) {
+        return save_inventory(host, storage, data);
+    }
+    host.transaction(|host, _| {
+        let store = host.attachments();
+        if operation.is_empty() {
+            store
+                .discard(Holder::Server, "slimefun", &key, false)
+                .map_err(|_| ())?;
+        } else {
+            let form = AttachmentForm {
+                encoded: None,
+                policy: AttachmentPolicy {
+                    copy_on_death: false,
+                    sync: false,
+                },
+                write: AttachmentWrite::Set,
+            };
+            store
+                .store(Holder::Server, "slimefun", &key, Arc::new(operation), form)
+                .map_err(|_| ())?;
+            data.insert(RUNNING.into(), Tag::Byte(1));
+        }
+        save_inventory(host, storage, data).then_some(()).ok_or(())
+    })
+    .is_ok()
+}
+
+fn save_inventory(host: &mut dyn ServerHost, storage: Storage, data: Compound) -> bool {
     if !storage.level.in_place(host) {
         return false;
     }
@@ -2421,6 +2551,64 @@ pub(crate) fn restore_paper_inventory(
 mod tests {
     use super::*;
     use mod_api::{prelude::ItemsHost, testing::FakeHost};
+
+    #[test]
+    fn machine_processor_state_survives_chunk_reload_but_not_a_cold_server_or_rollback() {
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        for (index, plain, name) in [
+            (0, false, PENDING),
+            (1, true, reactors::OPERATION),
+            (2, true, RETURNS_BUCKET),
+        ] {
+            let pos = [index, 66, 2];
+            host.level.block_entity(pos);
+            let storage = Storage { level, pos, plain };
+            let inventory = Compound::from([
+                ("19".into(), Tag::String("untouched inventory".into())),
+                (IMPORT.into(), Tag::Compound(Compound::new())),
+            ]);
+            let mut running = inventory.clone();
+            running.insert(name.into(), Tag::Int(4));
+            running.insert(REMAINING.into(), Tag::Int(7));
+            assert!(save(&mut host, storage, running.clone()));
+            let saved = saved_inventory(&mut host, storage).unwrap();
+            assert!(!saved.contains_key(&name.into()));
+            assert_eq!(saved.get(&RUNNING.into()), Some(&Tag::Byte(1)));
+            // Rehydrate only the chunk/BE data while keeping the same server's operation.
+            assert!(save_inventory(&mut host, storage, saved.clone()));
+            assert_eq!(data_at(&mut host, storage), Some(running.clone()));
+            let aborted = host.transaction(|host, _| {
+                assert!(save(host, storage, inventory.clone()));
+                assert_eq!(data_at(host, storage), Some(inventory.clone()));
+                Err::<(), _>(())
+            });
+            assert!(aborted.is_err());
+            assert_eq!(data_at(&mut host, storage), Some(running.clone()));
+
+            // Load an actual serialized attachment snapshot in a fresh server.
+            let world_save = host.attachments.to_nbt();
+            let mut cold = FakeHost::new();
+            cold.level.block_entity(pos);
+            cold.attachments.read_saved_over(world_save);
+            assert_eq!(data_at(&mut cold, storage), Some(inventory.clone()));
+            // Older Horizon snapshots mixed operation fields and persistent inventory.
+            assert!(save_inventory(&mut cold, storage, running));
+            assert_eq!(data_at(&mut cold, storage), Some(inventory.clone()));
+            assert!(save(&mut host, storage, inventory.clone()));
+            assert_eq!(saved_inventory(&mut host, storage), Some(inventory));
+            let key = operation_key(&host, storage).unwrap();
+            assert!(
+                !mod_api::AttachmentStore::holds(
+                    &mut host.attachments,
+                    Holder::Server,
+                    "slimefun",
+                    &key
+                )
+                .unwrap()
+            );
+        }
+    }
 
     #[test]
     fn paper_explosions_keep_only_actual_machine_inventory_in_slot_order() {
