@@ -12,7 +12,7 @@ const CUSTOM_DATA: &str = "minecraft:custom_data";
 const PUBLIC_VALUES: &str = "PublicBukkitValues";
 const CHARGE_KEY: &str = "slimefun:item_charge";
 const LORE: &str = "minecraft:lore";
-const CHARGE_PREFIX: &str = "⇨ ⚡ ";
+const CHARGE_PREFIX: &str = "§8⇨ §e⚡ §7";
 
 const CAPACITY: u32 = 128;
 pub(crate) const COST: u32 = 10;
@@ -115,28 +115,88 @@ fn number(text: &str) -> Option<f32> {
     text.parse::<f32>().ok().filter(|value| value.is_finite())
 }
 
-fn legacy_charge(tag: &Tag) -> Option<f32> {
-    let mut text = String::new();
-    literal(tag, &mut text, 0)?;
-    if text.contains('§') {
-        let mut plain = String::new();
-        let mut letters = text.chars().peekable();
-        while let Some(letter) = letters.next() {
-            if letter == '§'
-                && letters.peek().is_some_and(|ch| {
-                    matches!(
-                        ch.to_ascii_lowercase(), '0'..='9' | 'a'..='f' | 'k'..='o' | 'r' | 'x'
-                    )
-                })
-            {
-                letters.next();
-            } else {
-                plain.push(letter);
+fn charge_color(tag: &Tag) -> Option<char> {
+    let Tag::String(color) = tag else { return None };
+    let color = color.to_string().ok()?;
+    let rgb = color
+        .strip_prefix('#')
+        .filter(|digits| digits.len() == 6)
+        .and_then(|digits| u32::from_str_radix(digits, 16).ok());
+    [
+        ("dark_gray", 0x555555, '8'),
+        ("yellow", 0xffff55, 'e'),
+        ("gray", 0xaaaaaa, '7'),
+        ("red", 0xff5555, 'c'),
+    ]
+    .into_iter()
+    .find_map(|(name, value, code)| (color == name || rgb == Some(value)).then_some(code))
+}
+
+// Paper's CraftChatMessage.fromComponent emits each literal node's own
+// formatting, including colors on empty nodes and resets before plain text.
+fn charge_component(tag: &Tag, output: &mut String, styled: &mut bool, depth: u32) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+    let (text, node) = match tag {
+        Tag::String(text) => (text, None),
+        Tag::List(children) => {
+            for child in children {
+                charge_component(child, output, styled, depth + 1)?;
+            }
+            return Some(());
+        }
+        Tag::Compound(node) => {
+            let Tag::String(text) = node.get(&"text".into())? else {
+                return None;
+            };
+            (text, Some(node))
+        }
+        _ => return None,
+    };
+    let text = text.to_string().ok()?;
+    if let Some(color) = node.and_then(|node| node.get(&"color".into())) {
+        output.push('§');
+        output.push(charge_color(color)?);
+        *styled = true;
+    } else if !text.is_empty() && *styled {
+        output.push_str("§r");
+        *styled = false;
+    }
+    if let Some(node) = node {
+        for (flag, code) in [
+            ("bold", 'l'),
+            ("italic", 'o'),
+            ("underlined", 'n'),
+            ("strikethrough", 'm'),
+            ("obfuscated", 'k'),
+        ] {
+            match node.get(&flag.into()) {
+                None | Some(Tag::Byte(0)) => {}
+                Some(Tag::Byte(_)) => {
+                    output.push('§');
+                    output.push(code);
+                    *styled = true;
+                }
+                Some(_) => return None,
             }
         }
-        text = plain;
     }
+    output.push_str(&text);
+    if let Some(extra) = node.and_then(|node| node.get(&"extra".into())) {
+        let Tag::List(_) = extra else { return None };
+        charge_component(extra, output, styled, depth + 1)?;
+    }
+    Some(())
+}
+
+fn legacy_charge(tag: &Tag) -> Option<f32> {
+    let mut text = String::new();
+    let mut styled = false;
+    charge_component(tag, &mut text, &mut styled, 0)?;
     let (charge, capacity) = text
+        .strip_prefix("§c§o")
+        .unwrap_or(&text)
         .strip_prefix(CHARGE_PREFIX)?
         .strip_suffix(" J")?
         .split_once(" / ")?;
@@ -480,6 +540,72 @@ mod tests {
             panic!("Expected to finish charging")
         };
         assert_charge(&full, 20.0, 20.0);
+    }
+
+    #[test]
+    fn charging_recognizes_only_papers_styled_lore_without_replacing_other_descriptions() {
+        let host = host();
+        let plain = Tag::String("⇨ ⚡ 49 / 50 J".into());
+        let wrong_color = crate::hologram_projector::colored_lore("&7⇨ &e⚡ &749 / 50 J");
+        let bold_amount = crate::hologram_projector::colored_lore("&8⇨ &e⚡ &7&l49 / 50 J");
+        let description = crate::hologram_projector::colored_lore("&7原有描述：剩余电量见底部");
+        let mut item = paper_stack(
+            &host,
+            "PORTABLE_TELEPORTER",
+            "minecraft:compass",
+            None,
+            plain.clone(),
+        );
+        let mut data = item.components().unwrap().as_nbt().clone();
+        let preserved = vec![description, plain, wrong_color, bold_amount];
+        let mut expected = preserved.clone();
+        expected.push(charge_lore(5.0, 50.0));
+        data.insert(LORE.into(), Tag::List(preserved.clone()));
+        item.set_components(data.clone()).unwrap();
+        let charge = recharge(&host, &item, 5.0).unwrap();
+        assert_eq!(
+            charge.components().unwrap().as_nbt()[&LORE.into()],
+            Tag::List(expected)
+        );
+
+        let mut expected = preserved.clone();
+        expected.insert(1, charge_lore(19.75, 50.0));
+        for genuine in [
+            Tag::String("§c§o§8⇨ §e⚡ §714.75 / 50.0 J".into()),
+            charge_lore(14.75, 50.0),
+            Tag::compound([
+                ("text", Tag::String("".into())),
+                ("color", Tag::String("#FF5555".into())),
+                ("italic", Tag::Byte(1)),
+                (
+                    "extra",
+                    Tag::List(vec![
+                        Tag::compound([
+                            ("text", Tag::String("⇨ ".into())),
+                            ("color", Tag::String("#555555".into())),
+                        ]),
+                        Tag::compound([
+                            ("text", Tag::String("⚡ ".into())),
+                            ("color", Tag::String("yellow".into())),
+                        ]),
+                        Tag::compound([
+                            ("text", Tag::String("14.75 / 50.0 J".into())),
+                            ("color", Tag::String("gray".into())),
+                        ]),
+                    ]),
+                ),
+            ]),
+        ] {
+            let mut lines = preserved.clone();
+            lines.insert(1, genuine);
+            data.insert(LORE.into(), Tag::List(lines));
+            item.set_components(data.clone()).unwrap();
+            let charge = recharge(&host, &item, 5.0).unwrap();
+            assert_eq!(
+                charge.components().unwrap().as_nbt()[&LORE.into()],
+                Tag::List(expected.clone())
+            );
+        }
     }
 
     #[test]
