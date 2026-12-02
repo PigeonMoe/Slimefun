@@ -78,6 +78,8 @@ Horizon 会读取 Paper 玩家档案保存的学习动画选项。开启时，�
 
 管理员和控制台可用 Paper 命令 `/sf research <在线玩家> <all|reset|slimefun:研究编号>` 免费授予全部研究、清空研究或授予单项研究。例如 `/sf research Alex slimefun:grind_stone`。单项授予和重置会通知目标玩家，全部授予还会向发送者逐项报告新增的研究。Horizon 原有的 `/sf research <研究编号>` 仍供玩家付费学习，二级及以上管理员仍可使用 `/sf research all <玩家名>` 和 `/sf research clear <玩家名>`。
 
+Horizon 附属插件可以监听服务端 `mod_action_pre` 事件，返回 `Flow::Cancel` 拦截研究。玩家在指南中点击锁定物品时，`slimefun:player_pre_research` 先于经验检查触发，JSON 包含玩家 UUID（`player`）、研究键（如 `slimefun:grind_stone`）和所点击的物品编号（如 `GRIND_STONE`，字段为 `item`）。`slimefun:research_unlock` 在实际授予前触发，包含 `player` 和 `research`。取消前一个事件时经验保留。取消后一个事件时，指南已扣除的等级按 Paper 行为结算，研究保持锁定。管理员逐项授予和知识共享之书也会触发授予前事件。
+
 `[researches]` 的 `free-in-creative-mode` 默认为 `true`，创造模式玩家可立即免费学习。`disable-learning-animation = true` 会为整个服务器关闭学习动画。解锁研究时默认发射 Paper 研究烟花。玩家可以在指南设置里关闭烟花，服主可以设置 `enable-fireworks = false`。旧 Paper 玩家档案里的烟花设置仍然可用。研究烟花保留爆裂效果并免除爆裂伤害。
 
 知识共享典籍在魔法工作台制作，需先解锁 `tome_of_knowledge_sharing`（30 级）。第一次右键按玩家 UUID 绑定，转交后右键可复制持有人已完成的研究。在线读取实时研究，离线读取该 UUID 的原版玩家档案和已导入的 Paper 研究。复制无需经验，生存模式消耗一册，创造模式保留。

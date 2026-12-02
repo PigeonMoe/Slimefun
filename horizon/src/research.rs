@@ -38,10 +38,38 @@ fn earned(data: &Compound, research: &Research) -> bool {
     matches!(data.get(&key.as_str().into()), Some(Tag::Byte(1)))
 }
 
-pub(crate) fn unlock(host: &mut dyn ServerHost, player: PlayerRef, research: &Research, free: bool) -> String {
-    match begin(host, player, research, free, false) {
-        Ok(()) => format!("已解锁“{}”。", research_name(research.id)),
-        Err(message) => message,
+pub(crate) enum Purchase {
+    Started,
+    GuideCancelled,
+    UnlockCancelled,
+}
+
+// Paper fires the guide event with the clicked item. The unlock event is shared
+// by the guide, grants and tomes and carries only the player and the research key.
+pub(crate) fn action_cancelled(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    key: &str,
+    clicked_item: Option<&str>,
+) -> bool {
+    let mut payload = serde_json::json!({
+        "player": crate::pm_profile::uuid_string(player.uuid()),
+        "research": key,
+    });
+    let topic = if let Some(item) = clicked_item {
+        payload["item"] = item.into();
+        "slimefun:player_pre_research"
+    } else {
+        "slimefun:research_unlock"
+    };
+    host.mod_action_cancelled(topic, &payload.to_string())
+}
+
+pub(crate) fn unlock(host: &mut dyn ServerHost, player: PlayerRef, research: &Research, free: bool) -> Option<String> {
+    match begin(host, player, research, free, false, None) {
+        Ok(Purchase::Started) => Some(format!("已解锁“{}”。", research_name(research.id))),
+        Ok(_) => None,
+        Err(message) => Some(message),
     }
 }
 
@@ -80,14 +108,18 @@ pub(crate) fn bulk_change(
     change: BulkChange,
 ) -> Result<usize, &'static str> {
     let mut data = player.persistent_data(host).ok_or(UPDATE_ERROR)?;
-    let changed = apply_bulk_change(&mut data, change)?;
+    let changed = apply_bulk_change(&mut data, change, |key| !action_cancelled(host, player, key, None))?;
     player.set_persistent_data(host, data).map_err(|_| UPDATE_ERROR)?;
     Ok(changed)
 }
 
-fn apply_bulk_change(data: &mut Compound, change: BulkChange) -> Result<usize, &'static str> {
+fn apply_bulk_change(
+    data: &mut Compound,
+    change: BulkChange,
+    mut allow_grant: impl FnMut(&str) -> bool,
+) -> Result<usize, &'static str> {
+    let active = pending(data).map(|(id, _)| id);
     let saved = saved_data(data).ok_or(UPDATE_ERROR)?;
-    saved.remove(&PENDING.into());
     let current = recipes::researches()
         .chain(guide::research_topics())
         .filter(|topic| !topic.id.is_empty() && policy::registered(topic.id))
@@ -97,10 +129,17 @@ fn apply_bulk_change(data: &mut Compound, change: BulkChange) -> Result<usize, &
         BulkChange::UnlockAll => {
             for id in current {
                 let key = format!("slimefun:{id}");
-                changed += usize::from(saved.insert(key.as_str().into(), Tag::Byte(1)) != Some(Tag::Byte(1)));
+                if saved.get(&key.as_str().into()) != Some(&Tag::Byte(1)) && allow_grant(&key) {
+                    saved.insert(key.as_str().into(), Tag::Byte(1));
+                    if active.as_deref() == Some(id) {
+                        saved.remove(&PENDING.into());
+                    }
+                    changed += 1;
+                }
             }
         }
         BulkChange::Clear => {
+            saved.remove(&PENDING.into());
             let legacy = include_str!("knowledge_researches.tsv")
                 .lines()
                 .filter_map(|row| row.split_once('\t').map(|(id, _)| id));
@@ -144,11 +183,16 @@ pub(crate) fn begin(
     research: &Research,
     free: bool,
     delayed: bool,
-) -> Result<(), String> {
+    clicked_item: Option<&str>,
+) -> Result<Purchase, String> {
     let mut data = player
         .persistent_data(host)
         .ok_or("远古工艺无法读取你的研究数据。")?;
     store_payment(&mut data, research, delayed)?;
+    let key = format!("slimefun:{}", research.id);
+    if clicked_item.is_some() && action_cancelled(host, player, &key, clicked_item) {
+        return Ok(Purchase::GuideCancelled);
+    }
     let experience = if free {
         None
     } else {
@@ -165,15 +209,17 @@ pub(crate) fn begin(
         Some(experience.level - cost)
     };
     host.transaction(|host, _| {
-        player
-            .set_persistent_data(host, data)
-            .map_err(|_| UPDATE_ERROR)?;
         if let Some(level) = experience
             && !player.set_experience_levels(host, level)
         {
             return Err(UPDATE_ERROR);
         }
-        Ok(())
+        // Paper deducts experience before the ResearchUnlockEvent is dispatched.
+        if action_cancelled(host, player, &key, None) {
+            return Ok(Purchase::UnlockCancelled);
+        }
+        player.set_persistent_data(host, data).map_err(|_| UPDATE_ERROR)?;
+        Ok(Purchase::Started)
     })
     .map_err(str::to_owned)
 }
@@ -227,18 +273,41 @@ fn advance_saved(data: &mut Compound, research: &Research, step: usize, next: Op
 
 /// Merge a settled donor's recognized research flags without sharing their
 /// settings or pending study. A matching paid study is now complete.
-pub(crate) fn grant_shared<'a>(
+pub(crate) fn learned_key(data: &Compound, key: &str) -> bool {
+    matches!(data.get(&PERSISTED.into()), Some(Tag::Compound(saved))
+        if saved.get(&key.into()) == Some(&Tag::Byte(1)))
+}
+
+// Run live grants individually. A listener can read every earlier successful grant on the
+// target player, and veto one topic without suppressing the remaining topics.
+pub(crate) fn grant_live(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
     data: &mut Compound,
-    known: impl IntoIterator<Item = &'a String>,
+    key: &str,
+) -> Result<bool, &'static str> {
+    let saved = saved_data(data).ok_or(UPDATE_ERROR)?;
+    if saved.get(&key.into()) == Some(&Tag::Byte(1)) || action_cancelled(host, player, key, None) {
+        return Ok(false);
+    }
+    grant_shared(data, std::iter::once(key))?;
+    player.set_persistent_data(host, data.clone()).map_err(|_| UPDATE_ERROR)?;
+    Ok(true)
+}
+
+pub(crate) fn grant_shared(
+    data: &mut Compound,
+    known: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<Vec<String>, &'static str> {
     let active = pending(data).map(|(id, _)| format!("slimefun:{id}"));
     let saved = saved_data(data).ok_or(UPDATE_ERROR)?;
     let mut learned = Vec::new();
     for key in known {
-        if saved.get(&key.as_str().into()) != Some(&Tag::Byte(1)) {
-            saved.insert(key.as_str().into(), Tag::Byte(1));
+        let key = key.as_ref();
+        if saved.get(&key.into()) != Some(&Tag::Byte(1)) {
+            saved.insert(key.into(), Tag::Byte(1));
             learned.push(key.to_owned());
-            if active.as_ref() == Some(key) {
+            if active.as_deref() == Some(key) {
                 saved.remove(&PENDING.into());
             }
         }
@@ -497,7 +566,7 @@ mod tests {
         assert!(merge_synchronized_profile(imported.clone(), true, &flags).is_none());
 
         let mut cleared = imported;
-        apply_bulk_change(&mut cleared, BulkChange::Clear).unwrap();
+        apply_bulk_change(&mut cleared, BulkChange::Clear, |_| true).unwrap();
         assert!(!unlocked(&cleared, &LUMPS));
         assert_eq!(
             cleared
@@ -515,11 +584,14 @@ mod tests {
         store_payment(&mut data, &LUMPS, true).unwrap();
         let unrelated = "slimefun:research_fireworks";
         saved_data(&mut data).unwrap().insert(unrelated.into(), Tag::Byte(1));
-        assert!(apply_bulk_change(&mut data, BulkChange::UnlockAll).unwrap() > 200);
-        assert_eq!(apply_bulk_change(&mut data, BulkChange::UnlockAll), Ok(0));
+        assert!(apply_bulk_change(&mut data, BulkChange::UnlockAll, |key| key != "slimefun:lumps").unwrap() > 200);
+        assert_eq!(pending(&data), Some((LUMPS.id.to_owned(), 0)));
+        assert!(!unlocked(&data, &LUMPS));
+        assert_eq!(apply_bulk_change(&mut data, BulkChange::UnlockAll, |_| true), Ok(1));
+        assert_eq!(apply_bulk_change(&mut data, BulkChange::UnlockAll, |_| true), Ok(0));
         assert!(unlocked(&data, &LUMPS));
         assert!(pending(&data).is_none());
-        assert!(apply_bulk_change(&mut data, BulkChange::Clear).unwrap() > 200);
+        assert!(apply_bulk_change(&mut data, BulkChange::Clear, |_| true).unwrap() > 200);
         assert!(!unlocked(&data, &LUMPS));
         assert!(pending(&data).is_none());
         let saved = data.get(&PERSISTED.into()).unwrap();

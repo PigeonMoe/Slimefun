@@ -67,6 +67,7 @@ pub(super) struct Learning {
     settings: Mutex<Settings>,
     active: Mutex<BTreeMap<u128, Study>>,
     rolls: Rolls,
+    cancelled_previews: Mutex<BTreeMap<mod_api::TaskId, (PlayerRef, &'static Research)>>,
 }
 
 impl Learning {
@@ -124,15 +125,26 @@ impl Learning {
         host: &mut dyn ServerHost,
         player: PlayerRef,
         topic: &'static Research,
+        item: &'static str,
         path: &[Page],
         presentation: Presentation,
         language: Language,
     ) -> bool {
         let free = self.free_for(host, player);
         let delayed = !free && self.option(host, player, Preference::Animation) == Some(true);
-        if let Err(message) = research::begin(host, player, topic, free, delayed) {
-            let _ = player.tell(host, colored_label(&format!("&4{message}")));
-            return false;
+        match research::begin(host, player, topic, free, delayed, Some(item)) {
+            Ok(research::Purchase::Started) => {}
+            Ok(research::Purchase::GuideCancelled) => return false,
+            Ok(research::Purchase::UnlockCancelled) => {
+                if delayed && let Ok(id) = host.schedule_task(PROGRESS[0].0, 0) {
+                    self.cancelled_previews.lock().unwrap().insert(id, (player, topic));
+                }
+                return false;
+            }
+            Err(message) => {
+                let _ = player.tell(host, colored_label(&format!("&4{message}")));
+                return false;
+            }
         }
         if !delayed {
             self.announce_completion(host, player, language.research(topic.id), language);
@@ -273,11 +285,29 @@ impl Learning {
         }
     }
 
+    pub(super) fn cancelled_preview(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mod_api::ScheduledTaskEvent<'_>,
+        guide: &super::Guide,
+    ) {
+        if event.owner != "slimefun" {
+            return;
+        }
+        let preview = self.cancelled_previews.lock().unwrap().remove(&event.id);
+        if let Some((player, topic)) = preview && player.name(host).is_some() {
+            let language = guide.player_language(host, player);
+            player.play_sound(host, "minecraft:entity.bat.takeoff", SoundSource::Master, 0.7, 1.0);
+            let _ = player.title(host, &progress_title(language, topic, 0), &progress_bar(language, 0), [0, 25, 5]);
+        }
+    }
+
     pub(super) fn forget(&self, player: u128) {
         self.active.lock().unwrap().remove(&player);
     }
 
     pub(super) fn clear(&self) {
+        self.cancelled_previews.lock().unwrap().clear();
         self.rolls.clear();
         self.active.lock().unwrap().clear();
     }
@@ -362,6 +392,9 @@ mod tests {
         state: (Compound, i32),
         journal: FakeJournal<(Compound, i32)>,
         deny_experience_write: bool,
+        veto_topic: Option<&'static str>,
+        actions: Vec<(String, serde_json::Value, i32)>,
+        timers: Vec<u32>,
         sounds: usize,
         messages: usize,
         titles: Vec<(String, String)>,
@@ -392,6 +425,14 @@ mod tests {
     }
 
     impl PlayersBackend for StudyHost {
+        fn player_client_language(&self, _: PlayerRef) -> Option<String> {
+            Some("en_us".into())
+        }
+
+        fn player_name(&self, _: PlayerRef) -> Option<String> {
+            Some("Learner".into())
+        }
+
         fn player_permission_level(&self, _: PlayerRef) -> Option<u8> {
             Some(self.permission)
         }
@@ -470,6 +511,16 @@ mod tests {
     }
 
     impl ModStateServerHost for StudyHost {
+        fn schedule_task(&mut self, delay: u32, _: u64) -> Result<mod_api::TaskId, mod_api::ScheduleError> {
+            self.timers.push(delay);
+            Ok(mod_api::TaskId(self.timers.len() as u64))
+        }
+
+        fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+            self.actions.push((topic.to_owned(), serde_json::from_str(payload).unwrap(), self.state.1));
+            self.veto_topic == Some(topic)
+        }
+
         fn transaction_open(&mut self) -> TransactionSeal {
             self.journal.open(self.state.clone())
         }
@@ -520,6 +571,9 @@ mod tests {
             state: (Compound::new(), 7),
             journal: FakeJournal::default(),
             deny_experience_write: false,
+            veto_topic: None,
+            actions: vec![],
+            timers: vec![],
             sounds: 0,
             messages: 0,
             titles: vec![],
@@ -534,13 +588,13 @@ mod tests {
         let (_, legacy) = crate::pm_profile::paper_researches().find(|(id, _)| *id == topic.id).unwrap();
         profile.legacy_researches.insert(legacy);
         configure("[slimefun.grind_stone]\ncost = 8");
-        assert!(research::begin(&mut host, player, topic, false, false).is_err());
+        assert!(research::begin(&mut host, player, topic, false, false, None).is_err());
         assert_eq!(host.state, (Compound::new(), 7));
         assert!(!super::super::unlocked(None, entry));
         assert!(!research::unlocked_persisted(None, topic));
         assert!(super::super::research_available(topic.id, Tickers::current(), None));
         configure("[slimefun.grind_stone]\ncost = 3");
-        research::begin(&mut host, player, topic, false, false).unwrap();
+        research::begin(&mut host, player, topic, false, false, None).unwrap();
         assert_eq!(host.state.1, 4);
         assert!(research::unlocked(&host.state.0, topic));
         identity.join(1, 100).persistent_data = host.state.0.clone();
@@ -570,7 +624,7 @@ mod tests {
         assert!(!super::super::research_available(topic.id, Tickers::current(), None));
         assert_eq!(slimefun.guide.learning.option(&host, player, Preference::Animation), None);
         assert!(profile.slimefun_researches().contains("slimefun:grind_stone"));
-        assert!(research::begin(&mut host, player, topic, false, false).is_err());
+        assert!(research::begin(&mut host, player, topic, false, false, None).is_err());
         assert_eq!(host.state.1, 4);
         identity.join(1, 100).persistent_data = Compound::from([(
             PERSISTED.into(), Tag::compound([("slimefun:language", Tag::String("zh-CN".into()))]),
@@ -593,8 +647,65 @@ mod tests {
         let earned = std::mem::take(&mut host.state.0);
         assert!(research::unlocked(&earned, topic));
         assert!(!research::unlocked(&host.state.0, topic));
-        research::begin(&mut host, player, topic, false, false).unwrap();
+        research::begin(&mut host, player, topic, false, false, None).unwrap();
         assert_eq!(host.state.1, 4);
+    }
+
+    #[test]
+    fn guide_veto_is_before_experience_and_unlock_veto_keeps_only_the_payment() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut identity = FakeHost::new();
+        identity.join(1, 100);
+        let player = identity.player(1).unwrap();
+        let topic = catalog::research_topic("grind_stone").unwrap();
+        let mut host = StudyHost {
+            state: (Compound::new(), 0),
+            journal: FakeJournal::default(),
+            deny_experience_write: false,
+            veto_topic: Some("slimefun:player_pre_research"),
+            actions: vec![],
+            timers: vec![],
+            sounds: 0,
+            messages: 0,
+            titles: vec![],
+            permission: 0,
+        };
+        assert!(matches!(research::begin(&mut host, player, topic, false, true, Some("GRIND_STONE")), Ok(research::Purchase::GuideCancelled)));
+        assert_eq!(host.actions.len(), 1);
+        assert_eq!(host.actions[0].1, serde_json::json!({
+            "item": "GRIND_STONE", "research": "slimefun:grind_stone",
+            "player": "00000000-0000-0000-0000-000000000001"
+        }));
+        host.state.1 = topic.cost + 3;
+        host.veto_topic = Some("slimefun:research_unlock");
+        host.actions.clear();
+        assert!(matches!(research::begin(&mut host, player, topic, false, true, Some("GRIND_STONE")), Ok(research::Purchase::UnlockCancelled)));
+        assert_eq!(host.actions[0].2, topic.cost + 3);
+        assert_eq!((host.actions[1].0.as_str(), host.actions[1].2), ("slimefun:research_unlock", 3));
+        assert!(host.actions[1].1.get("item").is_none());
+        assert_eq!(host.state.1, 3);
+        assert!(host.state.0.is_empty());
+
+        let guide = crate::guide::Guide::default();
+        host.state.1 = topic.cost + 3;
+        assert!(!guide.learning.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::ENGLISH));
+        assert_eq!(host.timers, [5]);
+        assert_eq!(host.messages, 0);
+        let due = mod_api::ScheduledTaskEvent { owner: "slimefun", id: mod_api::TaskId(1), token: 0 };
+        guide.scheduled_task(&mut host, &due);
+        guide.scheduled_task(&mut host, &due);
+        assert_eq!(host.titles.len(), 1);
+        assert_eq!(host.sounds, 1);
+        assert!(guide.learning.active.lock().unwrap().is_empty());
+        assert!(host.state.0.is_empty());
+
+        host.veto_topic = None;
+        host.actions.clear();
+        assert!(matches!(research::begin(&mut host, player, topic, true, false, None), Ok(research::Purchase::Started)));
+        assert_eq!(host.actions.len(), 1);
+        assert_eq!(host.actions[0].0, "slimefun:research_unlock");
+        assert!(research::unlocked(&host.state.0, topic));
     }
 
     #[test]
@@ -609,6 +720,9 @@ mod tests {
             state: (Compound::new(), topic.cost + 4),
             journal: FakeJournal::default(),
             deny_experience_write: true,
+            veto_topic: None,
+            actions: vec![],
+            timers: vec![],
             sounds: 0,
             messages: 0,
             titles: vec![],
@@ -619,12 +733,12 @@ mod tests {
         assert!(super::super::can_cheat(&host, player));
 
         let guide = Learning::default();
-        assert!(!guide.start(&mut host, player, topic, &[Page::Main], Presentation::Book, Language::CHINESE));
+        assert!(!guide.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::CHINESE));
         assert_eq!(host.state, (Compound::new(), topic.cost + 4));
         assert_eq!(host.journal.closed(), [(1, false)]);
 
         host.deny_experience_write = false;
-        assert!(!guide.start(&mut host, player, topic, &[Page::Main], Presentation::Book, Language::CHINESE));
+        assert!(!guide.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::CHINESE));
         assert_eq!(host.state.1, 4);
         for _ in 0..20 {
             assert!(guide.tick(&mut host, player, |_, _| Language::CHINESE).is_none());
@@ -637,7 +751,7 @@ mod tests {
         let config: toml::Table = "[researches]\nenable-fireworks = false".parse().unwrap();
         reopened.configure(config.get("researches"));
         reopened.resume(&host, player);
-        assert!(!reopened.start(&mut host, player, topic, &[Page::Main], Presentation::Book, Language::CHINESE));
+        assert!(!reopened.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::CHINESE));
         for _ in 0..79 {
             assert!(reopened.tick(&mut host, player, |_, _| Language::CHINESE).is_none());
         }

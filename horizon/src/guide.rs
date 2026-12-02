@@ -334,7 +334,7 @@ enum Action {
     Push(Page),
     Replace(Page),
     Back,
-    Research(&'static Research),
+    Research(&'static Research, &'static str),
     TogglePreference(Preference),
     SelectLanguage(Option<Language>),
     EnterCheat,
@@ -559,6 +559,10 @@ impl Guide {
         name: &str,
     ) {
         self.learning.announce_completion(host, player, name, Language::CHINESE);
+    }
+
+    pub(crate) fn scheduled_task(&self, host: &mut dyn ServerHost, event: &mod_api::ScheduledTaskEvent<'_>) {
+        self.learning.cancelled_preview(host, event, self);
     }
 
     pub(crate) fn logged_in(&self, host: &dyn Host, player: PlayerRef) {
@@ -885,7 +889,7 @@ impl Guide {
             Action::Back => {
                 path.pop();
             }
-            Action::Research(topic) => {
+            Action::Research(topic, item) => {
                 let availability = Availability::for_dimension(host.dimension());
                 if (topic.id == crate::recipes::CHEST_RESEARCH.id && !availability.output_chest)
                     || !research_available(topic.id, availability.tickers, availability.dimension)
@@ -896,7 +900,7 @@ impl Guide {
                 if !learned(host, player, topic)
                     && {
                         let language = self.player_language(host, player);
-                        !self.learning.start(host, player, topic, &path, presentation, language)
+                        !self.learning.start(host, player, topic, item, &path, presentation, language)
                     }
                 {
                     return;
@@ -991,7 +995,7 @@ impl Guide {
         self.readers.lock().unwrap().remove(&player);
     }
 
-    pub(crate) fn unlock_research(&self, host: &mut dyn ServerHost, player: PlayerRef, topic: &Research) -> String {
+    pub(crate) fn unlock_research(&self, host: &mut dyn ServerHost, player: PlayerRef, topic: &Research) -> Option<String> {
         let free = self.learning.free_for(host, player);
         research::unlock(host, player, topic, free)
     }
@@ -1188,7 +1192,7 @@ fn render(
                             &entry_name(entry, language),
                             &[&locked, "", language.message("unlock"), "", &cost],
                         ),
-                        Some(Action::Research(topic)),
+                        Some(Action::Research(topic, entry.id)),
                     );
                 } else {
                     menu.set(
@@ -2178,7 +2182,7 @@ mod tests {
         );
         let useful = GROUPS.iter().find(|group| group.key == "usefulItems").unwrap();
         let group = Page::Group(useful, 1);
-        assert!(matches!(mode(&group, false).actions[9], Some(Action::Research(_))));
+        assert!(matches!(mode(&group, false).actions[9], Some(Action::Research(_, _))));
         assert!(matches!(
             mode(&group, true).actions[9],
             Some(Action::Grant(entry)) if entry.id == "PORTABLE_CRAFTER"
@@ -2452,7 +2456,7 @@ mod tests {
             action, Some(Action::Push(Page::Recipe(entry))) if std::ptr::eq(*entry, craft)
         )));
         assert!(menu.actions.iter().any(|action| matches!(
-            action, Some(Action::Research(topic)) if topic.id == "grind_stone"
+            action, Some(Action::Research(topic, _)) if topic.id == "grind_stone"
         )));
         let learned = Compound::from([(
             "PlayerPersisted".into(),

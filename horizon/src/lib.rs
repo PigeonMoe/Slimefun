@@ -1367,7 +1367,7 @@ impl Hooks for Slimefun {
                     return Flow::Cancel;
                 };
                 match *event.source {
-                    CommandSource::Player { player, .. } => vec![self.guide.unlock_research(host, player, research)],
+                    CommandSource::Player { player, .. } => self.guide.unlock_research(host, player, research).into_iter().collect(),
                     _ => vec!["研究必须由玩家本人解锁。".into()],
                 }
             }
@@ -2424,6 +2424,7 @@ impl Hooks for Slimefun {
     }
 
     fn scheduled_task(&self, host: &mut dyn ServerHost, event: &mut ScheduledTaskEvent<'_>) {
+        self.guide.scheduled_task(host, event);
         self.debug_fish.due(host, event);
         self.snacks.due(host, event);
         self.cooler_feed.due(host, event, &self.backpacks);

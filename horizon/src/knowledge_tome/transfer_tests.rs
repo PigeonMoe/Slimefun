@@ -29,6 +29,7 @@ struct TomeHost {
     legacy: Option<String>,
     mode: GameMode,
     deny_data_write: bool,
+    veto: Option<&'static str>,
     messages: usize,
 }
 
@@ -174,6 +175,12 @@ impl ConfigFiles for TomeHost {
     }
 }
 impl ModStateServerHost for TomeHost {
+    fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+        assert_eq!(topic, "slimefun:research_unlock");
+        let event = serde_json::from_str::<serde_json::Value>(payload).unwrap();
+        self.veto.is_some() && self.veto == event["research"].as_str()
+    }
+
     fn transaction_open(&mut self) -> TransactionSeal {
         self.journal.open(self.state.clone())
     }
@@ -214,6 +221,7 @@ fn transfer_consumes_one_only_when_persisted_and_keeps_creative_copies() {
         )),
         mode: GameMode::Creative,
         deny_data_write: false,
+        veto: None,
         messages: 0,
     };
     let guide = Guide::default();
@@ -231,6 +239,12 @@ fn transfer_consumes_one_only_when_persisted_and_keeps_creative_copies() {
     assert_eq!(host.messages, 0);
 
     host.deny_data_write = false;
+    host.veto = Some(GRIND_STONE);
+    use_tome(&mut host, reader, Hand::Main, &bound, &guide).unwrap();
+    assert_eq!(host.state, (None, recip_data.clone()));
+    assert_eq!(host.messages, 0);
+    host.state.0 = Some(bound.clone());
+    host.veto = None;
     use_tome(&mut host, reader, Hand::Main, &bound, &guide).unwrap();
     let flags = &host.state.1[&"PlayerPersisted".into()];
     assert_eq!(flags.get(GRIND_STONE), Some(&Tag::Byte(1)));

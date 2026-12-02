@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use mod_api::{CommandSource, PlayerRef, ServerHost, Text};
+use mod_api::{CommandSource, ServerHost, Text};
 
-use super::{BulkChange, UPDATE_ERROR, bulk_change, grant_shared, policy};
+use super::{BulkChange, UPDATE_ERROR, bulk_change, grant_live, learned_key, policy};
 use crate::{admin_commands, guide::Guide, pm_profile};
 
 pub(crate) fn usage(guide: &Guide, host: &mut dyn ServerHost, source: &CommandSource) {
@@ -80,11 +80,13 @@ pub(crate) fn manage(
         };
         vec![format!("slimefun:{id}")]
     };
-    let granted = match grant(host, target, &keys) {
-        Ok(granted) => granted,
-        Err(message) => return guide.command_feedback(host, source, message),
+    let Some(mut data) = target.persistent_data(host) else {
+        return guide.command_feedback(host, source, UPDATE_ERROR);
     };
-    for key in granted {
+    for key in keys {
+        if learned_key(&data, &key) {
+            continue;
+        }
         let title = target_language.research(
             key.strip_prefix("slimefun:")
                 .expect("registered Slimefun topic"),
@@ -97,6 +99,11 @@ pub(crate) fn manage(
         if all {
             guide.command_feedback(host, source, &notice);
         }
+        match grant_live(host, target, &mut data, &key) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(reason) => return guide.command_feedback(host, source, reason),
+        }
         guide.finish_granted_research(
             host,
             target,
@@ -105,21 +112,6 @@ pub(crate) fn manage(
             (!all).then_some(notice.as_str()),
         );
     }
-}
-
-fn grant(
-    host: &mut dyn ServerHost,
-    target: PlayerRef,
-    keys: &[String],
-) -> Result<Vec<String>, &'static str> {
-    let mut data = target.persistent_data(host).ok_or(UPDATE_ERROR)?;
-    let added = grant_shared(&mut data, keys)?;
-    if !added.is_empty() {
-        target
-            .set_persistent_data(host, data)
-            .map_err(|_| UPDATE_ERROR)?;
-    }
-    Ok(added)
 }
 
 fn legacy_bulk(
@@ -139,7 +131,9 @@ fn legacy_bulk(
         };
         match bulk_change(host, player, change) {
             Ok(changed) => {
-                guide.cancel_research_animation(player);
+                if player.persistent_data(host).as_ref().and_then(super::pending).is_none() {
+                    guide.cancel_research_animation(player);
+                }
                 let name = player.name(host).unwrap_or_else(|| name.to_owned());
                 match change {
                     BulkChange::UnlockAll => {
@@ -164,7 +158,7 @@ mod tests {
         __private::game::{BackendMutRefOf, BackendRefOf},
         BackendMutRef, BackendRef, Command, CommandArgument, CommandArgumentValue,
         CommandInvocation, Commands, Compound, Flow, Hooks, Host, PermissionLevel,
-        PlayerDataRefusal, Players, RegisterCommandsEvent, RunModCommandEvent, Tag, TextFormError,
+        PlayerDataRefusal, PlayerRef, Players, RegisterCommandsEvent, RunModCommandEvent, Tag, TextFormError,
         prelude::{
             PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersHost,
             ServicesServerHost,
@@ -177,6 +171,7 @@ mod tests {
         admin: PlayerRef,
         target: PlayerRef,
         messages: Vec<(PlayerRef, Text)>,
+        veto: Option<&'static str>,
     }
 
     impl Host for CommandHost {
@@ -190,7 +185,15 @@ mod tests {
         }
     }
     mod_api::impl_host_areas!(CommandHost);
-    mod_api::impl_server_host_areas!(CommandHost, except(services));
+    mod_api::impl_server_host_areas!(CommandHost, except(services, mod_state));
+    impl mod_api::prelude::ModStateServerHost for CommandHost {
+        fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+            assert_eq!(topic, "slimefun:research_unlock");
+            let event = serde_json::from_str::<serde_json::Value>(payload).unwrap();
+            assert!(event.get("item").is_none());
+            self.veto.is_some() && self.veto == event["research"].as_str()
+        }
+    }
     mod_api::impl_backend_areas!(CommandHost, except(players));
     mod_api::impl_backend_mut_areas!(CommandHost, except(players));
     impl mod_api::Backend for CommandHost {}
@@ -262,6 +265,7 @@ mod tests {
             admin,
             target,
             messages: vec![],
+            veto: None,
         };
         let console = CommandSource::Console {
             permission: PermissionLevel::Owners,
@@ -358,6 +362,11 @@ mod tests {
 
         let chinese = crate::guide::Language::CHINESE;
         let title = chinese.research("grind_stone");
+        host.veto = Some("slimefun:grind_stone");
+        run(&mut host, &operator, "learner", "SLIMEFUN:GRIND_STONE");
+        assert!(host.messages.is_empty());
+        assert!(!learned_key(&target.persistent_data(&host).unwrap(), "slimefun:grind_stone"));
+        host.veto = None;
         run(&mut host, &operator, "learner", "SLIMEFUN:GRIND_STONE");
         let give = chinese
             .command_message("give-research")

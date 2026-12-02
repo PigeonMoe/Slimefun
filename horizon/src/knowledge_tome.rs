@@ -95,25 +95,13 @@ fn owner(stack: &ItemStack) -> Result<Option<u128>, &'static str> {
     }
 }
 
-fn uuid_string(uuid: u128) -> String {
-    let text = format!("{uuid:032x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &text[..8],
-        &text[8..12],
-        &text[12..16],
-        &text[16..20],
-        &text[20..]
-    )
-}
-
 fn bind(stack: &ItemStack, holder: u128, name: &str) -> Result<ItemStack, &'static str> {
     if owner(stack)?.is_some() {
         return Err("This Tome is already bound.");
     }
     let mut lines = tome_lore(stack)?.to_vec();
     lines[0] = colored_lore(&format!("&7Owner: &b{name}"));
-    lines[1] = colored_lore(&format!("&0{}", uuid_string(holder)));
+    lines[1] = colored_lore(&format!("&0{}", crate::pm_profile::uuid_string(holder)));
     let mut updated = stack.clone();
     updated
         .apply_components(&Compound::from([(
@@ -234,20 +222,22 @@ fn use_tome(
     let mut data = player
         .persistent_data(host)
         .ok_or("Your current research data is unavailable.")?;
-    let granted = research::grant_shared(&mut data, &source)?;
     let creative = player.game_mode(host) == Some(GameMode::Creative);
-    host.transaction(|host, tx| {
+    let granted = host.transaction(|host, tx| {
         if held.stack(host).as_ref() != Some(stack)
             || (!creative && held.extract(host, tx, &resource, 1) != 1)
         {
             return Err("The Tome in that hand changed.");
         }
-        if !granted.is_empty() {
-            player
-                .set_persistent_data(host, data)
-                .map_err(|_| "Could not save the copied research.")?;
+        let mut granted = Vec::new();
+        for key in &source {
+            if research::grant_live(host, player, &mut data, key)
+                .map_err(|_| "Could not save the copied research.")?
+            {
+                granted.push(key.clone());
+            }
         }
-        Ok(())
+        Ok(granted)
     })?;
     for id in granted {
         guide.announce_shared_research(host, player, TOPICS[&id]);

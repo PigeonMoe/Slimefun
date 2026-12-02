@@ -19,6 +19,18 @@ use crate::{
     research,
 };
 
+pub(crate) fn uuid_string(uuid: u128) -> String {
+    let text = format!("{uuid:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &text[..8],
+        &text[8..12],
+        &text[12..16],
+        &text[16..20],
+        &text[20..]
+    )
+}
+
 const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ITEM_BYTES: usize = 1024 * 1024;
 const MAX_RESEARCHES: usize = 16_384;
