@@ -273,6 +273,15 @@ slots = [0, 8, 17]
 
 Paper 的 `stored-chunks/chunks.sfc` 会随快照导出。生成导入档案后，操作员可在对应维度的已加载区块执行 `/sf storage restore-geo minecraft:overworld -1 64 -17`，恢复原油、下界冰、小块铀和盐的已扫描储量。旧档案和 `/sf storage restore-oil` 仍可用于单独恢复原油。耗尽的储量保持为零，重复恢复同一档案会显示当前剩余量。
 
+在 Paper 服载入要迁移的世界后，使用控制台命令 `sf-export-inventories <源快照> <导出目录>`，导出器会把已加载世界的 Bukkit 环境记录在 `world-environments.yml`。使用 `--map-world survival_resource=pigeon:survival_resource` 等映射导入时，将生成的 `settings-item-availability.toml` 世界条目合并到 `slimefun-server.toml` 后重启。对于没有环境元数据的旧快照，可以按原 Paper 世界配置补上同名设置。下面将资源世界标为普通环境。
+
+```toml
+[worlds."pigeon:survival_resource"]
+geo-environment = "normal"
+```
+
+支持 `normal`、`nether`、`the_end` 和 `custom`。环境用于首次扫描时生成储量。已保存及已导入的储量继续使用原值。
+
 运行 `horizon/tools/import-block-storage.py` 时可加 `--resources-config <Paper 的 resources.yml>`。将导出目录中 `settings-geo.toml` 的 `[geo-resources]` 节合并到服务端 `slimefun-server.toml` 后重启。此节支持 `oil`、`nether_ice`、`uranium` 和 `salt` 四个布尔开关，默认开启。关闭的资源从扫描结果和采矿候选中移除，历史储量继续保留。关闭 `oil` 时抽油泵暂停。
 
 工业采矿机以高炉为底、箱子为上层，在左右两侧各放一个朝上的活塞，活塞下方使用铁块。高级型把铁块换成钻石块。用 `/sf research industrial_miner` 或 `/sf research advanced_industrial_miner` 解锁，在箱中放入燃料后右击高炉。普通型使用煤炭等固体燃料，搜索下方 7×7 范围并产出原矿等材料。高级型使用岩浆桶、原油桶或燃料桶，在 11×11 范围原样采出矿石，并退回空桶。采矿时按启动者的 UUID 检查每个位置的破坏权限。`[industrial-miner]` 和 `[advanced-industrial-miner]` 可分别设置 `can-mine-deepslate-ores` 和 `can-mine-ancient-debris`。
@@ -319,7 +328,7 @@ Paper 的 `stored-chunks/chunks.sfc` 会随快照导出。生成导入档案后�
 
 卷尺在增强工作台制作。潜行右键方块可在当前卷尺上保存起点，右键同维度内的另一个方块可测量三维直线距离，最多显示三位小数。转交卷尺时起点随物品保留。若卷尺带有原 Paper 起点，请在 `<Horizon 世界>/horizon-mod-data/slimefun/paper-worlds.toml` 的 `[worlds]` 表中填写 `"旧 Paper 世界 UUID" = "minecraft:overworld"` 等对应关系；也可以重新选定起点。
 
-在增强工作台制作并放置 GPS 发射器并接入能源网络，为放置者增加 GPS 复杂度。达到 600 后，可以右击目标区块内的固定 GEO 扫描器，或手持便携扫描器右击目标区块中的方块。扫描会显示按维度和生物群系生成的四种有限储量。接通同一区块的 GEO 矿机即可开采小块铀、下界冰和盐，货运可从矿机的输出槽提取。接通油泵并放入空桶即可提取原油，油桶可送往炼油机，燃料桶可用于内燃发电机。
+在增强工作台制作并放置 GPS 发射器并接入能源网络，为放置者增加 GPS 复杂度。达到 600 后，可以右击目标区块内的固定 GEO 扫描器，或手持便携扫描器右击目标区块中的方块。扫描会显示按世界的 GEO 环境和生物群系生成的四种有限储量。固定和便携扫描器均使用玩家所选语言显示标题、数量和资源译名，并按译名排序。接通同一区块的 GEO 矿机即可开采小块铀、下界冰和盐，货运可从矿机的输出槽提取。接通油泵并放入空桶即可提取原油，油桶可送往炼油机，燃料桶可用于内燃发电机。
 
 GEO 矿机在方块上方显示待机、需要扫描、正在开采的资源或开采完毕。产物放不进输出槽时，矿机保留现有提示，等待腾出空间。
 

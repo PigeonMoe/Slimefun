@@ -6,9 +6,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.Map;
+import org.bukkit.World;
 import org.bukkit.configuration.serialization.ConfigurationSerialization;
 import org.bukkit.configuration.serialization.SerializableAs;
 import org.bukkit.inventory.ItemStack;
+import org.yaml.snakeyaml.Yaml;
 
 public final class PaperStorageExporterTest {
     private static final String MODERN = """
@@ -42,9 +44,21 @@ public final class PaperStorageExporterTest {
                     || !MODERN.equals(Files.readString(output.resolve(source.relativize(original))))
                     || !MODERN.equals(Files.readString(original))
                     || !oil.equals(Files.readString(output.resolve("stored-chunks/chunks.sfc")))
+                    || Files.exists(output.resolve("world-environments.yml"))
                     || !"Paper metadata".equals(Files.readString(
                             output.resolve("stored-blocks/world/0_-1.sfb")))) {
                 throw new AssertionError("Snapshot export changed source or modern contents.");
+            }
+            Path withEnvironments = root.resolve("with-environments");
+            PaperStorageExporter.exportSnapshot(source, withEnvironments, Map.of(
+                    "resource world", World.Environment.NORMAL, "world_nether", World.Environment.NETHER,
+                    "world_the_end", World.Environment.THE_END, "on", World.Environment.CUSTOM));
+            Object metadata = new Yaml().load(Files.readString(withEnvironments.resolve("world-environments.yml")));
+            if (!Map.of("format", 1, "worlds", Map.of("resource world", "NORMAL",
+                    "world_nether", "NETHER", "world_the_end", "THE_END", "on", "CUSTOM")).equals(metadata)
+                    || Files.exists(source.resolve("world-environments.yml"))
+                    || !oil.equals(Files.readString(withEnvironments.resolve("stored-chunks/chunks.sfc")))) {
+                throw new AssertionError("World environment metadata did not preserve Paper values and reserves.");
             }
             assertRefused(source, output);
             assertRefused(source, source.resolve("unexpected-nested-output"));

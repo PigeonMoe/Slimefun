@@ -11,6 +11,8 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
@@ -22,6 +24,7 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
 
 public final class PaperStorageExporter extends JavaPlugin {
     private static final String ITEM_CLASS = "org.bukkit.inventory.ItemStack";
+    private static final String WORLD_ENVIRONMENTS = "world-environments.yml";
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
@@ -36,7 +39,8 @@ public final class PaperStorageExporter extends JavaPlugin {
             Path source = Path.of(args[0]);
             Path destination = Path.of(args[1]);
             Path output = command.getName().equals("sf-export-synced-profiles")
-                    ? exportSyncedProfiles(source, destination) : exportSnapshot(source, destination);
+                    ? exportSyncedProfiles(source, destination)
+                    : exportSnapshot(source, destination, loadedWorldEnvironments());
             sender.sendMessage("Exported the Slimefun snapshot to " + output);
         } catch (IOException | RuntimeException failure) {
             sender.sendMessage("Could not export the Slimefun snapshot. " + failure.getMessage());
@@ -44,7 +48,20 @@ public final class PaperStorageExporter extends JavaPlugin {
         return true;
     }
 
+    private Map<String, World.Environment> loadedWorldEnvironments() {
+        Map<String, World.Environment> environments = new LinkedHashMap<>();
+        for (World world : getServer().getWorlds()) {
+            environments.put(world.getName(), world.getEnvironment());
+        }
+        return environments;
+    }
+
     static Path exportSnapshot(Path sourcePath, Path outputPath) throws IOException {
+        return exportSnapshot(sourcePath, outputPath, Map.of());
+    }
+
+    static Path exportSnapshot(Path sourcePath, Path outputPath, Map<String, World.Environment> environments)
+            throws IOException {
         return stageSnapshot(sourcePath, outputPath, (source, stage) -> {
             if (!Files.isDirectory(source.resolve("stored-blocks"))
                     && !Files.isDirectory(source.resolve("stored-inventories"))
@@ -58,6 +75,14 @@ public final class PaperStorageExporter extends JavaPlugin {
             copyDirectory(source, stage, "stored-chunks");
             copyDirectory(source, stage, "universal-inventories");
             copyDirectory(source, stage, "Players");
+            if (!environments.isEmpty()) {
+                Map<String, String> worlds = new TreeMap<>();
+                environments.forEach((name, environment) -> worlds.put(name, environment.name()));
+                Map<String, Object> metadata = new LinkedHashMap<>();
+                metadata.put("format", 1);
+                metadata.put("worlds", worlds);
+                Files.writeString(stage.resolve(WORLD_ENVIRONMENTS), new Yaml().dump(metadata));
+            }
         });
     }
 

@@ -198,6 +198,82 @@ addon:
             with self.assertRaisesRegex(ValueError, "slimefun.oil.enabled must be a boolean"):
                 IMPORT.collect_geo_settings(resource_config)
 
+    def test_mapped_world_environments_merge_with_switches_and_preserve_geo_reserves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = directory / "snapshot"
+            chunks = source / "stored-chunks"
+            chunks.mkdir(parents=True)
+            (chunks / "chunks.sfc").write_text(yaml.safe_dump({
+                "resource;Chunk;-1;0": '{"slimefun-oil":"7"}',
+                "pack;Chunk;-1;0": '{"slimefun-oil":"0"}',
+            }))
+            (source / "world-environments.yml").write_text(yaml.safe_dump({
+                "format": 1,
+                "worlds": {
+                    "resource": "NORMAL", "pack": "CUSTOM", "world_nether": "NETHER",
+                    "world_the_end": "THE_END", "newer": "MODDED", "unrelated": "NORMAL",
+                },
+            }))
+            settings = directory / "world-settings"
+            settings.mkdir()
+            (settings / "resource.yml").write_text(
+                "enabled: true\nslimefun: {OIL_PUMP: true}\n")
+            backup = directory / "paper.zip"
+            with ZipFile(backup, "w") as archive:
+                archive.write(chunks / "chunks.sfc", "stored-chunks/chunks.sfc")
+                archive.write(source / "world-environments.yml", "world-environments.yml")
+
+            for snapshot, stock_settings in ((source, None), (backup, settings)):
+                with self.subTest(snapshot=snapshot):
+                    output = directory / f"import-{snapshot.stem}"
+                    command = [sys.executable, MODULE_PATH, snapshot, output,
+                               "--map-world", "resource=test:resource",
+                               "--map-world", "pack=test:pack", "--map-world", "newer=test:newer"]
+                    resource = {"geo-environment": "normal"}
+                    if stock_settings is not None:
+                        command.extend(("--world-settings", stock_settings))
+                        resource.update({"enabled": True, "items": {"OIL_PUMP": True}})
+                    subprocess.run(command, check=True, capture_output=True)
+                    subprocess.run(command, check=True, capture_output=True)
+                    fragment = (output / "settings-item-availability.toml").read_text()
+                    self.assertEqual(tomllib.loads(fragment)["worlds"], {
+                        "test:resource": resource,
+                        "test:pack": {"geo-environment": "custom"},
+                        "test:newer": {"geo-environment": "custom"},
+                        "minecraft:the_nether": {"geo-environment": "nether"},
+                        "minecraft:the_end": {"geo-environment": "the_end"},
+                    })
+                    for dimension, amount in (("test:resource", 7), ("test:pack", 0)):
+                        reserve = output / "geo" / dimension.encode().hex() / "-1_0.toml"
+                        self.assertEqual(tomllib.loads(reserve.read_text())["slimefun-oil"], amount)
+
+    def test_bad_or_conflicting_world_environments_publish_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = directory / "snapshot"
+            (source / "stored-chunks").mkdir(parents=True)
+            environments = source / "world-environments.yml"
+            output = directory / "storage-import"
+            for metadata, diagnostic in (
+                ("format: 2\nworlds: {resource: NORMAL}\n", "format 1"),
+                ("format: 1\nworlds: {resource: false}\n", "Invalid Paper world environment"),
+                ('format: 1\nworlds: {resource: "not a token"}\n', "Invalid Paper world environment"),
+                ("format: 1\nworlds: {resource: NORMAL, resource: CUSTOM}\n",
+                 "Duplicate YAML storage key"),
+                ("format: 1\nworlds: {resource: NORMAL, pack: CUSTOM}\n",
+                 "Multiple Paper world settings map to test:shared"),
+            ):
+                with self.subTest(metadata=metadata):
+                    environments.write_text(metadata)
+                    result = subprocess.run([sys.executable, MODULE_PATH, source, output,
+                                             "--map-world", "resource=test:shared",
+                                             "--map-world", "pack=test:shared"],
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertFalse(output.exists())
+
     def test_stock_gold_pan_inventories_keep_slots_with_or_without_presets(self):
         fixture = (MODULE_PATH.parent / "paper-storage-export" / "fixtures"
                    / "paper-26.2-electric-gold-pan.sfi").read_text()
@@ -260,6 +336,7 @@ addon:
             subprocess.run(command, check=True, capture_output=True)
             subprocess.run(command, check=True, capture_output=True)
             self.assertEqual(zipped.read_bytes(), archive_original)
+            self.assertFalse((destination / "settings-item-availability.toml").exists())
             self.assertEqual(tomllib.loads((destination / "index.toml").read_text()), {
                 "format": 1, "blocks": 1, "inventories": 1, "chunks": 1, "backpacks": 1,
                 "geo_chunks": 1, "oil_reserves": 1,

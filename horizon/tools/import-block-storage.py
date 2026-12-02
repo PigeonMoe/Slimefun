@@ -25,6 +25,8 @@ WORLDS = {
 DIMENSION = re.compile(r"[a-z0-9_.-]+:[a-z0-9_./-]+\Z")
 COMPONENT = re.compile(r"!?[a-z0-9_.-]+:[a-z0-9_./-]+\Z")
 PAPER_ITEM_CLASS = "org.bukkit.inventory.ItemStack"
+WORLD_ENVIRONMENTS = "world-environments.yml"
+GEO_ENVIRONMENTS = {"NORMAL", "NETHER", "THE_END", "CUSTOM"}
 DATA_FILE_MAX = 64 << 20  # Horizon DATA_FILE_MAX
 STORAGE_DIRECTORIES = (
     "stored-blocks", "stored-inventories", "stored-chunks", "universal-inventories", "Players",
@@ -312,7 +314,25 @@ def machine_section(item, data, config):
     return "\n".join((f"[{section}]", *lines)) if lines else None
 
 
-def availability_fragment(item_config, world_settings, mappings):
+def collect_world_environments(source):
+    file = source / WORLD_ENVIRONMENTS
+    if not file.exists():
+        return {}
+    metadata = mapping(file.read_text(encoding="utf-8"), file)
+    if (metadata.keys() != {"format", "worlds"} or type(metadata["format"]) is not int
+            or metadata["format"] != 1 or not isinstance(metadata["worlds"], dict)):
+        raise ValueError(f"{file}: expected format 1 and a Paper worlds mapping.")
+    worlds = {}
+    for name, environment in metadata["worlds"].items():
+        if not isinstance(name, str) or not name or ";" in name:
+            raise ValueError(f"{file}: invalid Paper world name {name!r}.")
+        if not isinstance(environment, str) or re.fullmatch(r"[A-Z][A-Z0-9_]*", environment) is None:
+            raise ValueError(f"{file}: Invalid Paper world environment {environment!r} for {name!r}.")
+        worlds[name] = environment.lower() if environment in GEO_ENVIRONMENTS else "custom"
+    return worlds
+
+
+def availability_fragment(item_config, world_settings, mappings, environments=None):
     sections = []
     if item_config is not None:
         items = mapping(item_config.read_text(encoding="utf-8"), item_config)
@@ -330,38 +350,46 @@ def availability_fragment(item_config, world_settings, mappings):
             machine = machine_section(item, data, item_config)
             if machine:
                 sections.append(machine)
+    environments = environments or {}
+    files = {}
     if world_settings is not None:
         if not world_settings.is_dir():
             raise ValueError(f"{world_settings} must be the Paper world-settings directory.")
-        dimensions = set()
-        for file in sorted(world_settings.glob("*.yml")):
-            dimension = mappings.get(file.stem)
-            if dimension is None:
-                raise ValueError(f"Add --map-world {file.stem}=NAMESPACE:DIMENSION for {file}.")
-            if dimension in dimensions:
-                raise ValueError(f"Multiple Paper world settings map to {dimension}.")
-            dimensions.add(dimension)
-            world = mapping(file.read_text(encoding="utf-8"), file)
-            stock = world.get("slimefun", {})
-            if not isinstance(stock, dict):
-                raise ValueError(f"{file}: expected a mapping for the slimefun namespace.")
-            header = f"worlds.{json.dumps(dimension)}"
-            flags = []
-            if "enabled" in world:
-                enabled = boolean_setting(world["enabled"], f"{file}: enabled")
-                flags.append(f"enabled = {enabled}")
-            if "enabled" in stock:
-                enabled = boolean_setting(stock["enabled"], f"{file}: slimefun.enabled")
-                flags.append(f"slimefun-enabled = {enabled}")
-            if flags:
-                sections.append("\n".join((f"[{header}]", *flags)))
-            overrides = []
-            for item, enabled in sorted(stock.items(), key=lambda row: str(row[0])):
-                if isinstance(item, str) and PAPER_ITEM_ID.fullmatch(item):
-                    value = boolean_setting(enabled, f"{file}: slimefun.{item}")
-                    overrides.append(f"{item} = {value}")
-            if overrides:
-                sections.append("\n".join((f"[{header}.items]", *overrides)))
+        files = {file.stem: file for file in world_settings.glob("*.yml")}
+    dimensions = set()
+    for name in sorted(files.keys() | environments.keys()):
+        file = files.get(name)
+        dimension = mappings.get(name)
+        if dimension is None:
+            if file is not None:
+                raise ValueError(f"Add --map-world {name}=NAMESPACE:DIMENSION for {file}.")
+            continue
+        if dimension in dimensions:
+            raise ValueError(f"Multiple Paper world settings map to {dimension}.")
+        dimensions.add(dimension)
+        world = mapping(file.read_text(encoding="utf-8"), file) if file is not None else {}
+        stock = world.get("slimefun", {})
+        if not isinstance(stock, dict):
+            raise ValueError(f"{file}: expected a mapping for the slimefun namespace.")
+        header = f"worlds.{json.dumps(dimension)}"
+        flags = []
+        if name in environments:
+            flags.append(f"geo-environment = {json.dumps(environments[name])}")
+        if "enabled" in world:
+            enabled = boolean_setting(world["enabled"], f"{file}: enabled")
+            flags.append(f"enabled = {enabled}")
+        if "enabled" in stock:
+            enabled = boolean_setting(stock["enabled"], f"{file}: slimefun.enabled")
+            flags.append(f"slimefun-enabled = {enabled}")
+        if flags:
+            sections.append("\n".join((f"[{header}]", *flags)))
+        overrides = []
+        for item, enabled in sorted(stock.items(), key=lambda row: str(row[0])):
+            if isinstance(item, str) and PAPER_ITEM_ID.fullmatch(item):
+                value = boolean_setting(enabled, f"{file}: slimefun.{item}")
+                overrides.append(f"{item} = {value}")
+        if overrides:
+            sections.append("\n".join((f"[{header}.items]", *overrides)))
     return "\n\n".join(sections) + "\n" if sections else ""
 
 
@@ -583,7 +611,7 @@ def paper_backup_file(parts):
         return parts[2].endswith(".sfb")
     if len(parts) == 2 and parts[0] in {"stored-inventories", "universal-inventories"}:
         return parts[1].endswith(".sfi")
-    return parts == ["stored-chunks", "chunks.sfc"]
+    return parts in (["stored-chunks", "chunks.sfc"], [WORLD_ENVIRONMENTS])
 
 
 @contextmanager
@@ -615,7 +643,7 @@ def paper_snapshot(source):
             path.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(entry) as src, path.open("xb") as dst:
                 shutil.copyfileobj(src, dst)
-        if not paths:
+        if not paths - {root / WORLD_ENVIRONMENTS}:
             raise ValueError("The ZIP does not contain any Slimefun block backup records.")
         yield root
 
@@ -654,11 +682,11 @@ def main():
             parser.error("The import directory and Paper data must be separate.")
     try:
         geo_settings = collect_geo_settings(args.resources_config) if args.resources_config else None
-        availability = (
-            availability_fragment(args.item_config, world_settings, worlds)
-            if args.item_config is not None or world_settings is not None else None
-        )
         with paper_snapshot(source) as root:
+            environments = collect_world_environments(root)
+            availability = availability_fragment(args.item_config, world_settings, worlds, environments)
+            if not availability and args.item_config is None and world_settings is None:
+                availability = None
             records = collect(root, worlds)
             universal = collect_universal(root)
             players = collect_backpacks(root, profiles)
