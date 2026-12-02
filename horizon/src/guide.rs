@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -224,6 +224,16 @@ pub(crate) fn research_available(id: &str, tickers: Tickers, dimension: Option<&
     }
     let mut items = catalog::items_for_research(id).peekable();
     items.peek().is_none() || items.any(|id| availability::visible(tickers, dimension, id))
+}
+
+pub(crate) fn available_researches(
+    tickers: Tickers,
+    dimension: Option<&str>,
+) -> impl Iterator<Item = &'static Research> + '_ {
+    let mut listed = BTreeSet::new();
+    crate::recipes::researches()
+        .chain(research_topics())
+        .filter(move |topic| listed.insert(topic.id) && research_available(topic.id, tickers, dimension))
 }
 
 pub(crate) fn research_topics() -> impl Iterator<Item = &'static Research> {
@@ -1818,6 +1828,18 @@ mod tests {
     use super::*;
     use mod_api::prelude::ItemsHost;
     use mod_api::{Identifier, prelude::PlayersHost, testing::FakeHost};
+
+    #[test]
+    fn personal_research_lists_guide_topics_once_alongside_recipe_topics() {
+        let topics: Vec<_> = available_researches(Tickers::current(), None)
+            .map(|topic| topic.id)
+            .collect();
+        for id in ["grind_stone", "lumps"] {
+            assert_eq!(topics.iter().filter(|&&topic| topic == id).count(), 1, "{id}");
+        }
+        assert_eq!(topics.len(), topics.iter().collect::<BTreeSet<_>>().len());
+    }
+
 
     #[test]
     fn the_active_guide_language_changes_copies_and_leaves_stock_items_unchanged() {

@@ -123,7 +123,7 @@ use machine::{Machine, Settings};
 use random::Rolls;
 use recipes::{
     ALLOY_RECIPES, COMPRESSING, CRUSHING, DOUBLING, GRINDING, JUICING, PRESSING, WASHER_DUSTS,
-    WASHING, crafting, researches, smelting,
+    WASHING, crafting, smelting,
 };
 
 struct Slimefun {
@@ -1338,7 +1338,7 @@ impl Hooks for Slimefun {
                     WASHER_DUSTS.len(),
                     WASHING.len(),
                     smelting().count() + ALLOY_RECIPES.len(),
-                    researches().filter(|topic| guide::research_available(topic.id, tickers, None)).count()
+                    guide::available_researches(tickers, None).count()
                 )]
             },
             Some("recipe") => match event.command.argument("item") {
@@ -1357,7 +1357,7 @@ impl Hooks for Slimefun {
                 let tickers = ticker_policy::Tickers::current();
                 let dimension = host.dimension().to_owned();
                 let available = || {
-                    researches().filter(|topic| guide::research_available(topic.id, tickers, Some(&dimension)))
+                    guide::available_researches(tickers, Some(&dimension))
                 };
                 let Some(research) = available().find(|research| research.id.eq_ignore_ascii_case(id)) else {
                     let ids = available().map(|research| research.id).collect::<Vec<_>>().join(", ");
