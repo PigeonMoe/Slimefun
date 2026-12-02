@@ -435,6 +435,16 @@ impl Guide {
         settings.player(host, player)
     }
 
+    pub(crate) fn server_item_menu_title(&self, id: &str, paper_title: &str) -> Text {
+        let settings = *self.languages.lock().unwrap();
+        let title = if settings.enabled && settings.default == Language::CHINESE {
+            locale::item_name(id).unwrap_or(paper_title)
+        } else {
+            paper_title
+        };
+        colored_label(title)
+    }
+
     pub(crate) fn command_language(
         &self,
         host: &dyn Host,
@@ -2120,6 +2130,22 @@ mod tests {
             Some(&Tag::List(CHEAT_BOOK_LORE.iter().map(|line| colored_lore(line)).collect())),
         );
         assert_eq!(switched_book(&host, cheat), Some(tagged));
+    }
+
+    #[test]
+    fn machine_title_uses_the_server_translation_setting_and_preserves_paper_style() {
+        let guide = Guide::default();
+        let title = || guide.server_item_menu_title("OIL_PUMP", "&4Oil Pump");
+        assert_eq!(title(), colored_label("&4Oil Pump"));
+        for (config, expected) in [
+            ("language = 'zh-CN'", "&r原油泵"),
+            ("language = 'de'", "&4Oil Pump"),
+            ("language = 'zh-CN'\nenable-translations = false", "&4Oil Pump"),
+        ] {
+            let options = toml::from_str(config).unwrap();
+            guide.configure_languages(Some(&options));
+            assert_eq!(title(), colored_label(expected));
+        }
     }
 
     #[test]

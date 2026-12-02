@@ -517,7 +517,7 @@ impl ElectricMachine {
             return Some(Self {
                 id: geology::OIL_PUMP.id(),
                 carrier: geology::OIL_PUMP.material(),
-                title: "Oil Pump",
+                title: "&4Oil Pump",
                 cost: geology::PUMP_COST,
                 work_ticks: geology::PUMP_WORK_TICKS,
                 research: &geology::OIL,
@@ -848,6 +848,7 @@ pub(crate) fn open(
     let rows = (items.len() / 9) as u8;
     let title = match furnace.family {
         RecipeFamily::Assembler(spec) => assemblers::menu_title(spec),
+        RecipeFamily::OilPump => guide.server_item_menu_title(furnace.id, furnace.title),
         _ => Text::literal(furnace.title),
     };
     let opened = match entity {
