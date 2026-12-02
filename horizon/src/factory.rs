@@ -28,6 +28,7 @@ use crate::{
     geo_deposits::{self, Mining, Resource},
     geology,
     gold_pan::PANS,
+    guide::Guide,
     items::{
         COPPER_DUST, GOLD_DUST, GOLD_PAN, Kind, PULVERIZED_ORE, PURE_ORE_CLUSTER, SALT, SIFTED_ORE,
     },
@@ -238,7 +239,12 @@ pub(crate) struct FactoryViewers(Mutex<BTreeMap<u128, Viewer>>);
 pub(crate) static VIEWERS: FactoryViewers = FactoryViewers(Mutex::new(BTreeMap::new()));
 
 impl FactoryViewers {
-    pub fn clicked(&self, host: &mut dyn ServerHost, event: &mod_api::MenuClickedEvent) {
+    pub fn clicked(
+        &self,
+        guide: &Guide,
+        host: &mut dyn ServerHost,
+        event: &mod_api::MenuClickedEvent,
+    ) {
         if event.mode != 0
             || !matches!(event.button, 0 | 1)
             || !matches!(event.slot, 4 | 22 | 31 | 49)
@@ -276,7 +282,7 @@ impl FactoryViewers {
             });
         } else if event.slot == 49 {
             if let Some(link) = reactors::link(host, level, pos, viewer.furnace) {
-                open(host, player, level, link, None);
+                open(guide, host, player, level, link, None);
             }
         } else if event.slot == 4 && matches!(viewer.furnace.family, RecipeFamily::Reactor(_)) {
             network_runtime::toggle_reactor_focus(host, level, pos);
@@ -784,6 +790,7 @@ pub(crate) fn register(registrar: &mut dyn mod_api::Registrar) {
 }
 
 pub(crate) fn open(
+    guide: &Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
@@ -818,12 +825,8 @@ pub(crate) fn open(
         match geo_deposits::supply(host, level, pos, Resource::Oil) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                let _ = player.tell(
-                    host,
-                    Text::literal(
-                        "Scan this chunk with a GPS Geo-Scanner before using the Oil Pump.",
-                    ),
-                );
+                let language = guide.player_language(host, player);
+                let _ = player.tell(host, guide.prefixed_message(language.geo_scan_required()));
                 return true;
             }
             Err(message) => {

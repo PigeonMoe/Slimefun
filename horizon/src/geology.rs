@@ -6,7 +6,9 @@ use mod_api::{
 };
 
 use crate::{
-    geo_deposits,
+    geo_deposits::{self, Resource, SCANNER_RESOURCES},
+    guide::{Guide, Language},
+    hologram_projector::{colored_label, colored_lore},
     items::{
         ADVANCED_CIRCUIT_BOARD, BASIC_CIRCUIT_BOARD, BRONZE_INGOT, CARBON, CARBONADO,
         CORINTHIAN_BRONZE_INGOT, ELECTRIC_MOTOR, ELECTRO_MAGNET, HeadTexture, Kind, NICKEL_INGOT,
@@ -422,6 +424,7 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
 ];
 
 pub(crate) fn open_scanner(
+    guide: &Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
@@ -437,13 +440,15 @@ pub(crate) fn open_scanner(
         );
         return;
     }
+    let language = guide.player_language(host, player);
     if complexity < REQUIRED_COMPLEXITY {
-        let _ = player.tell(host, Text::literal(format!(
-            "A GEO scan requires {REQUIRED_COMPLEXITY} GPS complexity. Your network has {complexity}."
-        )));
+        for line in language.geo_insufficient_complexity() {
+            let message = line.replace("%complexity%", &REQUIRED_COMPLEXITY.to_string());
+            let _ = player.tell(host, guide.prefixed_message(&message));
+        }
         return;
     }
-    let deposits = match geo_deposits::scan(host, level, pos, rolls) {
+    let deposits = match geo_deposits::scan(host, level, pos, resource_order(language), rolls) {
         Ok(deposits) => deposits,
         Err(error) => {
             let _ = player.tell(host, Text::literal(error));
@@ -459,21 +464,31 @@ pub(crate) fn open_scanner(
     let dimension = level.dimension().id(host).unwrap_or_default();
     items[4] = Kind::Vanilla("minecraft:map").stack(host, 1);
     if let Some(stack) = &mut items[4] {
-        describe(stack, "Chunk", &[dimension, format!("X: {x} Z: {z}")]);
+        describe(
+            stack,
+            &format!("&e{}", language.geo_tooltip("chunk")),
+            &[
+                "",
+                &format!("&8⇨ &7{}: {dimension}", language.geo_tooltip("world")),
+                &format!("&8⇨ &7X: {x} Z: {z}"),
+            ],
+        );
     }
     for (slot, (resource, remaining)) in (10..).zip(deposits) {
-        let kind = resource.item();
-        let Some(mut item) = kind.stack(host, 1) else {
+        let Some(mut item) = resource.item().stack(host, 1) else {
             continue;
         };
         let limit = crate::factory::max_stack(host, &mod_api::ItemResource::of(&item));
         let _ = item.set_count(remaining.clamp(1, limit));
-        let unit = if remaining == 1 { "unit" } else { "units" };
-        describe(&mut item, resource.name(), &[format!("{remaining} {unit}")]);
+        // These are read-only menu overlays. The resource's inventory item keeps its original lore.
+        describe(
+            &mut item,
+            &format!("&f{}", resource_name(language, resource)),
+            &[&resource_amount(language, remaining)],
+        );
         items[slot] = Some(item);
     }
-    let mut title = Text::literal("GEO Scan Results");
-    title.style.color = Some("dark_red".into());
+    let title = scan_title(language);
     let opened = match entity {
         Some(entity) => {
             host.open_block_inventory_menu(player, entity, 6, title, items, MenuReplace::CloseFirst)
@@ -504,14 +519,39 @@ pub(crate) fn held_scanner_item(
         .find(|item| item.matches(host, &stack))
 }
 
-fn describe(item: &mut ItemStack, name: &str, lore: &[String]) {
-    let styled =
-        |text: &str| Tag::compound([("text", Tag::String(text.into())), ("italic", Tag::Byte(0))]);
+fn resource_name(language: Language, resource: Resource) -> &'static str {
+    language
+        .geo_resource(resource.locale_key())
+        .unwrap_or(resource.name())
+}
+
+fn resource_order(language: Language) -> [Resource; 4] {
+    let mut resources = SCANNER_RESOURCES;
+    resources.sort_by_cached_key(|&resource| {
+        // Paper compares lowercase Java strings by UTF-16 code unit.
+        resource_name(language, resource)
+            .to_lowercase()
+            .encode_utf16()
+            .collect::<Vec<_>>()
+    });
+    resources
+}
+
+fn resource_amount(language: Language, remaining: u32) -> String {
+    let key = if remaining == 1 { "unit" } else { "units" };
+    format!("&8⇨ &e{remaining} {}", language.geo_tooltip(key))
+}
+
+fn scan_title(language: Language) -> Text {
+    colored_label(&format!("&4{}", language.geo_tooltip("results")))
+}
+
+fn describe(item: &mut ItemStack, name: &str, lore: &[&str]) {
     let _ = item.apply_components(&Compound::from([
-        ("minecraft:custom_name".into(), styled(name)),
+        ("minecraft:custom_name".into(), colored_lore(name)),
         (
             "minecraft:lore".into(),
-            Tag::List(lore.iter().map(|line| styled(line)).collect()),
+            Tag::List(lore.iter().map(|line| colored_lore(line)).collect()),
         ),
     ]));
 }
@@ -519,6 +559,60 @@ fn describe(item: &mut ItemStack, name: &str, lore: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_uses_paper_localized_titles_amounts_and_order_for_existing_or_new_reserves() {
+        use mod_api::{prelude::PlayersHost, testing::FakeHost};
+
+        let mut host = FakeHost::new();
+        let guide = Guide::default();
+        for (uuid, language, title, names, singular, plural) in [
+            (
+                1,
+                "en",
+                "GEO-Scan Results",
+                ["Nether Ice", "Oil", "Salt", "Uranium"],
+                "Unit",
+                "Units",
+            ),
+            (
+                2,
+                "zh-CN",
+                "区块中的自然资源扫描结果",
+                ["下界冰", "原油", "盐", "铀"],
+                "单位",
+                "单位",
+            ),
+            (
+                3,
+                "de",
+                "GEO-Scan Ergebnisse",
+                ["Nether-Eis", "Salz", "Uran", "Öl"],
+                "Einheit",
+                "Einheiten",
+            ),
+        ] {
+            host.join(uuid, uuid as u32).persistent_data = Compound::from([(
+                "PlayerPersisted".into(),
+                Tag::compound([("slimefun:language", Tag::String(language.into()))]),
+            )]);
+            let language = guide.player_language(&host, host.player(uuid).unwrap());
+            assert_eq!(scan_title(language), colored_label(&format!("&4{title}")));
+            assert_eq!(
+                resource_order(language).map(|resource| resource_name(language, resource)),
+                names
+            );
+            assert_eq!(resource_amount(language, 0), format!("&8⇨ &e0 {plural}"));
+            assert_eq!(resource_amount(language, 1), format!("&8⇨ &e1 {singular}"));
+        }
+        assert_eq!(Language::CHINESE.geo_tooltip("chunk"), "已扫描的区块");
+        assert_eq!(Language::CHINESE.geo_tooltip("world"), "世界");
+        assert_eq!(Language::CHINESE.geo_insufficient_complexity().count(), 3,);
+        assert_eq!(
+            Language::CHINESE.geo_scan_required(),
+            "&4需要先进行自然资源扫描! &c请先使用自然资源扫描器!",
+        );
+    }
 
     #[test]
     fn transmitter_signal_and_penalties_match_the_four_paper_tiers() {

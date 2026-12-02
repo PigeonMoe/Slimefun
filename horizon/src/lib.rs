@@ -312,7 +312,7 @@ impl Slimefun {
         if fresh {
             availability::configure(&table);
         }
-        geo_deposits::load_config(fresh, table.get("geo-resources"));
+        geo_deposits::load_config(fresh, Some(&table));
         output_chest::configure(&table);
         research::policy::configure(table.get("researches"));
         self.guide.configure(table.get("guide"), table.get("researches"));
@@ -1632,6 +1632,7 @@ impl Hooks for Slimefun {
         {
             if item == geology::PORTABLE_GEO_SCANNER {
                 network_runtime::open_scanner(
+                    &self.guide,
                     &self.networks,
                     host,
                     player,
@@ -1667,6 +1668,7 @@ impl Hooks for Slimefun {
             return Flow::Cancel;
         }
         if network_runtime::open_scanner(
+            &self.guide,
             &self.networks,
             host,
             player,
@@ -1697,7 +1699,14 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if factory::open(host, player, level, event.click.pos, event.click.stack) {
+        if factory::open(
+            &self.guide,
+            host,
+            player,
+            level,
+            event.click.pos,
+            event.click.stack,
+        ) {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
@@ -2016,7 +2025,7 @@ impl Hooks for Slimefun {
     fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClickedEvent) {
         self.guide.clicked(host, event);
         auto_crafter::clicked(host, event);
-        factory::VIEWERS.clicked(host, event);
+        factory::VIEWERS.clicked(&self.guide, host, event);
         self.gps.click(&self.networks, host, event);
         self.holograms.clicked(host, event);
         self.androids.clicked(host, event);

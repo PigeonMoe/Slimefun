@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        RwLock,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 use mod_api::{
     AttachmentCodec, AttachmentError, AttachmentType, Compound, Holder, Host, HostTransaction,
@@ -21,7 +27,6 @@ pub(crate) enum Resource {
     Salt,
 }
 
-// Paper sorts scanner results by the localized resource names.
 pub(crate) const SCANNER_RESOURCES: [Resource; 4] = [
     Resource::NetherIce,
     Resource::Oil,
@@ -34,6 +39,46 @@ pub(crate) const MINER_RESOURCES: [Resource; 3] =
     [Resource::Uranium, Resource::NetherIce, Resource::Salt];
 
 static DISABLED: AtomicU8 = AtomicU8::new(0);
+static ENVIRONMENTS: RwLock<BTreeMap<String, Environment>> = RwLock::new(BTreeMap::new());
+
+#[derive(Clone, Copy)]
+enum Environment {
+    Normal,
+    Nether,
+    End,
+    Custom,
+}
+
+impl Environment {
+    fn by_dimension(environments: &BTreeMap<String, Self>, dimension: &str) -> Self {
+        environments
+            .get(dimension)
+            .copied()
+            .unwrap_or(match dimension {
+                "minecraft:overworld" => Self::Normal,
+                "minecraft:the_nether" => Self::Nether,
+                "minecraft:the_end" => Self::End,
+                _ => Self::Custom,
+            })
+    }
+}
+
+fn configured_environments(config: Option<&toml::Value>) -> BTreeMap<String, Environment> {
+    config
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .filter_map(|(dimension, settings)| {
+            let environment = match settings.get("geo-environment")?.as_str()? {
+                "normal" => Environment::Normal,
+                "nether" => Environment::Nether,
+                "the_end" => Environment::End,
+                _ => Environment::Custom,
+            };
+            Some((dimension.clone(), environment))
+        })
+        .collect()
+}
 
 impl Resource {
     fn disabled_bit(self) -> u8 {
@@ -56,6 +101,10 @@ impl Resource {
             Self::Uranium => "slimefun-uranium",
             Self::Salt => "slimefun-salt",
         }
+    }
+
+    pub(crate) fn locale_key(self) -> &'static str {
+        self.paper_key().strip_prefix("slimefun-").unwrap()
     }
 
     pub fn name(self) -> &'static str {
@@ -85,15 +134,15 @@ impl Resource {
         }
     }
 
-    fn base_supply(self, dimension: &str, biome: &str) -> u32 {
-        match (self, dimension) {
-            (Self::Oil, "minecraft:overworld") => oil_supply(biome),
-            (Self::NetherIce, "minecraft:the_nether") => match biome {
+    fn base_supply(self, environment: Environment, biome: &str) -> u32 {
+        match (self, environment) {
+            (Self::Oil, Environment::Normal) => oil_supply(biome),
+            (Self::NetherIce, Environment::Nether) => match biome {
                 "minecraft:crimson_forest" | "minecraft:warped_forest" => 48,
                 "minecraft:basalt_deltas" => 64,
                 _ => 32,
             },
-            (Self::Uranium, "minecraft:overworld") => match biome {
+            (Self::Uranium, Environment::Normal) => match biome {
                 "minecraft:beach" | "minecraft:desert" | "minecraft:stony_shore" => 5,
                 "minecraft:jagged_peaks"
                 | "minecraft:stony_peaks"
@@ -106,7 +155,7 @@ impl Resource {
                 "minecraft:basalt_deltas" => 16,
                 _ => 4,
             },
-            (Self::Salt, "minecraft:overworld" | "minecraft:the_nether") => match biome {
+            (Self::Salt, Environment::Normal | Environment::Nether) => match biome {
                 "minecraft:swamp" => 20,
                 "minecraft:beach"
                 | "minecraft:windswept_gravelly_hills"
@@ -120,7 +169,7 @@ impl Resource {
                 | "minecraft:deep_ocean"
                 | "minecraft:deep_cold_ocean"
                 | "minecraft:deep_lukewarm_ocean" => 60,
-                _ if dimension == "minecraft:the_nether" => 8,
+                _ if matches!(environment, Environment::Nether) => 8,
                 _ => 6,
             },
             _ => 0,
@@ -129,11 +178,11 @@ impl Resource {
 
     fn generate(
         self,
-        dimension: &str,
+        environment: Environment,
         biome: &str,
         roll: impl FnOnce(u32) -> Option<u32>,
     ) -> Option<u32> {
-        let base = self.base_supply(dimension, biome);
+        let base = self.base_supply(environment, biome);
         if base == 0 {
             return Some(0);
         }
@@ -151,7 +200,7 @@ fn disabled_resources(config: Option<&toml::Value>) -> u8 {
     SCANNER_RESOURCES
         .into_iter()
         .filter(|resource| {
-            let key = resource.paper_key().strip_prefix("slimefun-").unwrap();
+            let key = resource.locale_key();
             config
                 .and_then(|table| table.get(key))
                 .and_then(toml::Value::as_bool)
@@ -160,9 +209,14 @@ fn disabled_resources(config: Option<&toml::Value>) -> u8 {
         .fold(0, |disabled, resource| disabled | resource.disabled_bit())
 }
 
-pub(crate) fn load_config(fresh: bool, config: Option<&toml::Value>) {
+pub(crate) fn load_config(fresh: bool, config: Option<&toml::Table>) {
     if fresh {
-        DISABLED.store(disabled_resources(config), Ordering::Relaxed);
+        DISABLED.store(
+            disabled_resources(config.and_then(|table| table.get("geo-resources"))),
+            Ordering::Relaxed,
+        );
+        *ENVIRONMENTS.write().unwrap() =
+            configured_environments(config.and_then(|table| table.get("worlds")));
     }
 }
 
@@ -367,34 +421,50 @@ pub(crate) fn scan(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: [i32; 3],
+    resources: [Resource; 4],
     rolls: &Rolls,
 ) -> Result<Vec<(Resource, u32)>, &'static str> {
     let [x, z] = chunk(pos);
     let holder = holder(host, level, [x, z])?;
+    let mut sample = None;
+    scan_reserves(
+        host,
+        holder,
+        resources.into_iter().filter(|resource| resource.enabled()),
+        |host, resource| {
+            if sample.is_none() {
+                let biome = level
+                    .biome_at(host, [x * 16, pos[1], z * 16])
+                    .ok_or("The GEO biome sample is not loaded.")?;
+                let dimension = level
+                    .dimension()
+                    .id(host)
+                    .ok_or("The GEO dimension is unknown.")?;
+                let environment =
+                    Environment::by_dimension(&ENVIRONMENTS.read().unwrap(), &dimension);
+                sample = Some((environment, biome));
+            }
+            let (environment, biome) = sample.as_ref().unwrap();
+            resource
+                .generate(*environment, biome, |bound| rolls.next(host, level, bound))
+                .ok_or("Could not sample a GEO reserve.")
+        },
+    )
+}
+
+fn scan_reserves(
+    host: &mut dyn ServerHost,
+    holder: Holder,
+    resources: impl IntoIterator<Item = Resource>,
+    mut generate: impl FnMut(&mut dyn ServerHost, Resource) -> Result<u32, &'static str>,
+) -> Result<Vec<(Resource, u32)>, &'static str> {
     host.transaction(|host, _| {
-        let mut sample = None;
         let mut result = Vec::with_capacity(SCANNER_RESOURCES.len());
-        for resource in SCANNER_RESOURCES
-            .into_iter()
-            .filter(|resource| resource.enabled())
-        {
+        for resource in resources {
             let remaining = if let Some(saved) = read(host, holder, resource)? {
                 saved.remaining
             } else {
-                if sample.is_none() {
-                    let biome = level
-                        .biome_at(host, [x * 16, pos[1], z * 16])
-                        .ok_or("The GEO biome sample is not loaded.")?;
-                    let dimension = level
-                        .dimension()
-                        .id(host)
-                        .ok_or("The GEO dimension is unknown.")?;
-                    sample = Some((dimension, biome));
-                }
-                let (dimension, biome) = sample.as_ref().unwrap();
-                let remaining = resource
-                    .generate(dimension, biome, |bound| rolls.next(host, level, bound))
-                    .ok_or("Could not sample a GEO reserve.")?;
+                let remaining = generate(host, resource)?;
                 resource
                     .deposit()
                     .set(
@@ -516,9 +586,9 @@ mod tests {
     #[test]
     fn resource_tables_follow_paper_and_one_sided_exclusive_deviation() {
         assert_eq!(chunk([-1, 80, -17]), [-1, -2]);
-        let ow = "minecraft:overworld";
-        let nether = "minecraft:the_nether";
-        let end = "minecraft:the_end";
+        let ow = Environment::Normal;
+        let nether = Environment::Nether;
+        let end = Environment::End;
         for (resource, dimension, biome, base, bound) in [
             (Resource::Oil, ow, "minecraft:plains", 10, 8),
             (Resource::Oil, ow, "minecraft:stony_shore", 6, 8),
@@ -577,13 +647,87 @@ mod tests {
             (Resource::Uranium, nether),
             (Resource::NetherIce, ow),
             (Resource::Salt, end),
-            (Resource::Salt, "example:custom"),
+            (Resource::Salt, Environment::Custom),
         ] {
             assert_eq!(
                 resource.generate(dimension, "minecraft:desert", |_| unreachable!()),
                 Some(0)
             );
         }
+    }
+
+    #[test]
+    fn paper_environment_generation_distinguishes_mapped_worlds_and_reuses_saved_reserves() {
+        use mod_api::{Attachments, testing::FakeHost};
+
+        let config = r#"
+            [worlds."pigeon:normal"]
+            geo-environment = "normal"
+
+            [worlds."pigeon:nether"]
+            geo-environment = "nether"
+
+            [worlds."pigeon:end"]
+            geo-environment = "the_end"
+
+            [worlds."pigeon:custom"]
+            geo-environment = "custom"
+
+            [worlds."pigeon:unknown"]
+            geo-environment = "unknown"
+        "#
+        .parse::<toml::Table>()
+        .unwrap();
+        let environments = configured_environments(config.get("worlds"));
+        let holder = Holder::Chunk([3, 1]);
+        let oil = Resource::Oil;
+        for (dimension, expected) in [
+            ("minecraft:overworld", 10),
+            ("pigeon:normal", 10),
+            ("pigeon:nether", 0),
+            ("pigeon:end", 0),
+            ("pigeon:custom", 0),
+            ("pigeon:unknown", 0),
+            ("pigeon:unspecified", 0),
+        ] {
+            let mut host = FakeHost::new();
+            let environment = Environment::by_dimension(&environments, dimension);
+            let generated = scan_reserves(&mut host, holder, [oil], |_, resource| {
+                Ok(resource
+                    .generate(environment, "minecraft:plains", |_| Some(0))
+                    .unwrap())
+            });
+            assert_eq!(generated, Ok(vec![(oil, expected)]), "{dimension}");
+            let mut restarted = FakeHost::new();
+            restarted.attachments = Attachments::from_nbt(host.attachments.to_nbt());
+            assert_eq!(
+                scan_reserves(&mut restarted, holder, [oil], |_, _| unreachable!()),
+                generated,
+            );
+        }
+        let nether = Environment::by_dimension(&environments, "pigeon:nether");
+        assert_eq!(
+            Resource::NetherIce.base_supply(nether, "minecraft:nether_wastes"),
+            32
+        );
+
+        let mut imported = FakeHost::new();
+        let initial = [(oil, 0), (Resource::Salt, 8)];
+        assert_eq!(
+            restore_entries(&mut imported, holder, &initial),
+            Ok(initial.to_vec())
+        );
+        let mut restarted = FakeHost::new();
+        restarted.attachments = Attachments::from_nbt(imported.attachments.to_nbt());
+        assert_eq!(
+            scan_reserves(
+                &mut restarted,
+                holder,
+                [Resource::Salt, oil],
+                |_, _| unreachable!()
+            ),
+            Ok(vec![(Resource::Salt, 8), (oil, 0)]),
+        );
     }
 
     #[test]

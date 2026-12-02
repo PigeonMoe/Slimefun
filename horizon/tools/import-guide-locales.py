@@ -91,6 +91,8 @@ def main():
                                          if key != "description"})
         command_packs[code] = command_pack
         available = set(key for content in files.values() for key in keys(content))
+        geo_resources = files.get("resources", {})
+        gps = messages.get("gps", {})
         packs[code] = {
             **({"flag": flag(presets[code])} if code in presets else {}),
             "progress": round(100 * len(available & english) / len(english), 2),
@@ -102,6 +104,15 @@ def main():
             },
             "categories": files["categories"].get("slimefun", {}),
             "researches": files["researches"].get("slimefun", {}),
+            "geo": {
+                "tooltips": geo_resources.get("tooltips", {}),
+                "resources": {
+                    key: geo_resources.get("resources", {}).get("slimefun", {}).get(key)
+                    for key in ("oil", "nether_ice", "salt", "uranium")
+                },
+                "insufficient-complexity": gps.get("insufficient-complexity"),
+                "scan-required": gps.get("geo", {}).get("scan-required"),
+            },
             "recipes": {
                 **files["recipes"].get("slimefun", {}),
                 **{f"minecraft:{key}": value for key, value in files["recipes"].get("minecraft", {}).items()},

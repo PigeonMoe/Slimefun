@@ -97,6 +97,30 @@ impl Language {
             .or_else(|| descend(keys, Self::ENGLISH.pack()))
     }
 
+    pub(crate) fn geo_tooltip(self, key: &str) -> &'static str {
+        self.value(&["geo", "tooltips", key])
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+
+    pub(crate) fn geo_resource(self, key: &str) -> Option<&'static str> {
+        self.value(&["geo", "resources", key]).and_then(Value::as_str)
+    }
+
+    pub(crate) fn geo_insufficient_complexity(self) -> impl Iterator<Item = &'static str> {
+        self.value(&["geo", "insufficient-complexity"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
+    pub(crate) fn geo_scan_required(self) -> &'static str {
+        self.value(&["geo", "scan-required"])
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    }
+
     pub(crate) fn command_message(self, key: &str) -> &'static str {
         COMMANDS[self.code][key]
             .as_str()

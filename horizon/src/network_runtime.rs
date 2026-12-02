@@ -21,6 +21,7 @@ use crate::{
     },
     geo_deposits, geology,
     gps_transport::{GPS_TELEPORTER_PYLON, PYLON_CARRIERS},
+    guide::Guide,
     items::{Kind, decorative_head, item_id, network_item},
     machine::Settings,
     networks::Component,
@@ -1428,6 +1429,7 @@ pub(crate) fn gps_panel_at(host: &mut dyn ServerHost, level: LevelRef, pos: Posi
 }
 
 pub(crate) fn open_scanner(
+    guide: &Guide,
     networks: &Mutex<Networks>,
     host: &mut dyn ServerHost,
     player: mod_api::PlayerRef,
@@ -1448,7 +1450,7 @@ pub(crate) fn open_scanner(
         Some(entity)
     };
     let complexity = networks.lock().unwrap().gps_complexity(player.uuid());
-    geology::open_scanner(host, player, level, pos, entity, complexity, rolls);
+    geology::open_scanner(guide, host, player, level, pos, entity, complexity, rolls);
     true
 }
 
