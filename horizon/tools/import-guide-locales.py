@@ -72,9 +72,14 @@ def main():
             outcomes = messages.get("messages", {}).get(rune, {})
             for key in keys_to_import:
                 command_pack[f"{rune}.{key}"] = outcomes.get(key)
-        cargo_nodes = messages.get("machines", {}).get("CARGO_NODES", {})
-        for key in ("connected", "not-connected", "must-be-placed"):
-            command_pack[f"machines.CARGO_NODES.{key}"] = cargo_nodes.get(key)
+        for machine, keys_to_import in [
+            ("CARGO_NODES", ("connected", "not-connected", "must-be-placed")),
+            ("INDUSTRIAL_MINER", ("already-running", "no-fuel", "no-permission", "full-chest",
+                                  "destroyed", "piston-facing", "piston-space", "finished")),
+        ]:
+            machine_messages = messages.get("machines", {}).get(machine, {})
+            for key in keys_to_import:
+                command_pack[f"machines.{machine}.{key}"] = machine_messages.get(key)
         for name, command in commands.items():
             if isinstance(command, str) and name in sources["en"]["messages"]["commands"]:
                 command_pack[name] = command

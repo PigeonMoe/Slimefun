@@ -9,8 +9,8 @@ use mod_api::{
 };
 
 use crate::{
-    fuel_generators::BUCKET_OF_FUEL, heated_pressure::BUCKET_OF_OIL, items::Kind,
-    machine::deposit_into, random::Rolls, recipes::Research, research,
+    fuel_generators::BUCKET_OF_FUEL, guide::Guide, heated_pressure::BUCKET_OF_OIL, items::Kind,
+    machine::deposit_into, random::Rolls, recipes::Research,
 };
 
 type Pos = [i32; 3];
@@ -116,38 +116,42 @@ enum Stopped {
 }
 
 impl Stopped {
-    fn notify(self, host: &mut dyn ServerHost, owner: u128, mined: u32) {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::NoFuel => "no-fuel",
+            Self::Denied => "no-permission",
+            // The Paper translation bundles call this full-chest.
+            Self::Full => "full-chest",
+            Self::Destroyed => "destroyed",
+            Self::PistonDirection => "piston-facing",
+            Self::PistonBlocked => "piston-space",
+        }
+    }
+
+    fn notify(self, host: &mut dyn ServerHost, guide: &Guide, owner: u128, mined: u32) {
         let Some(player) = host.player(owner) else {
             return;
         };
-        let message = match self {
-            Self::Finished => {
-                let _ = player.play_sound(
-                    host,
-                    "minecraft:entity.arrow.hit_player",
-                    SoundSource::Players,
-                    0.4,
-                    1.0,
-                );
-                format!(
-                    "Your Industrial Miner has finished! It obtained a total of {mined} ore(s)!"
-                )
-            }
-            Self::NoFuel => {
-                "Your Industrial Miner ran out of fuel! Put your fuel into the chest above.".into()
-            }
-            Self::Denied => {
-                "You do not seem to have permission to operate an Industrial Miner here!".into()
-            }
-            Self::Full => "The Chest of your Industrial Miner is full!".into(),
-            Self::Destroyed => "Your Industrial Miner seems to have been destroyed.".into(),
-            Self::PistonDirection => {
-                "Your Industrial Miner requires pistons to face upwards!".into()
-            }
-            Self::PistonBlocked => "The two pistons need to have an empty block above them!".into(),
-        };
-        let _ = player.tell(host, Text::literal(message));
+        if self == Self::Finished {
+            let _ = player.play_sound(
+                host,
+                "minecraft:entity.arrow.hit_player",
+                SoundSource::Players,
+                0.4,
+                1.0,
+            );
+        }
+        let message = miner_notice(guide, host, player, self.key(), mined);
+        let _ = player.tell(host, message);
     }
+}
+
+fn miner_notice(guide: &Guide, host: &dyn Host, player: PlayerRef, key: &str, mined: u32) -> Text {
+    let message = guide
+        .player_language(host, player)
+        .command_message(&format!("machines.INDUSTRIAL_MINER.{key}"));
+    guide.prefixed_message(&message.replace("%ores%", &mined.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +231,7 @@ impl Miners {
         level: LevelRef,
         player: PlayerRef,
         pos: Pos,
+        guide: &Guide,
     ) -> bool {
         let Some((advanced, pistons)) = structure(host, level, pos) else {
             return false;
@@ -236,19 +241,7 @@ impl Miners {
             denied.tell(host, player);
             return true;
         }
-        let required = if advanced {
-            &ADVANCED_RESEARCH
-        } else {
-            &RESEARCH
-        };
-        if !research::can_use(host, player, required) {
-            let _ = player.tell(
-                host,
-                Text::literal(format!(
-                    "Unlock this research with /sf research {}.",
-                    required.id
-                )),
-            );
+        if guide.refuses_item_research(host, player, id) {
             return true;
         }
         let Some(now) = level.game_time(host) else {
@@ -260,10 +253,8 @@ impl Miners {
             .any(|job| job.level == level && job.origin == pos)
         {
             drop(jobs);
-            let _ = player.tell(
-                host,
-                Text::literal("This Industrial Miner is already running!"),
-            );
+            let message = miner_notice(guide, host, player, "already-running", 0);
+            let _ = player.tell(host, message);
             return true;
         }
         let columns = Columns::square(pos, if advanced { 5 } else { 3 });
@@ -272,7 +263,7 @@ impl Miners {
             .map(|pos| level.chunk_ref(host, pos))
             .collect()
         else {
-            Stopped::Destroyed.notify(host, player.uuid(), 0);
+            Stopped::Destroyed.notify(host, guide, player.uuid(), 0);
             return true;
         };
         let job = Job {
@@ -291,12 +282,12 @@ impl Miners {
         if job.hold_chunks(host) {
             jobs.push(job);
         } else {
-            Stopped::Destroyed.notify(host, player.uuid(), 0);
+            Stopped::Destroyed.notify(host, guide, player.uuid(), 0);
         }
         true
     }
 
-    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef, rolls: &Rolls) {
+    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef, rolls: &Rolls, guide: &Guide) {
         let Some(now) = level.game_time(host) else {
             return;
         };
@@ -312,7 +303,7 @@ impl Miners {
                 Ok(()) => self.running.lock().unwrap().push(job),
                 Err(reason) => {
                     job.release_chunks(host);
-                    reason.notify(host, job.owner, job.mined);
+                    reason.notify(host, guide, job.owner, job.mined);
                 }
             }
         }
@@ -728,6 +719,76 @@ pub(crate) fn recipe_description(id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn miner_notices_keep_paper_colors_and_follow_the_players_language() {
+        use mod_api::{Compound, Tag, prelude::PlayersHost, testing::FakeHost};
+
+        let mut host = FakeHost::new();
+        let guide = Guide::default();
+        let options = toml::from_str::<toml::Value>(
+            "language = \"zh-CN\"\nchat-prefix = \"&a测试 &7> \"",
+        )
+        .unwrap();
+        guide.configure_languages(Some(&options));
+        for (uuid, language, expected) in [
+            (
+                1,
+                "zh-CN",
+                [
+                    "&e你的工业矿机采矿已完成! 总共开采了 7 个矿石!",
+                    "&c你的工业矿机的箱子已经满了!",
+                    "&c这个工业矿机正在运行!",
+                ],
+            ),
+            (
+                2,
+                "en",
+                [
+                    "&eYour Industrial Miner has finished! It obtained a total of 7 ore(s)!",
+                    "&cThe Chest of your Industrial Miner is full!",
+                    "&cThis Industrial Miner is already running!",
+                ],
+            ),
+            (
+                3,
+                "fi",
+                [
+                    "&e你的工业矿机采矿已完成! 总共开采了 7 个矿石!",
+                    "&c你的工业矿机的箱子已经满了!",
+                    "&c这个工业矿机正在运行!",
+                ],
+            ),
+        ] {
+            host.join(uuid, uuid as u32).persistent_data = Compound::from([(
+                "PlayerPersisted".into(),
+                Tag::compound([("slimefun:language", Tag::String(language.into()))]),
+            )]);
+            let player = host.player(uuid).unwrap();
+            for (key, expected) in [Stopped::Finished.key(), Stopped::Full.key(), "already-running"]
+                .into_iter()
+                .zip(expected)
+            {
+                assert_eq!(
+                    miner_notice(&guide, &host, player, key, 7),
+                    crate::hologram_projector::colored_label(&format!("&a测试 &7> {expected}")),
+                );
+            }
+            for reason in [
+                Stopped::NoFuel,
+                Stopped::Denied,
+                Stopped::Destroyed,
+                Stopped::PistonDirection,
+                Stopped::PistonBlocked,
+            ] {
+                assert_ne!(
+                    miner_notice(&guide, &host, player, reason.key(), 0),
+                    guide.prefixed_message(""),
+                    "{language}: {reason:?}",
+                );
+            }
+        }
+    }
 
     #[test]
     fn columns_follow_paper_scan_order_from_low_x_and_low_z() {

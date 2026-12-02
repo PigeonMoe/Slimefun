@@ -1710,7 +1710,7 @@ impl Hooks for Slimefun {
         }
         if self
             .industrial_miners
-            .activate(host, level, player, event.click.pos)
+            .activate(host, level, player, event.click.pos, &self.guide)
         {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
@@ -2353,7 +2353,7 @@ impl Hooks for Slimefun {
             );
             factory::VIEWERS.refresh(host, event.level);
             self.crucibles.tick(host, event.level);
-            self.industrial_miners.tick(host, event.level, &self.rolls);
+            self.industrial_miners.tick(host, event.level, &self.rolls, &self.guide);
             self.composters.tick(host, event.level, &self.rolls);
             ancient_altar::tick(host, event.level);
             rainbow::placed::tick(host, event.level, cycle.as_mut());
