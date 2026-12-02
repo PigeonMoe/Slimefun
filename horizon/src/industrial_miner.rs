@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::{Mutex, OnceLock};
+use std::{
+    ops::Range,
+    sync::{Mutex, OnceLock},
+};
 
 use mod_api::{
-    BlockState, BlockUpdateFlags, ChunkRef, Host, HostBlockStates, HostTransaction, ITEMS,
-    Identifier, ItemStack, LevelRef, ParticleKey, ParticleOptions, PlayerRef, Registrar,
-    ServerHost, SoundSource, Text, TicketController, TicketOwner, ValidateTicketsEvent,
+    BlockState, BlockUpdateFlags, Capability, ChunkRef, Host, HostBlockStates, HostTransaction,
+    ITEMS, Identifier, ItemResource, ItemStack, LevelRef, ParticleKey, ParticleOptions, PlayerRef,
+    Registrar, ResourceHandler, ServerHost, SoundSource, Text, TicketController, TicketOwner,
+    Transaction, ValidateTicketsEvent,
 };
 
 use crate::{
     fuel_generators::BUCKET_OF_FUEL, guide::Guide, heated_pressure::BUCKET_OF_OIL, items::Kind,
-    machine::deposit_into, random::Rolls, recipes::Research,
+    machine::{chest_half_slots, deposit_into},
+    random::Rolls,
+    recipes::Research,
 };
 
 type Pos = [i32; 3];
-const CHEST_SLOTS: usize = 27;
 const UP: Pos = [0, 1, 0];
 const DOWN: Pos = [0, -1, 0];
 
@@ -152,6 +157,66 @@ fn miner_notice(guide: &Guide, host: &dyn Host, player: PlayerRef, key: &str, mi
         .player_language(host, player)
         .command_message(&format!("machines.INDUSTRIAL_MINER.{key}"));
     guide.prefixed_message(&message.replace("%ores%", &mined.to_string()))
+}
+
+struct MinerChest {
+    level: LevelRef,
+    pos: Pos,
+    handler: Capability<dyn ResourceHandler<ItemResource>>,
+    slots: Range<usize>,
+}
+
+impl MinerChest {
+    fn at(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Result<Self, Stopped> {
+        if !is_block(host, level, pos, "minecraft:chest") {
+            return Err(Stopped::Destroyed);
+        }
+        let handler = level.capability(host, &ITEMS, pos, None).ok_or(Stopped::Destroyed)?;
+        let slots = chest_half_slots(handler.size(host), || level.block_property(host, pos, "type"))
+            .ok_or(Stopped::Destroyed)?;
+        Ok(Self {
+            level,
+            pos,
+            handler,
+            slots,
+        })
+    }
+
+    // Paper's Chest.getBlockInventory() returns just the half above this miner.
+    fn consume_fuel(&self, host: &mut dyn ServerHost, advanced: bool) -> Result<u32, Stopped> {
+        let (slot, resource, fuel) = self
+            .slots
+            .clone()
+            .find_map(|slot| {
+                let resource = self.handler.resource(host, slot)?;
+                let stack = resource.to_stack(1)?;
+                fuel_value(host, &stack, advanced).map(|fuel| (slot, resource, fuel))
+            })
+            .ok_or(Stopped::NoFuel)?;
+        host.transaction(|host, tx| {
+            if self.handler.extract(host, tx, slot, &resource, 1) != 1 {
+                return Err(Stopped::NoFuel);
+            }
+            if advanced
+                && let Some(bucket) = Kind::Vanilla("minecraft:bucket").stack(host, 1)
+            {
+                let _ = self.deposit(host, tx, &bucket);
+            }
+            Ok(fuel)
+        })
+    }
+
+    fn deposit(&self, host: &mut dyn ServerHost, tx: &Transaction, stack: &ItemStack) -> u32 {
+        deposit_into(
+            host,
+            tx,
+            self.level,
+            self.pos,
+            self.slots.clone(),
+            stack,
+            stack.count(),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,33 +554,8 @@ impl Job {
     }
 
     fn refuel(&mut self, host: &mut dyn ServerHost) -> Result<(), Stopped> {
-        let chest = add(self.origin, UP);
-        if !is_block(host, self.level, chest, "minecraft:chest") {
-            return Err(Stopped::Destroyed);
-        }
-        let handler = self
-            .level
-            .capability(host, &ITEMS, chest, None)
-            .ok_or(Stopped::Destroyed)?;
-        let (slot, resource, fuel) = (0..CHEST_SLOTS.min(handler.size(host)))
-            .find_map(|slot| {
-                let resource = handler.resource(host, slot)?;
-                let stack = resource.to_stack(1)?;
-                fuel_value(host, &stack, self.advanced).map(|fuel| (slot, resource, fuel))
-            })
-            .ok_or(Stopped::NoFuel)?;
-        host.transaction(|host, tx| {
-            if handler.extract(host, tx, slot, &resource, 1) != 1 {
-                return Err(Stopped::NoFuel);
-            }
-            if self.advanced
-                && let Some(bucket) = Kind::Vanilla("minecraft:bucket").stack(host, 1)
-            {
-                let _ = deposit_into(host, tx, self.level, chest, CHEST_SLOTS, &bucket, 1);
-            }
-            Ok(())
-        })?;
-        self.fuel = fuel;
+        self.fuel = MinerChest::at(host, self.level, add(self.origin, UP))?
+            .consume_fuel(host, self.advanced)?;
         Ok(())
     }
 
@@ -556,13 +596,10 @@ impl Job {
             if self.fuel == 0 {
                 self.refuel(host)?;
             }
-            let chest = add(self.origin, UP);
+            let chest = MinerChest::at(host, self.level, add(self.origin, UP))?;
             let air = default_state(host, "minecraft:air").ok_or(Stopped::Destroyed)?;
-            if !is_block(host, self.level, chest, "minecraft:chest") {
-                return Err(Stopped::Destroyed);
-            }
             host.transaction(|host, tx| {
-                if deposit_into(host, tx, self.level, chest, CHEST_SLOTS, &product, count) != 0 {
+                if chest.deposit(host, tx, &product) != 0 {
                     return Err(Stopped::Full);
                 }
                 if self.level.block_state(host, pos) != Some(state)
@@ -786,6 +823,83 @@ mod tests {
                     guide.prefixed_message(""),
                     "{language}: {reason:?}",
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn the_miner_refuels_and_deposits_only_into_its_physical_chest_block() {
+        use mod_api::{__private::{ModPhase, PhaseOwner}, testing::FakeHost};
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let pos = [15, 65, 0];
+        let lava = Kind::Vanilla("minecraft:lava_bucket");
+        let empty_bucket = Kind::Vanilla("minecraft:bucket");
+        let ore = Kind::Vanilla("minecraft:raw_iron");
+        let filler = Kind::Vanilla("minecraft:dirt");
+        host.registries
+            .resolve_items([lava, empty_bucket, ore, filler].map(|kind| {
+                Identifier::parse(kind.material()).unwrap()
+            }))
+            .unwrap();
+        let fuel = lava.stack(&host, 1).unwrap();
+        let bucket = empty_bucket.stack(&host, 1).unwrap();
+        let product = ore.stack(&host, 3).unwrap();
+        let filler = filler.stack(&host, 64).unwrap();
+
+        for (size, half, local, partner) in [
+            (54, "left", 27..54, Some(0)),
+            (54, "right", 0..27, Some(27)),
+            (27, "left", 0..27, None),
+        ] {
+            let storage = host.level.block_entity(pos).with_items(size);
+            let stored = &mut storage.items.as_mut().unwrap().slots;
+            stored.fill(None);
+            if let Some(partner_slot) = partner {
+                stored[partner_slot] = Some(fuel.clone());
+            }
+            let slots = chest_half_slots(size, || {
+                assert_eq!(size, 54, "a single visible half does not need its type property");
+                Some(half.to_owned())
+            }).unwrap();
+            assert_eq!(slots, local);
+            let handler = level.capability(&mut host, &ITEMS, pos, None).unwrap();
+            let chest = MinerChest {
+                level,
+                pos,
+                handler,
+                slots,
+            };
+            assert_eq!(chest.consume_fuel(&mut host, true), Err(Stopped::NoFuel));
+
+            let local_fuel = local.end - 1;
+            host.level.block_entity(pos).items.as_mut().unwrap().slots[local_fuel] = Some(fuel.clone());
+            assert_eq!(chest.consume_fuel(&mut host, true), Ok(96));
+            host.transaction(|host, tx| {
+                assert_eq!(chest.deposit(host, tx, &product), 0);
+                Ok::<_, ()>(())
+            }).unwrap();
+            let stored = &mut host.level.block_entity(pos).items.as_mut().unwrap().slots;
+            assert_eq!(stored[local.start].as_ref(), Some(&bucket));
+            assert_eq!(stored[local.start + 1].as_ref(), Some(&product));
+            assert!(stored[local_fuel].is_none());
+            if let Some(partner_slot) = partner {
+                assert_eq!(stored[partner_slot].as_ref(), Some(&fuel));
+                assert!(stored[partner_slot + 1].is_none());
+            }
+
+            stored[local].fill(Some(filler.clone()));
+            host.transaction(|host, tx| {
+                assert_eq!(chest.deposit(host, tx, &product), product.count());
+                Ok::<_, ()>(())
+            }).unwrap();
+            if let Some(partner_slot) = partner {
+                let stored = &host.level.block_entity_at(pos).unwrap().items.as_ref().unwrap().slots;
+                assert_eq!(stored[partner_slot].as_ref(), Some(&fuel));
+                assert!(stored[partner_slot + 1].is_none(), "a full local half cannot overflow into its partner");
             }
         }
     }

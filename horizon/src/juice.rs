@@ -185,7 +185,7 @@ mod tests {
             let batch = kind.stack(&host, count).unwrap();
             host.transaction(|host, tx| {
                 assert_eq!(
-                    crate::machine::deposit_into(host, tx, level, pos, 9, &batch, count),
+                    crate::machine::deposit_into(host, tx, level, pos, 0..9, &batch, count),
                     0
                 );
                 Ok::<_, ()>(())

@@ -748,13 +748,8 @@ impl InventoryKind {
         if !matches!(self, Self::Chest) || size != 54 {
             return Some(pos);
         }
-        let half = level.block_property(host, pos, "type")?;
-        let left = match half.as_str() {
-            "left" => true,
-            "right" => false,
-            _ => return None,
-        };
-        if left == (slot >= 27) {
+        let local = crate::machine::chest_half_slots(size, || level.block_property(host, pos, "type"))?;
+        if local.contains(&slot) {
             return Some(pos);
         }
         // The game exposes the right half first, including when querying at the left half.
@@ -766,7 +761,7 @@ impl InventoryKind {
             "west" => [0, -1],
             _ => return None,
         };
-        let side = if left { 1 } else { -1 };
+        let side = if local.start == 0 { -1 } else { 1 };
         Some([
             pos[0].checked_add(side * dx)?,
             pos[1],

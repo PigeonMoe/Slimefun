@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::ops::Range;
+
 use mod_api::{
     BlockUpdateFlags, Host, HostTransaction, ItemPlace, ItemResource, ItemStack, LevelRef,
     PlayerRef, ServerHost, SoundSource, Text, Transaction,
@@ -833,10 +835,24 @@ pub(crate) fn deposit_stack(
         tx,
         dispenser.level,
         dispenser.position,
-        9,
+        0..9,
         stack,
         count,
     )
+}
+
+/// The slots of the chest block itself. A combined inventory begins with the
+/// right half, and a temporarily unpaired half is exposed on its own.
+pub(crate) fn chest_half_slots(size: usize, half: impl FnOnce() -> Option<String>) -> Option<Range<usize>> {
+    match size {
+        27 => Some(0..27),
+        54 => match half()?.as_str() {
+            "right" => Some(0..27),
+            "left" => Some(27..54),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub(crate) fn deposit_into(
@@ -844,7 +860,7 @@ pub(crate) fn deposit_into(
     tx: &Transaction,
     level: LevelRef,
     pos: [i32; 3],
-    slot_count: usize,
+    slot_range: Range<usize>,
     stack: &ItemStack,
     mut count: u32,
 ) -> u32 {
@@ -855,19 +871,18 @@ pub(crate) fn deposit_into(
         side: None,
         slot,
     };
-    let slots: Vec<_> = (0..slot_count)
-        .map(|slot| place_at(slot).stack(host))
+    let slots: Vec<_> = slot_range
+        .map(|slot| (slot, place_at(slot).stack(host)))
         .collect();
-    let occupied = slots.iter().enumerate().filter_map(|(index, current)| {
+    let occupied = slots.iter().filter_map(|(index, current)| {
         current
             .as_ref()
             .filter(|&current| resource.matches(current))
-            .map(|_| index)
+            .map(|_| *index)
     });
     let empty = slots
         .iter()
-        .enumerate()
-        .filter_map(|(index, stack)| stack.is_none().then_some(index));
+        .filter_map(|(index, stack)| stack.is_none().then_some(*index));
 
     for index in occupied.chain(empty) {
         let place = ItemPlace::Strict(Box::new(place_at(index)));

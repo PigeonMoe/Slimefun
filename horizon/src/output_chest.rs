@@ -280,11 +280,11 @@ fn try_store(
         return false;
     }
     host.transaction(|host, tx| {
-        if deposit_into(host, tx, level, pos, slots, stack, stack.count()) != 0 {
+        if deposit_into(host, tx, level, pos, 0..slots, stack, stack.count()) != 0 {
             return Err(());
         }
         if let Some(extra) = extra {
-            let _ = deposit_into(host, tx, level, pos, slots, extra, extra.count());
+            let _ = deposit_into(host, tx, level, pos, 0..slots, extra, extra.count());
         }
         Ok(())
     })
