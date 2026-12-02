@@ -113,6 +113,7 @@ struct Storage {
     level: LevelRef,
     pos: Position,
     plain: bool,
+    fuel_generator: Option<&'static str>,
 }
 
 fn position_key([x, y, z]: Position) -> String {
@@ -740,6 +741,7 @@ impl ElectricMachine {
             level,
             pos,
             plain: network_runtime::is_plain_carrier(self.carrier),
+            fuel_generator: matches!(self.family, RecipeFamily::Fuel(_)).then_some(self.id),
         }
     }
 }
@@ -1212,6 +1214,14 @@ pub(crate) fn restore_drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'
     let Some(entity) = event.block_entity else {
         return;
     };
+    if let Some(inventory) =
+        network_runtime::fuel_inventory_for_block_entity_drops(level, event, entity)
+    {
+        if let Some(inventory) = inventory {
+            drop_slots(level, event, &inventory);
+        }
+        return;
+    }
     let Some(saved) =
         level.block_entity_saved_attachment(entity, INVENTORY.namespace, INVENTORY.name)
     else {
@@ -1220,7 +1230,17 @@ pub(crate) fn restore_drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'
     drop_slots(level, event, &saved);
 }
 
-pub(crate) fn restore_plain_drops(level: &dyn LevelHost, event: &mut BlockDropsEvent<'_>) {
+pub(crate) fn restore_plain_drops(
+    level: &dyn LevelHost,
+    event: &mut BlockDropsEvent<'_>,
+    marker: &Compound,
+) {
+    if let Some(inventory) = network_runtime::fuel_inventory_for_drops(level, event, marker) {
+        if let Some(inventory) = inventory {
+            drop_slots(level, event, &inventory);
+        }
+        return;
+    }
     let pos = [event.pos.x, event.pos.y, event.pos.z];
     let Some(chunk) = level.chunk_saved_attachment(
         chunk_pos(pos),
@@ -1335,6 +1355,13 @@ fn saved_inventory(host: &mut dyn ServerHost, storage: Storage) -> Option<Compou
     if !storage.level.in_place(host) {
         return None;
     }
+    if let Some(id) = storage.fuel_generator {
+        return network_runtime::fuel_inventory(host, storage.level, storage.pos, id);
+    }
+    legacy_inventory(host, storage)
+}
+
+fn legacy_inventory(host: &mut dyn ServerHost, storage: Storage) -> Option<Compound> {
     if storage.plain {
         let placements = PLAIN_INVENTORIES
             .get_existing(host, Holder::Chunk(chunk_pos(storage.pos)))
@@ -1350,6 +1377,34 @@ fn saved_inventory(host: &mut dyn ServerHost, storage: Storage) -> Option<Compou
         .get_existing(host, Holder::BlockEntity(storage.pos))
         .ok()
         .map(Option::unwrap_or_default)
+}
+
+pub(crate) fn take_legacy_fuel_inventory(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    plain: bool,
+) -> Result<Compound, mod_api::AttachmentError> {
+    if plain {
+        let storage = Storage {
+            level,
+            pos,
+            plain,
+            fuel_generator: None,
+        };
+        let mut menu = legacy_inventory(host, storage).ok_or(mod_api::AttachmentError::Decode)?;
+        take_operation(&mut menu);
+        return save_inventory(host, storage, Compound::new())
+            .then_some(menu)
+            .ok_or(mod_api::AttachmentError::Decode);
+    }
+    let holder = Holder::BlockEntity(pos);
+    let Some(mut menu) = INVENTORY.get_existing(host, holder)? else {
+        return Ok(Compound::new());
+    };
+    take_operation(&mut menu);
+    INVENTORY.remove(host, holder)?;
+    Ok(menu)
 }
 
 fn save(host: &mut dyn ServerHost, storage: Storage, mut data: Compound) -> bool {
@@ -1393,6 +1448,9 @@ fn save_inventory(host: &mut dyn ServerHost, storage: Storage, data: Compound) -
     if !storage.level.in_place(host) {
         return false;
     }
+    if let Some(id) = storage.fuel_generator {
+        return network_runtime::save_fuel_inventory(host, storage.level, storage.pos, id, data);
+    }
     if storage.plain {
         let holder = Holder::Chunk(chunk_pos(storage.pos));
         let Ok(placements) = PLAIN_INVENTORIES.get_existing(host, holder) else {
@@ -1426,6 +1484,7 @@ pub(crate) fn clear_plain_data(host: &mut dyn ServerHost, level: LevelRef, pos: 
             level,
             pos,
             plain: true,
+            fuel_generator: None,
         },
         Compound::new(),
     );
@@ -2185,6 +2244,7 @@ pub(crate) fn geo_mining_resource(
             level,
             pos,
             plain: false,
+            fuel_generator: None,
         },
     )?;
     let results = decode_pending(host, data.get(&PENDING.into())?)?;
@@ -2336,7 +2396,6 @@ fn move_input_to_output(
 /// both the fuel operation and delivery into the network buffers.
 pub(crate) fn generate(
     host: &mut dyn ServerHost,
-    tx: &Transaction,
     level: LevelRef,
     pos: Position,
     id: &str,
@@ -2357,11 +2416,16 @@ pub(crate) fn generate(
                 let resource = ItemResource::of(&bucket);
                 // Paper's generator advances even if the output inventory is full.
                 for index in OUTPUT {
-                    if place(level, pos, index).insert(host, tx, &resource, 1) == 1 {
+                    let stack = stack_in(host, &data, index);
+                    if output_space(max_stack(host, &resource), &resource, stack.as_ref()) != 0 {
+                        let count = stack.map_or(1, |stack| stack.count() + 1);
+                        let next = resource.to_stack(count).ok_or(())?;
+                        write_stack(host, &mut data, index, Some(next))
+                            .then_some(())
+                            .ok_or(())?;
                         break;
                     }
                 }
-                data = data_at(host, storage).ok_or(())?;
             }
             data.remove(&RETURNS_BUCKET.into());
             data.remove(&REMAINING.into());
@@ -2382,10 +2446,9 @@ pub(crate) fn generate(
             }) else {
                 return Ok(0);
             };
-            if place(level, pos, index).extract(host, tx, &ItemResource::of(&stack), 1) != 1 {
-                return Err(());
-            }
-            data = data_at(host, storage).ok_or(())?;
+            write_stack(host, &mut data, index, stack.shrink(1))
+                .then_some(())
+                .ok_or(())?;
             let ticks = i32::try_from(fuel.ticks).map_err(|_| ())?;
             data.insert(REMAINING.into(), Tag::Int(ticks));
             data.insert(TOTAL.into(), Tag::Int(ticks));
@@ -2409,7 +2472,8 @@ pub(crate) fn prepare_paper_inventory(
         .filter(|_| level.in_place(host))
         .ok_or("The electric machine is not supported in this level.")?;
     let storage = machine.storage(level, pos);
-    match network_runtime::factory_identity(host, level, pos) {
+    let installed = network_runtime::factory_identity(host, level, pos);
+    match installed.as_deref() {
         Some(current) if current == id => {}
         Some(_) => return Err("A different electric machine is installed.".into()),
         None => {
@@ -2446,8 +2510,18 @@ pub(crate) fn prepare_paper_inventory(
         }
     }
     let restored = prepare_paper_slots(host, machine, items)?;
+    let inventory = if let Some(id) = storage.fuel_generator {
+        match network_runtime::inspect_fuel_inventory(host, level, pos, id)
+            .map_err(|_| "Could not read the generator inventory.")?
+        {
+            Some(inventory) => Some(inventory),
+            None => legacy_inventory(host, storage),
+        }
+    } else {
+        data_at(host, storage)
+    };
     check_import(
-        &data_at(host, storage).ok_or("Could not read the electric machine inventory.")?,
+        &inventory.ok_or("Could not read the electric machine inventory.")?,
         &restored,
     )?;
     Ok(restored)
@@ -2563,7 +2637,12 @@ mod tests {
         ] {
             let pos = [index, 66, 2];
             host.level.block_entity(pos);
-            let storage = Storage { level, pos, plain };
+            let storage = Storage {
+                level,
+                pos,
+                plain,
+                fuel_generator: None,
+            };
             let inventory = Compound::from([
                 ("19".into(), Tag::String("untouched inventory".into())),
                 (IMPORT.into(), Tag::Compound(Compound::new())),
@@ -2968,6 +3047,7 @@ mod tests {
             level,
             pos,
             plain: false,
+            fuel_generator: None,
         };
         assert!(geo_mining_resource(&mut host, level, pos).is_none());
         let mut data = Compound::new();
@@ -3129,6 +3209,14 @@ mod tests {
         let id = "LAVA_GENERATOR";
         let storage = ElectricMachine::for_item(id).unwrap().storage(level, pos);
         host.level.block_entity(pos);
+        network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            id,
+            &toml::Table::new(),
+            true,
+        );
         let burn = Compound::from([
             (REMAINING.into(), Tag::Int(2)),
             (TOTAL.into(), Tag::Int(80)),
@@ -3137,15 +3225,92 @@ mod tests {
         assert!(save(&mut host, storage, burn.clone()));
         let tagged = TagFuels::default();
         let produced = host
-            .transaction(|host, tx| generate(host, tx, level, pos, id, 503, &tagged))
+            .transaction(|host, _| generate(host, level, pos, id, 503, &tagged))
             .unwrap();
         assert_eq!(produced, 0);
         assert_eq!(data_at(&mut host, storage), Some(burn));
         let produced = host
-            .transaction(|host, tx| generate(host, tx, level, pos, id, 502, &tagged))
+            .transaction(|host, _| generate(host, level, pos, id, 502, &tagged))
             .unwrap();
         assert_eq!(produced, 10);
         assert_eq!(remaining(&data_at(&mut host, storage).unwrap()), Some(1));
+    }
+
+    #[test]
+    fn a_paper_generator_menu_and_cargo_share_one_inventory() {
+        let mut host = recipe_host(["minecraft:lava_bucket"]);
+        let level = host.level.level();
+        let pos = [5, 64, 2];
+        let id = "LAVA_GENERATOR";
+        let machine = ElectricMachine::for_item(id).unwrap();
+        let storage = machine.storage(level, pos);
+        host.level.block_entity(pos);
+        network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            id,
+            &toml::Table::new(),
+            true,
+        );
+        let fuel = Kind::Vanilla("minecraft:lava_bucket")
+            .stack(&host, 1)
+            .unwrap();
+        let slots = BTreeMap::from([(19, fuel.clone())]);
+        let paper = prepare_paper_inventory(&mut host, level, pos, id, slots).unwrap();
+        restore_paper_inventory(&mut host, level, pos, id, paper.clone()).unwrap();
+        let inventory = MachineInventory {
+            storage,
+            slot_keys: machine.slot_keys(),
+            size: machine.slot_count(),
+        };
+        let resource = ItemResource::of(&fuel);
+        assert_eq!(inventory.amount(&mut host, 0), 1);
+        assert!(legacy_inventory(&mut host, storage).unwrap().is_empty());
+        let rolled_back = (&mut host as &mut dyn ServerHost).transaction(|host, tx| {
+            assert_eq!(inventory.extract(host, tx, 0, &resource, 1), 1);
+            let data = data_at(host, storage).unwrap();
+            assert!(stack_in(host, &data, 0).is_none());
+            Err::<(), _>(())
+        });
+        assert!(rolled_back.is_err());
+        assert_eq!(inventory.amount(&mut host, 0), 1);
+        assert_eq!(
+            (&mut host as &mut dyn ServerHost).transaction(|host, tx| {
+                Ok::<_, ()>(inventory.extract(host, tx, 0, &resource, 1))
+            }),
+            Ok(1)
+        );
+        restore_paper_inventory(&mut host, level, pos, id, paper).unwrap();
+        assert_eq!(inventory.amount(&mut host, 0), 0);
+        assert!(legacy_inventory(&mut host, storage).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrating_a_plain_fuel_menu_only_removes_that_coordinate_from_its_chunk() {
+        let mut host = recipe_host(["minecraft:dandelion"]);
+        let level = host.level.level();
+        let pos = [4, 64, 2];
+        let other = [5, 64, 2];
+        let machine = ElectricMachine::for_item("BIO_REACTOR").unwrap();
+        let menu = |pos| Storage {
+            fuel_generator: None,
+            ..machine.storage(level, pos)
+        };
+        assert!(menu(pos).plain && menu(other).plain);
+        let flower = Kind::Vanilla("minecraft:dandelion")
+            .stack(&host, 1)
+            .unwrap();
+        let mut saved = Compound::new();
+        assert!(write_stack(&host, &mut saved, 0, Some(flower)));
+        assert!(save_inventory(&mut host, menu(pos), saved.clone()));
+        assert!(save_inventory(&mut host, menu(other), saved.clone()));
+        assert_eq!(
+            take_legacy_fuel_inventory(&mut host, level, pos, true),
+            Ok(saved.clone())
+        );
+        assert!(legacy_inventory(&mut host, menu(pos)).unwrap().is_empty());
+        assert_eq!(legacy_inventory(&mut host, menu(other)), Some(saved));
     }
 
     #[test]

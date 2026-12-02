@@ -22,6 +22,7 @@ struct Account {
     revision: i64,
     charge: u32,
     retired: bool,
+    inventory: Option<Compound>,
 }
 
 static LAST_GENERATION: AttachmentType<i64> = AttachmentType {
@@ -54,14 +55,18 @@ pub(super) fn level_key(
     Ok(key(name, pos))
 }
 
-pub(super) fn tracked(component: Component) -> bool {
+pub(super) fn tracked(component: Component, id: &str) -> bool {
     matches!(
         component,
         Component::ElectricMachine { .. }
             | Component::GpsTransmitter { .. }
             | Component::Capacitor(_)
             | Component::EnergyConnector
-    )
+    ) || is_fuel_generator(id)
+}
+
+pub(super) fn is_fuel_generator(id: &str) -> bool {
+    crate::fuel_generators::generator(id).is_some()
 }
 
 pub(super) fn counter(data: &Compound, field: &str) -> Result<i64, AttachmentError> {
@@ -79,6 +84,7 @@ impl Account {
             revision: data.energy_revision,
             charge: data.charge,
             retired: false,
+            inventory: None,
         }
     }
 
@@ -101,6 +107,11 @@ impl Account {
             revision: counter(data, "revision")?,
             charge: (*charge).try_into().map_err(|_| AttachmentError::Decode)?,
             retired,
+            inventory: match data.get(&"inventory".into()) {
+                Some(Tag::Compound(menu)) if !retired => Some(menu.clone()),
+                None => None,
+                _ => return Err(AttachmentError::Decode),
+            },
         })
     }
 
@@ -120,6 +131,9 @@ impl Account {
         ]);
         if self.retired {
             encoded.insert("retired".into(), Tag::Byte(1));
+        }
+        if let Some(inventory) = &self.inventory {
+            encoded.insert("inventory".into(), Tag::Compound(inventory.clone()));
         }
         host.attachments().store(
             Holder::Server,
@@ -242,6 +256,28 @@ pub(super) fn create(
     name: &str,
     data: &mut BlockData,
 ) -> Result<(), AttachmentError> {
+    let inventory = is_fuel_generator(&data.id).then(Compound::new);
+    create_account(host, name, data, inventory)
+}
+
+pub(super) fn migrate_fuel_inventory(
+    host: &mut dyn ServerHost,
+    name: &str,
+    data: &mut BlockData,
+    inventory: Compound,
+) -> Result<(), AttachmentError> {
+    if pending(name) || get(host, name)?.is_some_and(|entry| !entry.retired) {
+        return Err(AttachmentError::Decode);
+    }
+    create_account(host, name, data, Some(inventory))
+}
+
+fn create_account(
+    host: &mut dyn ServerHost,
+    name: &str,
+    data: &mut BlockData,
+    inventory: Option<Compound>,
+) -> Result<(), AttachmentError> {
     let previous = get(host, name)?.map_or(0, |entry| entry.generation);
     let removed = RETIRED
         .lock()
@@ -258,8 +294,70 @@ pub(super) fn create(
         .checked_add(1)
         .ok_or(AttachmentError::Decode)?;
     LAST_GENERATION.set(host, Holder::Server, data.energy_generation)?;
-    Account::marker(data).write(host, name)?;
+    let mut entry = Account::marker(data);
+    entry.inventory = inventory;
+    entry.write(host, name)?;
     witness(host, name, data.energy_generation)
+}
+
+fn generator_account(
+    host: &mut dyn ServerHost,
+    name: &str,
+    id: &str,
+) -> Result<Account, AttachmentError> {
+    if pending(name) {
+        return Err(AttachmentError::Decode);
+    }
+    let entry = get(host, name)?
+        .filter(|entry| !entry.retired && entry.id == id && entry.inventory.is_some())
+        .ok_or(AttachmentError::Decode)?;
+    if !witnessed(host, name, entry.generation)? {
+        return Err(AttachmentError::Decode);
+    }
+    Ok(entry)
+}
+
+pub(super) fn fuel_inventory(host: &mut dyn ServerHost, name: &str, id: &str) -> Option<Compound> {
+    generator_account(host, name, id).ok()?.inventory
+}
+
+pub(super) fn inspect_fuel_inventory(
+    host: &mut dyn ServerHost,
+    name: &str,
+    marker: &BlockData,
+) -> Result<Compound, AttachmentError> {
+    if pending(name) {
+        return Err(AttachmentError::Decode);
+    }
+    get(host, name)?
+        .filter(|entry| {
+            entry.id == marker.id && entry.generation == marker.energy_generation && !entry.retired
+        })
+        .and_then(|entry| entry.inventory)
+        .ok_or(AttachmentError::Decode)
+}
+
+pub(super) fn save_fuel_inventory(
+    host: &mut dyn ServerHost,
+    name: &str,
+    id: &str,
+    inventory: Compound,
+) -> Result<(), AttachmentError> {
+    let mut entry = generator_account(host, name, id)?;
+    entry.inventory = Some(inventory);
+    entry.write(host, name)
+}
+
+pub(super) fn fuel_inventory_for_drops(
+    level: &dyn mod_api::LevelHost,
+    name: &str,
+    id: &str,
+    generation: i64,
+) -> Option<Compound> {
+    let entry = Account::decode(&level.server_saved_attachment(NAMESPACE, name)?).ok()?;
+    (entry.id == id && entry.generation == generation && !entry.retired)
+        .then_some(entry.inventory)
+        .flatten()
 }
 
 pub(super) enum Checkpoint {
@@ -276,6 +374,31 @@ pub(super) fn reconcile(
 ) -> Result<Checkpoint, AttachmentError> {
     if pending(name) {
         return Err(AttachmentError::Decode);
+    }
+    if is_fuel_generator(&data.id) {
+        let entry = get(host, name)?;
+        if data.energy_generation == 0 {
+            return match entry {
+                None | Some(Account { retired: true, .. }) => Ok(Checkpoint::WriteAccount),
+                Some(_) => Err(AttachmentError::Decode),
+            };
+        }
+        let entry = entry
+            .filter(|entry| {
+                entry.generation == data.energy_generation
+                    && entry.id == data.id
+                    && !entry.retired
+                    && entry.inventory.is_some()
+            })
+            .ok_or(AttachmentError::Decode)?;
+        if data.energy_revision == entry.revision && data.charge == entry.charge {
+            return Ok(Checkpoint::Equal);
+        }
+        // The generator's charge and menu have a single save-wide authority.
+        // The old chunk marker only binds the installed block to that account.
+        data.energy_revision = entry.revision;
+        data.charge = entry.charge;
+        return Ok(Checkpoint::WriteMarker);
     }
     let Some(entry) = get(host, name)? else {
         return Ok(Checkpoint::WriteAccount);
@@ -313,6 +436,22 @@ pub(super) fn persist(
 ) -> Result<(), AttachmentError> {
     if pending(name) {
         return Err(AttachmentError::Decode);
+    }
+    if is_fuel_generator(&data.id) {
+        let mut entry = generator_account(host, name, &data.id)?;
+        if entry.generation != data.energy_generation || entry.revision != data.energy_revision {
+            return Err(AttachmentError::Decode);
+        }
+        if entry.charge != data.charge {
+            entry.revision = entry
+                .revision
+                .checked_add(1)
+                .ok_or(AttachmentError::Decode)?;
+            entry.charge = data.charge;
+            entry.write(host, name)?;
+            data.energy_revision = entry.revision;
+        }
+        return Ok(());
     }
     if let Some(entry) = get(host, name)? {
         if entry.generation > data.energy_generation
@@ -376,6 +515,7 @@ fn discard(
         revision: 0,
         charge: 0,
         retired: true,
+        inventory: None,
     };
     dead.write(host, name)
 }
@@ -388,7 +528,7 @@ pub(crate) fn discard_here(
     let name = level_key(host, level, pos)?;
     let marker = super::raw_block_data(host, level, pos);
     let generation = marker
-        .filter(|m| Component::for_item(&m.id).is_some_and(tracked))
+        .filter(|m| Component::for_item(&m.id).is_some_and(|component| tracked(component, &m.id)))
         .map(|m| m.energy_generation);
     discard(host, &name, generation)
 }
@@ -448,7 +588,8 @@ pub(crate) fn observe_removed(level: &dyn mod_api::LevelHost, event: &mod_api::B
         })
     };
     let generation = marker.and_then(|data| {
-        if !Component::for_item(&saved_id(&data)?).is_some_and(tracked) {
+        let id = saved_id(&data)?;
+        if !Component::for_item(&id).is_some_and(|component| tracked(component, &id)) {
             return None;
         }
         Some(counter(&data, "energy_generation").unwrap_or(0))
@@ -470,6 +611,15 @@ pub(crate) fn flush_retired(host: &mut dyn ServerHost) {
         .retain(|name, generation| discard(host, name, *generation).is_err());
 }
 
+pub(crate) fn flush_retired_before_drops(host: &mut dyn ServerHost) {
+    RETIRED.lock().unwrap().retain(|name, generation| {
+        // The destruction callback runs before the read-only loot callback.
+        // That callback must still see the removed generator's own menu.
+        get(host, name).is_ok_and(|entry| entry.is_some_and(|entry| entry.inventory.is_some()))
+            || discard(host, name, *generation).is_err()
+    });
+}
+
 pub(crate) fn clear_removals() {
     RETIRED.lock().unwrap().clear();
 }
@@ -479,10 +629,260 @@ mod tests {
     use super::*;
     use crate::network_runtime::{
         Discovery, Nodes, Order, capacity_updates, connected_nodes, distribute_charge, imported,
+        read_data, write_marker,
     };
-    use mod_api::{Attachments, HostTransaction, testing::FakeHost};
+    use mod_api::{
+        Attachments, HostTransaction, Identifier, prelude::ModStateHost, testing::FakeHost,
+    };
 
     const OVERWORLD: &str = "minecraft:overworld";
+
+    #[test]
+    fn an_unloaded_fuel_generator_still_belongs_to_its_loaded_regulator() {
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let root = [0, 70, 0];
+        let remote = [6, 70, 0];
+        let mut registration = toml::Table::new();
+        registration.insert("energy-charge".into(), toml::Value::String("512".into()));
+        let (generator, mut marker) = imported("LAVA_GENERATOR", &registration).unwrap();
+        create(&mut host, &key(OVERWORLD, remote), &mut marker).unwrap();
+        let regulator = imported("ENERGY_REGULATOR", &toml::Table::new()).unwrap().0;
+        let nodes = Nodes::from([(root, regulator), (remote, generator)]);
+        let loaded = BTreeMap::from([(root, (&nodes[&root], 0))]);
+
+        let connected = connected_nodes(&mut host, level, &nodes, &loaded, |_, _| false);
+        let mut graph = Discovery::default();
+        let groups = graph.discover(&connected, 200, |_| false);
+        assert_eq!(
+            graph.ordered_members(root, Order::Generator, &groups[0].2),
+            [remote]
+        );
+        assert_eq!(connected[&remote].1, 512);
+    }
+
+    #[test]
+    fn a_legacy_lava_generator_pays_for_one_bucket_and_returns_it_while_unloaded() {
+        let mut host = FakeHost::new();
+        let items = [
+            Identifier::parse("minecraft:lava_bucket").unwrap(),
+            Identifier::parse("minecraft:bucket").unwrap(),
+        ];
+        host.registries.resolve_items(items.clone()).unwrap();
+        let level = host.level.level();
+        let root = [15, 70, 0];
+        let remote = [21, 70, 0];
+        let sink = [15, 71, 0];
+        let name = key(OVERWORLD, remote);
+        let sink_name = key(OVERWORLD, sink);
+        let ordinary = "LAVA_GENERATOR";
+        let capacitor = "LARGE_CAPACITOR";
+        let device = |id| imported(id, &toml::Table::new()).unwrap();
+        let (generator, mut legacy) = device(ordinary);
+        legacy.charge = 512;
+        host.level.block_entity(remote);
+        write_marker(&mut host, remote, legacy.clone()).unwrap();
+        let fuel = crate::items::Kind::Vanilla("minecraft:lava_bucket")
+            .stack(&host, 1)
+            .unwrap();
+        let legacy_menu =
+            Compound::from([("19".into(), Tag::Compound(fuel.to_nbt(&host).unwrap()))]);
+        let holder = Holder::BlockEntity(remote);
+        host.attachments()
+            .store(
+                holder,
+                NAMESPACE,
+                "electric_furnace",
+                Arc::new(legacy_menu.clone()),
+                AttachmentForm {
+                    encoded: Some(legacy_menu.clone()),
+                    write: AttachmentWrite::Set,
+                    policy: AttachmentPolicy {
+                        copy_on_death: false,
+                        sync: false,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(get(&mut host, &name).unwrap().is_none());
+        let marker = read_data(&mut host, level, remote, true).unwrap();
+        assert!(marker.energy_generation > 0);
+        assert_eq!(
+            fuel_inventory(&mut host, &name, ordinary),
+            Some(legacy_menu.clone())
+        );
+        assert!(
+            host.attachments()
+                .saved(holder, NAMESPACE, "electric_furnace")
+                .unwrap()
+                .is_none()
+        );
+
+        let tagged = crate::fuel_generators::TagFuels::default();
+        let abort = (&mut host as &mut dyn ServerHost).transaction(|host, _| {
+            assert_eq!(
+                crate::factory::generate(host, level, remote, ordinary, 512, &tagged),
+                Ok(0)
+            );
+            Err::<(), _>(())
+        });
+        assert!(abort.is_err());
+        assert_eq!(
+            fuel_inventory(&mut host, &name, ordinary),
+            Some(legacy_menu)
+        );
+
+        let (capacitor_node, mut balance) = device(capacitor);
+        let nodes = Nodes::from([
+            (root, device("ENERGY_REGULATOR").0),
+            (remote, generator),
+            (sink, capacitor_node),
+        ]);
+        let mut graph = Discovery::default();
+        let mut run = |host: &mut FakeHost, sink_charge: Option<u32>, pretend_generator_charge| {
+            let mut loaded = BTreeMap::from([(root, (&nodes[&root], 0))]);
+            if let Some(sink_charge) = sink_charge {
+                loaded.insert(sink, (&nodes[&sink], sink_charge));
+            }
+            let mut connected = connected_nodes(host, level, &nodes, &loaded, |_, _| false);
+            if let Some(charge) = pretend_generator_charge {
+                connected.get_mut(&remote).unwrap().1 = charge;
+            }
+            let groups = graph.discover(&connected, 200, |_| false);
+            let members = &groups[0].2;
+            assert_eq!(
+                graph.ordered_members(root, Order::Generator, members),
+                [remote]
+            );
+            let previous = connected[&remote].1;
+            (host as &mut dyn ServerHost)
+                .transaction(|host, _| {
+                    let production =
+                        crate::factory::generate(host, level, remote, ordinary, previous, &tagged)?;
+                    let supply = previous + production + sink_charge.unwrap_or(0);
+                    distribute_charge(host, level, OVERWORLD, &connected, &loaded, supply, members)
+                })
+                .ok()
+        };
+        assert!(run(&mut host, None, None).is_some());
+        let burning = fuel_inventory(&mut host, &name, ordinary).unwrap();
+        assert!(!burning.contains_key(&"19".into()));
+        assert_eq!(
+            burning.get(&"has_machine_operation".into()),
+            Some(&Tag::Byte(1))
+        );
+        assert_eq!(offline_charge(&mut host, &name, ordinary), Some(512));
+
+        host.level.remove_block_entity(remote).unwrap();
+        host.level.block_entity(sink);
+        create(&mut host, &sink_name, &mut balance).unwrap();
+        write_marker(&mut host, sink, balance).unwrap();
+        assert!(run(&mut host, Some(0), None).is_some());
+        let charge = |host: &mut FakeHost| offline_charge(host, &sink_name, capacitor).unwrap();
+        assert_eq!(charge(&mut host), 512);
+        assert!(run(&mut host, Some(511), None).is_none());
+        assert_eq!(charge(&mut host), 512);
+        for _ in 0..40 {
+            let current = charge(&mut host);
+            assert!(run(&mut host, Some(current), None).is_some());
+        }
+        assert_eq!(charge(&mut host), 912);
+
+        let mut cold_running = FakeHost::new();
+        cold_running
+            .registries
+            .resolve_items(items.clone())
+            .unwrap();
+        cold_running.attachments = Attachments::from_nbt(host.attachments.to_nbt());
+        assert!(fuel_inventory(&mut cold_running, &name, ordinary).is_none());
+        assert_eq!(
+            get(&mut cold_running, &sink_name).unwrap().unwrap().charge,
+            912
+        );
+        cold_running.level.block_entity(remote);
+        write_marker(&mut cold_running, remote, marker.clone()).unwrap();
+        assert_eq!(
+            read_data(&mut cold_running, level, remote, true)
+                .unwrap()
+                .charge,
+            0
+        );
+        assert_eq!(
+            (&mut cold_running as &mut dyn ServerHost).transaction(|host, _| {
+                crate::factory::generate(host, level, remote, ordinary, 0, &tagged)
+            }),
+            Ok(0),
+        );
+        let after_cold_start = fuel_inventory(&mut cold_running, &name, ordinary).unwrap();
+        assert!(!after_cold_start.contains_key(&"19".into()));
+        assert!(!after_cold_start.contains_key(&"24".into()));
+
+        for _ in 0..40 {
+            let current = charge(&mut host);
+            assert!(run(&mut host, Some(current), None).is_some());
+        }
+        assert_eq!(charge(&mut host), 1312);
+        assert_eq!(
+            fuel_inventory(&mut host, &name, ordinary),
+            Some(burning.clone())
+        );
+        assert!(run(&mut host, Some(1312), Some(10)).is_none());
+        assert_eq!(charge(&mut host), 1312);
+        assert_eq!(fuel_inventory(&mut host, &name, ordinary), Some(burning));
+
+        assert!(run(&mut host, Some(1312), None).is_some());
+        let done = fuel_inventory(&mut host, &name, ordinary).unwrap();
+        let bucket = crate::items::Kind::Vanilla("minecraft:bucket")
+            .stack(&host, 1)
+            .unwrap();
+        assert_eq!(
+            done,
+            Compound::from([("24".into(), Tag::Compound(bucket.to_nbt(&host).unwrap()))])
+        );
+        assert!(run(&mut host, Some(1312), None).is_some());
+        assert_eq!(
+            fuel_inventory(&mut host, &name, ordinary),
+            Some(done.clone())
+        );
+
+        let mut restarted = FakeHost::new();
+        restarted.registries.resolve_items(items).unwrap();
+        restarted.attachments = Attachments::from_nbt(host.attachments.to_nbt());
+        assert!(fuel_inventory(&mut restarted, &name, ordinary).is_none());
+        restarted.level.block_entity(remote);
+        write_marker(&mut restarted, remote, marker.clone()).unwrap();
+        assert_eq!(
+            read_data(&mut restarted, level, remote, true)
+                .unwrap()
+                .charge,
+            0
+        );
+        assert_eq!(fuel_inventory(&mut restarted, &name, ordinary), Some(done));
+
+        RETIRED
+            .lock()
+            .unwrap()
+            .insert(name.clone(), Some(marker.energy_generation));
+        flush_retired_before_drops(&mut restarted);
+        assert!(
+            get(&mut restarted, &name)
+                .unwrap()
+                .unwrap()
+                .inventory
+                .is_some()
+        );
+        assert!(fuel_inventory(&mut restarted, &name, ordinary).is_none());
+        flush_retired(&mut restarted);
+        let (_, mut replacement) = device(ordinary);
+        create(&mut restarted, &name, &mut replacement).unwrap();
+        assert!(replacement.energy_generation > marker.energy_generation);
+        assert_eq!(
+            fuel_inventory(&mut restarted, &name, ordinary),
+            Some(Compound::new())
+        );
+        write_marker(&mut restarted, remote, marker).unwrap();
+        assert!(read_data(&mut restarted, level, remote, true).is_none());
+    }
 
     #[test]
     fn the_loaded_regulator_charges_a_remote_consumer_and_uses_its_post_restart_balance_once() {

@@ -641,7 +641,7 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerDestroyedBlockEvent,
     ) {
-        network_runtime::flush_retired_energy(host);
+        network_runtime::flush_energy_before_drops(host);
         self.spawners.destroyed(host, event);
         let drop_block_creative = self.settings.lock().unwrap().drop_block_creative;
         self.smelters_pickaxes

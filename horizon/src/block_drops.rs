@@ -131,6 +131,162 @@ mod tests {
         }
     }
 
+    struct Generator {
+        entity: BlockEntityRef,
+        bucket: ItemKey,
+        pos: [i32; 3],
+        plain: bool,
+        generation: i64,
+    }
+
+    impl Generator {
+        fn id(&self) -> &'static str {
+            if self.plain {
+                "BIO_REACTOR"
+            } else {
+                "LAVA_GENERATOR"
+            }
+        }
+
+        fn marker(&self) -> Compound {
+            Compound::from([
+                ("id".into(), Tag::String(self.id().into())),
+                ("energy_generation".into(), Tag::Long(self.generation)),
+            ])
+        }
+
+        fn inventory(count: i32) -> Compound {
+            Compound::from([(
+                "24".into(),
+                Tag::compound([
+                    ("id", Tag::String("minecraft:bucket".into())),
+                    ("count", Tag::Int(count)),
+                ]),
+            )])
+        }
+    }
+
+    impl LevelHost for Generator {
+        fn state_block(&self, _: BlockState) -> Option<&str> {
+            Some(if self.plain {
+                "minecraft:lime_terracotta"
+            } else {
+                "minecraft:player_head"
+            })
+        }
+
+        fn item_key_by_name(&self, id: &str) -> Option<ItemKey> {
+            (id == "minecraft:bucket").then_some(self.bucket)
+        }
+
+        fn block_entity_saved_attachment(
+            &self,
+            entity: BlockEntityRef,
+            namespace: &str,
+            name: &str,
+        ) -> Option<Compound> {
+            if entity != self.entity || self.plain || namespace != "slimefun" {
+                return None;
+            }
+            match name {
+                "network_state" => Some(self.marker()),
+                "electric_furnace" => Some(Self::inventory(2)),
+                _ => None,
+            }
+        }
+
+        fn chunk_saved_attachment(
+            &self,
+            _: [i32; 2],
+            namespace: &str,
+            name: &str,
+        ) -> Option<Compound> {
+            if !self.plain || namespace != "slimefun" {
+                return None;
+            }
+            let [x, y, z] = self.pos;
+            let data = match name {
+                "plain_energy_nodes" => self.marker(),
+                "machine_positions" => Self::inventory(2),
+                _ => return None,
+            };
+            Some(Compound::from([(
+                format!("{x},{y},{z}").as_str().into(),
+                Tag::Compound(data),
+            )]))
+        }
+
+        fn server_saved_attachment(&self, namespace: &str, name: &str) -> Option<Compound> {
+            let [x, y, z] = self.pos;
+            if namespace != "slimefun" || name != format!("energy/minecraft/overworld/{x}/{y}/{z}")
+            {
+                return None;
+            }
+            Some(Compound::from([
+                ("id".into(), Tag::String(self.id().into())),
+                ("generation".into(), Tag::Long(9)),
+                ("revision".into(), Tag::Long(1)),
+                ("charge".into(), Tag::Int(0)),
+                ("inventory".into(), Tag::Compound(Self::inventory(1))),
+            ]))
+        }
+    }
+
+    #[test]
+    fn a_generator_drops_only_the_menu_of_its_own_installation() {
+        let mut host = FakeHost::new();
+        let bucket = Identifier::parse("minecraft:bucket").unwrap();
+        host.registries.resolve_items([bucket.clone()]).unwrap();
+        let bucket = (&host as &dyn mod_api::ServerHost)
+            .item_key(&bucket)
+            .unwrap();
+        let state =
+            BlockStateRecord::new(mod_api::__private::parts_installation::block_key(0), 0).into();
+        for (index, (plain, generation, expected)) in [
+            (false, 9, 1),
+            (true, 9, 1),
+            (false, 8, 0),
+            (true, 8, 0),
+            (false, 0, 2),
+            (true, 0, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let position = [42 + index as i32, 64, -73];
+            let entity =
+                mod_api::__private::game::block_entity_ref(host.level.level(), position, 1);
+            let mut drops = Vec::new();
+            let level = Generator {
+                entity,
+                bucket,
+                pos: position,
+                plain,
+                generation,
+            };
+            let [x, y, z] = position;
+            let mut event = BlockDropsEvent {
+                dimension: LevelDimension::Overworld,
+                pos: mod_api::BlockPos::new(x, y, z),
+                state,
+                breaker: None,
+                breaker_entity: None,
+                block_entity: (!plain).then_some(entity),
+                tool: None,
+                drops: &mut drops,
+                experience: 0,
+                cancelled: false,
+            };
+            restore_drops(&level, &mut event, Shell::Omit);
+            assert_eq!(
+                drops.iter().map(|drop| drop.stack.count()).sum::<u32>(),
+                expected,
+                "plain={plain}, generation={generation}"
+            );
+            assert!(drops.iter().all(|drop| drop.stack.item() == bucket));
+        }
+    }
+
     #[test]
     fn creative_drop_option_controls_marked_shell_but_preserves_machine_contents() {
         let mut host = FakeHost::new();

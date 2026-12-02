@@ -225,7 +225,10 @@ pub(super) fn clear() {
     RETIRED.lock().unwrap().clear();
 }
 
-pub(super) fn take_drop(level: &dyn LevelHost, event: &BlockDropsEvent<'_>) -> Option<String> {
+pub(super) fn take_drop(
+    level: &dyn LevelHost,
+    event: &BlockDropsEvent<'_>,
+) -> Option<(String, Compound)> {
     let carrier = level.state_block(event.state)?;
     if !is_carrier(carrier) {
         return None;
@@ -250,5 +253,5 @@ pub(super) fn take_drop(level: &dyn LevelHost, event: &BlockDropsEvent<'_>) -> O
         return None;
     }
     retired.insert(address, Change::Dropped);
-    Some(id)
+    Some((id, node.clone()))
 }

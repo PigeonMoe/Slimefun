@@ -133,6 +133,7 @@ pub(crate) fn stage(
             level,
             pos,
             plain: true,
+            fuel_generator: None,
         },
     )
     .ok_or(())?;

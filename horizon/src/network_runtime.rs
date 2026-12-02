@@ -8,10 +8,10 @@ use std::{
 };
 
 use mod_api::{
-    AttachmentCodec, AttachmentError, AttachmentType, BlockDropsEvent, BlockItemPlacePreEvent,
-    Compound, ConfigFileError, ConfigPath, Flow, Holder, HostSide, HostTransaction,
-    InteractionResult, ItemKey, ItemPart, ItemStack, LevelHost, LevelRef, LightLayer,
-    OnBlockPlacedByEvent, ServerHost, Tag, UseOnEvent,
+    AttachmentCodec, AttachmentError, AttachmentType, BlockDropsEvent, BlockEntityRef,
+    BlockItemPlacePreEvent, Compound, ConfigFileError, ConfigPath, Flow, Holder, HostSide,
+    HostTransaction, InteractionResult, ItemKey, ItemPart, ItemStack, LevelHost, LevelRef,
+    LightLayer, OnBlockPlacedByEvent, ServerHost, Tag, UseOnEvent,
 };
 
 use crate::{
@@ -48,7 +48,8 @@ pub(crate) mod trash;
 
 pub(crate) use energy_store::{
     clear_removals as clear_energy_removals, discard_here as discard_saved_energy,
-    flush_retired as flush_retired_energy, observe_removed as observe_energy_removal,
+    flush_retired as flush_retired_energy, flush_retired_before_drops as flush_energy_before_drops,
+    observe_removed as observe_energy_removal,
 };
 pub(crate) use cargo_menu::{menu_click, menu_closed, register as register_cargo, use_node};
 use cargo_topology::{CargoSettings, FILTER_SLOTS};
@@ -475,7 +476,7 @@ pub(crate) fn restore_drop(
     event: &mut BlockDropsEvent<'_>,
     shell: crate::block_drops::Shell,
 ) {
-    if let Some(id) = plain_network::take_drop(level, event) {
+    if let Some((id, marker)) = plain_network::take_drop(level, event) {
         if id == GPS_TELEPORTER_PYLON.id() {
             if shell != crate::block_drops::Shell::Omit
                 && let Some(carrier) = level.state_block(event.state)
@@ -494,7 +495,7 @@ pub(crate) fn restore_drop(
             };
             shell.restore(level, event, item);
         }
-        crate::factory::restore_plain_drops(level, event);
+        crate::factory::restore_plain_drops(level, event, &marker);
         return;
     }
     let Some(entity) = event.block_entity else {
@@ -811,9 +812,12 @@ impl Networks {
         marked: bool,
     ) {
         let (node, mut data) = imported(id, metadata).unwrap();
-        let dimension = level.dimension().id(host).unwrap();
+        let dimension = match level.dimension() {
+            mod_api::DimensionKey::OVERWORLD => "minecraft:overworld".to_owned(),
+            dimension => dimension.id(host).unwrap(),
+        };
         if marked {
-            if energy_store::tracked(node.component) {
+            if energy_store::tracked(node.component, &node.id) {
                 energy_store::create(host, &energy_store::key(&dimension, pos), &mut data).unwrap();
             }
             write_data(host, level, pos, data).unwrap();
@@ -914,7 +918,7 @@ impl Networks {
         if old.as_ref().is_some_and(|old| old.id != data.id) {
             return Err("A different Slimefun network node is registered there.".into());
         }
-        let fresh_energy = old.is_none() && energy_store::tracked(component);
+        let fresh_energy = old.is_none() && energy_store::tracked(component, &node.id);
         let fresh_regulator = node.regulator() && old.is_none();
         let fresh_cargo_node = old.is_none() && matches!(component, Component::CargoInput | Component::CargoOutput { .. });
         let current = self.nodes(host, &dimension)?;
@@ -934,7 +938,7 @@ impl Networks {
                 if fresh_energy {
                     energy_store::create(host, &energy_store::key(&dimension, pos), &mut marker)
                         .map_err(|_| "The world could not initialize this energy node.")?;
-                } else if energy_store::tracked(component) {
+                } else if energy_store::tracked(component, &marker.id) {
                     energy_store::reconcile(host, &energy_store::key(&dimension, pos), &mut marker)
                         .map_err(|_| "The existing energy balance could not be read.")?;
                 }
@@ -1653,10 +1657,25 @@ fn read_data(
         return None;
     }
     let mut data = raw_block_data(host, level, pos)?;
-    if let Some(component) = Component::for_item(&data.id).filter(|&kind| energy_store::tracked(kind))
+    if let Some(component) =
+        Component::for_item(&data.id).filter(|&kind| energy_store::tracked(kind, &data.id))
     {
         let charge = data.charge;
         let name = energy_store::level_key(host, level, pos).ok()?;
+        if sync && data.energy_generation == 0 && energy_store::is_fuel_generator(&data.id) {
+            host.transaction(|host, _| {
+                let inventory = crate::factory::take_legacy_fuel_inventory(
+                    host,
+                    level,
+                    pos,
+                    is_plain_node(component),
+                )?;
+                energy_store::migrate_fuel_inventory(host, &name, &mut data, inventory)?;
+                write_marker(host, pos, data.clone())
+            })
+            .ok()?;
+            return Some(data);
+        }
         let action = energy_store::reconcile(host, &name, &mut data).ok()?;
         if sync {
             match action {
@@ -1679,6 +1698,100 @@ fn read_data(
     Some(data)
 }
 
+fn fuel_account_key(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    id: &str,
+) -> Option<String> {
+    if !level.in_place(host) {
+        return None;
+    }
+    // Both probes only read a resident column. A regulator must not load a
+    // remote generator just to read or spend the fuel in its saved menu.
+    if host.block_entity(level, pos).is_some() || level.block_state(host, pos).is_some() {
+        let marker = read_data(host, level, pos, true)?;
+        if marker.id != id {
+            return None;
+        }
+    }
+    energy_store::level_key(host, level, pos).ok()
+}
+
+pub(crate) fn fuel_inventory(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    id: &str,
+) -> Option<Compound> {
+    let name = fuel_account_key(host, level, pos, id)?;
+    energy_store::fuel_inventory(host, &name, id)
+}
+
+pub(crate) fn inspect_fuel_inventory(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    id: &str,
+) -> Result<Option<Compound>, AttachmentError> {
+    let Some(marker) = raw_block_data(host, level, pos) else {
+        return Ok(None);
+    };
+    if marker.id != id {
+        return Err(AttachmentError::Decode);
+    }
+    if marker.energy_generation == 0 {
+        return Ok(None);
+    }
+    let name = energy_store::level_key(host, level, pos)?;
+    energy_store::inspect_fuel_inventory(host, &name, &marker).map(Some)
+}
+
+pub(crate) fn save_fuel_inventory(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    id: &str,
+    inventory: Compound,
+) -> bool {
+    fuel_account_key(host, level, pos, id)
+        .is_some_and(|name| energy_store::save_fuel_inventory(host, &name, id, inventory).is_ok())
+}
+
+/// `Some(None)` is a migrated generator whose authoritative menu could not be
+/// verified. Only legacy blocks may read their old chunk inventory as loot.
+pub(crate) fn fuel_inventory_for_block_entity_drops(
+    level: &dyn LevelHost,
+    event: &BlockDropsEvent<'_>,
+    entity: BlockEntityRef,
+) -> Option<Option<Compound>> {
+    let marker =
+        level.block_entity_saved_attachment(entity, NETWORK_STATE.namespace, NETWORK_STATE.name)?;
+    fuel_inventory_for_drops(level, event, &marker)
+}
+
+pub(crate) fn fuel_inventory_for_drops(
+    level: &dyn LevelHost,
+    event: &BlockDropsEvent<'_>,
+    marker: &Compound,
+) -> Option<Option<Compound>> {
+    let id = saved_id(marker)?;
+    if !energy_store::is_fuel_generator(&id) {
+        return None;
+    }
+    let Ok(generation) = energy_store::counter(marker, "energy_generation") else {
+        return Some(None);
+    };
+    if generation == 0 {
+        return None;
+    }
+    let pos = [event.pos.x, event.pos.y, event.pos.z];
+    let name = energy_store::key(dimension_name(&event.dimension), pos);
+    Some(energy_store::fuel_inventory_for_drops(
+        level, &name, &id, generation,
+    ))
+}
+
 fn raw_block_data(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> Option<BlockData> {
     if level
         .block(host, pos)
@@ -1697,7 +1810,9 @@ fn write_data(
     pos: Position,
     mut data: BlockData,
 ) -> Result<(), AttachmentError> {
-    if Component::for_item(&data.id).is_some_and(energy_store::tracked) {
+    if Component::for_item(&data.id)
+        .is_some_and(|component| energy_store::tracked(component, &data.id))
+    {
         return host.transaction(|host, _| {
             let name = energy_store::level_key(host, level, pos)?;
             energy_store::persist(host, &name, &mut data)?;
@@ -1807,7 +1922,7 @@ fn connected_nodes<'a>(
 ) -> BTreeMap<Position, (&'a Node, u32)> {
     let mut connected = active.clone();
     for (&pos, node) in nodes.iter() {
-        if active.contains_key(&pos) || !energy_store::tracked(node.component) {
+        if active.contains_key(&pos) || !energy_store::tracked(node.component, &node.id) {
             continue;
         }
         if is_loaded(host, pos) {
@@ -1922,7 +2037,10 @@ pub(crate) fn tick(
         let groups = discovery.discover(&connected, settings.network_discovery_budget, |pos| {
             // A missing tracked entry was retired or could not be verified. Do not
             // let a previously seen but removed relay continue bridging the graph.
-            if nodes.get(&pos).is_some_and(|node| energy_store::tracked(node.component)) {
+            if nodes
+                .get(&pos)
+                .is_some_and(|node| energy_store::tracked(node.component, &node.id))
+            {
                 return true;
             }
             let column = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
@@ -2317,7 +2435,6 @@ fn tick_energy(
                             }
                             crate::factory::generate(
                                 host,
-                                tx,
                                 level,
                                 pos,
                                 &node.id,

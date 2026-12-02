@@ -292,6 +292,7 @@ pub(crate) fn cooling_percent(
             level,
             pos,
             plain: false,
+            fuel_generator: None,
         },
     )?;
     let (done, _) = progress(&data, spec)?;
@@ -569,6 +570,7 @@ pub(crate) fn poll(
         level,
         pos,
         plain: false,
+        fuel_generator: None,
     };
     let initial = data_at(host, storage).ok_or(())?;
     let port = [pos[0], pos[1] + 3, pos[2]];
@@ -591,6 +593,7 @@ pub(crate) fn poll(
                 level,
                 pos: port,
                 plain: true,
+                fuel_generator: None,
             };
             restock_fuel(host, tx, from, storage, spec)?;
         }
@@ -656,6 +659,7 @@ pub(crate) fn poll(
                 level,
                 pos: port,
                 plain: true,
+                fuel_generator: None,
             };
             restock_coolant(host, tx, from, storage, spec.coolant)?;
         }
@@ -891,6 +895,7 @@ mod tests {
             level,
             pos,
             plain: false,
+            fuel_generator: None,
         };
         let rolls = Rolls::default();
 
