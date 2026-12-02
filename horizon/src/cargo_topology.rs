@@ -4,17 +4,98 @@ use std::{cell::OnceCell, collections::BTreeMap, ops::Range, sync::Mutex};
 
 use mod_api::{
     AttachmentError, BlockEntityItemError, BlockEntityRef, BlockItemPlacePreEvent, Compound,
-    HostTransaction, ITEMS, ItemKey, ItemResource, ItemStack, LevelRef, ServerHost,
-    StackWriteError, Tag, Transaction, UseOnEvent, java_double_to_string,
-    java_float_to_string,
+    HostTransaction, ITEMS, ItemKey, ItemResource, ItemStack, LevelRef, SavedBlock,
+    SavedBlockReadError, ServerHost, StackWriteError, Tag, Transaction, UseOnEvent,
+    java_double_to_string, java_float_to_string,
 };
 
 use super::{
-    Component, Networks, Node, Position, factory_identity, item_id,
-    network_paper_order::PaperLocations, parse_uuid, read_stack,
+    Component, NETWORK_STATE, Networks, Node, Nodes, Position, accepts_carrier, factory_identity,
+    item_id, network_paper_order::PaperLocations, parse_uuid, read_stack,
 };
 
 pub(super) const FILTER_SLOTS: [usize; 9] = [19, 20, 21, 28, 29, 30, 37, 38, 39];
+
+#[derive(Default)]
+pub(super) struct CargoRelays {
+    // A column can be repopulated from its newest saved blocks after invalidation.
+    verified: BTreeMap<[i32; 2], BTreeMap<Position, bool>>,
+    next: Option<Position>,
+}
+
+impl CargoRelays {
+    pub(super) fn forget_column(&mut self, column: [i32; 2]) {
+        self.verified.remove(&column);
+    }
+
+    pub(super) fn connect<'a>(
+        &mut self,
+        nodes: &'a Nodes,
+        connected: &mut BTreeMap<Position, (&'a Node, u32)>,
+        mut budget: u32,
+        mut is_loaded: impl FnMut(Position) -> bool,
+        mut read: impl FnMut(Position) -> Result<Option<SavedBlock>, SavedBlockReadError>,
+    ) {
+        let next = self.next.take().unwrap_or([i32::MIN; 3]);
+        let candidates = nodes.range(next..).chain(nodes.range(..next));
+        for (&pos, node) in candidates {
+            if node.component != Component::CargoConnector {
+                continue;
+            }
+            let [x, _, z] = pos;
+            let column = [x.div_euclid(16), z.div_euclid(16)];
+            if is_loaded(pos) {
+                self.verified
+                    .entry(column)
+                    .or_default()
+                    .insert(pos, connected.contains_key(&pos));
+                continue;
+            }
+            let verified = self
+                .verified
+                .get(&column)
+                .and_then(|positions| positions.get(&pos));
+            match verified {
+                Some(true) => {
+                    connected.insert(pos, (node, 0));
+                }
+                Some(false) => {}
+                None => {
+                    if budget == 0 {
+                        self.next.get_or_insert(pos);
+                        continue;
+                    }
+                    budget -= 1;
+                    match read(pos) {
+                        Ok(saved) => {
+                            let matches = saved.is_some_and(|saved| {
+                                accepts_carrier(node.component, &saved.block)
+                                    && saved.attachment.as_ref().is_some_and(|marker| {
+                                        let Some(codec) = &NETWORK_STATE.codec else {
+                                            return false;
+                                        };
+                                        (codec.decode)(marker).is_ok_and(|marker| marker.id == node.id)
+                                    })
+                            });
+                            self.verified
+                                .entry(column)
+                                .or_default()
+                                .insert(pos, matches);
+                            if matches {
+                                connected.insert(pos, (node, 0));
+                            }
+                        }
+                        Err(SavedBlockReadError::Busy) => {
+                            self.next = Some(pos);
+                            budget = 0;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CargoSettings {
@@ -1536,11 +1617,95 @@ fn insert_direct_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network_runtime::{Discovery, Order, imported};
     use mod_api::{
         Identifier,
         prelude::{BlockEntitiesHost, ItemsHost},
         testing::FakeHost,
     };
+
+    #[test]
+    fn a_cold_cargo_relay_bridges_live_terminals_and_a_vanilla_head_breaks_the_route() {
+        let root = [10, 70, -1];
+        let input = [10, 71, -1];
+        let output = [34, 70, -1];
+        let relays = [[16, 70, -1], [22, 70, -1], [28, 70, -1]];
+        let middle = relays[1];
+        let device = |id| imported(id, &toml::Table::new()).unwrap();
+        let (relay, marker) = device("CARGO_NODE");
+        let marker = (NETWORK_STATE.codec.as_ref().unwrap().encode)(&marker).unwrap();
+        let mut nodes = Nodes::from([
+            (root, device("CARGO_MANAGER").0),
+            (input, device("CARGO_NODE_INPUT").0),
+            (output, device("CARGO_NODE_OUTPUT_ADVANCED").0),
+        ]);
+        nodes.extend(relays.map(|pos| (pos, relay.clone())));
+        let live = BTreeMap::from([
+            (root, (&nodes[&root], 0)),
+            (input, (&nodes[&input], 0)),
+            (output, (&nodes[&output], 0)),
+        ]);
+        let mut warm = live.clone();
+        warm.extend(relays.map(|pos| (pos, (&nodes[&pos], 0))));
+        let attached = |graph: &mut Discovery, topology: &BTreeMap<Position, (&Node, u32)>| {
+            let groups = graph.discover(topology, 4000, |pos| nodes.contains_key(&pos));
+            graph.ordered_members(root, Order::CargoOutput, &groups[0].2)
+        };
+        let snapshot = |attachment| {
+            Some(SavedBlock {
+                block: "minecraft:player_head".into(),
+                attachment,
+            })
+        };
+        let mut running = CargoRelays::default();
+        running.connect(
+            &nodes,
+            &mut warm,
+            0,
+            |_| true,
+            |_| panic!("live relay read from disk"),
+        );
+        let mut still_warm = live.clone();
+        running.connect(
+            &nodes,
+            &mut still_warm,
+            0,
+            |_| false,
+            |_| panic!("witnessed relay read from disk"),
+        );
+        assert_eq!(attached(&mut Discovery::default(), &still_warm), [output]);
+
+        let mut restarted = CargoRelays::default();
+        let mut graph = Discovery::default();
+        let mut connected = live.clone();
+        restarted.connect(&nodes, &mut connected, 4, |_| false, |pos| {
+            if pos == middle {
+                Err(SavedBlockReadError::ReadFailed)
+            } else {
+                Ok(snapshot(Some(marker.clone())))
+            }
+        });
+        assert!(attached(&mut graph, &connected).is_empty());
+        restarted.connect(&nodes, &mut connected, 4, |_| false, |pos| {
+            assert_eq!(pos, middle);
+            Err(SavedBlockReadError::Busy)
+        });
+        assert!(attached(&mut graph, &connected).is_empty());
+        restarted.connect(&nodes, &mut connected, 4, |_| false, |pos| {
+            assert_eq!(pos, middle);
+            Ok(snapshot(Some(marker.clone())))
+        });
+        assert_eq!(attached(&mut graph, &connected), [output]);
+        assert!(relays.iter().all(|pos| !live.contains_key(pos)));
+
+        restarted.forget_column([1, -1]);
+        let mut replaced = live.clone();
+        restarted.connect(&nodes, &mut replaced, 4, |_| false, |pos| {
+            Ok(snapshot((pos != middle).then(|| marker.clone())))
+        });
+        assert!(!replaced.contains_key(&middle));
+        assert!(attached(&mut graph, &replaced).is_empty());
+    }
 
     #[test]
     fn cargo_terminal_placement_requires_air_at_the_resolved_position() {

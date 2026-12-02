@@ -634,6 +634,7 @@ pub(crate) struct Networks {
     menus: BTreeMap<u128, cargo_menu::Session>,
     discoveries: BTreeMap<String, Discovery>,
     cold_energy: BTreeMap<String, energy_store::ColdScan>,
+    cargo_relays: BTreeMap<String, cargo_topology::CargoRelays>,
     gps_signals: BTreeMap<String, BTreeMap<Position, (u128, u32)>>,
     assembler_phases: BTreeMap<&'static str, assemblers::TickerPhase>,
     pylon_phase: crate::rainbow::placed::Phase,
@@ -722,6 +723,7 @@ impl Networks {
         self.menus.clear();
         self.discoveries.clear();
         self.cold_energy.clear();
+        self.cargo_relays.clear();
         self.gps_signals.clear();
         self.assembler_phases.clear();
         self.pylon_phase = crate::rainbow::placed::Phase::default();
@@ -732,6 +734,13 @@ impl Networks {
     pub(crate) fn unload_level(&mut self, dimension: &str) {
         self.discoveries.remove(dimension);
         self.cold_energy.remove(dimension);
+        self.cargo_relays.remove(dimension);
+    }
+
+    pub(crate) fn invalidate_cargo_relay_column(&mut self, dimension: &str, column: [i32; 2]) {
+        if let Some(relays) = self.cargo_relays.get_mut(dimension) {
+            relays.forget_column(column);
+        }
     }
 
     fn assembler_due(&mut self, assembler: &assemblers::Assembler, round: i64) -> bool {
@@ -966,6 +975,12 @@ impl Networks {
             if let Some(scan) = self.cold_energy.get_mut(&dimension) {
                 scan.forget(pos);
             }
+        }
+        if component == Component::CargoConnector {
+            self.invalidate_cargo_relay_column(
+                &dimension,
+                [pos[0].div_euclid(16), pos[2].div_euclid(16)],
+            );
         }
         if let Some(discovery) = self.discoveries.get_mut(&dimension) {
             if fresh_cargo_node {
@@ -1329,6 +1344,23 @@ pub(crate) fn observe_gps_change(
     let dimension = plain_network::dimension(&event.dimension);
     if let Some(signals) = networks.lock().unwrap().gps_signals.get_mut(dimension) {
         signals.remove(&[event.pos.x, event.pos.y, event.pos.z]);
+    }
+}
+
+pub(crate) fn observe_cargo_relay_change(
+    networks: &Mutex<Networks>,
+    level: &dyn LevelHost,
+    event: &mod_api::BlockChangedEvent,
+) {
+    if matches!(
+        level.state_block(event.old),
+        Some("minecraft:player_head" | "minecraft:player_wall_head")
+    ) {
+        let column = [event.pos.x.div_euclid(16), event.pos.z.div_euclid(16)];
+        networks
+            .lock()
+            .unwrap()
+            .invalidate_cargo_relay_column(dimension_name(&event.dimension), column);
     }
 }
 
@@ -2077,15 +2109,47 @@ pub(crate) fn tick(
     let world_uuid = level.world_uuid(host);
     let (groups, world_uuid) = {
         let mut networks = networks.lock().unwrap();
+        let scan_cargo = crate::availability::globally_enabled("CARGO_MANAGER")
+            && active
+                .values()
+                .any(|(node, _)| node.component == Component::CargoManager);
+        networks
+            .cargo_relays
+            .entry(dimension.clone())
+            .or_default()
+            .connect(
+                &nodes,
+                &mut connected,
+                if scan_cargo {
+                    settings.network_discovery_budget
+                } else {
+                    0
+                },
+                |pos| {
+                    let column = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
+                    *loaded_chunks
+                        .entry(column)
+                        .or_insert_with(|| level.is_loaded(host, pos))
+                },
+                |pos| {
+                    level.saved_block_at(
+                        host,
+                        pos,
+                        mod_api::SavedBlockAttachment::BlockEntity,
+                        NETWORK_STATE.namespace,
+                        NETWORK_STATE.name,
+                    )
+                },
+            );
         let discovery = networks.discoveries.entry(dimension.clone()).or_default();
         let world_uuid = discovery.set_world_uuid(world_uuid);
         let groups = discovery.discover(&connected, settings.network_discovery_budget, |pos| {
             // A missing tracked entry was retired or could not be verified. Do not
             // let a previously seen but removed relay continue bridging the graph.
-            if nodes
-                .get(&pos)
-                .is_some_and(|node| energy_store::tracked(node.component, &node.id))
-            {
+            if nodes.get(&pos).is_some_and(|node| {
+                node.component == Component::CargoConnector
+                    || energy_store::tracked(node.component, &node.id)
+            }) {
                 return true;
             }
             let column = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
@@ -2141,7 +2205,7 @@ pub(crate) fn tick(
                 let terminals = group
                     .iter()
                     .copied()
-                    .filter(|pos| !active[pos].0.regulator());
+                    .filter(|pos| !connected[pos].0.regulator());
                 let status = if terminals.clone().next().is_some() {
                     let due = networks
                         .lock()
@@ -2156,7 +2220,11 @@ pub(crate) fn tick(
                             && block_data(host, level, start)
                                 .is_some_and(|data| !data.cargo_visualizer_disabled)
                         {
-                            network_visuals::cargo_particles(host, level, terminals);
+                            network_visuals::cargo_particles(
+                                host,
+                                level,
+                                terminals.filter(|pos| active.contains_key(pos)),
+                            );
                         }
                         let started = host.server_monotonic_nanos();
                         let ordered = {
