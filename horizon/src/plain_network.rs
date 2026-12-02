@@ -75,7 +75,7 @@ fn chunk([x, _, z]: Position) -> [i32; 2] {
     [x.div_euclid(16), z.div_euclid(16)]
 }
 
-fn key([x, y, z]: Position) -> String {
+pub(super) fn key([x, y, z]: Position) -> String {
     format!("{x},{y},{z}")
 }
 

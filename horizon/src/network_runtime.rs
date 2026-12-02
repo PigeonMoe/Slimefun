@@ -633,6 +633,7 @@ pub(crate) struct Networks {
     levels: BTreeMap<String, Arc<Nodes>>,
     menus: BTreeMap<u128, cargo_menu::Session>,
     discoveries: BTreeMap<String, Discovery>,
+    cold_energy: BTreeMap<String, energy_store::ColdScan>,
     gps_signals: BTreeMap<String, BTreeMap<Position, (u128, u32)>>,
     assembler_phases: BTreeMap<&'static str, assemblers::TickerPhase>,
     pylon_phase: crate::rainbow::placed::Phase,
@@ -720,6 +721,7 @@ impl Networks {
         self.levels.clear();
         self.menus.clear();
         self.discoveries.clear();
+        self.cold_energy.clear();
         self.gps_signals.clear();
         self.assembler_phases.clear();
         self.pylon_phase = crate::rainbow::placed::Phase::default();
@@ -729,6 +731,7 @@ impl Networks {
 
     pub(crate) fn unload_level(&mut self, dimension: &str) {
         self.discoveries.remove(dimension);
+        self.cold_energy.remove(dimension);
     }
 
     fn assembler_due(&mut self, assembler: &assemblers::Assembler, round: i64) -> bool {
@@ -960,6 +963,9 @@ impl Networks {
         })?;
         if fresh_energy {
             energy_store::placed(&energy_store::key(&dimension, pos));
+            if let Some(scan) = self.cold_energy.get_mut(&dimension) {
+                scan.forget(pos);
+            }
         }
         if let Some(discovery) = self.discoveries.get_mut(&dimension) {
             if fresh_cargo_node {
@@ -1913,14 +1919,15 @@ pub(crate) fn tick_enhanced_furnaces(
     }
 }
 
-// Only the regulator's electricity bookkeeping can reach unloaded terminals.
-// Machines, inventories and normal item ticks use the independently collected live set.
+// The regulator can reach unloaded energy devices through verified accounts.
+// Machine processing and interactive inventories still use the live set.
 fn connected_nodes<'a>(
     host: &mut dyn ServerHost,
     level: LevelRef,
     nodes: &'a Nodes,
     active: &BTreeMap<Position, (&'a Node, u32)>,
     mut is_loaded: impl FnMut(&dyn ServerHost, Position) -> bool,
+    mut cold: Option<&mut energy_store::ColdCandidates<'a>>,
 ) -> BTreeMap<Position, (&'a Node, u32)> {
     let mut connected = active.clone();
     for (&pos, node) in nodes.iter() {
@@ -1934,10 +1941,12 @@ fn connected_nodes<'a>(
             {
                 let _ = energy_store::discard_missing(host, level, pos, &node.id);
             }
-        } else if let Ok(name) = energy_store::level_key(host, level, pos)
-            && let Some(charge) = energy_store::offline_charge(host, &name, &node.id)
-        {
-            connected.insert(pos, (node, charge));
+        } else if let Ok(name) = energy_store::level_key(host, level, pos) {
+            if let Some(charge) = energy_store::offline_charge(host, &name, &node.id) {
+                connected.insert(pos, (node, charge));
+            } else if let Some(cold) = cold.as_deref_mut() {
+                cold.push((pos, node, name));
+            }
         }
     }
     connected
@@ -2025,12 +2034,46 @@ pub(crate) fn tick(
         }
     }
     let mut loaded_chunks = BTreeMap::new();
-    let connected = connected_nodes(host, level, &nodes, &active, |host, pos| {
-        let chunk = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
-        *loaded_chunks
-            .entry(chunk)
-            .or_insert_with(|| level.is_loaded(host, pos))
-    });
+    let mut cold = Vec::new();
+    let scan_saved = crate::availability::globally_enabled("ENERGY_REGULATOR")
+        && active
+            .values()
+            .any(|(node, _)| node.regulator() && node.family() == Network::Energy);
+    let mut connected = connected_nodes(
+        host,
+        level,
+        &nodes,
+        &active,
+        |host, pos| {
+            let chunk = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
+            *loaded_chunks
+                .entry(chunk)
+                .or_insert_with(|| level.is_loaded(host, pos))
+        },
+        scan_saved.then_some(&mut cold),
+    );
+    if !cold.is_empty() {
+        let mut scan = networks
+            .lock()
+            .unwrap()
+            .cold_energy
+            .remove(&dimension)
+            .unwrap_or_default();
+        scan.connect(
+            host,
+            cold,
+            settings.network_discovery_budget,
+            &mut connected,
+            |host, pos, target, namespace, name| {
+                level.saved_block_at(host, pos, target, namespace, name)
+            },
+        );
+        networks
+            .lock()
+            .unwrap()
+            .cold_energy
+            .insert(dimension.clone(), scan);
+    }
     let world_uuid = level.world_uuid(host);
     let (groups, world_uuid) = {
         let mut networks = networks.lock().unwrap();

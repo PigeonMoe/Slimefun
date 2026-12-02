@@ -2,14 +2,18 @@
 
 use mod_api::{
     AttachmentCodec, AttachmentError, AttachmentForm, AttachmentPolicy, AttachmentType,
-    AttachmentWrite, Compound, DimensionKey, Holder, Host, LevelRef, ServerHost, Tag,
+    AttachmentWrite, Compound, DimensionKey, Holder, Host, HostTransaction, LevelRef, SavedBlock,
+    SavedBlockAttachment, SavedBlockReadError, ServerHost, Tag,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
-use super::{BlockData, Component, Position, dimension_name, is_plain_carrier, saved_id};
+use super::{
+    BlockData, Component, NETWORK_STATE, Node, Position, accepts_carrier, dimension_name,
+    is_plain_carrier, is_plain_node, plain_network, saved_id,
+};
 
 const NAMESPACE: &str = "slimefun";
 
@@ -169,9 +173,9 @@ fn get(host: &mut dyn ServerHost, name: &str) -> Result<Option<Account>, Attachm
         .transpose()
 }
 
-// A stale server snapshot can precede a newer chunk on disk. After opening a save,
-// only the first live witness can establish which revision won. This witness is
-// transaction-aware but deliberately ephemeral, like Paper's in-process graph.
+// A newer chunk can reach disk before the server account. Each boot verifies the
+// resident block or its authoritative saved column before using the account.
+// The transaction-aware witness is never persisted across boots.
 fn witnessed(
     host: &mut dyn ServerHost,
     name: &str,
@@ -214,6 +218,105 @@ pub(super) fn witness(
             },
         },
     )
+}
+
+pub(super) type ColdCandidates<'a> = Vec<(Position, &'a Node, String)>;
+
+#[derive(Default)]
+pub(super) struct ColdScan {
+    next: Option<Position>,
+    rejected: BTreeSet<Position>,
+}
+
+impl ColdScan {
+    pub(super) fn forget(&mut self, pos: Position) {
+        self.rejected.remove(&pos);
+    }
+
+    pub(super) fn connect<'a>(
+        &mut self,
+        host: &mut dyn ServerHost,
+        candidates: ColdCandidates<'a>,
+        mut budget: u32,
+        connected: &mut BTreeMap<Position, (&'a Node, u32)>,
+        mut read: impl FnMut(
+            &dyn ServerHost,
+            Position,
+            SavedBlockAttachment,
+            &str,
+            &str,
+        ) -> Result<Option<SavedBlock>, SavedBlockReadError>,
+    ) {
+        let start = self.next.take().map_or(0, |next| {
+            candidates.partition_point(|(pos, _, _)| *pos < next)
+        });
+        for (pos, node, name) in candidates[start..].iter().chain(&candidates[..start]) {
+            if self.rejected.contains(pos) || pending(name) {
+                continue;
+            }
+            if budget == 0 {
+                self.next = Some(*pos);
+                break;
+            }
+            budget -= 1;
+            let (target, attachment) = if is_plain_node(node.component) {
+                (
+                    SavedBlockAttachment::ChunkEntry(plain_network::key(*pos)),
+                    plain_network::NODES.name,
+                )
+            } else {
+                (SavedBlockAttachment::BlockEntity, NETWORK_STATE.name)
+            };
+            match read(host, *pos, target, NAMESPACE, attachment) {
+                Ok(saved) => {
+                    let marker = saved.and_then(|saved| saved_marker(node, saved));
+                    let charge = marker.map(|marker| witness_saved(host, name, marker));
+                    match charge {
+                        Some(Ok(charge)) => {
+                            connected.insert(*pos, (node, charge));
+                        }
+                        None | Some(Err(AttachmentError::Decode)) => {
+                            // A loaded block can still establish a live witness later.
+                            self.rejected.insert(*pos);
+                        }
+                        Some(Err(_)) => {}
+                    }
+                }
+                Err(SavedBlockReadError::Busy) => {
+                    self.next = Some(*pos);
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+fn saved_marker(node: &Node, saved: SavedBlock) -> Option<BlockData> {
+    if !accepts_carrier(node.component, &saved.block) {
+        return None;
+    }
+    let marker = (NETWORK_STATE.codec.as_ref()?.decode)(&saved.attachment?).ok()?;
+    (marker.id == node.id).then_some(marker)
+}
+
+fn witness_saved(
+    host: &mut dyn ServerHost,
+    name: &str,
+    mut marker: BlockData,
+) -> Result<u32, AttachmentError> {
+    host.transaction(|host, _| {
+        if let Checkpoint::WriteAccount = reconcile(host, name, &mut marker)? {
+            if is_fuel_generator(&marker.id) {
+                // Old generators need their menu and marker migrated together while loaded.
+                return Err(AttachmentError::Decode);
+            }
+            checkpoint(host, name, &marker)?;
+        }
+        // When the account is newer, the live load will catch the marker up later.
+        witness(host, name, marker.energy_generation)?;
+        Ok(marker.charge)
+    })
 }
 
 pub(super) fn offline_charge(host: &mut dyn ServerHost, name: &str, id: &str) -> Option<u32> {
@@ -637,6 +740,13 @@ mod tests {
 
     const OVERWORLD: &str = "minecraft:overworld";
 
+    fn saved_block(block: &str, marker: &BlockData) -> SavedBlock {
+        SavedBlock {
+            block: block.to_owned(),
+            attachment: Some((NETWORK_STATE.codec.as_ref().unwrap().encode)(marker).unwrap()),
+        }
+    }
+
     #[test]
     fn an_unloaded_fuel_generator_still_belongs_to_its_loaded_regulator() {
         let mut host = FakeHost::new();
@@ -651,7 +761,7 @@ mod tests {
         let nodes = Nodes::from([(root, regulator), (remote, generator)]);
         let loaded = BTreeMap::from([(root, (&nodes[&root], 0))]);
 
-        let connected = connected_nodes(&mut host, level, &nodes, &loaded, |_, _| false);
+        let connected = connected_nodes(&mut host, level, &nodes, &loaded, |_, _| false, None);
         let mut graph = Discovery::default();
         let groups = graph.discover(&connected, 200, |_| false);
         assert_eq!(
@@ -659,6 +769,103 @@ mod tests {
             [remote]
         );
         assert_eq!(connected[&remote].1, 512);
+    }
+
+    #[test]
+    fn a_cold_relay_connects_a_saved_capacitor_and_consumer_without_loading_them() {
+        let mut initial = FakeHost::new();
+        let root = [15, 70, -1];
+        let relay = [21, 70, -1];
+        let consumer = [22, 70, -1];
+        let supply = [27, 70, -1];
+        let device = |id| imported(id, &toml::Table::new()).unwrap();
+        let mut nodes = Nodes::from([(root, device("ENERGY_REGULATOR").0)]);
+        let mut markers = BTreeMap::new();
+        for (pos, id, charge) in [
+            (relay, "ENERGY_CONNECTOR", 0),
+            (consumer, "HEATED_PRESSURE_CHAMBER", 0),
+            (supply, "SMALL_CAPACITOR", 37),
+        ] {
+            let (node, mut marker) = device(id);
+            marker.charge = charge;
+            if pos != consumer {
+                create(&mut initial, &key(OVERWORLD, pos), &mut marker).unwrap();
+            }
+            nodes.insert(pos, node);
+            markers.insert(pos, marker);
+        }
+        let mut restarted = FakeHost::new();
+        restarted.attachments = Attachments::from_nbt(initial.attachments.to_nbt());
+        let level = restarted.level.level();
+        let active = BTreeMap::from([(root, (&nodes[&root], 0))]);
+        let mut scan = ColdScan::default();
+        let mut scan_round = |host: &mut FakeHost, round| {
+            let mut cold = Vec::new();
+            let mut connected =
+                connected_nodes(host, level, &nodes, &active, |_, _| false, Some(&mut cold));
+            let mut requested = Vec::new();
+            scan.connect(host, cold, 10, &mut connected, |_, pos, target, namespace, name| {
+                assert_eq!(namespace, "slimefun");
+                requested.push(pos);
+                if pos == consumer {
+                    assert!(matches!(target, SavedBlockAttachment::ChunkEntry(key) if key == "22,70,-1"));
+                    assert_eq!(name, "plain_energy_nodes");
+                    return match round {
+                        0 => Err(SavedBlockReadError::Busy),
+                        1 => Err(SavedBlockReadError::ReadFailed),
+                        _ => Ok(Some(saved_block("minecraft:light_gray_stained_glass", &markers[&pos]))),
+                    };
+                }
+                assert!(matches!(target, SavedBlockAttachment::BlockEntity));
+                assert_eq!(name, "network_state");
+                Ok(Some(saved_block("minecraft:player_head", &markers[&pos])))
+            });
+            (connected, requested)
+        };
+        let (connected, requested) = scan_round(&mut restarted, 0);
+        assert_eq!(requested, [relay, consumer]);
+        assert_eq!(connected.len(), 2);
+        let (connected, requested) = scan_round(&mut restarted, 1);
+        assert_eq!(requested, [consumer, supply]);
+        assert_eq!(connected[&supply].1, 37);
+        assert!(!connected.contains_key(&consumer));
+        let (connected, requested) = scan_round(&mut restarted, 2);
+        assert_eq!(requested, [consumer]);
+        assert_eq!(connected.len(), 4);
+        let mut graph = Discovery::default();
+        let groups = graph.discover(&connected, 4000, |_| false);
+        assert_eq!(
+            graph.ordered_members(root, Order::Capacitor, &groups[0].2),
+            [supply]
+        );
+        assert_eq!(
+            graph.ordered_members(root, Order::Consumer, &groups[0].2),
+            [consumer]
+        );
+
+        (&mut restarted as &mut dyn ServerHost)
+            .transaction(|host, _| {
+                distribute_charge(
+                    host,
+                    level,
+                    OVERWORLD,
+                    &connected,
+                    &active,
+                    37,
+                    &[consumer, supply],
+                )
+            })
+            .unwrap();
+        let mut old_marker = markers[&consumer].clone();
+        assert!(matches!(
+            reconcile(&mut restarted, &key(OVERWORLD, consumer), &mut old_marker),
+            Ok(Checkpoint::WriteMarker)
+        ));
+        assert_eq!(old_marker.charge, 37);
+        assert_eq!(
+            offline_charge(&mut restarted, &key(OVERWORLD, supply), "SMALL_CAPACITOR"),
+            Some(0)
+        );
     }
 
     #[test]
@@ -719,6 +926,41 @@ mod tests {
         );
 
         let tagged = crate::fuel_generators::TagFuels::default();
+        let mut cold_fresh = FakeHost::new();
+        cold_fresh.registries.resolve_items(items.clone()).unwrap();
+        cold_fresh.attachments = Attachments::from_nbt(host.attachments.to_nbt());
+        assert!(fuel_inventory(&mut cold_fresh, &name, ordinary).is_none());
+        let mut saved_generator = marker.clone();
+        saved_generator.charge = 0;
+        assert_eq!(
+            witness_saved(&mut cold_fresh, &name, saved_generator),
+            Ok(512)
+        );
+        let cold_level = cold_fresh.level.level();
+        let poll = |host: &mut FakeHost| {
+            (host as &mut dyn ServerHost).transaction(|host, _| {
+                crate::factory::generate(host, cold_level, remote, ordinary, 0, &tagged)
+            })
+        };
+        assert_eq!(poll(&mut cold_fresh), Ok(0));
+        for _ in 0..80 {
+            assert_eq!(poll(&mut cold_fresh), Ok(10));
+        }
+        assert_eq!(poll(&mut cold_fresh), Ok(0));
+        assert_eq!(poll(&mut cold_fresh), Ok(0));
+        let cold_menu = fuel_inventory(&mut cold_fresh, &name, ordinary).unwrap();
+        assert!(!cold_menu.contains_key(&"19".into()));
+        assert!(!cold_menu.contains_key(&"25".into()));
+        assert!(!cold_menu.contains_key(&"has_machine_operation".into()));
+        let bucket = crate::items::Kind::Vanilla("minecraft:bucket")
+            .stack(&cold_fresh, 1)
+            .unwrap();
+        assert_eq!(
+            cold_menu.get(&"24".into()),
+            Some(&Tag::Compound(bucket.to_nbt(&cold_fresh).unwrap()))
+        );
+        assert!(cold_level.block_state(&cold_fresh, remote).is_none());
+
         let abort = (&mut host as &mut dyn ServerHost).transaction(|host, _| {
             assert_eq!(
                 crate::factory::generate(host, level, remote, ordinary, 512, &tagged),
@@ -744,7 +986,7 @@ mod tests {
             if let Some(sink_charge) = sink_charge {
                 loaded.insert(sink, (&nodes[&sink], sink_charge));
             }
-            let mut connected = connected_nodes(host, level, &nodes, &loaded, |_, _| false);
+            let mut connected = connected_nodes(host, level, &nodes, &loaded, |_, _| false, None);
             if let Some(charge) = pretend_generator_charge {
                 connected.get_mut(&remote).unwrap().1 = charge;
             }
@@ -799,17 +1041,15 @@ mod tests {
             get(&mut cold_running, &sink_name).unwrap().unwrap().charge,
             912
         );
-        cold_running.level.block_entity(remote);
-        write_marker(&mut cold_running, remote, marker.clone()).unwrap();
         assert_eq!(
-            read_data(&mut cold_running, level, remote, true)
-                .unwrap()
-                .charge,
-            0
+            witness_saved(&mut cold_running, &name, marker.clone()),
+            Ok(0)
         );
+        let cold_level = cold_running.level.level();
+        assert!(cold_level.block_state(&cold_running, remote).is_none());
         assert_eq!(
             (&mut cold_running as &mut dyn ServerHost).transaction(|host, _| {
-                crate::factory::generate(host, level, remote, ordinary, 0, &tagged)
+                crate::factory::generate(host, cold_level, remote, ordinary, 0, &tagged)
             }),
             Ok(0),
         );
@@ -918,7 +1158,7 @@ mod tests {
         witness(&mut host, &name, old_chunk.energy_generation).unwrap();
         let loaded = BTreeMap::from([(root, (&nodes[&root], 0))]);
         let discover = |host: &mut FakeHost| {
-            let connected = connected_nodes(host, level, &nodes, &loaded, |_, _| false);
+            let connected = connected_nodes(host, level, &nodes, &loaded, |_, _| false, None);
             let mut graph = Discovery::default();
             let groups = graph.discover(&connected, 4000, |_| false);
             let consumers = graph.ordered_members(root, Order::Consumer, &groups[0].2);
@@ -927,7 +1167,7 @@ mod tests {
             capacity_updates(40, &connected, &consumers)
         };
         assert_eq!(discover(&mut host), [(remote, 49)]);
-        let connected = connected_nodes(&mut host, level, &nodes, &loaded, |_, _| false);
+        let connected = connected_nodes(&mut host, level, &nodes, &loaded, |_, _| false, None);
         let mut graph = Discovery::default();
         let groups = graph.discover(&connected, 4000, |_| false);
         let members = &groups[0].2;
@@ -983,8 +1223,10 @@ mod tests {
             Ok(Checkpoint::WriteAccount)
         ));
         assert_eq!(loaded_again.charge, 44);
-        checkpoint(&mut restarted, &name, &loaded_again).unwrap();
-        witness(&mut restarted, &name, loaded_again.energy_generation).unwrap();
+        assert_eq!(
+            witness_saved(&mut restarted, &name, loaded_again.clone()),
+            Ok(44)
+        );
         let mut contradictory = loaded_again.clone();
         contradictory.charge = 64;
         assert!(reconcile(&mut restarted, &name, &mut contradictory).is_err());
@@ -999,7 +1241,7 @@ mod tests {
         );
         assert_eq!(discover(&mut host), [(remote, 64)]);
         discard(&mut host, &key(OVERWORLD, [42, 70, 0]), None).unwrap();
-        let connected = connected_nodes(&mut host, level, &nodes, &loaded, |_, _| false);
+        let connected = connected_nodes(&mut host, level, &nodes, &loaded, |_, _| false, None);
         let mut graph = Discovery::default();
         let groups = graph.discover(&connected, 4000, |_| false);
         assert!(
@@ -1014,29 +1256,57 @@ mod tests {
         let mut host = FakeHost::new();
         let pos = [-17, 70, 32];
         let name = key(OVERWORLD, pos);
-        let (_, mut first) = imported("ELECTRIC_FURNACE", &toml::Table::new()).unwrap();
+        let (node, mut first) = imported("ELECTRIC_FURNACE", &toml::Table::new()).unwrap();
         create(&mut host, &name, &mut first).unwrap();
         update_offline(&mut host, &name, &first.id, 0, 56).unwrap();
+        assert!(saved_marker(&node, saved_block("minecraft:air", &first)).is_none());
+        assert!(
+            saved_marker(
+                &node,
+                SavedBlock {
+                    block: "minecraft:furnace".to_owned(),
+                    attachment: None,
+                }
+            )
+            .is_none()
+        );
         assert!(offline_charge(&mut host, &key("minecraft:the_nether", pos), &first.id).is_none());
         RETIRED
             .lock()
             .unwrap()
             .insert(name.clone(), Some(first.energy_generation));
         assert!(offline_charge(&mut host, &name, &first.id).is_none());
+        assert_eq!(
+            witness_saved(&mut host, &name, first.clone()),
+            Err(AttachmentError::Decode)
+        );
         assert!(update_offline(&mut host, &name, &first.id, 56, 64).is_err());
         flush_retired(&mut host);
         assert!(!pending(&name));
+        let retired_save = host.attachments.to_nbt();
         let mut restarted = FakeHost::new();
-        restarted.attachments = Attachments::from_nbt(host.attachments.to_nbt());
+        restarted.attachments = Attachments::from_nbt(retired_save.clone());
         assert!(offline_charge(&mut restarted, &name, &first.id).is_none());
+        assert_eq!(
+            witness_saved(&mut restarted, &name, first.clone()),
+            Err(AttachmentError::Decode)
+        );
         assert!(reconcile(&mut restarted, &name, &mut first).is_err());
         let (_, mut second) = imported("ELECTRIC_FURNACE", &toml::Table::new()).unwrap();
         create(&mut restarted, &name, &mut second).unwrap();
         assert!(second.energy_generation > first.energy_generation);
+        assert_eq!(
+            witness_saved(&mut restarted, &name, first.clone()),
+            Err(AttachmentError::Decode)
+        );
         discard(&mut restarted, &name, Some(first.energy_generation)).unwrap();
         assert!(reconcile(&mut restarted, &name, &mut first).is_err());
         assert_eq!(offline_charge(&mut restarted, &name, &second.id), Some(0));
         assert!(update_offline(&mut restarted, &name, &second.id, 56, 60).is_err());
         assert!(offline_charge(&mut restarted, &name, "GPS_TRANSMITTER_2").is_none());
+
+        let mut chunk_saved_first = FakeHost::new();
+        chunk_saved_first.attachments = Attachments::from_nbt(retired_save);
+        assert_eq!(witness_saved(&mut chunk_saved_first, &name, second), Ok(0));
     }
 }
