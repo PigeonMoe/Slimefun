@@ -401,7 +401,9 @@ pub(super) fn menu_items(
     items[1] = button_item(host, fuel, "&7Fuel Slot", &fuel_lore);
     items[7] = button_item(host, coolant, "&bCoolant Slot", &coolant_lore);
     items[22] = match machine.family {
+        // Paper first sets the progress icon when the job advances.
         RecipeFamily::Reactor(spec) => progress(data, spec)
+            .filter(|(done, _)| *done > 0)
             .and_then(|(done, total)| {
                 paper_progress_item(host, spec.progress_icon, total.saturating_sub(done), total)
             })
@@ -2062,6 +2064,51 @@ mod tests {
             );
         }
         assert_eq!(water_sample(true, || None, || panic!("live blocks take priority")), None);
+    }
+
+    #[test]
+    fn reactor_ignition_keeps_the_slot_idle_until_the_first_advancing_round() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [
+                    "minecraft:player_head",
+                    "minecraft:nether_star",
+                    "minecraft:black_stained_glass_pane",
+                ]
+                .map(|item| Identifier::parse(item).unwrap()),
+            )
+            .unwrap();
+        for spec in [&NUCLEAR, &NETHER] {
+            let machine = ElectricMachine::for_item(spec.item.id()).unwrap();
+            let mut data = Compound::new();
+            let idle = menu_items(&host, &data, machine)[22].clone().unwrap();
+            assert_eq!(idle.item().id(&host), "minecraft:black_stained_glass_pane");
+            let mut operation = Operation {
+                fuel_index: 0,
+                progress: 0,
+                missing_water: false,
+                pending_water: false,
+                last_cold_round: None,
+            };
+            operation.store(&mut data);
+            assert_eq!(progress(&data, spec), Some((0, spec.fuels[0].ticks)));
+            assert_eq!(menu_items(&host, &data, machine)[22], Some(idle));
+
+            operation.progress = 1;
+            operation.store(&mut data);
+            let icon = menu_items(&host, &data, machine)[22].clone().unwrap();
+            let expected = paper_progress_item(
+                &host,
+                spec.progress_icon,
+                spec.fuels[0].ticks - 1,
+                spec.fuels[0].ticks,
+            )
+            .unwrap();
+            assert_eq!(icon, expected);
+            let base = spec.progress_icon.stack(&host, 1).unwrap();
+            assert_eq!(icon.item(), base.item());
+        }
     }
 
     #[test]
