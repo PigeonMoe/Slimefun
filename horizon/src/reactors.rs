@@ -162,6 +162,15 @@ fn storage(level: LevelRef, pos: Position, spec: &Reactor) -> Storage {
     }
 }
 
+fn port_storage(level: LevelRef, pos: Position) -> Storage {
+    Storage {
+        level,
+        pos,
+        plain: true,
+        fuel_generator: Some(REACTOR_ACCESS_PORT.id()),
+    }
+}
+
 pub(crate) fn coolant(host: &dyn Host, stack: &ItemStack) -> bool {
     [REACTOR_COLLANT_CELL, NETHER_ICE_COOLANT_CELL]
         .iter()
@@ -910,18 +919,7 @@ pub(crate) fn poll_cold(
         return Ok(None);
     };
     let port = [pos[0], pos[1] + 3, pos[2]];
-    let port_absent = level
-        .saved_block_at(
-            host,
-            port,
-            SavedBlockAttachment::Chunk,
-            INVENTORY.namespace,
-            INVENTORY.name,
-        )
-        .is_ok_and(|saved| {
-            saved.is_some_and(|block| block.block != REACTOR_ACCESS_PORT.material())
-        });
-    if !port_absent {
+    if crate::network_runtime::saved_reactor_port(host, level, port) != Some(false) {
         return Ok(None);
     }
     advance_cold(host, level, pos, spec, charge, world, now)
@@ -1065,13 +1063,7 @@ pub(crate) fn poll(
         // starts its operation on the following network tick.
         let fuel = next_fuel(host, &initial, spec);
         if let Some(port) = port {
-            let from = Storage {
-                level,
-                pos: port,
-                plain: true,
-                fuel_generator: None,
-            };
-            restock_fuel(host, tx, from, storage, spec)?;
+            restock_fuel(host, tx, port_storage(level, port), storage, spec)?;
         }
         if let Some((fuel_index, slot, stack)) = fuel {
             if place(level, pos, slot).extract(host, tx, &ItemResource::of(&stack), 1) != 1 {
@@ -1135,13 +1127,7 @@ pub(crate) fn poll(
     operation.missing_water = !has_water;
     if operation.progress % COOLANT_DURATION == 0 {
         if let Some(port) = port {
-            let from = Storage {
-                level,
-                pos: port,
-                plain: true,
-                fuel_generator: None,
-            };
-            restock_coolant(host, tx, from, storage, spec.coolant)?;
+            restock_coolant(host, tx, port_storage(level, port), storage, spec.coolant)?;
         }
         let data = data_at(host, storage).ok_or(())?;
         let cooled = COOLANT_SLOTS.into_iter().any(|slot| {

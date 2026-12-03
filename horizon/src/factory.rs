@@ -759,9 +759,7 @@ impl ElectricMachine {
             level,
             pos,
             plain: network_runtime::is_plain_carrier(self.carrier),
-            fuel_generator: (matches!(self.family, RecipeFamily::Fuel(_))
-                || reactors::cold_inventory(self.id))
-            .then_some(self.id),
+            fuel_generator: network_runtime::has_authoritative_menu(self.id).then_some(self.id),
         }
     }
 }

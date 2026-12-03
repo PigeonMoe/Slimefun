@@ -187,6 +187,84 @@ fn fixture_host(material: &'static str) -> OrphanHost {
 }
 
 #[test]
+fn legacy_access_port_migrates_the_plain_menu_without_refilling_it() {
+    use crate::{factory::PLAIN_INVENTORIES, network_runtime};
+
+    let mut host = fixture_host("minecraft:cyan_terracotta");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let material = Identifier::parse("minecraft:player_head").unwrap();
+    host.0.registries.resolve_items([material.clone()]).unwrap();
+    let level = host.0.level.level();
+    let pos = POSITION;
+    let holder = Holder::Chunk(column(pos));
+    let key = menu_receipt_key(pos);
+    let id = "REACTOR_ACCESS_PORT";
+    let marker = Compound::from([
+        ("id".into(), Tag::String(id.into())),
+        ("charge".into(), Tag::Int(0)),
+    ]);
+    network_runtime::PLAIN_NODES
+        .set(
+            &mut host as &mut dyn ServerHost,
+            holder,
+            Compound::from([(key.as_str().into(), Tag::Compound(marker))]),
+        )
+        .unwrap();
+    let fuel = crate::heated_pressure::URANIUM.stack(&host, 2).unwrap();
+    let menu = Compound::from([("19".into(), Tag::Compound(fuel.to_nbt(&host).unwrap()))]);
+    let neighbor = [pos[0] + 1, pos[1], pos[2]];
+    let neighbor_key = menu_receipt_key(neighbor);
+    let other_inventory = Tag::Compound(menu.clone());
+    PLAIN_INVENTORIES
+        .set(
+            &mut host as &mut dyn ServerHost,
+            holder,
+            Compound::from([
+                (key.as_str().into(), Tag::Compound(menu.clone())),
+                (neighbor_key.as_str().into(), other_inventory.clone()),
+            ]),
+        )
+        .unwrap();
+
+    let before = host.0.attachments.to_nbt();
+    let aborted = (&mut host as &mut dyn ServerHost).transaction(|host, _| {
+        assert_eq!(
+            network_runtime::fuel_inventory(host, level, pos, id),
+            Some(menu.clone())
+        );
+        Err::<(), ()>(())
+    });
+    assert!(aborted.is_err());
+    assert_eq!(host.0.attachments.to_nbt(), before);
+    assert_eq!(
+        network_runtime::fuel_inventory(&mut host, level, pos, id),
+        Some(menu)
+    );
+    let legacy = PLAIN_INVENTORIES
+        .get_existing(&mut host as &mut dyn ServerHost, holder)
+        .unwrap()
+        .unwrap();
+    assert!(!legacy.contains_key(&key.as_str().into()));
+    assert_eq!(
+        legacy.get(&neighbor_key.as_str().into()),
+        Some(&other_inventory)
+    );
+
+    assert!(network_runtime::save_fuel_inventory(
+        &mut host,
+        level,
+        pos,
+        id,
+        Compound::new()
+    ));
+    host.0.attachments = mod_api::Attachments::from_nbt(host.0.attachments.to_nbt());
+    assert_eq!(
+        network_runtime::fuel_inventory(&mut host, level, pos, id),
+        Some(Compound::new())
+    );
+}
+
+#[test]
 fn stock_heads_restore_exact_identity_and_localized_drops_idempotently() {
     let cases: [(_, _, _, &[&str]); 5] = [
         ("POWER_CRYSTAL", "misc_power_items", "&c&l能量水晶", &[]),

@@ -70,8 +70,10 @@ pub(super) fn tracked(component: Component, id: &str) -> bool {
     ) || has_authoritative_menu(id)
 }
 
-pub(super) fn has_authoritative_menu(id: &str) -> bool {
-    crate::fuel_generators::generator(id).is_some() || super::reactors::cold_inventory(id)
+pub(crate) fn has_authoritative_menu(id: &str) -> bool {
+    crate::fuel_generators::generator(id).is_some()
+        || super::reactors::cold_inventory(id)
+        || id == super::reactors::REACTOR_ACCESS_PORT.id()
 }
 
 pub(super) fn counter(data: &Compound, field: &str) -> Result<i64, AttachmentError> {
@@ -318,7 +320,7 @@ fn witness_saved(
     host.transaction(|host, _| {
         if let Checkpoint::WriteAccount = reconcile(host, name, &mut marker)? {
             if has_authoritative_menu(&marker.id) {
-                // Old generators need their menu and marker migrated together while loaded.
+                // Old menus need their inventory and marker migrated together while loaded.
                 return Err(AttachmentError::Decode);
             }
             checkpoint(host, name, &marker)?;
@@ -327,6 +329,30 @@ fn witness_saved(
         witness(host, name, marker.energy_generation)?;
         Ok(marker.charge)
     })
+}
+
+pub(super) fn witness_saved_port(
+    host: &mut dyn ServerHost,
+    name: &str,
+    saved: SavedBlock,
+) -> Result<bool, AttachmentError> {
+    let port = super::reactors::REACTOR_ACCESS_PORT;
+    if saved.block != port.material() {
+        return Ok(false);
+    }
+    let Some(attachment) = saved.attachment else {
+        return Ok(false);
+    };
+    let codec = NETWORK_STATE
+        .codec
+        .as_ref()
+        .ok_or(AttachmentError::Decode)?;
+    let marker = (codec.decode)(&attachment)?;
+    if marker.id != port.id() {
+        return Ok(false);
+    }
+    witness_saved(host, name, marker)?;
+    Ok(true)
 }
 
 pub(super) fn offline_charge(host: &mut dyn ServerHost, name: &str, id: &str) -> Option<u32> {
@@ -477,8 +503,16 @@ pub(super) fn save_fuel_inventory(
     inventory: Compound,
 ) -> Result<(), AttachmentError> {
     let mut entry = generator_account(host, name, id)?;
-    if super::reactors::cold_inventory(id) && entry.inventory.as_ref() == Some(&inventory) {
+    let port = id == super::reactors::REACTOR_ACCESS_PORT.id();
+    if (port || super::reactors::cold_inventory(id)) && entry.inventory.as_ref() == Some(&inventory)
+    {
         return Ok(());
+    }
+    if port {
+        entry.revision = entry
+            .revision
+            .checked_add(1)
+            .ok_or(AttachmentError::Decode)?;
     }
     entry.inventory = Some(inventory);
     entry.write(host, name)
@@ -846,6 +880,93 @@ mod tests {
         assert!(fuel_inventory(&mut cold, &name, id).is_none());
         assert_eq!(witness_saved(&mut cold, &name, marker), Ok(0));
         assert_eq!(fuel_inventory(&mut cold, &name, id), Some(Compound::new()));
+    }
+
+    #[test]
+    fn a_saved_reactor_access_port_owns_a_generation_bound_menu() {
+        let pos = [58, 74, 58];
+        let id = "REACTOR_ACCESS_PORT";
+        let name = key(OVERWORLD, pos);
+        let (_, mut marker) = imported(id, &toml::Table::new()).unwrap();
+        let mut warm = FakeHost::new();
+        let legacy = saved_block("minecraft:cyan_terracotta", &marker);
+        create(&mut warm, &name, &mut marker).unwrap();
+        assert_eq!(fuel_inventory(&mut warm, &name, id), Some(Compound::new()));
+
+        let menu = Compound::from([("19".into(), Tag::Compound(Compound::new()))]);
+        save_fuel_inventory(&mut warm, &name, id, menu.clone()).unwrap();
+        save_fuel_inventory(&mut warm, &name, id, menu.clone()).unwrap();
+        assert_eq!(get(&mut warm, &name).unwrap().unwrap().revision, 1);
+
+        let mut cold = FakeHost::new();
+        cold.attachments = Attachments::from_nbt(warm.attachments.to_nbt());
+        assert!(fuel_inventory(&mut cold, &name, id).is_none());
+        assert_eq!(
+            witness_saved_port(&mut cold, &name, saved_block("minecraft:stone", &marker)),
+            Ok(false),
+        );
+        assert_eq!(
+            witness_saved_port(
+                &mut cold,
+                &name,
+                SavedBlock {
+                    block: "minecraft:cyan_terracotta".into(),
+                    attachment: None
+                },
+            ),
+            Ok(false),
+        );
+        assert!(witness_saved_port(&mut cold, &name, legacy).is_err());
+        assert!(fuel_inventory(&mut cold, &name, id).is_none());
+        let saved = saved_block("minecraft:cyan_terracotta", &marker);
+        assert_eq!(
+            witness_saved_port(&mut cold, &name, saved.clone()),
+            Ok(true)
+        );
+        assert_eq!(fuel_inventory(&mut cold, &name, id), Some(menu));
+
+        let (_, mut replacement) = imported(id, &toml::Table::new()).unwrap();
+        discard(&mut cold, &name, Some(marker.energy_generation)).unwrap();
+        assert!(witness_saved_port(&mut cold, &name, saved.clone()).is_err());
+        create(&mut cold, &name, &mut replacement).unwrap();
+        assert!(replacement.energy_generation > marker.energy_generation);
+        assert!(witness_saved_port(&mut cold, &name, saved).is_err());
+        assert_eq!(fuel_inventory(&mut cold, &name, id), Some(Compound::new()));
+    }
+
+    #[test]
+    fn an_access_port_menu_write_rolls_back_with_its_reactor_menu() {
+        let port = key(OVERWORLD, [59, 74, 58]);
+        let reactor = key(OVERWORLD, [59, 71, 58]);
+        let port_id = "REACTOR_ACCESS_PORT";
+        let reactor_id = "NUCLEAR_REACTOR";
+        let mut host = FakeHost::new();
+        for (name, id) in [(&port, port_id), (&reactor, reactor_id)] {
+            let (_, mut marker) = imported(id, &toml::Table::new()).unwrap();
+            create(&mut host, name, &mut marker).unwrap();
+        }
+        let menu = Compound::from([("25".into(), Tag::Compound(Compound::new()))]);
+        save_fuel_inventory(&mut host, &port, port_id, menu.clone()).unwrap();
+        let before = host.attachments.to_nbt();
+        let move_menu = |host: &mut dyn ServerHost| {
+            save_fuel_inventory(host, &reactor, reactor_id, menu.clone())?;
+            save_fuel_inventory(host, &port, port_id, Compound::new())
+        };
+        assert!(
+            host.transaction(|host, _| {
+                move_menu(host)?;
+                Err::<(), _>(AttachmentError::Decode)
+            })
+            .is_err()
+        );
+        assert_eq!(host.attachments.to_nbt(), before);
+        host.transaction(|host, _| move_menu(host)).unwrap();
+        assert_eq!(fuel_inventory(&mut host, &reactor, reactor_id), Some(menu));
+        assert_eq!(
+            fuel_inventory(&mut host, &port, port_id),
+            Some(Compound::new())
+        );
+        assert_eq!(get(&mut host, &port).unwrap().unwrap().revision, 2);
     }
 
     #[test]

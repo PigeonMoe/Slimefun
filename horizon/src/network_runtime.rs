@@ -52,7 +52,7 @@ pub(crate) mod trash;
 pub(crate) use energy_store::{
     clear_removals as clear_energy_removals, discard_here as discard_saved_energy,
     flush_retired as flush_retired_energy, flush_retired_before_drops as flush_energy_before_drops,
-    observe_removed as observe_energy_removal,
+    has_authoritative_menu, observe_removed as observe_energy_removal,
 };
 pub(crate) use cargo_menu::{menu_click, menu_closed, register as register_cargo, use_node};
 use cargo_topology::{CargoSettings, FILTER_SLOTS};
@@ -1571,6 +1571,26 @@ pub(crate) fn factory_identity(
     .then_some(data.id)
 }
 
+/// `Some(true)` binds a verified port menu to the saved block's generation.
+/// `Some(false)` means a full saved column rules out an installed port.
+pub(crate) fn saved_reactor_port(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+) -> Option<bool> {
+    let saved = level
+        .saved_block_at(
+            host,
+            pos,
+            mod_api::SavedBlockAttachment::ChunkEntry(plain_network::key(pos)),
+            plain_network::NODES.namespace,
+            plain_network::NODES.name,
+        )
+        .ok()??;
+    let key = energy_store::level_key(host, level, pos).ok()?;
+    energy_store::witness_saved_port(host, &key, saved).ok()
+}
+
 pub(crate) fn saved_factory_identity(
     level: &dyn LevelHost,
     dimension: &str,
@@ -1883,11 +1903,14 @@ pub(crate) fn fuel_inventory_for_drops(
 }
 
 fn raw_block_data(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> Option<BlockData> {
-    if level
+    if let Some(carrier) = level
         .block(host, pos)
-        .is_some_and(|actual| is_plain_carrier(&actual.id(host)))
+        .map(|actual| actual.id(host))
+        .filter(|actual| is_plain_carrier(actual))
     {
-        plain_network::read(host, level, pos)
+        let data = plain_network::read(host, level, pos)?;
+        let port = reactors::REACTOR_ACCESS_PORT;
+        (data.id != port.id() || carrier == port.material()).then_some(data)
     } else {
         host.block_entity(level, pos)?;
         NETWORK_STATE.get_existing(host, Holder::BlockEntity(pos)).ok()?
@@ -2023,7 +2046,9 @@ fn connected_nodes<'a>(
             {
                 let _ = energy_store::discard_missing(host, level, pos, &node.id);
             }
-        } else if let Ok(name) = energy_store::level_key(host, level, pos) {
+        } else if node.family() != Network::Independent
+            && let Ok(name) = energy_store::level_key(host, level, pos)
+        {
             if let Some(charge) = energy_store::offline_charge(host, &name, &node.id) {
                 connected.insert(pos, (node, charge));
             } else if let Some(cold) = cold.as_deref_mut() {
