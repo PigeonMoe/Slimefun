@@ -493,7 +493,7 @@ impl ElectricMachine {
             return Some(Self {
                 id: reactors::REACTOR_ACCESS_PORT.id(),
                 carrier: reactors::REACTOR_ACCESS_PORT.material(),
-                title: "Reactor Access Port",
+                title: "&2Reactor Access Port",
                 cost: 0,
                 work_ticks: 0,
                 research: &reactors::ACCESS_RESEARCH,
@@ -687,6 +687,17 @@ impl ElectricMachine {
         )
     }
 
+    fn menu_title(self, guide: &Guide) -> Text {
+        match self.family {
+            RecipeFamily::Assembler(spec) => assemblers::menu_title(spec),
+            RecipeFamily::OilPump => guide.server_item_menu_title(self.id, self.title),
+            RecipeFamily::Reactor(_) | RecipeFamily::ReactorPort => {
+                crate::hologram_projector::colored_label(self.title)
+            }
+            _ => Text::literal(self.title),
+        }
+    }
+
     fn menu_slots(self) -> &'static [usize] {
         if matches!(self.family, RecipeFamily::Assembler(_)) {
             return assemblers::MENU_SLOTS;
@@ -846,11 +857,7 @@ pub(crate) fn open(
     let view = ViewState::read(host, storage, furnace, &data);
     let items = view.items(host, &data, furnace);
     let rows = (items.len() / 9) as u8;
-    let title = match furnace.family {
-        RecipeFamily::Assembler(spec) => assemblers::menu_title(spec),
-        RecipeFamily::OilPump => guide.server_item_menu_title(furnace.id, furnace.title),
-        _ => Text::literal(furnace.title),
-    };
+    let title = furnace.menu_title(guide);
     let opened = match entity {
         Some(entity) if !storage.plain => host.open_block_inventory_menu(
             player,
@@ -3395,6 +3402,25 @@ mod tests {
             assert!(!controls.restore(&mut local));
             assert!(assemblers::Controls::read(&local) == edited);
             assert!(stack_in(&host, &local, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn reactor_menus_keep_the_fixed_paper_title_and_color_in_chinese() {
+        let guide = Guide::default();
+        let options = toml::from_str("language = 'zh-CN'").unwrap();
+        guide.configure_languages(Some(&options));
+        for (id, title) in [
+            ("NUCLEAR_REACTOR", "&2Nuclear Reactor"),
+            ("NETHERSTAR_REACTOR", "&fNether Star Reactor"),
+            ("REACTOR_ACCESS_PORT", "&2Reactor Access Port"),
+        ] {
+            let machine = ElectricMachine::for_item(id).unwrap();
+            assert_eq!(
+                machine.menu_title(&guide),
+                crate::hologram_projector::colored_label(title),
+                "{id}"
+            );
         }
     }
 

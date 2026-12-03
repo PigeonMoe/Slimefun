@@ -13,6 +13,7 @@ use super::{
 use crate::{
     elemental_staves::LAVA_CRYSTAL,
     heated_pressure::{BOOSTED_URANIUM, NETHER_ICE_COOLANT_CELL, PLUTONIUM, URANIUM},
+    hologram_projector::{colored_lore, plain_label},
     items::{
         CORINTHIAN_BRONZE_INGOT, ELECTRIC_MOTOR, HeadTexture, Kind, LEAD_INGOT, REINFORCED_PLATE,
         item,
@@ -116,7 +117,7 @@ const STAR: Kind = Kind::Vanilla("minecraft:nether_star");
 static NUCLEAR: Reactor = Reactor {
     item: NUCLEAR_REACTOR,
     progress_icon: LAVA_CRYSTAL,
-    title: "Nuclear Reactor",
+    title: "&2Nuclear Reactor",
     research: &NUCLEAR_RESEARCH,
     capacity: 16_384,
     generation: 250,
@@ -131,7 +132,7 @@ static NUCLEAR: Reactor = Reactor {
 static NETHER: Reactor = Reactor {
     item: NETHERSTAR_REACTOR,
     progress_icon: STAR,
-    title: "Nether Star Reactor",
+    title: "&fNether Star Reactor",
     research: &NETHER_RESEARCH,
     capacity: 32_768,
     generation: 512,
@@ -332,30 +333,70 @@ pub(super) fn menu_items(
     for (index, &slot) in SLOTS.iter().enumerate() {
         items[slot] = stack_in(host, data, index);
     }
-    let (fuel, coolant) = match machine.family {
-        RecipeFamily::Reactor(spec) => (spec.fuels[0].kind, spec.coolant),
-        _ => (URANIUM, REACTOR_COLLANT_CELL),
+    let (fuel, coolant, fuel_lore, coolant_lore) = match machine.family {
+        RecipeFamily::Reactor(spec) => (
+            spec.fuels[0].kind,
+            spec.coolant,
+            [
+                "",
+                "&fThis Slot accepts radioactive Fuel such as:",
+                "&2Uranium &for &aNeptunium",
+            ],
+            [
+                "",
+                "&fThis Slot accepts Coolant Cells",
+                "&4Without any Coolant Cells, your Reactor",
+                "&4will explode",
+            ],
+        ),
+        _ => (
+            URANIUM,
+            REACTOR_COLLANT_CELL,
+            [
+                "",
+                "&rThis Slot accepts radioactive Fuel such as:",
+                "&2Uranium &ror &aNeptunium",
+            ],
+            [
+                "",
+                "&rThis Slot accepts Coolant Cells",
+                "&4Without any Coolant Cells, your Reactor",
+                "&4will explode",
+            ],
+        ),
     };
-    items[1] = named_item(host, fuel, "Fuel Slot");
-    items[7] = named_item(host, coolant, "Coolant Slot");
+    items[1] = button_item(host, fuel, "&7Fuel Slot", &fuel_lore);
+    items[7] = button_item(host, coolant, "&bCoolant Slot", &coolant_lore);
     items[22] = match machine.family {
         RecipeFamily::Reactor(spec) => progress(data, spec)
             .and_then(|(done, total)| {
                 paper_progress_item(host, spec.progress_icon, total.saturating_sub(done), total)
             })
             .or_else(|| display_item(host, "minecraft:black_stained_glass_pane", " ")),
-        _ => named_item(host, PLUTONIUM, "Byproduct Slot"),
+        _ => button_item(
+            host,
+            PLUTONIUM,
+            "&7Byproduct Slot",
+            &[
+                "",
+                "&rThis Slot contains the Reactor's Byproduct",
+                "&rsuch as &aNeptunium &ror &7Plutonium",
+            ],
+        ),
     };
     items
 }
 
-fn named_item(host: &dyn Host, kind: Kind, title: &str) -> Option<ItemStack> {
+fn button_item(host: &dyn Host, kind: Kind, title: &str, lore: &[&str]) -> Option<ItemStack> {
     let mut stack = kind.stack(host, 1)?;
     stack
-        .apply_components(&Compound::from([(
-            "minecraft:custom_name".into(),
-            Tag::String(title.into()),
-        )]))
+        .apply_components(&Compound::from([
+            ("minecraft:custom_name".into(), colored_lore(title)),
+            (
+                "minecraft:lore".into(),
+                Tag::List(lore.iter().map(|line| colored_lore(line)).collect()),
+            ),
+        ]))
         .ok()?;
     Some(stack)
 }
@@ -377,6 +418,81 @@ pub(super) fn link(
     linked.then_some(paired)
 }
 
+#[derive(Clone, Copy)]
+struct Button {
+    icon: Kind,
+    title: &'static str,
+    lore: &'static [&'static str],
+}
+
+impl Button {
+    fn stack(self, host: &dyn Host) -> Option<ItemStack> {
+        button_item(host, self.icon, self.title, self.lore)
+    }
+}
+
+const ELECTRICITY_FOCUS: Button = Button {
+    icon: NUCLEAR_REACTOR,
+    title: "&7Focus: &eElectricity",
+    lore: &[
+        "",
+        "&6Your Reactor will focus on Power Generation",
+        "&6If your Energy Network doesn't need Power",
+        "&6it will not produce any either",
+        "",
+        "&7⇨ Click to change the Focus to &eProduction",
+    ],
+};
+const PRODUCTION_FOCUS: Button = Button {
+    icon: PLUTONIUM,
+    title: "&7Focus: &eProduction",
+    lore: &[
+        "",
+        "&6Your Reactor will focus on producing goods",
+        "&6If your Energy Network doesn't need Power",
+        "&6it will continue to run and simply will",
+        "&6not generate any Power in the mean time",
+        "",
+        "&7⇨ Click to change the Focus to &ePower Generation",
+    ],
+};
+const LINKED_WOOL: &str = "minecraft:green_wool";
+const UNLINKED_WOOL: &str = "minecraft:red_wool";
+
+fn link_button(reactor: bool, linked: bool) -> Button {
+    let material = if linked { LINKED_WOOL } else { UNLINKED_WOOL };
+    let title = if reactor {
+        "&7Access Port"
+    } else {
+        "&7Reactor"
+    };
+    let lore: &[&str] = match (reactor, linked) {
+        (true, true) => &["", "&6Detected", "", "&7> Click to view Access Port"],
+        (false, true) => &["", "&6Detected", "", "&7> Click to view Reactor"],
+        (true, false) => &[
+            "",
+            "&cNot detected",
+            "",
+            "&7Access Port must be",
+            "&7placed 3 blocks above",
+            "&7a reactor!",
+        ],
+        (false, false) => &[
+            "",
+            "&cNot detected",
+            "",
+            "&7Reactor must be",
+            "&7placed 3 blocks below",
+            "&7the access port!",
+        ],
+    };
+    Button {
+        icon: Kind::Vanilla(material),
+        title,
+        lore,
+    }
+}
+
 /// Paper adds these buttons to each instance after the preset is built, so
 /// BlockMenu.save includes them among the inventory slots. Their state is derived
 /// from the block metadata and adjacent reactor, and we recreate both buttons.
@@ -391,33 +507,9 @@ pub(super) fn paper_control(
     }
     let reactor = matches!(machine.family, RecipeFamily::Reactor(_));
     if slot == 4 && reactor {
-        return (NUCLEAR_REACTOR.matches(host, stack)
-            && paper_button(
-                stack,
-                "Focus: Electricity",
-                &[
-                    "",
-                    "Your Reactor will focus on Power Generation",
-                    "If your Energy Network doesn't need Power",
-                    "it will not produce any either",
-                    "",
-                    "⇨ Click to change the Focus to Production",
-                ],
-            ))
-            || (PLUTONIUM.matches(host, stack)
-                && paper_button(
-                    stack,
-                    "Focus: Production",
-                    &[
-                        "",
-                        "Your Reactor will focus on producing goods",
-                        "If your Energy Network doesn't need Power",
-                        "it will continue to run and simply will",
-                        "not generate any Power in the mean time",
-                        "",
-                        "⇨ Click to change the Focus to Power Generation",
-                    ],
-                ));
+        return [ELECTRICITY_FOCUS, PRODUCTION_FOCUS]
+            .into_iter()
+            .any(|button| button.icon.matches(host, stack) && paper_button(stack, button));
     }
     if slot != 49
         || !stack
@@ -426,47 +518,15 @@ pub(super) fn paper_control(
     {
         return false;
     }
-    let title = if reactor { "Access Port" } else { "Reactor" };
-    match (stack.item().id(host).as_str(), reactor) {
-        ("minecraft:green_wool", true) => paper_button(
-            stack,
-            title,
-            &["", "Detected", "", "> Click to view Access Port"],
-        ),
-        ("minecraft:green_wool", false) => paper_button(
-            stack,
-            title,
-            &["", "Detected", "", "> Click to view Reactor"],
-        ),
-        ("minecraft:red_wool", true) => paper_button(
-            stack,
-            title,
-            &[
-                "",
-                "Not detected",
-                "",
-                "Access Port must be",
-                "placed 3 blocks above",
-                "a reactor!",
-            ],
-        ),
-        ("minecraft:red_wool", false) => paper_button(
-            stack,
-            title,
-            &[
-                "",
-                "Not detected",
-                "",
-                "Reactor must be",
-                "placed 3 blocks below",
-                "the access port!",
-            ],
-        ),
-        _ => false,
-    }
+    let linked = match stack.item().id(host).as_str() {
+        LINKED_WOOL => true,
+        UNLINKED_WOOL => false,
+        _ => return false,
+    };
+    paper_button(stack, link_button(reactor, linked))
 }
 
-fn paper_button(stack: &ItemStack, title: &str, expected_lore: &[&str]) -> bool {
+fn paper_button(stack: &ItemStack, button: Button) -> bool {
     let Some(parts) = stack.components().map(|components| components.as_nbt()) else {
         return false;
     };
@@ -475,15 +535,15 @@ fn paper_button(stack: &ItemStack, title: &str, expected_lore: &[&str]) -> bool 
     };
     let same_text = |tag: &Tag, expected: &str| {
         crate::network_runtime::paper_text(tag)
-            .is_some_and(|text| crate::guide::strip_colors(&text) == expected)
+            .is_some_and(|text| crate::guide::strip_colors(&text) == plain_label(expected))
     };
     parts
         .get(&"minecraft:custom_name".into())
-        .is_some_and(|name| same_text(name, title))
-        && lore.len() == expected_lore.len()
+        .is_some_and(|name| same_text(name, button.title))
+        && lore.len() == button.lore.len()
         && lore
             .iter()
-            .zip(expected_lore)
+            .zip(button.lore)
             .all(|(line, expected)| same_text(line, expected))
 }
 
@@ -496,20 +556,14 @@ pub(super) fn decorate_controls(
 ) {
     let reactor = matches!(machine.family, RecipeFamily::Reactor(_));
     if reactor {
-        let (icon, label) = if production {
-            (PLUTONIUM, "Focus: Production")
+        let focus = if production {
+            PRODUCTION_FOCUS
         } else {
-            (NUCLEAR_REACTOR, "Focus: Electricity")
+            ELECTRICITY_FOCUS
         };
-        items[4] = named_item(host, icon, label);
+        items[4] = focus.stack(host);
     }
-    let title = if reactor { "Access Port" } else { "Reactor" };
-    let (palette, status) = if linked {
-        ("minecraft:green_wool", "Detected")
-    } else {
-        ("minecraft:red_wool", "Not detected")
-    };
-    items[49] = display_item(host, palette, &format!("{title}: {status}"));
+    items[49] = link_button(reactor, linked).stack(host);
 }
 
 #[derive(Default)]
@@ -826,6 +880,164 @@ fn move_stack(
 mod tests {
     use super::*;
     use mod_api::{Identifier, testing::FakeHost};
+
+    #[test]
+    fn reactor_menus_restore_the_original_paper_button_descriptions() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [
+                    "minecraft:player_head",
+                    "minecraft:nether_star",
+                    "minecraft:red_wool",
+                    "minecraft:green_wool",
+                ]
+                .map(|item| Identifier::parse(item).unwrap()),
+            )
+            .unwrap();
+        let check = |items: &[Option<ItemStack>], slot: usize, title: &str, lore: &[&str]| {
+            let item = items[slot].as_ref().unwrap();
+            let parts = item.components().unwrap().as_nbt();
+            assert_eq!(
+                parts.get(&"minecraft:custom_name".into()),
+                Some(&colored_lore(title)),
+                "slot {slot}"
+            );
+            let expected = lore.iter().map(|line| colored_lore(line)).collect();
+            assert_eq!(
+                parts.get(&"minecraft:lore".into()),
+                Some(&Tag::List(expected)),
+                "slot {slot}"
+            );
+        };
+
+        let machine = ElectricMachine::for_item(NUCLEAR_REACTOR.id()).unwrap();
+        let mut items = menu_items(&host, &Compound::new(), machine);
+        decorate_controls(&host, &mut items, machine, false, false);
+        check(
+            &items,
+            1,
+            "&7Fuel Slot",
+            &[
+                "",
+                "&fThis Slot accepts radioactive Fuel such as:",
+                "&2Uranium &for &aNeptunium",
+            ],
+        );
+        check(
+            &items,
+            7,
+            "&bCoolant Slot",
+            &[
+                "",
+                "&fThis Slot accepts Coolant Cells",
+                "&4Without any Coolant Cells, your Reactor",
+                "&4will explode",
+            ],
+        );
+        check(
+            &items,
+            4,
+            "&7Focus: &eElectricity",
+            &[
+                "",
+                "&6Your Reactor will focus on Power Generation",
+                "&6If your Energy Network doesn't need Power",
+                "&6it will not produce any either",
+                "",
+                "&7⇨ Click to change the Focus to &eProduction",
+            ],
+        );
+        check(
+            &items,
+            49,
+            "&7Access Port",
+            &[
+                "",
+                "&cNot detected",
+                "",
+                "&7Access Port must be",
+                "&7placed 3 blocks above",
+                "&7a reactor!",
+            ],
+        );
+        let icon = items[4].as_ref().unwrap();
+        let stock = NUCLEAR_REACTOR.stack(&host, 1).unwrap();
+        assert!(NUCLEAR_REACTOR.matches(&host, icon));
+        for field in ["minecraft:custom_data", "minecraft:profile"] {
+            assert_eq!(
+                icon.components().unwrap().as_nbt().get(&field.into()),
+                stock.components().unwrap().as_nbt().get(&field.into())
+            );
+        }
+        assert!(paper_control(&host, machine, 4, icon));
+        assert!(paper_control(
+            &host,
+            machine,
+            49,
+            items[49].as_ref().unwrap()
+        ));
+
+        decorate_controls(&host, &mut items, machine, true, true);
+        check(
+            &items,
+            4,
+            "&7Focus: &eProduction",
+            &[
+                "",
+                "&6Your Reactor will focus on producing goods",
+                "&6If your Energy Network doesn't need Power",
+                "&6it will continue to run and simply will",
+                "&6not generate any Power in the mean time",
+                "",
+                "&7⇨ Click to change the Focus to &ePower Generation",
+            ],
+        );
+        check(
+            &items,
+            49,
+            "&7Access Port",
+            &["", "&6Detected", "", "&7> Click to view Access Port"],
+        );
+        assert!(PLUTONIUM.matches(&host, items[4].as_ref().unwrap()));
+
+        let port = ElectricMachine::for_item(REACTOR_ACCESS_PORT.id()).unwrap();
+        let mut items = menu_items(&host, &Compound::new(), port);
+        decorate_controls(&host, &mut items, port, false, false);
+        check(
+            &items,
+            22,
+            "&7Byproduct Slot",
+            &[
+                "",
+                "&rThis Slot contains the Reactor's Byproduct",
+                "&rsuch as &aNeptunium &ror &7Plutonium",
+            ],
+        );
+        check(
+            &items,
+            49,
+            "&7Reactor",
+            &[
+                "",
+                "&cNot detected",
+                "",
+                "&7Reactor must be",
+                "&7placed 3 blocks below",
+                "&7the access port!",
+            ],
+        );
+        assert!(paper_control(&host, port, 49, items[49].as_ref().unwrap()));
+        decorate_controls(&host, &mut items, port, false, true);
+        check(
+            &items,
+            49,
+            "&7Reactor",
+            &["", "&6Detected", "", "&7> Click to view Reactor"],
+        );
+    }
 
     #[test]
     fn a_saved_neighbor_supplies_the_same_water_sample_as_a_live_neighbor() {
