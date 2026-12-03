@@ -845,7 +845,7 @@ pub(crate) fn poll_cold(
     spec: &'static Reactor,
     charge: u32,
 ) -> Result<Option<Poll>, ()> {
-    let (Some(world), Some(paid_at)) = (level.world_uuid(host), level.game_time(host)) else {
+    let (Some(world), Some(now)) = (level.world_uuid(host), level.game_time(host)) else {
         return Ok(None);
     };
     let port = [pos[0], pos[1] + 3, pos[2]];
@@ -863,7 +863,7 @@ pub(crate) fn poll_cold(
     if !port_absent {
         return Ok(None);
     }
-    advance_cold(host, level, pos, spec, charge, world, paid_at)
+    advance_cold(host, level, pos, spec, charge, world, now)
 }
 
 fn advance_cold(
@@ -873,9 +873,9 @@ fn advance_cold(
     spec: &'static Reactor,
     charge: u32,
     world: u128,
-    paid_at: i64,
+    now: i64,
 ) -> Result<Option<Poll>, ()> {
-    let Some((generation, false)) =
+    let Some((generation, production_mode)) =
         crate::network_runtime::reactor_authority(host, level, pos, spec.item.id())
     else {
         return Ok(None);
@@ -893,21 +893,21 @@ fn advance_cold(
                 progress: 0,
                 missing_water: false,
                 pending_water: false,
-                last_cold_round: Some(paid_at),
+                last_cold_round: Some(now),
             }
             .store(&mut data);
             save(host, storage, data).then_some(()).ok_or(())?;
         }
         return Ok(Some(result));
     };
-    if operation.pending_water || operation.last_cold_round.is_some_and(|last| paid_at <= last) {
+    if operation.pending_water || operation.last_cold_round.is_some_and(|last| now <= last) {
         return Ok(Some(result));
     }
     let mut deferred = Deferred {
         world,
         generation,
         reactor: spec,
-        scheduled_at: paid_at,
+        scheduled_at: now,
         wither: spec.withers,
         action: DeferredAction::WitherOnly,
     };
@@ -936,9 +936,10 @@ fn advance_cold(
         result.deferred = spec.withers.then_some(deferred);
         return Ok(Some(result));
     }
-    if spec.capacity.saturating_sub(charge) < spec.generation {
+    let can_generate = spec.capacity.saturating_sub(charge) >= spec.generation;
+    if !can_generate && !production_mode {
         if spec.withers {
-            operation.last_cold_round = Some(paid_at);
+            operation.last_cold_round = Some(now);
             operation.store(&mut data);
             save(host, storage, data).then_some(()).ok_or(())?;
             result.deferred = Some(deferred);
@@ -947,7 +948,7 @@ fn advance_cold(
     }
 
     operation.progress += 1;
-    operation.last_cold_round = Some(paid_at);
+    operation.last_cold_round = Some(now);
     if operation.progress % COOLANT_DURATION == 0 {
         let coolant = COOLANT_SLOTS.into_iter().find_map(|slot| {
             stack_in(host, &data, slot)
@@ -970,7 +971,10 @@ fn advance_cold(
     operation.pending_water = true;
     operation.store(&mut data);
     save(host, storage, data).then_some(()).ok_or(())?;
-    result.energy = spec.generation;
+    // Paper can advance a Production job even when its own buffer is full.
+    if can_generate {
+        result.energy = spec.generation;
+    }
     deferred.action = DeferredAction::Water {
         progress: operation.progress,
         selected: None,
@@ -1335,6 +1339,137 @@ mod tests {
             &mut pending,
             apply_wither,
         ));
+    }
+
+    #[test]
+    fn a_cold_production_reactor_uses_fuel_and_coolant_with_no_new_charge() {
+        use mod_api::{Attachments, HostTransaction, testing::FakeLevel};
+
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let level = host.level.level();
+        let pos = [56, 64, 56];
+        let full = NUCLEAR.capacity;
+        let metadata = toml::Table::from_iter([
+            ("reactor-mode".into(), "PRODUCTION".into()),
+            ("energy-charge".into(), full.to_string().into()),
+        ]);
+        host.level.block_entity(pos);
+        let mut networks = crate::network_runtime::Networks::default();
+        networks.bind_fixture_node(&mut host, level, pos, NUCLEAR.item.id(), &metadata, true);
+        let storage = storage(level, pos, &NUCLEAR);
+        let mut menu = Compound::new();
+        assert!(write_stack(&host, &mut menu, 0, URANIUM.stack(&host, 2)));
+        assert!(write_stack(
+            &host,
+            &mut menu,
+            3,
+            REACTOR_COLLANT_CELL.stack(&host, 2),
+        ));
+        assert!(save(&mut host, storage, menu));
+        host.level = FakeLevel::new("minecraft:overworld");
+
+        let poll = |host: &mut FakeHost, tick, charge| {
+            host.transaction(|state, _| advance_cold(state, level, pos, &NUCLEAR, charge, 1, tick))
+                .unwrap()
+                .expect("a verified reactor can run in Production focus while cold")
+        };
+        let start = poll(&mut host, 149, full);
+        assert_eq!(start.energy, 0);
+        assert!(start.deferred.is_none());
+        let started = data_at(&mut host, storage).unwrap();
+        assert_eq!(stack_in(&host, &started, 0).unwrap().count(), 1);
+        assert_eq!(progress(&started, &NUCLEAR), Some((0, 2400)));
+
+        let try_progress = host.transaction(|state, _| {
+            let outcome = advance_cold(state, level, pos, &NUCLEAR, full, 1, 159)?.unwrap();
+            assert_eq!(outcome.energy, 0);
+            assert!(outcome.deferred.is_some());
+            Err::<(), ()>(())
+        });
+        assert!(try_progress.is_err());
+        assert_eq!(data_at(&mut host, storage), Some(started));
+
+        let progress_with_full_buffer = poll(&mut host, 159, full);
+        assert_eq!(progress_with_full_buffer.energy, 0);
+        assert!(!progress_with_full_buffer.melt);
+        let mut pending = progress_with_full_buffer.deferred.unwrap();
+        assert!(matches!(
+            pending.action,
+            DeferredAction::Water { progress: 1, .. }
+        ));
+        assert!(poll(&mut host, 159, full).deferred.is_none());
+
+        let done = |host: &mut FakeHost, steps| {
+            let mut data = data_at(host, storage).unwrap();
+            let mut operation = Operation::load(&data, &NUCLEAR).unwrap().unwrap();
+            operation.finish_water(true);
+            operation.progress = steps;
+            operation.store(&mut data);
+            assert!(save(host, storage, data));
+        };
+        done(&mut host, COOLANT_DURATION - 1);
+        let cooled = poll(&mut host, 649, full);
+        assert_eq!(cooled.energy, 0);
+        assert!(matches!(
+            cooled.deferred.unwrap().action,
+            DeferredAction::Water {
+                progress: COOLANT_DURATION,
+                ..
+            }
+        ));
+        let data = data_at(&mut host, storage).unwrap();
+        assert_eq!(stack_in(&host, &data, 3).unwrap().count(), 1);
+
+        done(&mut host, COOLANT_DURATION);
+        let with_storage_headroom = poll(&mut host, 659, full - NUCLEAR.generation);
+        assert_eq!(with_storage_headroom.energy, 250);
+        assert!(with_storage_headroom.deferred.is_some());
+
+        done(&mut host, NUCLEAR.fuels[0].ticks);
+        let completed = poll(&mut host, 24_159, full);
+        assert_eq!(completed.energy, 0);
+        assert!(completed.deferred.is_none());
+        let finished = data_at(&mut host, storage).unwrap();
+        assert!(NEPTUNIUM.matches(&host, &stack_in(&host, &finished, OUTPUT).unwrap()));
+        assert_eq!(progress(&finished, &NUCLEAR), None);
+
+        assert_eq!(poll(&mut host, 24_169, full).energy, 0);
+        host.attachments = Attachments::from_nbt(host.attachments.to_nbt());
+        host.level.block_entity(pos);
+        assert_eq!(
+            crate::network_runtime::charge(&mut host, level, pos),
+            Some(full)
+        );
+        let restarted = data_at(&mut host, storage).unwrap();
+        assert_eq!(progress(&restarted, &NUCLEAR), None);
+        assert!(stack_in(&host, &restarted, 0).is_none());
+        assert!(NEPTUNIUM.matches(&host, &stack_in(&host, &restarted, OUTPUT).unwrap()));
+        assert_eq!(
+            crate::network_runtime::reactor_production(&mut host, level, pos),
+            Some(true)
+        );
+
+        networks.bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            NUCLEAR.item.id(),
+            &toml::Table::new(),
+            true,
+        );
+        assert!(!retry_deferred(
+            &mut host,
+            level,
+            pos,
+            24_170,
+            &Rolls::default(),
+            &mut pending,
+            |_, _, _| panic!("the previous generation must not apply its callback"),
+        ));
+        assert!(data_at(&mut host, storage).unwrap().is_empty());
     }
 
     #[test]
