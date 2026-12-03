@@ -13,6 +13,8 @@ use mod_api::{
 };
 
 use crate::{
+    guide::{Guide, Language},
+    hologram_projector::colored_lore,
     items::{ELECTRIC_MOTOR, HeadTexture, Kind, REDSTONE_ALLOY, item, item_id, text},
     network_recipes::{BLISTERING_INGOT_3, CARGO_MOTOR},
     network_runtime,
@@ -209,6 +211,10 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
 const PREVIEW_SLOTS: [usize; 9] = [11, 12, 13, 20, 21, 22, 29, 30, 31];
 const RESULT: usize = 24;
 const CONTROL: usize = 49;
+const EXCLAMATION_MARK: HeadTexture = HeadTexture {
+    profile: [984116564, -2138688693, -1776057054, 1926428344],
+    value: "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlLzJlM2Y1MGJhNjJjYmRhM2VjZjU0NzliNjJmZWRlYmQ2MWQ3NjU4OTc3MWNjMTkyODZiZjI3NDVjZDcxZTQ3YzYifX19",
+};
 const PREVIOUS: usize = 46;
 const NEXT: usize = 52;
 const PREVIEW_TICKS: i64 = 14;
@@ -747,6 +753,7 @@ struct Viewer {
     body: BlockEntityRef,
     window: i32,
     variant: Variant,
+    language: Language,
     saved: Selection,
     candidate: Option<Pages>,
     preview_start: i64,
@@ -813,6 +820,39 @@ fn page_icon(
     Some(icon)
 }
 
+fn recipe_control(
+    host: &dyn Host,
+    language: Language,
+    candidate: bool,
+    disabled: bool,
+) -> Option<ItemStack> {
+    let mut components = Compound::new();
+    let (material, name) = if candidate {
+        (
+            "minecraft:crafting_table",
+            colored_lore(&format!("&a{}", language.auto_crafter_select())),
+        )
+    } else {
+        let mut lines = language.auto_crafter_tooltips(disabled);
+        let name = colored_lore(lines.next()?);
+        components.insert(
+            "minecraft:lore".into(),
+            Tag::List(lines.map(colored_lore).collect()),
+        );
+        let material = if disabled {
+            components.insert("minecraft:profile".into(), EXCLAMATION_MARK.component());
+            "minecraft:player_head"
+        } else {
+            "minecraft:barrier"
+        };
+        (material, name)
+    };
+    components.insert("minecraft:custom_name".into(), name);
+    let mut control = Kind::Vanilla(material).stack(host, 1)?;
+    control.set_components(components).ok()?;
+    Some(control)
+}
+
 fn preview(
     host: &dyn Host,
     recipe: &RecipeView<'_>,
@@ -820,6 +860,7 @@ fn preview(
     candidate: Option<&Pages>,
     disabled: bool,
     frame: usize,
+    language: Language,
 ) -> Vec<Option<ItemStack>> {
     let background = named_icon(host, "minecraft:gray_stained_glass_pane", " ", "gray");
     let mut items = vec![background; 54];
@@ -834,22 +875,7 @@ fn preview(
         items[PREVIOUS] = page_icon(host, "⇦ Previous page", current, total, current > 1);
         items[NEXT] = page_icon(host, "Next page ⇨", current, total, current < total);
     }
-    let (control, label, color) = if candidate.is_some() {
-        ("minecraft:crafting_table", "Select this recipe", "green")
-    } else if disabled {
-        (
-            "minecraft:redstone_torch",
-            "Disabled. Click to resume or right-click to delete.",
-            "red",
-        )
-    } else {
-        (
-            "minecraft:barrier",
-            "Enabled. Click to pause or right-click to delete.",
-            "green",
-        )
-    };
-    items[CONTROL] = named_icon(host, control, label, color);
+    items[CONTROL] = recipe_control(host, language, candidate.is_some(), disabled);
     items
 }
 
@@ -904,6 +930,7 @@ fn present(
     variant: Variant,
     saved: Selection,
     candidate: Option<Pages>,
+    language: Language,
 ) -> Result<(), &'static str> {
     let selected = chosen_key(&saved, candidate.as_ref())
         .ok_or("Sneak and right-click with the item to set an Auto-Crafter recipe.")?;
@@ -922,6 +949,7 @@ fn present(
         candidate.as_ref(),
         saved.disabled,
         0,
+        language,
     );
     let preview_start = level.game_time(host).unwrap_or_default();
     let window = host
@@ -943,6 +971,7 @@ fn present(
                 body,
                 window,
                 variant,
+                language,
                 saved,
                 candidate,
                 preview_start,
@@ -984,6 +1013,7 @@ fn candidates(host: &dyn Host, variant: Variant, item: &ItemStack) -> Result<Pag
 }
 
 pub(crate) fn use_at(
+    guide: &Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
@@ -996,6 +1026,7 @@ pub(crate) fn use_at(
     else {
         return false;
     };
+    let language = guide.player_language(host, player);
     let activate = |host: &mut dyn ServerHost| {
         if !research::can_use(host, player, &RESEARCH) {
             return Err("Unlock the Auto-Crafter with /sf research auto_crafting.");
@@ -1019,7 +1050,7 @@ pub(crate) fn use_at(
         } else {
             None
         };
-        present(host, player, level, pos, variant, selected, candidate)
+        present(host, player, level, pos, variant, selected, candidate, language)
     };
     if let Err(message) = activate(host) {
         tell(host, player, message);
@@ -1101,6 +1132,7 @@ fn apply_click(
             viewer.variant,
             saved,
             None,
+            viewer.language,
         );
     }
     let message = if button == 1 {
@@ -1138,6 +1170,7 @@ fn send_preview(
         viewer.candidate.as_ref(),
         viewer.saved.disabled,
         frame,
+        viewer.language,
     );
     host.menu_set_items(uuid, viewer.window, items)
         .map_err(|_| "The Auto-Crafter preview could not be updated.")
@@ -1433,6 +1466,79 @@ mod tests {
             .unwrap();
         assert_eq!(contents.slots[0].as_ref(), boots.stack(&host, 1).as_ref());
         assert!(contents.slots[1].is_none());
+    }
+
+    #[test]
+    fn auto_crafter_recipe_controls_keep_paper_components() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                ["barrier", "player_head", "crafting_table"]
+                    .map(|item| Identifier::parse(&format!("minecraft:{item}")).unwrap()),
+            )
+            .unwrap();
+        let recipe = RecipeView::Slimefun(recipe(VANILLA_AUTO_CRAFTER.id()).unwrap());
+        let candidate = Pages {
+            recipes: vec![VANILLA_AUTO_CRAFTER.id().into()],
+            index: 0,
+        };
+        for (language, select, enabled, disabled) in [
+            (
+                Language::ENGLISH,
+                "&aSelect this recipe",
+                [
+                    "&aThis recipe is currently enabled",
+                    "",
+                    "&eLeft Click &7to temporarily disable the recipe",
+                    "&eRight Click &7to remove this recipe",
+                ],
+                [
+                    "&cThis recipe is currently disabled",
+                    "",
+                    "&eLeft Click &7to re-enable this recipe",
+                    "&eRight Click &7to remove this recipe",
+                ],
+            ),
+            (
+                Language::CHINESE,
+                "&a选中此合成配方",
+                [
+                    "&a正在使用此合成配方",
+                    "",
+                    "&e左键 &7停用此合成配方",
+                    "&e右键 &7删除此合成配方",
+                ],
+                [
+                    "&c此合成配方已被禁用",
+                    "",
+                    "&e左键 &7使用此配方",
+                    "&e右键 &7删除此配方",
+                ],
+            ),
+        ] {
+            let selection = [select];
+            for (pages, paused, material, lines) in [
+                (None, false, "minecraft:barrier", &enabled[..]),
+                (None, true, "minecraft:player_head", &disabled[..]),
+                (Some(&candidate), true, "minecraft:crafting_table", &selection[..]),
+            ] {
+                let items = preview(&host, &recipe, Variant::Enhanced, pages, paused, 0, language);
+                let control = items[49].as_ref().unwrap();
+                assert_eq!(control.item().id(&host), material);
+                let components = control.components().unwrap().as_nbt();
+                let (&name, lore) = lines.split_first().unwrap();
+                assert_eq!(
+                    components.get(&"minecraft:custom_name".into()),
+                    Some(&colored_lore(name)),
+                );
+                let expected = (!lore.is_empty())
+                    .then(|| Tag::List(lore.iter().copied().map(colored_lore).collect()));
+                assert_eq!(components.get(&"minecraft:lore".into()), expected.as_ref());
+                let profile = (material == "minecraft:player_head")
+                    .then(|| EXCLAMATION_MARK.component());
+                assert_eq!(components.get(&"minecraft:profile".into()), profile.as_ref());
+            }
+        }
     }
 
     #[test]

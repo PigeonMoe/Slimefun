@@ -1598,6 +1598,7 @@ impl Hooks for Slimefun {
         if event.click.hand == Hand::Main
             && let Some(level) = player.entity().level(host)
             && (auto_crafter::use_at(
+                &self.guide,
                 host,
                 player,
                 level,

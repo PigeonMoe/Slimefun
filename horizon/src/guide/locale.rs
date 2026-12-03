@@ -121,6 +121,24 @@ impl Language {
             .unwrap_or("")
     }
 
+    pub(crate) fn auto_crafter_select(self) -> &'static str {
+        self.value(&["auto-crafting", "select"])
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn auto_crafter_tooltips(
+        self,
+        disabled: bool,
+    ) -> impl Iterator<Item = &'static str> {
+        let state = if disabled { "disabled" } else { "enabled" };
+        self.value(&["auto-crafting", "tooltips", state])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
     pub(crate) fn command_message(self, key: &str) -> &'static str {
         COMMANDS[self.code][key]
             .as_str()
@@ -581,6 +599,30 @@ pub(crate) fn localize_item_components(id: &str, components: &mut Compound) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_crafter_recipe_controls_use_paper_locale_then_english_for_missing_entries() {
+        let french = Language::new("fr");
+        assert_eq!(
+            french.auto_crafter_tooltips(false).next(),
+            Some("&aCette recette est actuellement activée"),
+        );
+        let finnish_on_chinese_server = Language {
+            fallback: Some(Language::CHINESE.code),
+            ..Language::new("fi")
+        };
+        assert_eq!(
+            finnish_on_chinese_server.auto_crafter_select(),
+            Language::ENGLISH.auto_crafter_select(),
+        );
+        for disabled in [false, true] {
+            assert!(
+                finnish_on_chinese_server
+                    .auto_crafter_tooltips(disabled)
+                    .eq(Language::ENGLISH.auto_crafter_tooltips(disabled)),
+            );
+        }
+    }
 
     #[test]
     fn network_and_rune_messages_fall_back_to_the_server_language_then_english() {

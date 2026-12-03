@@ -93,6 +93,8 @@ def main():
         available = set(key for content in files.values() for key in keys(content))
         geo_resources = files.get("resources", {})
         gps = messages.get("gps", {})
+        auto_crafting = messages.get("messages", {}).get("auto-crafting") or {}
+        recipe_tooltips = auto_crafting.get("tooltips") or {}
         packs[code] = {
             **({"flag": flag(presets[code])} if code in presets else {}),
             "progress": round(100 * len(available & english) / len(english), 2),
@@ -112,6 +114,13 @@ def main():
                 },
                 "insufficient-complexity": gps.get("insufficient-complexity"),
                 "scan-required": gps.get("geo", {}).get("scan-required"),
+            },
+            "auto-crafting": {
+                "select": auto_crafting.get("select"),
+                "tooltips": {
+                    state: recipe_tooltips.get(state) or None
+                    for state in ("enabled", "disabled")
+                },
             },
             "recipes": {
                 **files["recipes"].get("slimefun", {}),
