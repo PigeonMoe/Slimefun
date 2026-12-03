@@ -370,7 +370,13 @@ CARGO_NODE_OUTPUT_ADVANCED = false
 
 世界表内的 `enabled = false` 会同时关闭该世界的 Slimefun 指南入口。用 `slimefun-enabled = false` 可保留指南入口并关闭该世界所有原版 Slimefun 物品的手动使用。分类页保留 Paper 的分页边界，再跳过当前世界禁用的物品。搜索沿用 Paper 的全服物品范围。在 `[item-settings.<物品 ID>]` 中设置 `hide-in-guide = true` 可从分类和搜索隐藏物品，原有配方与使用行为保持不变。全服关闭某件物品会停掉它自身的计时器，包括已有的货运管理器或能源调节器。仅按世界关闭会保留旧方块的计时和库存。已经铺设的普通货运节点和被动能源构件仍由运行中的管理器或调节器识别。关闭 Slimefun 的连锁甲、鞘翅等原版物品配方时，原版物品本身仍可正常使用。
 
-导入 Paper 配置时，可给 `horizon/tools/import-block-storage.py` 附加 `--item-config <Paper 的 Items.yml>` 和 `--world-settings <Paper 的 world-settings 目录>`。自定义世界使用相同的 `--map-world` 参数。将生成的 `settings-item-availability.toml` 按同名键合并到 `slimefun-server.toml` 后重启。片段内的顶层数组应放在第一个表头之前。
+导入 Paper 配置时，可给 `horizon/tools/import-block-storage.py` 附加 `--item-config <Paper 的 Items.yml>` 和 `--world-settings <Paper 的 world-settings 目录>`。自定义世界使用相同的 `--map-world` 参数。将生成的 `settings-item-availability.toml` 按同名键合并到 `slimefun-server.toml` 后重启。片段内的顶层键应放在第一个表头之前。
+
+`--item-config` 还保留两档工业矿机各自的远古残骸与深层矿开关，以及已移植机器和道具的行为设置。矿工 Android 的圆石等方块生成器优化、碎矿机的矿物翻倍、冶炼炉熄火概率、坩埚的下界用水、淘金掉落权重和放置器的材料名单均按原值导出。
+
+给同一命令添加 `--server-config <Paper 的 config.yml>` 会另写 `settings-server.toml`。片段包含服务器语言、指南、研究显示、网络与设备更新、护甲和辐射等设置。普通和彩虹护甲周期从 Paper 的秒数换算为 Horizon 的 tick。太阳能头盔继续使用 Paper 的原 tick 数。合并时把顶层键放在首个表头之前，并把分属不同片段的同名表合并成一张表，例如 `[solar-helmet]` 下的充电量和更新周期。
+
+工具保留原始 YAML 和已运行服务端的配置。Paper 的备份与更新开关、`burn-players-when-radioactive`、`URID.info-delay`、PM-Sync 服务标识及 Bukkit 扩展的设置保留在原档。矿工 Android 的 Bukkit 生成器事件开关也保留在原档。多功能工具可迁移六种已有的内置动作，其他动作会在转换时报告。原导入目录有差异时，使用新目录生成片段后再合并。
 
 迁移会带入物品的附魔和去附魔许可、三档冷冻机的冰块比例、三档电动淘金机的输出限制、四级太阳能发电机在其他维度的开关、产物收集器的半径，以及装订机和自动附魔机、去附魔机的专属配置。附魔机忽略的物品说明逐行保留，包含原有顺序、中文和颜色代码。
 

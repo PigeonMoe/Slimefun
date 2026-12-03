@@ -170,6 +170,162 @@ another-addon:
                     with self.assertRaisesRegex(ValueError, f"{item}\\.{key}"):
                         IMPORT.availability_fragment(items, None, IMPORT.WORLDS)
 
+    def test_machine_and_item_settings_keep_independent_rules_and_root_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            items = Path(tmp) / "Items.yml"
+            data = {
+                "INDUSTRIAL_MINER": {"can-mine-ancient-debris": True, "can-mine-deepslate-ores": False},
+                "ADVANCED_INDUSTRIAL_MINER": {"can-mine-ancient-debris": False},
+                "PROGRAMMABLE_ANDROID_MINER": {"reduced-block-updates": False,
+                                               "trigger-event-for-generators": True},
+                "ORE_CRUSHER": {"double-ores": False},
+                "SMELTERY": {"fire-breaking-chance": 100},
+                "CRUCIBLE": {"allow-water-in-nether": True},
+                "BASIC_CIRCUIT_BOARD": {"drop-from-golems": False, "golem-drop-chance": 0},
+                "BLOCK_PLACER": {"unplaceable-blocks": []},
+                "ANCIENT_ALTAR": {"step-delay": 0},
+                "INFUSED_HOPPER": {"radius": 3.25, "toggleable-with-redstone": True},
+                "PORTABLE_TELEPORTER": {"teleportation-cost": 50},
+                "CLIMBING_PICK": {"dual-wielding": False, "launch-amounts": {"STONE": 0, "SAND": 1.25}},
+                "DURALUMIN_MULTI_TOOL": {"mode": {0: {"enabled": False}, "3": {"item": "GOLD_PAN"}}},
+                "GOLD_PAN": {"enabled": True, "chance": {"FLINT": 7, "CLAY": 0}},
+                "NETHER_GOLD_PAN": {"chance": {"GHAST_TEAR": 17}},
+                "CHICKEN_JERKY": {"saturation-level": 0},
+                "SWORD_OF_BEHEADING": {"chance": {"ZOMBIE": 67}},
+                "SOLAR_HELMET": {"charge-amount": 0.125},
+            }
+            items.write_text(yaml.safe_dump(data), encoding="utf-8")
+            result = tomllib.loads(IMPORT.availability_fragment(items, None, IMPORT.WORLDS))
+            self.assertEqual(result, {
+                "industrial-miner": data["INDUSTRIAL_MINER"],
+                "advanced-industrial-miner": data["ADVANCED_INDUSTRIAL_MINER"],
+                "miner-android": {"reduced-block-updates": False},
+                "double-ores": False, "fire-breaking-chance": 100, "crucible-allow-water-in-nether": True,
+                "drop-from-golems": False, "golem-drop-chance": 0,
+                "block-placer": data["BLOCK_PLACER"],
+                "ancient-altar": data["ANCIENT_ALTAR"],
+                "infused-hopper": data["INFUSED_HOPPER"],
+                "portable-teleporter": data["PORTABLE_TELEPORTER"],
+                "climbing-pick": data["CLIMBING_PICK"],
+                "multi-tool": {"DURALUMIN_MULTI_TOOL": {"mode": {
+                    "0": {"enabled": False}, "3": {"item": "GOLD_PAN"},
+                }}},
+                "items": {
+                    "GOLD_PAN": {"chance": data["GOLD_PAN"]["chance"]},
+                    "NETHER_GOLD_PAN": data["NETHER_GOLD_PAN"],
+                    "CHICKEN_JERKY": data["CHICKEN_JERKY"],
+                },
+                "item-settings": {"GOLD_PAN": {"enabled": True}},
+                "sword-of-beheading": data["SWORD_OF_BEHEADING"],
+                "solar-helmet": data["SOLAR_HELMET"],
+            })
+
+    def test_server_config_fragments_keep_paper_clock_units_and_leave_sources_and_live_config_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot"
+            (snapshot / "stored-blocks").mkdir(parents=True)
+            items = root / "Items.yml"
+            items_text = ("SOLAR_HELMET: {charge-amount: 0.125}\n"
+                          "STEEL_MULTI_TOOL: {mode: {0: {enabled: false, item: LONG_FALL_BOOTS}}}\n")
+            items.write_text(items_text)
+            research = root / "Researches.yml"
+            research.write_text("enable-researching: false\n")
+            config = root / "config.yml"
+            data = {
+                "options": {
+                    "chat-prefix": "&a旧服", "language": "zh-CN", "enable-translations": True,
+                    "auto-detect-language": False, "legacy-ore-washer": True,
+                    "legacy-dust-washer": True, "legacy-ore-grinder": False,
+                    "armor-update-interval": 11, "rainbow-armor-update-interval": 7,
+                    "enable-radiation": True, "radiation-update-interval": 3,
+                    "radiation-grace-period": 15, "burn-players-when-radioactive": False,
+                    "drop-excess-sf-give-items": True, "drop-block-creative": False,
+                    "auto-update": True,
+                },
+                "guide": {"show-vanilla-recipes": False, "receive-on-first-join": False,
+                          "show-hidden-item-groups-in-search": True},
+                "researches": {"free-in-creative-mode": False, "enable-fireworks": False,
+                               "disable-learning-animation": True},
+                "research-ranks": ["新手", "&7老玩家"],
+                "URID": {"enable-tickers": False, "custom-ticker-delay": 18, "info-delay": 200},
+                "networks": {"max-size": 41, "cargo-ticker-delay": 2,
+                             "enable-visualizer": False, "delete-excess-items": True},
+                "talismans": {"use-actionbar": False},
+                "player-sync": {"enabled": True, "server-id": "paper"},
+            }
+            original = yaml.safe_dump(data, allow_unicode=True)
+            config.write_text(original, encoding="utf-8")
+            live_config = root / "slimefun-server.toml"
+            live = "[options]\nlanguage = \"en\"\n"
+            live_config.write_text(live)
+            output = root / "storage-import"
+            command = [sys.executable, MODULE_PATH, snapshot, output, "--item-config", items,
+                       "--research-config", research, "--server-config", config]
+            for _ in range(2):
+                run = subprocess.run(command, check=True, capture_output=True, text=True)
+                self.assertIn("unsupported Horizon action 'LONG_FALL_BOOTS'", run.stderr)
+            result = tomllib.loads((output / "settings-server.toml").read_text())
+            self.assertEqual(result, {
+                "legacy-ore-washer": True, "legacy-dust-washer": True, "legacy-ore-grinder": False,
+                "research-ranks": data["research-ranks"],
+                "options": {
+                    "chat-prefix": "&a旧服", "language": "zh-CN", "enable-translations": True,
+                    "auto-detect-language": False, "armor-update-interval": 220,
+                    "rainbow-armor-update-interval": 140, "enable-radiation": True,
+                    "radiation-update-interval": 3, "radiation-grace-period": 15,
+                    "drop-excess-sf-give-items": True, "drop-block-creative": False,
+                },
+                "solar-helmet": {"armor-update-interval": 11},
+                "guide": data["guide"], "researches": data["researches"],
+                "URID": {"enable-tickers": False, "custom-ticker-delay": 18},
+                "networks": data["networks"], "talismans": data["talismans"],
+            })
+            self.assertEqual(tomllib.loads((output / "settings-item-availability.toml").read_text()), {
+                "solar-helmet": {"charge-amount": 0.125},
+                "multi-tool": {"STEEL_MULTI_TOOL": {"mode": {"0": {"enabled": False}}}},
+            })
+            self.assertEqual(tomllib.loads((output / "settings-researches.toml").read_text()),
+                             {"researches": {"enable-researching": False}})
+            self.assertEqual(config.read_text(encoding="utf-8"), original)
+            self.assertEqual(items.read_text(), items_text)
+            self.assertEqual(live_config.read_text(), live)
+            (output / "settings-server.toml").write_text("# existing custom import\n")
+            conflict = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(conflict.returncode, 0)
+            self.assertIn("Existing import differs", conflict.stderr)
+            self.assertEqual((output / "settings-server.toml").read_text(), "# existing custom import\n")
+
+    def test_invalid_behavior_settings_never_publish_partial_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot"
+            (snapshot / "stored-blocks").mkdir(parents=True)
+            output = root / "storage-import"
+            config = root / "paper.yml"
+            for option, payload, diagnostic in (
+                ("--server-config", {"options": {"armor-update-interval": 0}}, "armor-update-interval"),
+                ("--server-config", {"options": {"armor-update-interval": 2147483647}}, "armor-update-interval"),
+                ("--server-config", {"networks": {"max-size": False}}, "networks.max-size"),
+                ("--server-config", {"guide": []}, "guide must be a mapping"),
+                ("--item-config", {"INDUSTRIAL_MINER": {"can-mine-deepslate-ores": "false"}},
+                 "INDUSTRIAL_MINER.can-mine-deepslate-ores"),
+                ("--item-config", {"INFUSED_HOPPER": {"radius": float("inf")}}, "INFUSED_HOPPER.radius"),
+                ("--item-config", {"GOLD_PAN": {"chance": {"CLAY": -1}}}, "GOLD_PAN.chance.CLAY"),
+                ("--item-config", {"BLOCK_PLACER": {"unplaceable-blocks": ["#NOT_A_MATERIAL"]}},
+                 "BLOCK_PLACER.unplaceable-blocks"),
+                ("--item-config", {"DURALUMIN_MULTI_TOOL": {"mode": {0: {}, "0": {}}}}, "repeated slot"),
+                ("--item-config", {"CLIMBING_PICK": {"launch-amounts": {"STONE\n[guide]": 1}}},
+                 "invalid material"),
+            ):
+                with self.subTest(payload=payload):
+                    config.write_text(yaml.safe_dump(payload, sort_keys=False))
+                    result = subprocess.run([sys.executable, MODULE_PATH, snapshot, output,
+                                             option, config], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(diagnostic, result.stderr)
+                    self.assertFalse(output.exists())
+
     def test_imports_only_stock_geo_switches_without_removing_saved_reserves(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

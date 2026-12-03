@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import sys
 import tempfile
 from uuid import UUID
 from zipfile import BadZipFile, ZipFile
@@ -214,6 +215,9 @@ def collect_universal(source):
 
 GEO_KEYS = ("slimefun-oil", "slimefun-nether_ice", "slimefun-uranium", "slimefun-salt")
 PAPER_ITEM_ID = re.compile(r"[A-Z][A-Z0-9_]*\Z")
+JAVA_INT_MAX = (1 << 31) - 1
+JAVA_DOUBLE_MAX = float.fromhex("0x1.fffffffffffffp+1023")
+TICKS_PER_SECOND = 20
 
 
 def collect_geo_settings(config):
@@ -235,6 +239,96 @@ def boolean_setting(value, path):
     if type(value) is not bool:
         raise ValueError(f"{path} must be a boolean.")
     return str(value).lower()
+
+
+def setting_lines(data, path, fields):
+    for key, rule in fields.items():
+        if key not in data:
+            continue
+        value = data[key]
+        name = f"{path}.{key}"
+        if rule is bool:
+            encoded = boolean_setting(value, name)
+        else:
+            if rule is str:
+                valid = isinstance(value, str)
+                expected = "a string"
+            elif rule is list:
+                valid = isinstance(value, list) and all(isinstance(line, str) for line in value)
+                expected = "a list of strings"
+            else:
+                minimum, maximum = rule
+                numeric_types = (int,) if type(minimum) is int else (int, float)
+                valid = type(value) in numeric_types and minimum <= value <= maximum
+                expected = f"a number in {minimum}..{maximum}"
+                if valid and type(minimum) is float:
+                    value = float(value)
+            if not valid:
+                raise ValueError(f"{name} must be {expected}.")
+            encoded = json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+        yield f"{key} = {encoded}"
+
+
+def settings_table(data, key, path):
+    table = data.get(key, {})
+    if not isinstance(table, dict):
+        raise ValueError(f"{path}.{key} must be a mapping.")
+    return table
+
+
+SERVER_SETTINGS = {
+    "options": {
+        "chat-prefix": str, "language": str, "enable-translations": bool,
+        "auto-detect-language": bool, "enable-armor-effects": bool,
+        "enable-radiation": bool,
+        "radiation-update-interval": (1, JAVA_INT_MAX // TICKS_PER_SECOND - 1),
+        "radiation-grace-period": (0, JAVA_INT_MAX),
+        "drop-excess-sf-give-items": bool, "drop-block-creative": bool,
+    },
+    "guide": {
+        "show-vanilla-recipes": bool, "receive-on-first-join": bool,
+        "show-hidden-item-groups-in-search": bool,
+    },
+    "researches": {
+        "free-in-creative-mode": bool, "enable-fireworks": bool,
+        "disable-learning-animation": bool,
+    },
+    "URID": {"enable-tickers": bool, "custom-ticker-delay": (1, JAVA_INT_MAX)},
+    "networks": {
+        "max-size": (1, JAVA_INT_MAX), "cargo-ticker-delay": (0, JAVA_INT_MAX),
+        "enable-visualizer": bool, "delete-excess-items": bool,
+    },
+    "talismans": {"use-actionbar": bool},
+}
+
+
+def server_settings_fragment(config):
+    if config is None:
+        return None
+    settings = mapping(config.read_text(encoding="utf-8"), config)
+    options = settings_table(settings, "options", config)
+    lines = list(setting_lines(options, f"{config}.options", {
+        "legacy-ore-washer": bool, "legacy-dust-washer": bool, "legacy-ore-grinder": bool,
+    }))
+    lines.extend(setting_lines(settings, config, {"research-ranks": list}))
+    sections = ["\n".join(lines)] if lines else []
+    armor = {}
+    maximum_armor_interval = JAVA_INT_MAX // TICKS_PER_SECOND
+    for key in ("armor-update-interval", "rainbow-armor-update-interval"):
+        if key in options:
+            interval = options[key]
+            if type(interval) is not int or not 1 <= interval <= maximum_armor_interval:
+                raise ValueError(f"{config}.options.{key} must be an integer in 1..{maximum_armor_interval}.")
+            armor[key] = interval * TICKS_PER_SECOND
+    for section, fields in SERVER_SETTINGS.items():
+        lines = list(setting_lines(settings_table(settings, section, config), f"{config}.{section}", fields))
+        if section == "options":
+            lines.extend(f"{key} = {interval}" for key, interval in armor.items())
+        if lines:
+            sections.append("\n".join((f"[{section}]", *lines)))
+    if "armor-update-interval" in armor:
+        sections.append(f'[solar-helmet]\narmor-update-interval = {options["armor-update-interval"]}')
+    return "\n\n".join(sections) + "\n" if sections else None
 
 
 def research_fragment(config):
@@ -278,39 +372,138 @@ def tiered_machine_settings(items, config):
                       if isinstance(tier, dict) and flag in tier else "false"
                       for item, tier in zip(ids, tiers)]
             sections.append(f"{setting} = [{', '.join(values)}]")
+    for item, fields in (
+        ("ORE_CRUSHER", {"double-ores": bool}),
+        ("SMELTERY", {"fire-breaking-chance": (0, 100)}),
+        ("BASIC_CIRCUIT_BOARD", {"drop-from-golems": bool, "golem-drop-chance": (0, 100)}),
+    ):
+        sections.extend(setting_lines(settings_table(items, item, config), f"{config}.{item}", fields))
+    crucible = settings_table(items, "CRUCIBLE", config)
+    if "allow-water-in-nether" in crucible:
+        enabled = boolean_setting(crucible["allow-water-in-nether"], f"{config}.CRUCIBLE.allow-water-in-nether")
+        sections.append(f"crucible-allow-water-in-nether = {enabled}")
     return sections
 
 
+MINER_SETTINGS = {"can-mine-ancient-debris": bool, "can-mine-deepslate-ores": bool}
+EXPLOSIVE_TOOL_SETTINGS = {"damage-on-use": bool, "call-explosion-event": bool}
+ITEM_SECTIONS = {
+    "INDUSTRIAL_MINER": ("industrial-miner", MINER_SETTINGS),
+    "ADVANCED_INDUSTRIAL_MINER": ("advanced-industrial-miner", MINER_SETTINGS),
+    "PROGRAMMABLE_ANDROID_MINER": ("miner-android", {"reduced-block-updates": bool}),
+    "PRODUCE_COLLECTOR": ("produce-collector", {"range": (1, 32)}),
+    "SOLAR_GENERATOR_4": ("solar-generator-4", {"other-dimensions-use-night-energy": bool}),
+    "ANCIENT_ALTAR": ("ancient-altar", {"step-delay": (0, JAVA_INT_MAX)}),
+    "BLOCK_PLACER": ("block-placer", {"unplaceable-blocks": list}),
+    "INFUSED_HOPPER": ("infused-hopper", {
+        "silent": bool, "toggleable-with-redstone": bool, "radius": (0.1, JAVA_DOUBLE_MAX),
+    }),
+    "INFUSED_MAGNET": ("infused-magnet", {"pickup-radius": (0.1, JAVA_DOUBLE_MAX)}),
+    "REINFORCED_SPAWNER": ("reinforced-spawner", {"allow-spawn-eggs": bool}),
+    "PORTABLE_TELEPORTER": ("portable-teleporter", {"teleportation-cost": (0, 50)}),
+    "GRAPPLING_HOOK": ("grappling-hook", {"consume-on-use": bool, "despawn-seconds": (0, JAVA_INT_MAX)}),
+    "SCROLL_OF_DIMENSIONAL_TELEPOSITION": ("scroll-of-dimensional-teleposition", {"radius": (1, JAVA_INT_MAX)}),
+    "STAFF_ELEMENTAL_WIND": ("wind-staff", {"power": (1, JAVA_INT_MAX)}),
+    "CLIMBING_PICK": ("climbing-pick", {"dual-wielding": bool, "damage-on-use": bool}),
+    "PICKAXE_OF_THE_SEEKER": ("pickaxe-of-the-seeker", {"max-range": (1, JAVA_INT_MAX)}),
+    "PICKAXE_OF_VEIN_MINING": ("pickaxe-of-vein-mining", {"max-blocks": (1, JAVA_INT_MAX)}),
+    "EXPLOSIVE_PICKAXE": ("explosive-pickaxe", EXPLOSIVE_TOOL_SETTINGS),
+    "EXPLOSIVE_SHOVEL": ("explosive-shovel", EXPLOSIVE_TOOL_SETTINGS),
+    "EXPLOSIVE_BOW": ("explosive-bow", {"explosion-range": (1, JAVA_INT_MAX)}),
+    "BLADE_OF_VAMPIRES": ("blade-of-vampires", {"chance": (0, 100)}),
+    "STRANGE_NETHER_GOO": ("strange-nether-goo", {"barter-chance": (0, 100)}),
+    "MAGICIAN_TALISMAN": ("magician-talisman", {"allow-enchantment-books": bool}),
+    "SOLAR_HELMET": ("solar-helmet", {"charge-amount": (0.01, JAVA_DOUBLE_MAX)}),
+    "BOOK_BINDER": ("book-binder", {
+        "bypass-vanilla-max-level": bool, "has-custom-max-level": bool,
+        "custom-max-level": (0, JAVA_INT_MAX),
+    }),
+}
+JERKY_ITEMS = (
+    "BEEF_JERKY", "PORK_JERKY", "CHICKEN_JERKY", "MUTTON_JERKY", "RABBIT_JERKY", "FISH_JERKY",
+)
+CHANCE_SETTINGS = {
+    "SWORD_OF_BEHEADING": ("sword-of-beheading.chance", (0, 100), (
+        "ZOMBIE", "SKELETON", "WITHER_SKELETON", "CREEPER", "PIGLIN", "PLAYER",
+    )),
+    "GOLD_PAN": ("items.GOLD_PAN.chance", (0, JAVA_INT_MAX), (
+        "FLINT", "CLAY", "SIFTED_ORE", "IRON_NUGGET",
+    )),
+    "NETHER_GOLD_PAN": ("items.NETHER_GOLD_PAN.chance", (0, JAVA_INT_MAX), (
+        "QUARTZ", "GOLD_NUGGET", "NETHER_WART", "BLAZE_POWDER", "GLOWSTONE_DUST", "GHAST_TEAR",
+    )),
+}
+MATERIAL_NAME = re.compile(r"(?:minecraft:)?[a-z0-9_]+\Z", re.ASCII | re.IGNORECASE)
+MULTI_TOOLS = {
+    f"{material}_MULTI_TOOL"
+    for material in ("DURALUMIN", "SOLDER", "BILLON", "STEEL", "DAMASCUS_STEEL", "REINFORCED_ALLOY", "CARBONADO")
+}
+MULTI_TOOL_ACTIONS = {
+    "PORTABLE_CRAFTER", "MAGIC_EYE_OF_ENDER", "STAFF_ELEMENTAL_WIND", "GRAPPLING_HOOK",
+    "GOLD_PAN", "NETHER_GOLD_PAN",
+}
+
+
+def nested_item_sections(item, data, path):
+    if item == "CLIMBING_PICK":
+        surfaces = settings_table(data, "launch-amounts", path)
+        fields = {}
+        for name in surfaces:
+            if not isinstance(name, str) or not MATERIAL_NAME.fullmatch(name):
+                raise ValueError(f"{path}.launch-amounts contains invalid material {name!r}.")
+            fields[json.dumps(name)] = (0.0, JAVA_DOUBLE_MAX)
+        quoted = {json.dumps(name): value for name, value in surfaces.items()}
+        lines = list(setting_lines(quoted, f"{path}.launch-amounts", fields))
+        if lines:
+            yield "\n".join(("[climbing-pick.launch-amounts]", *lines))
+    if item in MULTI_TOOLS:
+        modes = settings_table(data, "mode", path)
+        seen = set()
+        for index, settings in modes.items():
+            key = str(index)
+            if not re.fullmatch(r"[0-5]", key) or key in seen:
+                raise ValueError(f"{path}.mode has invalid or repeated slot {index!r}.")
+            seen.add(key)
+            if not isinstance(settings, dict):
+                raise ValueError(f"{path}.mode.{key} must be a mapping.")
+            fields = {"enabled": bool, "item": str}
+            if isinstance(action := settings.get("item"), str) and action not in MULTI_TOOL_ACTIONS:
+                print(
+                    f"{path}.mode.{key}.item: unsupported Horizon action {action!r}; kept in the Paper config.",
+                    file=sys.stderr,
+                )
+                del fields["item"]
+            lines = list(setting_lines(settings, f"{path}.mode.{key}", fields))
+            if lines:
+                yield "\n".join((f'[multi-tool.{item}.mode."{key}"]', *lines))
+
+
 def machine_section(item, data, config):
+    path = f"{config}.{item}"
     if item in ("AUTO_ENCHANTER", "AUTO_ENCHANTER_2", "AUTO_DISENCHANTER", "AUTO_DISENCHANTER_2"):
         section = f"enchantment-machines.{item}"
-        flags = ["use-enchant-level-limit", "use-max-enchants", "use-ignored-lores"]
+        fields = {
+            "use-enchant-level-limit": bool, "use-max-enchants": bool,
+            "use-ignored-lores": bool, "ignored-lores": list,
+            "enchant-level-limit": (0, 32767), "max-enchants": (0, 32767),
+        }
         if item in ("AUTO_ENCHANTER", "AUTO_ENCHANTER_2"):
-            flags.append("override-existing-enchants-lvl")
-        bounds = {"enchant-level-limit": (0, 32767), "max-enchants": (0, 32767)}
-    elif item == "BOOK_BINDER":
-        section, flags = "book-binder", ("bypass-vanilla-max-level", "has-custom-max-level")
-        bounds = {"custom-max-level": (0, 2147483647)}
-    elif item == "PRODUCE_COLLECTOR":
-        section, flags, bounds = "produce-collector", (), {"range": (1, 32)}
-    elif item == "SOLAR_GENERATOR_4":
-        section, flags, bounds = "solar-generator-4", ("other-dimensions-use-night-energy",), {}
+            fields["override-existing-enchants-lvl"] = bool
+    elif item in ITEM_SECTIONS:
+        section, fields = ITEM_SECTIONS[item]
+    elif item in JERKY_ITEMS:
+        section, fields = f"items.{item}", {"saturation-level": (0, JAVA_INT_MAX)}
+    elif item in CHANCE_SETTINGS:
+        section, bounds, keys = CHANCE_SETTINGS[item]
+        data, path = settings_table(data, "chance", path), f"{path}.chance"
+        fields = dict.fromkeys(keys, bounds)
     else:
         return None
-    lines = [f"{flag} = {boolean_setting(data[flag], f'{config}: {item}.{flag}')}"
-             for flag in flags if flag in data]
-    for key, (minimum, maximum) in bounds.items():
-        if key in data:
-            value = data[key]
-            if type(value) is not int or not minimum <= value <= maximum:
-                raise ValueError(f"{config}: {item}.{key} must be an integer in {minimum}..{maximum}.")
-            lines.append(f"{key} = {value}")
-    if "use-ignored-lores" in flags and "ignored-lores" in data:
-        lore = data["ignored-lores"]
-        if not isinstance(lore, list) or any(not isinstance(line, str) for line in lore):
-            raise ValueError(f"{config}: {item}.ignored-lores must be a list of strings.")
-        quoted = json.dumps(lore, ensure_ascii=False).replace("\x7f", "\\u007f")
-        lines.append(f"ignored-lores = {quoted}")
+    lines = list(setting_lines(data, path, fields))
+    if item == "BLOCK_PLACER" and any(
+        not MATERIAL_NAME.fullmatch(name) for name in data.get("unplaceable-blocks", [])
+    ):
+        raise ValueError(f"{path}.unplaceable-blocks must use material IDs.")
     return "\n".join((f"[{section}]", *lines)) if lines else None
 
 
@@ -350,6 +543,7 @@ def availability_fragment(item_config, world_settings, mappings, environments=No
             machine = machine_section(item, data, item_config)
             if machine:
                 sections.append(machine)
+            sections.extend(nested_item_sections(item, data, f"{item_config}.{item}"))
     environments = environments or {}
     files = {}
     if world_settings is not None:
@@ -491,7 +685,8 @@ def backpack_record(key, bag):
     return {"size": size, **converted}
 
 
-def render(records, universal=None, players=None, geo=None, geo_settings=None, availability=None, researches=None):
+def render(records, universal=None, players=None, geo=None, geo_settings=None, availability=None,
+           researches=None, server_settings=None):
     chunks = defaultdict(list)
     for (dimension, position), record in sorted(records.items()):
         x, _, z = position
@@ -580,15 +775,18 @@ def render(records, universal=None, players=None, geo=None, geo_settings=None, a
         yield "settings-item-availability.toml", availability
     if researches is not None:
         yield "settings-researches.toml", researches
+    if server_settings is not None:
+        yield "settings-server.toml", server_settings
 
 
 def publish(output, records, universal=None, players=None, geo=None, geo_settings=None,
-            availability=None, researches=None):
+            availability=None, researches=None, server_settings=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".storage-import-", dir=output.parent) as temp:
         stage = Path(temp) / "snapshot"
         stage.mkdir()
-        for name, text in render(records, universal, players, geo, geo_settings, availability, researches):
+        fragments = render(records, universal, players, geo, geo_settings, availability, researches, server_settings)
+        for name, text in fragments:
             data = text.encode("utf-8")
             if len(data) > DATA_FILE_MAX:
                 raise ValueError(f"Import chunk {name} exceeds Horizon's 64 MiB data file limit.")
@@ -660,7 +858,9 @@ def main():
     parser.add_argument("--research-config", type=Path, metavar="RESEARCHES_YML",
                         help="export Paper Researches.yml topic enable and cost overrides")
     parser.add_argument("--item-config", type=Path, metavar="ITEMS_YML",
-                        help="convert Paper Items.yml availability, enchanting policies and machine settings")
+                        help="convert Paper Items.yml availability and supported item behavior settings")
+    parser.add_argument("--server-config", type=Path, metavar="CONFIG_YML",
+                        help="export supported Paper config.yml behavior settings to a separate TOML fragment")
     parser.add_argument("--world-settings", type=Path, metavar="WORLD_SETTINGS_DIRECTORY",
                         help="export the Paper stock Slimefun world and item availability flags")
     args = parser.parse_args()
@@ -692,7 +892,8 @@ def main():
             players = collect_backpacks(root, profiles)
             geo = collect_geo(root, worlds)
         research_settings = research_fragment(args.research_config) if args.research_config else None
-        publish(output, records, universal, players, geo, geo_settings, availability, research_settings)
+        server_settings = server_settings_fragment(args.server_config)
+        publish(output, records, universal, players, geo, geo_settings, availability, research_settings, server_settings)
     except (OSError, ValueError, BadZipFile, yaml.YAMLError) as error:
         parser.error(str(error))
     print(f"Prepared an import with {len(records)} block or inventory locations, "
