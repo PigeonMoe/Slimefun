@@ -90,11 +90,11 @@ impl Variant {
         }
     }
 
-    fn station(self) -> &'static str {
+    fn station_lore(self) -> &'static str {
         match self {
-            Self::Enhanced => "Enhanced Crafting Table",
-            Self::Vanilla => "Crafting Table",
-            Self::Armor => "Armor Forge",
+            Self::Enhanced => "&eEnhanced Crafting Table",
+            Self::Vanilla => "&fnormal &eCrafting Table",
+            Self::Armor => "&eArmor Forge",
         }
     }
 
@@ -284,27 +284,24 @@ pub(crate) fn decorate(id: &str, components: &mut Compound) {
             ]),
         );
     } else if let Some(variant) = Variant::from_item(id) {
+        let source = match variant {
+            Variant::Vanilla => "&fanything that can be crafted using a",
+            Variant::Enhanced | Variant::Armor => "&fanything that can be crafted using an",
+        };
+        let cost = format!("&8⇨ &e⚡ &7{} J/Item", variant.cost());
+        let lore = [
+            "",
+            "&fPlace this machine on top of a",
+            "&fchest or similar and make it craft",
+            source,
+            variant.station_lore(),
+            "",
+            "&6Advanced Machine",
+            &cost,
+        ];
         components.insert(
             "minecraft:lore".into(),
-            Tag::List(vec![
-                Tag::String("".into()),
-                text("Place this machine on top of a", "white", false),
-                text("chest or similar and make it craft", "white", false),
-                text(
-                    match variant {
-                        Variant::Enhanced | Variant::Armor => {
-                            "anything that can be crafted using an"
-                        }
-                        Variant::Vanilla => "anything that can be crafted using a",
-                    },
-                    "white",
-                    false,
-                ),
-                text(variant.station(), "yellow", false),
-                Tag::String("".into()),
-                text("Advanced Machine", "red", true),
-                text(&format!("⇨ ⚡ {} J/Item", variant.cost()), "gray", false),
-            ]),
+            Tag::List(lore.into_iter().map(colored_lore).collect()),
         );
     }
 }
@@ -1466,6 +1463,60 @@ mod tests {
             .unwrap();
         assert_eq!(contents.slots[0].as_ref(), boots.stack(&host, 1).as_ref());
         assert!(contents.slots[1].is_none());
+    }
+
+    #[test]
+    fn auto_crafter_items_keep_paper_lore_and_the_chinese_machine_tier() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        for (kind, source, station, power) in [
+            (
+                VANILLA_AUTO_CRAFTER,
+                "&fanything that can be crafted using a",
+                "&fnormal &eCrafting Table",
+                "&8⇨ &e⚡ &716 J/Item",
+            ),
+            (
+                ENHANCED_AUTO_CRAFTER,
+                "&fanything that can be crafted using an",
+                "&eEnhanced Crafting Table",
+                "&8⇨ &e⚡ &716 J/Item",
+            ),
+            (
+                ARMOR_AUTO_CRAFTER,
+                "&fanything that can be crafted using an",
+                "&eArmor Forge",
+                "&8⇨ &e⚡ &732 J/Item",
+            ),
+        ] {
+            for (stack, tier) in [
+                (
+                    kind.guide_stack(&host, 1, Language::ENGLISH).unwrap(),
+                    "&6Advanced Machine",
+                ),
+                (kind.stack(&host, 1).unwrap(), "&6高级机器"),
+            ] {
+                let expected = [
+                    "",
+                    "&fPlace this machine on top of a",
+                    "&fchest or similar and make it craft",
+                    source,
+                    station,
+                    "",
+                    tier,
+                    power,
+                ];
+                let components = stack.components().unwrap().as_nbt();
+                assert_eq!(
+                    components.get(&"minecraft:lore".into()),
+                    Some(&Tag::List(expected.into_iter().map(colored_lore).collect())),
+                    "{} should preserve the styled item lore",
+                    kind.id(),
+                );
+            }
+        }
     }
 
     #[test]
