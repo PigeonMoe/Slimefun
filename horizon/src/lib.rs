@@ -789,7 +789,7 @@ impl Hooks for Slimefun {
     fn block_changed(&self, level: &dyn LevelHost, event: &mut mod_api::BlockChangedEvent) {
         factory::observe_removed_machine(level, event);
         network_runtime::observe_energy_removal(level, event);
-        network_runtime::observe_cargo_relay_change(&self.networks, level, event);
+        network_runtime::observe_saved_network_change(&self.networks, level, event);
         network_runtime::observe_plain_change(level, event);
         self.crucibles.anchor_changed(level, event);
         hologram_projector::observe_change(level, event);
@@ -2415,7 +2415,7 @@ impl Hooks for Slimefun {
         self.networks
             .lock()
             .unwrap()
-            .invalidate_cargo_relay_column(event.dimension, event.chunk);
+            .invalidate_saved_network_column(event.dimension, event.chunk);
         rainbow::placed::loaded(host, event.dimension, event.chunk);
     }
 

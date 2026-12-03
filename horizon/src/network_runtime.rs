@@ -40,6 +40,8 @@ pub(crate) use cargo_topology::paper_text;
 mod network_discovery;
 #[path = "network_paper_order.rs"]
 mod network_paper_order;
+#[path = "network_saved_nodes.rs"]
+mod network_saved_nodes;
 #[path = "network_visuals.rs"]
 mod network_visuals;
 #[path = "plain_network.rs"]
@@ -55,6 +57,7 @@ pub(crate) use energy_store::{
 pub(crate) use cargo_menu::{menu_click, menu_closed, register as register_cargo, use_node};
 use cargo_topology::{CargoSettings, FILTER_SLOTS};
 use network_discovery::{Discovery, Order};
+use network_saved_nodes::SavedNetworkNodes;
 use network_visuals::Status;
 pub(crate) use network_visuals::paper_hologram_id;
 pub(crate) use plain_network::{
@@ -634,7 +637,8 @@ pub(crate) struct Networks {
     menus: BTreeMap<u128, cargo_menu::Session>,
     discoveries: BTreeMap<String, Discovery>,
     cold_energy: BTreeMap<String, energy_store::ColdScan>,
-    cargo_relays: BTreeMap<String, cargo_topology::CargoRelays>,
+    cargo_relays: BTreeMap<String, SavedNetworkNodes>,
+    solar_sources: BTreeMap<String, SavedNetworkNodes>,
     gps_signals: BTreeMap<String, BTreeMap<Position, (u128, u32)>>,
     assembler_phases: BTreeMap<&'static str, assemblers::TickerPhase>,
     pylon_phase: crate::rainbow::placed::Phase,
@@ -724,6 +728,7 @@ impl Networks {
         self.discoveries.clear();
         self.cold_energy.clear();
         self.cargo_relays.clear();
+        self.solar_sources.clear();
         self.gps_signals.clear();
         self.assembler_phases.clear();
         self.pylon_phase = crate::rainbow::placed::Phase::default();
@@ -735,11 +740,18 @@ impl Networks {
         self.discoveries.remove(dimension);
         self.cold_energy.remove(dimension);
         self.cargo_relays.remove(dimension);
+        self.solar_sources.remove(dimension);
     }
 
-    pub(crate) fn invalidate_cargo_relay_column(&mut self, dimension: &str, column: [i32; 2]) {
-        if let Some(relays) = self.cargo_relays.get_mut(dimension) {
-            relays.forget_column(column);
+    pub(crate) fn invalidate_saved_network_column(&mut self, dimension: &str, column: [i32; 2]) {
+        for nodes in [
+            self.cargo_relays.get_mut(dimension),
+            self.solar_sources.get_mut(dimension),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            nodes.forget_column(column);
         }
     }
 
@@ -976,11 +988,15 @@ impl Networks {
                 scan.forget(pos);
             }
         }
-        if component == Component::CargoConnector {
-            self.invalidate_cargo_relay_column(
-                &dimension,
-                [pos[0].div_euclid(16), pos[2].div_euclid(16)],
-            );
+        let saved_nodes = if component == Component::CargoConnector {
+            self.cargo_relays.get_mut(&dimension)
+        } else if generates_at_night(component) {
+            self.solar_sources.get_mut(&dimension)
+        } else {
+            None
+        };
+        if let Some(saved_nodes) = saved_nodes {
+            saved_nodes.forget_column([pos[0].div_euclid(16), pos[2].div_euclid(16)]);
         }
         if let Some(discovery) = self.discoveries.get_mut(&dimension) {
             if fresh_cargo_node {
@@ -1347,20 +1363,26 @@ pub(crate) fn observe_gps_change(
     }
 }
 
-pub(crate) fn observe_cargo_relay_change(
+pub(crate) fn observe_saved_network_change(
     networks: &Mutex<Networks>,
     level: &dyn LevelHost,
     event: &mod_api::BlockChangedEvent,
 ) {
-    if matches!(
-        level.state_block(event.old),
-        Some("minecraft:player_head" | "minecraft:player_wall_head")
-    ) {
-        let column = [event.pos.x.div_euclid(16), event.pos.z.div_euclid(16)];
-        networks
-            .lock()
-            .unwrap()
-            .invalidate_cargo_relay_column(dimension_name(&event.dimension), column);
+    let old_block = level.state_block(event.old);
+    let detector = match old_block {
+        Some("minecraft:player_head" | "minecraft:player_wall_head") => false,
+        Some("minecraft:daylight_detector") => true,
+        _ => return,
+    };
+    let dimension = dimension_name(&event.dimension);
+    let mut networks = networks.lock().unwrap();
+    let saved_nodes = if detector {
+        networks.solar_sources.get_mut(dimension)
+    } else {
+        networks.cargo_relays.get_mut(dimension)
+    };
+    if let Some(saved_nodes) = saved_nodes {
+        saved_nodes.forget_column([event.pos.x.div_euclid(16), event.pos.z.div_euclid(16)]);
     }
 }
 
@@ -2107,12 +2129,31 @@ pub(crate) fn tick(
             .insert(dimension.clone(), scan);
     }
     let world_uuid = level.world_uuid(host);
+    let scan_solar = scan_saved
+        && uses_saved_solar(&dimension, settings.solar_night_in_other_dimensions, || {
+            level.dimension_type(host).map(|kind| kind.id)
+        });
     let (groups, world_uuid) = {
         let mut networks = networks.lock().unwrap();
         let scan_cargo = crate::availability::globally_enabled("CARGO_MANAGER")
             && active
                 .values()
                 .any(|(node, _)| node.component == Component::CargoManager);
+        let mut is_loaded = |pos: Position| {
+            let column = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
+            *loaded_chunks
+                .entry(column)
+                .or_insert_with(|| level.is_loaded(host, pos))
+        };
+        let mut read = |pos| {
+            level.saved_block_at(
+                host,
+                pos,
+                mod_api::SavedBlockAttachment::BlockEntity,
+                NETWORK_STATE.namespace,
+                NETWORK_STATE.name,
+            )
+        };
         networks
             .cargo_relays
             .entry(dimension.clone())
@@ -2125,29 +2166,32 @@ pub(crate) fn tick(
                 } else {
                     0
                 },
-                |pos| {
-                    let column = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
-                    *loaded_chunks
-                        .entry(column)
-                        .or_insert_with(|| level.is_loaded(host, pos))
-                },
-                |pos| {
-                    level.saved_block_at(
-                        host,
-                        pos,
-                        mod_api::SavedBlockAttachment::BlockEntity,
-                        NETWORK_STATE.namespace,
-                        NETWORK_STATE.name,
-                    )
-                },
+                |component| component == Component::CargoConnector,
+                &mut is_loaded,
+                &mut read,
             );
+        if scan_solar {
+            networks
+                .solar_sources
+                .entry(dimension.clone())
+                .or_default()
+                .connect(
+                    &nodes,
+                    &mut connected,
+                    settings.network_discovery_budget,
+                    generates_at_night,
+                    is_loaded,
+                    read,
+                );
+        }
         let discovery = networks.discoveries.entry(dimension.clone()).or_default();
         let world_uuid = discovery.set_world_uuid(world_uuid);
         let groups = discovery.discover(&connected, settings.network_discovery_budget, |pos| {
             // A missing tracked entry was retired or could not be verified. Do not
-            // let a previously seen but removed relay continue bridging the graph.
+            // let a previously seen but removed node continue participating.
             if nodes.get(&pos).is_some_and(|node| {
                 node.component == Component::CargoConnector
+                    || scan_solar && generates_at_night(node.component)
                     || energy_store::tracked(node.component, &node.id)
             }) {
                 return true;
@@ -2603,13 +2647,33 @@ fn tick_energy(
     Some(status)
 }
 
+fn generates_at_night(component: Component) -> bool {
+    matches!(component, Component::SolarGenerator { night: 1.., .. })
+}
+
+fn uses_saved_solar(
+    dimension: &str,
+    enabled: bool,
+    dimension_type: impl FnOnce() -> Option<String>,
+) -> bool {
+    // Paper uses night output here without testing either chunk residency or skylight.
+    enabled && solar_environment_uses_daylight(dimension, dimension_type) == Some(false)
+}
+
 fn solar_uses_daylight(level_id: &str, dimension_type: impl FnOnce() -> Option<String>) -> bool {
+    solar_environment_uses_daylight(level_id, dimension_type).unwrap_or(false)
+}
+
+fn solar_environment_uses_daylight(
+    level_id: &str,
+    dimension_type: impl FnOnce() -> Option<String>,
+) -> Option<bool> {
     match level_id {
-        "minecraft:overworld" => true,
-        "minecraft:the_nether" | "minecraft:the_end" => false,
+        "minecraft:overworld" => Some(true),
+        "minecraft:the_nether" | "minecraft:the_end" => Some(false),
         // Paper's WorldCreator can give a NORMAL world a separate key while using
         // the Overworld dimension type. Horizon retains that type on imported worlds.
-        _ => dimension_type().as_deref() == Some("minecraft:overworld"),
+        _ => dimension_type().map(|kind| kind == "minecraft:overworld"),
     }
 }
 
@@ -3472,6 +3536,125 @@ mod tests {
         assert_eq!(solar_power(true, true, advanced, true, || true), 128);
         assert_eq!(solar_power(true, false, advanced, false, || true), 64);
         assert_eq!(solar_power(true, false, advanced, true, || false), 0);
+    }
+
+    #[test]
+    fn saved_solar_requires_the_setting_and_a_known_non_normal_environment() {
+        assert!(!uses_saved_solar("import:unknown", false, || panic!()));
+        assert!(!uses_saved_solar("import:unknown", true, || None));
+        assert!(!uses_saved_solar("minecraft:overworld", true, || panic!()));
+        assert!(!uses_saved_solar("minecraft:the_nether", false, || panic!()));
+        assert!(uses_saved_solar("minecraft:the_nether", true, || panic!()));
+        assert!(uses_saved_solar("minecraft:the_end", true, || panic!()));
+        assert!(!uses_saved_solar("import:normal", true, || {
+            Some("minecraft:overworld".into())
+        }));
+        assert!(uses_saved_solar("import:end", true, || {
+            Some("minecraft:the_end".into())
+        }));
+    }
+
+    #[test]
+    fn cold_verified_solar_charges_a_capacitor_without_storing_energy_itself() {
+        use mod_api::{SavedBlock, SavedBlockReadError};
+
+        let root = [15, 70, 0];
+        let capacitor = [14, 70, 0];
+        let solar = [21, 70, 0];
+        let lower_tier = [19, 70, 0];
+        let (generator, marker) = imported("SOLAR_GENERATOR_4", &toml::Table::new()).unwrap();
+        let nodes = BTreeMap::from([
+            (root, node("ENERGY_REGULATOR")),
+            (capacitor, node("SMALL_CAPACITOR")),
+            (solar, generator),
+            (lower_tier, node("SOLAR_GENERATOR_3")),
+        ]);
+        let active = BTreeMap::from([
+            (root, (&nodes[&root], 0)),
+            (capacitor, (&nodes[&capacitor], 0)),
+        ]);
+        let mut discovery = Discovery::default();
+        let mut sources = SavedNetworkNodes::default();
+        let is_loaded = |pos: Position| pos[0] < 16;
+        let generators = |discovery: &mut Discovery, connected: &BTreeMap<_, _>| {
+            let groups = discovery.discover(connected, 200, |pos| nodes.contains_key(&pos));
+            let (start, family, members) = &groups[0];
+            assert_eq!(*start, root);
+            assert!(*family == Network::Energy);
+            discovery.ordered_members(root, Order::Generator, members)
+        };
+        for (budget, error) in [
+            (0, SavedBlockReadError::Busy),
+            (1, SavedBlockReadError::Busy),
+            (1, SavedBlockReadError::ReadFailed),
+        ] {
+            let mut connected = active.clone();
+            let mut reads = 0;
+            sources.connect(
+                &nodes, &mut connected, budget, generates_at_night, is_loaded, |pos| {
+                    assert_eq!(pos, solar);
+                    reads += 1;
+                    Err(error)
+                },
+            );
+            assert_eq!(reads, usize::from(budget > 0));
+            assert!(generators(&mut discovery, &connected).is_empty());
+        }
+
+        let codec = NETWORK_STATE.codec.as_ref().unwrap();
+        let mut connected = active.clone();
+        sources.connect(
+            &nodes, &mut connected, 1, generates_at_night, is_loaded, |pos| {
+                assert_eq!(pos, solar);
+                Ok(Some(SavedBlock {
+                    block: "minecraft:daylight_detector".into(),
+                    attachment: Some((codec.encode)(&marker).unwrap()),
+                }))
+            },
+        );
+        assert_eq!(generators(&mut discovery, &connected), [solar]);
+        for (prior, expected) in [(0, 64), (64, 128), (128, 128)] {
+            let mut connected = active.clone();
+            connected.get_mut(&capacitor).unwrap().1 = prior;
+            sources.connect(
+                &nodes, &mut connected, 0, generates_at_night, is_loaded, |_| panic!(),
+            );
+            let (generator, stored) = connected[&solar];
+            assert_eq!(stored, 0);
+            let Component::SolarGenerator { day, night } = generator.component else {
+                panic!("the connected device should be solar");
+            };
+            let output = solar_power(false, false, [day, night], true, || panic!());
+            let updates = capacity_updates(prior + output, &connected, &[solar, capacitor]);
+            if prior == expected {
+                assert!(updates.is_empty());
+            } else {
+                assert_eq!(updates, [(capacitor, expected)]);
+            }
+        }
+
+        let wrong_marker = imported("SOLAR_GENERATOR_3", &toml::Table::new()).unwrap().1;
+        for (block, attachment) in [
+            ("minecraft:daylight_detector", None),
+            (
+                "minecraft:daylight_detector",
+                Some((codec.encode)(&wrong_marker).unwrap()),
+            ),
+            ("minecraft:stone", Some((codec.encode)(&marker).unwrap())),
+        ] {
+            sources.forget_column([1, 0]);
+            let mut connected = active.clone();
+            sources.connect(
+                &nodes, &mut connected, 1, generates_at_night, is_loaded, |pos| {
+                    assert_eq!(pos, solar);
+                    Ok(Some(SavedBlock {
+                        block: block.into(),
+                        attachment: attachment.clone(),
+                    }))
+                },
+            );
+            assert!(generators(&mut discovery, &connected).is_empty());
+        }
     }
 
     #[test]

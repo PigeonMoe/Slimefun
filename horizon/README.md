@@ -122,7 +122,7 @@ Angel 在鞋靴、缓降和受伤冷却已处理后，按 Paper 的 0–75 随�
 
 本节描述开发分支的变更。使用当前 PigeonMoe Horizon Fork 构建以取得最新的设备和背包接口。
 
-在 `[solar-generator-4]` 中启用 `other-dimensions-use-night-energy` 后，第四档太阳能发电机可在下界和末地每次网络更新提供 64 J。默认关闭。使用原版主世界维度类型的额外世界也按各自的时间、天气和天空光照发电。
+在 `[solar-generator-4]` 中启用 `other-dimensions-use-night-energy` 后，第四档太阳能发电机可在下界和末地每次网络更新提供 64 J。默认关闭。已加载的调节器会核对存档中的发电机，重启后也能使用尚未加载的远端设备。使用原版主世界维度类型的额外世界按各自的时间、天气和天空光照发电。
 
 手持淘金盘、自动淘金机和三档电动淘金机共用 Paper 掉落权重。可在 `[items.GOLD_PAN.chance]` 配置 `FLINT`、`CLAY`、`SIFTED_ORE`、`IRON_NUGGET`，在 `[items.NETHER_GOLD_PAN.chance]` 配置 `QUARTZ`、`GOLD_NUGGET`、`NETHER_WART`、`BLAZE_POWDER`、`GLOWSTONE_DUST`、`GHAST_TEAR`。正数按权重合计归一，0 会停用该掉落物。对应盘的权重全为 0 时，电动版本保留原料和电量，手持及自动版本照常处理原料，产物为空。
 
