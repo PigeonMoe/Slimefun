@@ -238,41 +238,18 @@ pub(super) fn clear(host: &mut dyn ServerHost, pos: Position) {
     }
 }
 
-pub(super) fn restore(
-    host: &mut dyn ServerHost,
-    pos: Position,
-    row: &toml::Table,
-) -> Result<(), String> {
-    if !row.contains_key("paper_inventory") {
-        return Ok(());
-    }
-    restore_items_with(host, pos, |host| {
-        crate::storage::validate_block_inventory_preset(row, TRASH_CAN_BLOCK.id())?;
-        crate::storage::decode_archived_slots(host, row, 54)
-    })
-}
-
 pub(super) fn restore_items(
     host: &mut dyn ServerHost,
     pos: Position,
     items: BTreeMap<u32, ItemStack>,
 ) -> Result<(), String> {
-    restore_items_with(host, pos, |_| Ok(items))
-}
-
-fn restore_items_with(
-    host: &mut dyn ServerHost,
-    pos: Position,
-    items: impl FnOnce(&dyn ServerHost) -> Result<BTreeMap<u32, ItemStack>, String>,
-) -> Result<(), String> {
     let holder = Holder::BlockEntity(pos);
     let existing = CONTENTS
         .get(host, holder)
         .map_err(|error| format!("Could not read the trash can inventory ({error:?})."))?;
-    if matches!(existing.get(&RESTORED.into()), Some(Tag::Byte(1))) {
+    let Some(data) = import_slots(host, existing, items)? else {
         return Ok(());
-    }
-    let data = import_slots(host, existing, items(host)?)?;
+    };
     CONTENTS
         .set(host, holder, data)
         .map_err(|error| format!("Could not save the trash can inventory ({error:?})."))
@@ -282,11 +259,15 @@ fn import_slots(
     host: &dyn Host,
     mut data: Compound,
     items: BTreeMap<u32, ItemStack>,
-) -> Result<Compound, String> {
+) -> Result<Option<Compound>, String> {
+    let restored = matches!(data.get(&RESTORED.into()), Some(Tag::Byte(1)));
     for (slot, item) in items {
         let raw = slot.to_string();
         if !SLOTS.contains(&raw.as_str()) {
             return Err(format!("Unexpected Paper trash can inventory slot {slot}."));
+        }
+        if restored {
+            continue;
         }
         if data.contains_key(&raw.as_str().into()) {
             return Err("Trash can inventory already contains items in that slot.".into());
@@ -296,8 +277,11 @@ fn import_slots(
             Tag::Compound(item.to_nbt(host).ok_or("Unknown archived item.")?),
         );
     }
+    if restored {
+        return Ok(None);
+    }
     data.insert(RESTORED.into(), Tag::Byte(1));
-    Ok(data)
+    Ok(Some(data))
 }
 
 struct TrashInventory {
@@ -430,8 +414,7 @@ mod tests {
         let entity = host.block_entity(level, pos).unwrap();
         let (_, state) = super::super::imported(TRASH_CAN_BLOCK.id(), &toml::Table::new()).unwrap();
         super::super::write_marker(&mut host, pos, state).unwrap();
-        let archive: toml::Table = "inventory_preset = 'TRASH_CAN_BLOCK'\npaper_inventory = []\npaper_items = []\ninventory_slots = 0".parse().unwrap();
-        restore(&mut host, pos, &archive).unwrap();
+        restore_items(&mut host, pos, BTreeMap::new()).unwrap();
 
         host.registries
             .resolve_items([Identifier::parse("minecraft:stone").unwrap()])
@@ -527,29 +510,19 @@ mod tests {
             Compound::new(),
             BTreeMap::from([(10, stone.clone()), (16, sword.clone())]),
         )
+        .unwrap()
         .unwrap();
         CONTENTS
             .set(&mut host.attachments, holder, prepared)
             .unwrap();
         let saved = host.attachments.to_nbt();
         host.attachments = mod_api::Attachments::from_nbt(saved);
-        assert_eq!(inventory.stack(&mut host, 0), Some(stone));
-        assert_eq!(inventory.stack(&mut host, 6), Some(sword));
+        assert_eq!(inventory.stack(&mut host, 0).as_ref(), Some(&stone));
+        assert_eq!(inventory.stack(&mut host, 6).as_ref(), Some(&sword));
         assert!((1..6).all(|slot| inventory.stack(&mut host, slot).is_none()));
 
         clear(&mut host, pos);
-        let archive: toml::Table = r#"
-            paper_inventory = "original snapshot"
-            inventory_preset = "TRASH_CAN_BLOCK"
-            inventory_slots = 2
-            paper_items = [
-                {slot=10, id="minecraft:stone", count=13, data_version=4903, components={}},
-                {slot=16, id="minecraft:diamond_sword", count=1, data_version=4903, components={"minecraft:damage" = "12", "minecraft:custom_data" = '{PublicBukkitValues:{"migration_fixture:original":"Paper trash"}}'}},
-            ]
-        "#
-        .parse()
-        .unwrap();
-        restore(&mut host, pos, &archive).unwrap();
+        restore_items(&mut host, pos, BTreeMap::from([(10, stone), (16, sword)])).unwrap();
         assert!((0..7).all(|slot| inventory.stack(&mut host, slot).is_none()));
         assert_eq!(
             CONTENTS.get(&mut host.attachments, holder).unwrap(),

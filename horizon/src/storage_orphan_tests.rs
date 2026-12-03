@@ -607,3 +607,130 @@ fn paired_cargo_archives_cannot_fill_replacement_filters_after_reload() {
         assert_eq!(*host.1.files.lock().unwrap(), persisted_files);
     }
 }
+
+#[test]
+fn paired_android_inventory_can_follow_metadata_without_resetting_the_program() {
+    use crate::{
+        android_machine::{data, save, slot},
+        android_program::{Facing, Script},
+    };
+
+    let mut host = fixture_host("minecraft:player_head");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    let pos = POSITION;
+    host.0.level.block_entity(pos);
+    let material = Identifier::parse("minecraft:gravel").unwrap();
+    host.0.registries.resolve_items([material.clone()]).unwrap();
+    let gravel = ItemStack::new(host.item_key(&material).unwrap(), 1).unwrap();
+    let metadata: toml::Table = "
+        [metadata]
+        id = 'PROGRAMMABLE_ANDROID'
+        owner = '24176106-64f3-4bf2-a9a8-5843823f162a'
+        script = 'START-GO_FORWARD-REPEAT'
+        fuel = '8.25'
+        rotation = 'NORTH'
+    "
+    .parse()
+    .unwrap();
+    let networks = Mutex::new(Networks::default());
+    restore_network(&mut host, level, pos, &metadata, &networks).unwrap();
+    let mut current = data(&mut host, level, pos).unwrap();
+    current.script = Script::parse("START-TURN_LEFT-REPEAT").unwrap();
+    current.index = 1;
+    current.fuel = 5.5;
+    current.facing = Facing::East;
+    current.paused = false;
+    assert!(save(&mut host, pos, current.clone()));
+    let before = host.0.attachments.to_nbt();
+
+    let mut archive: toml::Table = "
+        paper_inventory = 'original Android menu'
+        inventory_preset = 'PROGRAMMABLE_ANDROID'
+        inventory_slots = 1
+        paper_items = [{slot=20, id='minecraft:gravel', count=1, data_version=4903, components={}}]
+    "
+    .parse()
+    .unwrap();
+    archive.extend(metadata);
+    let mut wrong_preset = archive.clone();
+    wrong_preset.insert("inventory_preset".into(), "PROGRAMMABLE_ANDROID_MINER".into());
+    let mut invalid_slot = archive.clone();
+    invalid_slot.get_mut("paper_items").unwrap().as_array_mut().unwrap()[0]
+        .as_table_mut()
+        .unwrap()
+        .insert("slot".into(), 1.into());
+    for bad in [wrong_preset, invalid_slot] {
+        assert!(restore_network(&mut host, level, pos, &bad, &networks).is_err());
+        assert_eq!(host.0.attachments.to_nbt(), before);
+    }
+
+    restore_network(&mut host, level, pos, &archive, &networks).unwrap();
+    let restored = data(&mut host, level, pos).unwrap();
+    assert_eq!(slot(&host, &restored, 0), Some(gravel));
+    assert_eq!(restored.owner, current.owner);
+    assert_eq!(restored.script.source(), current.script.source());
+    assert_eq!(restored.index, current.index);
+    assert_eq!(restored.fuel, current.fuel);
+    assert_eq!(restored.facing, current.facing);
+    assert_eq!(restored.paused, current.paused);
+
+    let mut saved = host.0.attachments.to_nbt();
+    let Tag::Compound(root) = saved.get_mut(&"slimefun".into()).unwrap() else {
+        panic!("Slimefun attachments")
+    };
+    let Tag::Compound(android) = root.get_mut(&"programmable_android".into()).unwrap() else {
+        panic!("Android attachment")
+    };
+    let Tag::Compound(value) = android.get_mut(&"value".into()).unwrap() else {
+        panic!("Android state")
+    };
+    value.insert("slots".into(), Tag::Compound(Compound::new()));
+    host.0.attachments = mod_api::Attachments::from_nbt(saved.clone());
+    let answer = restore_network(&mut host, level, pos, &archive, &networks).unwrap();
+    assert!(answer.contains("already restored"), "{answer}");
+    assert_eq!(host.0.attachments.to_nbt(), saved);
+}
+
+#[test]
+fn paired_and_orphan_trash_menus_cannot_refill_a_replacement() {
+    let mut host = fixture_host("minecraft:player_head");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    let pos = POSITION;
+    host.0.level.block_entity(pos);
+    let material = Identifier::parse("minecraft:gravel").unwrap();
+    host.0.registries.resolve_items([material.clone()]).unwrap();
+    let metadata: toml::Table = "[metadata]\nid = 'TRASH_CAN_BLOCK'".parse().unwrap();
+    let orphan: toml::Table = "
+        paper_inventory = 'original trash menu'
+        inventory_preset = 'TRASH_CAN_BLOCK'
+        inventory_slots = 1
+        paper_items = [{slot=10, id='minecraft:gravel', count=1, data_version=4903, components={}}]
+    "
+    .parse()
+    .unwrap();
+    let mut paired = orphan.clone();
+    paired.extend(metadata.clone());
+    let networks = Mutex::new(Networks::default());
+
+    restore_network(&mut host, level, pos, &paired, &networks).unwrap();
+    let mut saved = host.0.attachments.to_nbt();
+    let Tag::Compound(attachments) = saved.get_mut(&"slimefun".into()).unwrap() else {
+        panic!("Slimefun attachments")
+    };
+    assert!(attachments.remove(&"trash_contents".into()).is_some());
+    attachments.remove(&"network_state".into());
+    host.0.attachments = mod_api::Attachments::from_nbt(saved);
+    host.0.level.remove_block_entity(pos);
+    host.0.level.block_entity(pos);
+    let restarted = Mutex::new(Networks::default());
+    restore_network(&mut host, level, pos, &metadata, &restarted).unwrap();
+    let before = host.0.attachments.to_nbt();
+    let answer = restore_network(&mut host, level, pos, &paired, &restarted).unwrap();
+    assert_eq!(host.0.attachments.to_nbt(), before);
+    assert!(answer.contains("already restored"), "{answer}");
+    let answer = restore_orphan_inventory(&mut host, level, pos, &orphan, &restarted).unwrap();
+    assert_eq!(host.0.attachments.to_nbt(), before);
+    assert!(answer.contains("already restored"), "{answer}");
+}

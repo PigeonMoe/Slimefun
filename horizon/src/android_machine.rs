@@ -219,11 +219,7 @@ pub(crate) fn init(
     true
 }
 
-fn legacy(
-    host: &dyn Host,
-    metadata: &toml::Table,
-    items: BTreeMap<u32, ItemStack>,
-) -> Result<Machine, &'static str> {
+fn legacy(metadata: &toml::Table) -> Result<Machine, &'static str> {
     let field = |name| metadata.get(name).and_then(toml::Value::as_str);
     let owner = field("owner")
         .and_then(crate::network_runtime::parse_uuid)
@@ -250,7 +246,6 @@ fn legacy(
         Some("false") => false,
         _ => return Err("Invalid Paper Android paused state."),
     };
-    state.slots = paper_slots(host, items)?;
     state.imported = true;
     Ok(state)
 }
@@ -344,27 +339,26 @@ fn paper_control_text(tag: &Tag, expected: &str) -> bool {
 
 pub(crate) fn restore_paper(
     host: &mut dyn ServerHost,
-    level: LevelRef,
     pos: Position,
-    id: &str,
     metadata: &toml::Table,
-    row: &toml::Table,
+    items: Option<BTreeMap<u32, ItemStack>>,
 ) -> Result<(), String> {
-    if data(host, level, pos).is_some_and(|state| state.imported) {
-        return Ok(());
-    }
-    if data(host, level, pos).is_some() {
-        return Err("That Android already has a native owner and script.".into());
-    }
-    let has_inventory = row.contains_key("paper_inventory");
-    let items = if has_inventory {
-        crate::storage::validate_block_inventory_preset(row, id)?;
-        crate::storage::decode_archived_slots(host, row, 54)?
-    } else {
-        BTreeMap::new()
+    let existing = MACHINE
+        .get_existing(host, Holder::BlockEntity(pos))
+        .map_err(|_| "Could not read the existing Android state.")?;
+    let state = match existing {
+        Some(state) if state.imported => {
+            return match items {
+                Some(items) => install_inventory(host, pos, state, items),
+                None => Ok(()),
+            };
+        }
+        Some(_) => return Err("That Android already has a native owner and script.".into()),
+        None => legacy(metadata)?,
     };
-    let mut state = legacy(host, metadata, items)?;
-    state.inventory_imported = has_inventory;
+    if let Some(items) = items {
+        return install_inventory(host, pos, state, items);
+    }
     save(host, pos, state)
         .then_some(())
         .ok_or("Could not save the Paper Android configuration.".into())
@@ -376,7 +370,16 @@ pub(crate) fn restore_installed_inventory(
     pos: Position,
     items: BTreeMap<u32, ItemStack>,
 ) -> Result<(), String> {
-    let mut state = data(host, level, pos).ok_or("Could not read the existing Android state.")?;
+    let state = data(host, level, pos).ok_or("Could not read the existing Android state.")?;
+    install_inventory(host, pos, state, items)
+}
+
+fn install_inventory(
+    host: &mut dyn ServerHost,
+    pos: Position,
+    mut state: Machine,
+    items: BTreeMap<u32, ItemStack>,
+) -> Result<(), String> {
     let slots = paper_slots(host, items)?;
     if state.inventory_imported {
         return Ok(());
@@ -1135,7 +1138,8 @@ mod tests {
             ("index".into(), "1".into()),
             ("paused".into(), "false".into()),
         ]);
-        let saved = legacy(&host, &metadata, items.clone()).unwrap();
+        let mut saved = legacy(&metadata).unwrap();
+        saved.slots = paper_slots(&host, items.clone()).unwrap();
         let read = Machine::decode(&saved.encode().unwrap()).unwrap();
         assert_eq!(read.owner, saved.owner);
         assert_eq!(
@@ -1152,7 +1156,7 @@ mod tests {
 
         let mut swapped = items.clone();
         swapped.insert(15, items[&17].clone());
-        assert!(legacy(&host, &metadata, swapped).is_err());
+        assert!(paper_slots(&host, swapped).is_err());
 
         let mut wrong_owner = items[&15].components().unwrap().as_nbt().clone();
         let Some(Tag::Compound(profile)) = wrong_owner.get_mut(&"minecraft:profile".into()) else {
@@ -1165,7 +1169,7 @@ mod tests {
             .unwrap()
             .set_components(wrong_owner)
             .unwrap();
-        assert!(legacy(&host, &metadata, arbitrary_head).is_err());
+        assert!(paper_slots(&host, arbitrary_head).is_err());
     }
 
     #[test]

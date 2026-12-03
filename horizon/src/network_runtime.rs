@@ -866,13 +866,12 @@ impl Networks {
         {
             return Err("The Paper GPS device is missing a valid owner UUID.".into());
         }
-        let cargo_receipt = if let Some(cargo) = &mut data.cargo
-            && row.contains_key("paper_inventory")
+        let saved_menu = if row.contains_key("paper_inventory")
+            && (data.cargo.is_some()
+                || matches!(node.component, Component::Android | Component::TrashCan))
         {
             crate::storage::validate_block_inventory_preset(row, id)?;
             let items = crate::storage::decode_archived_slots(host, row, 54)?;
-            cargo.filters = paper_cargo_filters(host, node.component, items)?;
-            cargo.imported_paper = true;
             if !level.in_place(host) {
                 return Err(
                     "Load the matching Paper network block in the active dimension.".into(),
@@ -884,7 +883,7 @@ impl Networks {
                     "The Paper inventory for {id} was already restored."
                 ));
             };
-            Some(receipt)
+            Some((receipt, items))
         } else {
             None
         };
@@ -893,22 +892,29 @@ impl Networks {
                 crate::auto_crafter::restore_paper(host, level, pos, id, row)?;
                 self.register(host, level, pos, node, data, true)
             })?;
-        } else if node.component == Component::Android {
+        } else if saved_menu.is_some() || node.component == Component::Android {
             host.transaction(|host, _| {
-                if !node.accepts_block(host, level, pos) {
-                    return Err("Load the original Paper Android head first.".to_owned());
+                let items = if let Some((receipt, items)) = saved_menu {
+                    receipt.save(host)?;
+                    Some(items)
+                } else {
+                    None
+                };
+                match (node.component, items) {
+                    (Component::Android, items) => {
+                        if !node.accepts_block(host, level, pos) {
+                            return Err("Load the original Paper Android head first.".to_owned());
+                        }
+                        crate::android_machine::restore_paper(host, pos, metadata, items)?;
+                    }
+                    (Component::TrashCan, Some(items)) => trash::restore_items(host, pos, items)?,
+                    (_, Some(items)) => {
+                        let cargo = data.cargo.as_mut().ok_or("The cargo menu has no saved settings.")?;
+                        cargo.filters = paper_cargo_filters(host, node.component, items)?;
+                        cargo.imported_paper = true;
+                    }
+                    _ => {}
                 }
-                crate::android_machine::restore_paper(host, level, pos, id, metadata, row)?;
-                self.register(host, level, pos, node, data, true)
-            })?;
-        } else if node.component == Component::TrashCan {
-            host.transaction(|host, _| {
-                trash::restore(host, pos, row)?;
-                self.register(host, level, pos, node, data, true)
-            })?;
-        } else if let Some(receipt) = cargo_receipt {
-            host.transaction(|host, _| {
-                receipt.save(host)?;
                 self.register(host, level, pos, node, data, true)
             })?;
         } else {
