@@ -145,6 +145,9 @@ impl Profiler {
     ) -> Option<Cycle> {
         let fresh = Cycle::for_level(host, level, level.game_time(host)?, interval)?;
         let mut state = self.0.lock().unwrap();
+        // Level hooks still run while the world is frozen. Its unchanged
+        // game time must not start another periodic round.
+        state.upcoming_tick?;
         let earlier = state
             .running
             .iter()
@@ -447,6 +450,37 @@ mod tests {
                 .before_level(&host, host.level.level(), 25)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_frozen_world_does_not_repeat_a_round_at_an_interval_boundary() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let profiler = Profiler::default();
+        let mut host = ClockHost {
+            level: FakeLevel::new("minecraft:the_nether"),
+            dimension: "minecraft:the_nether",
+            time: 1420,
+        };
+
+        profiler.begin_tick(Some(1419));
+        let stepped = profiler.after_level(&host, host.level.level(), 10).unwrap();
+        assert_eq!(stepped.round, 1420);
+        profiler.collect(stepped);
+        profiler.finish_tick();
+
+        for _ in 0..3 {
+            profiler.begin_tick(None);
+            let repeated = profiler.after_level(&host, host.level.level(), 10);
+            assert!(repeated.is_none());
+            profiler.finish_tick();
+        }
+
+        // The active level's time can differ from the time seen at server tick start.
+        profiler.begin_tick(Some(1420));
+        host.time = 1430;
+        let resumed = profiler.after_level(&host, host.level.level(), 10).unwrap();
+        assert_eq!(resumed.round, 1430);
     }
 
     #[test]
