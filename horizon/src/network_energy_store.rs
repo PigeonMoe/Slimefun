@@ -834,20 +834,53 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_nether_star_reactor_owns_a_verified_cold_menu() {
+        let mut warm = FakeHost::new();
+        let id = "NETHERSTAR_REACTOR";
+        let name = key(OVERWORLD, [6, 70, 0]);
+        let (_, mut marker) = imported(id, &toml::Table::new()).unwrap();
+        create(&mut warm, &name, &mut marker).unwrap();
+
+        let mut cold = FakeHost::new();
+        cold.attachments = Attachments::from_nbt(warm.attachments.to_nbt());
+        assert!(fuel_inventory(&mut cold, &name, id).is_none());
+        assert_eq!(witness_saved(&mut cold, &name, marker), Ok(0));
+        assert_eq!(fuel_inventory(&mut cold, &name, id), Some(Compound::new()));
+    }
+
+    #[test]
     fn a_legacy_nuclear_menu_migrates_once_while_resident() {
+        legacy_reactor_menu_migrates(
+            "NUCLEAR_REACTOR",
+            [20, 70, 20],
+            crate::heated_pressure::URANIUM,
+        );
+    }
+
+    #[test]
+    fn a_legacy_nether_star_reactor_menu_migrates_once_while_resident() {
+        legacy_reactor_menu_migrates(
+            "NETHERSTAR_REACTOR",
+            [22, 70, 20],
+            crate::items::Kind::Vanilla("minecraft:nether_star"),
+        );
+    }
+
+    fn legacy_reactor_menu_migrates(id: &str, pos: [i32; 3], fuel: crate::items::Kind) {
         let mut host = FakeHost::new();
         host.registries
-            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .resolve_items([
+                Identifier::parse("minecraft:player_head").unwrap(),
+                Identifier::parse("minecraft:nether_star").unwrap(),
+            ])
             .unwrap();
         let level = host.level.level();
-        let pos = [20, 70, 20];
-        let id = "NUCLEAR_REACTOR";
         let name = key(OVERWORLD, pos);
         let (_, mut marker) = imported(id, &toml::Table::new()).unwrap();
         marker.reactor_production = true;
         host.level.block_entity(pos);
         write_marker(&mut host, pos, marker.clone()).unwrap();
-        let fuel = crate::heated_pressure::URANIUM.stack(&host, 2).unwrap();
+        let fuel = fuel.stack(&host, 2).unwrap();
         let inventory = Compound::from([("19".into(), Tag::Compound(fuel.to_nbt(&host).unwrap()))]);
         let holder = Holder::BlockEntity(pos);
         host.attachments()

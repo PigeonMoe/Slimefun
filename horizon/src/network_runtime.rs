@@ -2611,11 +2611,8 @@ fn tick_energy(
                         let (production, elapsed) = profile.measure(host, &node.id, pos, |host| {
                             if let Some(spec) = reactors::reactor(&node.id) {
                                 let outcome = if !loaded.contains_key(&pos) {
-                                    if !reactors::cold_inventory(&node.id) {
-                                        return Ok(None);
-                                    }
                                     let Some(outcome) =
-                                        reactors::poll_cold(host, level, pos, charge)?
+                                        reactors::poll_cold(host, level, pos, spec, charge)?
                                     else {
                                         return Ok(None);
                                     };

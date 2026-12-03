@@ -150,7 +150,7 @@ pub(crate) fn reactor(id: &str) -> Option<&'static Reactor> {
 }
 
 pub(crate) fn cold_inventory(id: &str) -> bool {
-    id == NUCLEAR_REACTOR.id()
+    reactor(id).is_some()
 }
 
 fn storage(level: LevelRef, pos: Position, spec: &Reactor) -> Storage {
@@ -158,7 +158,7 @@ fn storage(level: LevelRef, pos: Position, spec: &Reactor) -> Storage {
         level,
         pos,
         plain: false,
-        fuel_generator: cold_inventory(spec.item.id()).then_some(spec.item.id()),
+        fuel_generator: Some(spec.item.id()),
     }
 }
 
@@ -599,29 +599,41 @@ pub(crate) struct Poll {
 }
 
 pub(crate) fn apply_effects(host: &mut dyn ServerHost, level: LevelRef, pos: Position, poll: Poll) {
-    if poll.wither
-        && let Some(effect) = host.effect_key("minecraft:wither")
-    {
-        let wither = ActiveEffect::new(effect, 60, 1, false, true, true);
-        let min = pos.map(|coordinate| f64::from(coordinate) - 5.0);
-        let max = pos.map(|coordinate| f64::from(coordinate) + 5.0);
-        for entity in level.entities_in(host, min, max).unwrap_or_default() {
-            if let Some(living) = host.living(entity) {
-                living.add_effect(host, &wither);
-            }
-        }
+    if poll.wither {
+        apply_wither(host, level, pos);
     }
     if let Some(effect) = poll.deferred {
         if let Some(dimension) = level.dimension().id(host) {
-            DEFERRED
-                .lock()
-                .unwrap()
-                .entry(dimension)
-                .or_default()
-                .insert(pos, effect);
+            let mut pending = DEFERRED.lock().unwrap();
+            let queue = pending.entry(dimension).or_default();
+            // Once a cold reactor is known to need a meltdown, keep its first
+            // queued outcome while waiting for the same block to become resident.
+            if !queue.get(&pos).is_some_and(|previous| {
+                matches!(previous.action, DeferredAction::Melt)
+                    && previous.world == effect.world
+                    && previous.generation == effect.generation
+                    && previous.reactor.item.id() == effect.reactor.item.id()
+            }) {
+                queue.insert(pos, effect);
+            }
         }
     } else if poll.melt {
         apply_melt(host, level, pos);
+    }
+}
+
+fn apply_wither(host: &mut dyn ServerHost, level: LevelRef, pos: Position) {
+    let Some(effect) = host.effect_key("minecraft:wither") else {
+        return;
+    };
+    // Paper's three-argument PotionEffect constructor marks this effect ambient.
+    let wither = ActiveEffect::new(effect, 60, 1, true, true, true);
+    let min = pos.map(|coordinate| f64::from(coordinate) - 5.0);
+    let max = pos.map(|coordinate| f64::from(coordinate) + 5.0);
+    for entity in level.entities_in(host, min, max).unwrap_or_default() {
+        if let Some(living) = host.living(entity) {
+            living.add_effect(host, &wither);
+        }
     }
 }
 
@@ -713,19 +725,20 @@ fn next_fuel(
 #[derive(Clone, Copy)]
 enum DeferredAction {
     Water {
-        paid_at: i64,
         progress: u32,
         selected: Option<Position>,
     },
-    Melt {
-        decided_at: i64,
-    },
+    Melt,
+    WitherOnly,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Deferred {
     world: u128,
     generation: i64,
+    reactor: &'static Reactor,
+    scheduled_at: i64,
+    wither: bool,
     action: DeferredAction,
 }
 
@@ -749,7 +762,7 @@ pub(crate) fn tick_deferred(host: &mut dyn ServerHost, level: LevelRef, rolls: &
         return;
     };
     pending.retain(|&pos, effect| {
-        effect.world == world && retry_deferred(host, level, pos, now, rolls, effect)
+        effect.world == world && retry_deferred(host, level, pos, now, rolls, effect, apply_wither)
     });
     if !pending.is_empty() {
         DEFERRED.lock().unwrap().insert(dimension, pending);
@@ -763,20 +776,18 @@ fn retry_deferred(
     now: i64,
     rolls: &Rolls,
     effect: &mut Deferred,
+    wither: impl FnOnce(&mut dyn ServerHost, LevelRef, Position),
 ) -> bool {
-    let made_at = match effect.action {
-        DeferredAction::Water { paid_at, .. } => paid_at,
-        DeferredAction::Melt { decided_at } => {
-            if !level.is_loaded(host, pos) {
-                return true;
-            }
-            decided_at
-        }
-    };
-    if now <= made_at {
+    if now <= effect.scheduled_at {
         return true;
     }
-    let id = NUCLEAR_REACTOR.id();
+    let waiting_for_residency =
+        matches!(effect.action, DeferredAction::Melt) && !level.is_loaded(host, pos);
+    if waiting_for_residency && !effect.wither {
+        return true;
+    }
+    let spec = effect.reactor;
+    let id = spec.item.id();
     let Some((generation, _)) = crate::network_runtime::reactor_authority(host, level, pos, id)
     else {
         // A missing live read or witness does not complete a committed sample.
@@ -785,11 +796,22 @@ fn retry_deferred(
     if generation != effect.generation {
         return false;
     }
-    let storage = storage(level, pos, &NUCLEAR);
+    // Paper schedules extraTick before its synchronous water check. Busy saved
+    // samples or a pending physical meltdown must not replay the Wither pulse.
+    if std::mem::take(&mut effect.wither) {
+        wither(host, level, pos);
+    }
+    if matches!(effect.action, DeferredAction::WitherOnly) {
+        return false;
+    }
+    if waiting_for_residency {
+        return true;
+    }
+    let storage = storage(level, pos, spec);
     let Some(mut data) = data_at(host, storage) else {
         return true;
     };
-    let Ok(Some(mut op)) = Operation::load(&data, &NUCLEAR) else {
+    let Ok(Some(mut op)) = Operation::load(&data, spec) else {
         return false;
     };
     match &mut effect.action {
@@ -809,16 +831,18 @@ fn retry_deferred(
             op.store(&mut data);
             !save(host, storage, data)
         }
-        DeferredAction::Melt { .. } => op.missing_water && !apply_melt(host, level, pos),
+        DeferredAction::Melt => op.missing_water && !apply_melt(host, level, pos),
+        DeferredAction::WitherOnly => false,
     }
 }
 
-/// The cold route covers only a nuclear reactor whose saved carrier above it
+/// The cold route covers only a reactor whose saved block above it
 /// rules out an access port. It uses the same menu and operation as the live poll.
 pub(crate) fn poll_cold(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
+    spec: &'static Reactor,
     charge: u32,
 ) -> Result<Option<Poll>, ()> {
     let (Some(world), Some(paid_at)) = (level.world_uuid(host), level.game_time(host)) else {
@@ -839,27 +863,28 @@ pub(crate) fn poll_cold(
     if !port_absent {
         return Ok(None);
     }
-    advance_cold(host, level, pos, charge, world, paid_at)
+    advance_cold(host, level, pos, spec, charge, world, paid_at)
 }
 
 fn advance_cold(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
+    spec: &'static Reactor,
     charge: u32,
     world: u128,
     paid_at: i64,
 ) -> Result<Option<Poll>, ()> {
     let Some((generation, false)) =
-        crate::network_runtime::reactor_authority(host, level, pos, NUCLEAR_REACTOR.id())
+        crate::network_runtime::reactor_authority(host, level, pos, spec.item.id())
     else {
         return Ok(None);
     };
-    let storage = storage(level, pos, &NUCLEAR);
+    let storage = storage(level, pos, spec);
     let mut data = data_at(host, storage).ok_or(())?;
     let mut result = Poll::default();
-    let Some(mut operation) = Operation::load(&data, &NUCLEAR)? else {
-        if let Some((fuel_index, slot, fuel)) = next_fuel(host, &data, &NUCLEAR) {
+    let Some(mut operation) = Operation::load(&data, spec)? else {
+        if let Some((fuel_index, slot, fuel)) = next_fuel(host, &data, spec) {
             write_stack(host, &mut data, slot, fuel.shrink(1))
                 .then_some(())
                 .ok_or(())?;
@@ -875,21 +900,24 @@ fn advance_cold(
         }
         return Ok(Some(result));
     };
-    if operation.missing_water {
-        result.melt = true;
-        result.deferred = Some(Deferred {
-            world,
-            generation,
-            action: DeferredAction::Melt {
-                decided_at: paid_at,
-            },
-        });
-        return Ok(Some(result));
-    }
     if operation.pending_water || operation.last_cold_round.is_some_and(|last| paid_at <= last) {
         return Ok(Some(result));
     }
-    let fuel = NUCLEAR.fuels[operation.fuel_index];
+    let mut deferred = Deferred {
+        world,
+        generation,
+        reactor: spec,
+        scheduled_at: paid_at,
+        wither: spec.withers,
+        action: DeferredAction::WitherOnly,
+    };
+    if operation.missing_water {
+        result.melt = true;
+        deferred.action = DeferredAction::Melt;
+        result.deferred = Some(deferred);
+        return Ok(Some(result));
+    }
+    let fuel = spec.fuels[operation.fuel_index];
     if operation.progress == fuel.ticks {
         if let Some(product) = fuel.byproduct {
             let product = product.stack(host, 1).ok_or(())?;
@@ -905,9 +933,16 @@ fn advance_cold(
         }
         data.remove(&OPERATION.into());
         save(host, storage, data).then_some(()).ok_or(())?;
+        result.deferred = spec.withers.then_some(deferred);
         return Ok(Some(result));
     }
-    if NUCLEAR.capacity.saturating_sub(charge) < NUCLEAR.generation {
+    if spec.capacity.saturating_sub(charge) < spec.generation {
+        if spec.withers {
+            operation.last_cold_round = Some(paid_at);
+            operation.store(&mut data);
+            save(host, storage, data).then_some(()).ok_or(())?;
+            result.deferred = Some(deferred);
+        }
         return Ok(Some(result));
     }
 
@@ -916,7 +951,7 @@ fn advance_cold(
     if operation.progress % COOLANT_DURATION == 0 {
         let coolant = COOLANT_SLOTS.into_iter().find_map(|slot| {
             stack_in(host, &data, slot)
-                .filter(|stack| NUCLEAR.coolant.matches(host, stack))
+                .filter(|stack| spec.coolant.matches(host, stack))
                 .map(|stack| (slot, stack))
         });
         let Some((slot, stack)) = coolant else {
@@ -924,13 +959,8 @@ fn advance_cold(
             operation.store(&mut data);
             save(host, storage, data).then_some(()).ok_or(())?;
             result.melt = true;
-            result.deferred = Some(Deferred {
-                world,
-                generation,
-                action: DeferredAction::Melt {
-                    decided_at: paid_at,
-                },
-            });
+            deferred.action = DeferredAction::Melt;
+            result.deferred = Some(deferred);
             return Ok(Some(result));
         };
         write_stack(host, &mut data, slot, stack.shrink(1))
@@ -940,16 +970,12 @@ fn advance_cold(
     operation.pending_water = true;
     operation.store(&mut data);
     save(host, storage, data).then_some(()).ok_or(())?;
-    result.energy = NUCLEAR.generation;
-    result.deferred = Some(Deferred {
-        world,
-        generation,
-        action: DeferredAction::Water {
-            paid_at,
-            progress: operation.progress,
-            selected: None,
-        },
-    });
+    result.energy = spec.generation;
+    deferred.action = DeferredAction::Water {
+        progress: operation.progress,
+        selected: None,
+    };
+    result.deferred = Some(deferred);
     Ok(Some(result))
 }
 
@@ -1218,7 +1244,7 @@ mod tests {
         host.level = FakeLevel::new("minecraft:overworld");
         let level = host.level.level();
         let poll = |host: &mut FakeHost, tick| {
-            host.transaction(|state, _| advance_cold(state, level, pos, 0, 1, tick))
+            host.transaction(|state, _| advance_cold(state, level, pos, &NUCLEAR, 0, 1, tick))
                 .unwrap()
                 .unwrap()
         };
@@ -1240,7 +1266,9 @@ mod tests {
 
         let failed = host.transaction(|state, _| {
             assert_eq!(
-                advance_cold(state, level, pos, 0, 1, 159)?.unwrap().energy,
+                advance_cold(state, level, pos, &NUCLEAR, 0, 1, 159)?
+                    .unwrap()
+                    .energy,
                 250
             );
             Err::<(), _>(())
@@ -1250,10 +1278,11 @@ mod tests {
         let paid = poll(&mut host, 159);
         assert_eq!(paid.energy, 250);
         let mut pending = paid.deferred.unwrap();
+        assert_eq!(pending.scheduled_at, 159);
+        assert!(!pending.wither);
         assert!(matches!(
             pending.action,
             DeferredAction::Water {
-                paid_at: 159,
                 progress: 1,
                 selected: None
             }
@@ -1266,7 +1295,15 @@ mod tests {
         // The durable account still exists, but the level is temporarily not in place.
         host.level = FakeLevel::new("minecraft:the_nether");
         assert!(!level.in_place(&host));
-        assert!(retry_deferred(&mut host, level, pos, 160, &Rolls::default(), &mut pending));
+        assert!(retry_deferred(
+            &mut host,
+            level,
+            pos,
+            160,
+            &Rolls::default(),
+            &mut pending,
+            apply_wither,
+        ));
         assert!(matches!(pending.action, DeferredAction::Water { selected: None, .. }));
         host.level = FakeLevel::new("minecraft:overworld");
         let mut data = data_at(&mut host, storage).unwrap();
@@ -1277,7 +1314,7 @@ mod tests {
         assert!(save(&mut host, storage, data));
         let dry = poll(&mut host, 179);
         assert_eq!(dry.energy, 0);
-        assert!(dry.melt && matches!(dry.deferred.unwrap().action, DeferredAction::Melt { .. }));
+        assert!(dry.melt && matches!(dry.deferred.unwrap().action, DeferredAction::Melt));
         assert!(level.block_state(&host, pos).is_none());
 
         host.attachments = Attachments::from_nbt(host.attachments.to_nbt());
@@ -1289,7 +1326,153 @@ mod tests {
         crate::network_runtime::Networks::default().bind_fixture_node(
             &mut host, level, pos, NUCLEAR_REACTOR.id(), &toml::Table::new(), true,
         );
-        assert!(!retry_deferred(&mut host, level, pos, 180, &Rolls::default(), &mut pending));
+        assert!(!retry_deferred(
+            &mut host,
+            level,
+            pos,
+            180,
+            &Rolls::default(),
+            &mut pending,
+            apply_wither,
+        ));
+    }
+
+    #[test]
+    fn cold_nether_star_reactor_pays_512_and_defers_wither_and_its_own_coolant() {
+        use mod_api::{HostTransaction, testing::FakeLevel};
+
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([
+                Identifier::parse("minecraft:player_head").unwrap(),
+                Identifier::parse("minecraft:nether_star").unwrap(),
+            ])
+            .unwrap();
+        let level = host.level.level();
+        let pos = [50, 64, 50];
+        host.level.block_entity(pos);
+        crate::network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            NETHER.item.id(),
+            &toml::Table::new(),
+            true,
+        );
+        let storage = storage(level, pos, &NETHER);
+        let mut menu = Compound::new();
+        for (slot, kind) in [
+            (0, URANIUM),
+            (1, STAR),
+            (3, REACTOR_COLLANT_CELL),
+            (4, NETHER_ICE_COOLANT_CELL),
+        ] {
+            assert!(write_stack(&host, &mut menu, slot, kind.stack(&host, 1)));
+        }
+        assert!(save(&mut host, storage, menu));
+        host.level = FakeLevel::new("minecraft:overworld");
+
+        let poll = |host: &mut FakeHost, tick, charge| {
+            host.transaction(|state, _| advance_cold(state, level, pos, &NETHER, charge, 1, tick))
+                .unwrap()
+                .unwrap()
+        };
+        let start = poll(&mut host, 149, 0);
+        assert_eq!(start.energy, 0);
+        assert!(start.deferred.is_none());
+        let started = data_at(&mut host, storage).unwrap();
+        assert!(stack_in(&host, &started, 1).is_none());
+        assert!(URANIUM.matches(&host, &stack_in(&host, &started, 0).unwrap()));
+        assert_eq!(progress(&started, &NETHER), Some((0, 3600)));
+
+        let paid = poll(&mut host, 159, 0);
+        assert_eq!(paid.energy, 512);
+        let water = paid.deferred.unwrap();
+        assert!(water.wither);
+        assert_eq!(water.scheduled_at, 159);
+        assert!(matches!(
+            water.action,
+            DeferredAction::Water {
+                progress: 1,
+                selected: None
+            }
+        ));
+        assert!(poll(&mut host, 159, 0).deferred.is_none());
+        assert!(poll(&mut host, 169, 0).deferred.is_none());
+        assert!(level.block_state(&host, pos).is_none());
+
+        let mut data = data_at(&mut host, storage).unwrap();
+        let mut operation = Operation::load(&data, &NETHER).unwrap().unwrap();
+        operation.finish_water(true);
+        operation.progress = COOLANT_DURATION - 1;
+        operation.store(&mut data);
+        assert!(save(&mut host, storage, data));
+
+        let full = poll(&mut host, 639, NETHER.capacity);
+        assert_eq!(full.energy, 0);
+        let mut pulse = full.deferred.unwrap();
+        assert!(pulse.wither && matches!(pulse.action, DeferredAction::WitherOnly));
+        let mut stale_pulse = pulse;
+        assert!(poll(&mut host, 639, NETHER.capacity).deferred.is_none());
+        let rolls = Rolls::default();
+        let mut pulses = Vec::new();
+        let mut tick = |host: &mut FakeHost, now| {
+            retry_deferred(
+                host,
+                level,
+                pos,
+                now,
+                &rolls,
+                &mut pulse,
+                |_, level, pos| {
+                    pulses.push((level, pos));
+                },
+            )
+        };
+        assert!(tick(&mut host, 639));
+        assert!(!tick(&mut host, 640));
+        assert!(!tick(&mut host, 641));
+        assert_eq!(pulses, [(level, pos)]);
+
+        let cooled = poll(&mut host, 649, 0);
+        assert_eq!(cooled.energy, 512);
+        assert!(!cooled.melt && cooled.deferred.unwrap().wither);
+        let cooled = data_at(&mut host, storage).unwrap();
+        assert_eq!(progress(&cooled, &NETHER), Some((50, 3600)));
+        assert!(REACTOR_COLLANT_CELL.matches(&host, &stack_in(&host, &cooled, 3).unwrap()));
+        assert!(stack_in(&host, &cooled, 4).is_none());
+        assert!(level.block_state(&host, pos).is_none());
+
+        let mut dry = cooled;
+        let mut operation = Operation::load(&dry, &NETHER).unwrap().unwrap();
+        operation.finish_water(true);
+        operation.progress = 2 * COOLANT_DURATION - 1;
+        operation.store(&mut dry);
+        assert!(save(&mut host, storage, dry));
+        let wrong_coolant = poll(&mut host, 1149, 0);
+        assert_eq!(wrong_coolant.energy, 0);
+        let meltdown = wrong_coolant.deferred.unwrap();
+        assert!(wrong_coolant.melt && meltdown.wither);
+        assert!(matches!(meltdown.action, DeferredAction::Melt));
+
+        host.level.block_entity(pos);
+        crate::network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            NUCLEAR.item.id(),
+            &toml::Table::new(),
+            true,
+        );
+        assert!(!retry_deferred(
+            &mut host,
+            level,
+            pos,
+            1150,
+            &rolls,
+            &mut stale_pulse,
+            |_, _, _| panic!("a replaced reactor must not apply its old effect"),
+        ));
     }
 
     #[test]
