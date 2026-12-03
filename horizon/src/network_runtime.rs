@@ -10,8 +10,9 @@ use std::{
 use mod_api::{
     AttachmentCodec, AttachmentError, AttachmentType, BlockDropsEvent, BlockEntityRef,
     BlockItemPlacePreEvent, Compound, ConfigFileError, ConfigPath, Flow, Holder, HostSide,
-    HostTransaction, InteractionResult, ItemKey, ItemPart, ItemStack, LevelHost, LevelRef,
-    LightLayer, OnBlockPlacedByEvent, ServerHost, Tag, UseOnEvent,
+    HostTransaction, Identifier, InteractionResult, InventoryMarkerHolder,
+    InventoryTransferEndpoint, ItemKey, ItemPart, ItemStack, LevelHost, LevelRef, LightLayer,
+    OnBlockPlacedByEvent, SavedBlock, SavedBlockAttachment, ServerHost, Tag, UseOnEvent,
 };
 
 use crate::{
@@ -50,7 +51,7 @@ mod plain_network;
 pub(crate) mod trash;
 
 pub(crate) use energy_store::{
-    clear_removals as clear_energy_removals, discard_here as discard_saved_energy,
+    MenuSnapshot, clear_removals as clear_energy_removals, discard_here as discard_saved_energy,
     flush_retired as flush_retired_energy, flush_retired_before_drops as flush_energy_before_drops,
     has_authoritative_menu, observe_removed as observe_energy_removal,
 };
@@ -1571,24 +1572,78 @@ pub(crate) fn factory_identity(
     .then_some(data.id)
 }
 
-/// `Some(true)` binds a verified port menu to the saved block's generation.
-/// `Some(false)` means a full saved column rules out an installed port.
+/// The outer `None` defers an unknown port, including an unmigrated saved menu.
+/// A known port is witnessed against its installation generation before use.
 pub(crate) fn saved_reactor_port(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
-) -> Option<bool> {
+) -> Option<Option<InventoryTransferEndpoint>> {
     let saved = level
         .saved_block_at(
             host,
             pos,
-            mod_api::SavedBlockAttachment::ChunkEntry(plain_network::key(pos)),
+            SavedBlockAttachment::ChunkEntry(plain_network::key(pos)),
             plain_network::NODES.namespace,
             plain_network::NODES.name,
         )
         .ok()??;
     let key = energy_store::level_key(host, level, pos).ok()?;
-    energy_store::witness_saved_port(host, &key, saved).ok()
+    if !energy_store::witness_saved_port(host, &key, &saved).ok()? {
+        return Some(None);
+    }
+    Some(Some(saved_inventory_endpoint(
+        pos,
+        saved,
+        InventoryMarkerHolder::ChunkEntry,
+        plain_network::NODES.name,
+    )?))
+}
+
+pub(crate) fn saved_reactor_endpoint(
+    host: &dyn mod_api::Host,
+    level: LevelRef,
+    pos: Position,
+    id: &str,
+    generation: i64,
+) -> Option<InventoryTransferEndpoint> {
+    let saved = level
+        .saved_block_at(
+            host,
+            pos,
+            SavedBlockAttachment::BlockEntity,
+            NETWORK_STATE.namespace,
+            NETWORK_STATE.name,
+        )
+        .ok()??;
+    let marker = saved.attachment.as_ref()?;
+    if saved_id(marker).as_deref() != Some(id)
+        || energy_store::counter(marker, "energy_generation").ok()? != generation
+        || !accepts_carrier(Component::for_item(id)?, &saved.block)
+    {
+        return None;
+    }
+    saved_inventory_endpoint(
+        pos,
+        saved,
+        InventoryMarkerHolder::BlockEntity,
+        NETWORK_STATE.name,
+    )
+}
+
+fn saved_inventory_endpoint(
+    position: Position,
+    saved: SavedBlock,
+    holder: InventoryMarkerHolder,
+    attachment_name: &str,
+) -> Option<InventoryTransferEndpoint> {
+    Some(InventoryTransferEndpoint {
+        position,
+        carrier: Identifier::parse(&saved.block).ok()?,
+        marker: Identifier::from_parts(NETWORK_STATE.namespace, attachment_name).ok()?,
+        holder,
+        expected: saved.attachment?,
+    })
 }
 
 pub(crate) fn saved_factory_identity(
@@ -1815,6 +1870,16 @@ pub(crate) fn fuel_inventory(
 ) -> Option<Compound> {
     let name = fuel_account_key(host, level, pos, id)?;
     energy_store::fuel_inventory(host, &name, id)
+}
+
+pub(crate) fn fuel_menu_snapshot(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    id: &str,
+) -> Option<MenuSnapshot> {
+    let name = fuel_account_key(host, level, pos, id)?;
+    energy_store::menu_snapshot(host, &name, id)
 }
 
 pub(crate) fn reactor_authority(

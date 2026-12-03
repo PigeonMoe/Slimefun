@@ -70,12 +70,13 @@ const RETURNS_BUCKET: &str = "returns_bucket";
 const IMPORT: &str = "paper_inventory_import";
 const RUNNING: &str = "has_machine_operation";
 const OPERATION_GENERATION: &str = "generation";
-const OPERATION_FIELDS: [&str; 5] = [
+const OPERATION_FIELDS: [&str; 6] = [
     PENDING,
     REMAINING,
     TOTAL,
     RETURNS_BUCKET,
     reactors::OPERATION,
+    reactors::PORT_RESTOCK_ROUND,
 ];
 const MENU_SLOTS: [usize; 8] = [19, 20, 24, 25, 10, 11, 28, 29];
 const BACKGROUND: &[usize] = &[

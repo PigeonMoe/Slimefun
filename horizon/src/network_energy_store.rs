@@ -30,6 +30,13 @@ struct Account {
     reactor_production: bool,
 }
 
+#[derive(PartialEq)]
+pub(crate) struct MenuSnapshot {
+    pub(crate) generation: i64,
+    revision: i64,
+    pub(crate) inventory: Compound,
+}
+
 static LAST_GENERATION: AttachmentType<i64> = AttachmentType {
     namespace: NAMESPACE,
     name: "energy_generation",
@@ -334,22 +341,22 @@ fn witness_saved(
 pub(super) fn witness_saved_port(
     host: &mut dyn ServerHost,
     name: &str,
-    saved: SavedBlock,
+    saved: &SavedBlock,
 ) -> Result<bool, AttachmentError> {
     let port = super::reactors::REACTOR_ACCESS_PORT;
-    if saved.block != port.material() {
-        return Ok(false);
-    }
-    let Some(attachment) = saved.attachment else {
+    let Some(attachment) = &saved.attachment else {
         return Ok(false);
     };
     let codec = NETWORK_STATE
         .codec
         .as_ref()
         .ok_or(AttachmentError::Decode)?;
-    let marker = (codec.decode)(&attachment)?;
+    let marker = (codec.decode)(attachment)?;
     if marker.id != port.id() {
         return Ok(false);
+    }
+    if saved.block != port.material() {
+        return Err(AttachmentError::Decode);
     }
     witness_saved(host, name, marker)?;
     Ok(true)
@@ -458,6 +465,19 @@ fn generator_account(
 
 pub(super) fn fuel_inventory(host: &mut dyn ServerHost, name: &str, id: &str) -> Option<Compound> {
     generator_account(host, name, id).ok()?.inventory
+}
+
+pub(super) fn menu_snapshot(
+    host: &mut dyn ServerHost,
+    name: &str,
+    id: &str,
+) -> Option<MenuSnapshot> {
+    let account = generator_account(host, name, id).ok()?;
+    Some(MenuSnapshot {
+        generation: account.generation,
+        revision: account.revision,
+        inventory: account.inventory?,
+    })
 }
 
 pub(super) fn reactor_authority(
@@ -901,36 +921,32 @@ mod tests {
         let mut cold = FakeHost::new();
         cold.attachments = Attachments::from_nbt(warm.attachments.to_nbt());
         assert!(fuel_inventory(&mut cold, &name, id).is_none());
-        assert_eq!(
-            witness_saved_port(&mut cold, &name, saved_block("minecraft:stone", &marker)),
-            Ok(false),
+        assert!(
+            witness_saved_port(&mut cold, &name, &saved_block("minecraft:stone", &marker)).is_err()
         );
         assert_eq!(
             witness_saved_port(
                 &mut cold,
                 &name,
-                SavedBlock {
+                &SavedBlock {
                     block: "minecraft:cyan_terracotta".into(),
                     attachment: None
                 },
             ),
             Ok(false),
         );
-        assert!(witness_saved_port(&mut cold, &name, legacy).is_err());
+        assert!(witness_saved_port(&mut cold, &name, &legacy).is_err());
         assert!(fuel_inventory(&mut cold, &name, id).is_none());
         let saved = saved_block("minecraft:cyan_terracotta", &marker);
-        assert_eq!(
-            witness_saved_port(&mut cold, &name, saved.clone()),
-            Ok(true)
-        );
+        assert_eq!(witness_saved_port(&mut cold, &name, &saved), Ok(true));
         assert_eq!(fuel_inventory(&mut cold, &name, id), Some(menu));
 
         let (_, mut replacement) = imported(id, &toml::Table::new()).unwrap();
         discard(&mut cold, &name, Some(marker.energy_generation)).unwrap();
-        assert!(witness_saved_port(&mut cold, &name, saved.clone()).is_err());
+        assert!(witness_saved_port(&mut cold, &name, &saved).is_err());
         create(&mut cold, &name, &mut replacement).unwrap();
         assert!(replacement.energy_generation > marker.energy_generation);
-        assert!(witness_saved_port(&mut cold, &name, saved).is_err());
+        assert!(witness_saved_port(&mut cold, &name, &saved).is_err());
         assert_eq!(fuel_inventory(&mut cold, &name, id), Some(Compound::new()));
     }
 

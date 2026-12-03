@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
     ActiveEffect, BlockUpdateFlags, Compound, ExistingFullBlock, ExplosionInteraction,
-    ExplosionSettings, Host, ItemResource, ItemStack, LevelRef, SavedBlock, SavedBlockAttachment,
+    ExplosionSettings, Host, HostTransaction, ItemResource, ItemStack, LevelRef, SavedBlock, SavedBlockAttachment,
     SavedBlockReadError, ServerHost, Tag, Transaction,
 };
 
@@ -25,6 +25,10 @@ use crate::{
     recipes::{CraftingRecipe, Research, Stack},
     thermal_machines::{COOLING_UNIT, REACTOR_COLLANT_CELL},
 };
+
+#[path = "cold_reactor_port.rs"]
+mod cold_port;
+use cold_port::LinkedPort;
 
 item!(
     NUCLEAR_REACTOR,
@@ -242,6 +246,7 @@ const FUEL_SLOTS: [usize; 3] = [0, 1, 2];
 const COOLANT_SLOTS: [usize; 3] = [3, 4, 5];
 const OUTPUT: usize = 6;
 pub(super) const OPERATION: &str = "reactor_operation";
+pub(super) const PORT_RESTOCK_ROUND: &str = "reactor_port_restock_round";
 const COOLANT_PHASE: &str = "coolant_progress";
 const FUEL_INDEX: &str = "fuel_index";
 const MELTDOWN: &str = "missing_water";
@@ -300,6 +305,7 @@ impl Operation {
     }
 
     fn store(self, data: &mut Compound) {
+        data.remove(&PORT_RESTOCK_ROUND.into());
         let mut value = Compound::from([
             (FUEL_INDEX.into(), Tag::Int(self.fuel_index as i32)),
             (COOLANT_PHASE.into(), Tag::Int(self.progress as i32)),
@@ -908,8 +914,8 @@ fn read_water_block(
     level.materialize_saved_full_block(host, at)
 }
 
-/// The cold route covers only a reactor whose saved block above it
-/// rules out an access port. It uses the same menu and operation as the live poll.
+/// A cold reactor runs against verified saved installations. Any port moves use
+/// the regular policy hooks and stay in the same transaction as its own menu.
 pub(crate) fn poll_cold(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -921,10 +927,39 @@ pub(crate) fn poll_cold(
         return Ok(None);
     };
     let port = [pos[0], pos[1] + 3, pos[2]];
-    if crate::network_runtime::saved_reactor_port(host, level, port) != Some(false) {
+    let Some(port) = crate::network_runtime::saved_reactor_port(host, level, port) else {
         return Ok(None);
-    }
-    advance_cold(host, level, pos, spec, charge, world, now)
+    };
+    let Some(port) = port else {
+        return advance_cold(host, level, pos, spec, charge, world, now, None);
+    };
+    let mut allow = |host: &dyn Host,
+                     source: &mod_api::InventoryTransferEndpoint,
+                     destination: &mod_api::InventoryTransferEndpoint,
+                     stack: &ItemStack| {
+        level.allow_verified_inventory_transfer(host, source, destination, stack)
+    };
+    let Some(mut linked) =
+        LinkedPort::open(host, storage(level, pos, spec), port, &mut allow)
+    else {
+        return Ok(None);
+    };
+    // A retry or stale menu rolls back just this reactor and its port. The
+    // regulator can still use the verified reactor's existing buffer charge.
+    Ok(host
+        .transaction(|host, _| {
+            advance_cold(
+                host,
+                level,
+                pos,
+                spec,
+                charge,
+                world,
+                now,
+                Some(&mut linked),
+            )
+        })
+        .unwrap_or_else(|_| Some(Poll::default())))
 }
 
 fn advance_cold(
@@ -935,6 +970,7 @@ fn advance_cold(
     charge: u32,
     world: u128,
     now: i64,
+    mut linked: Option<&mut LinkedPort<'_>>,
 ) -> Result<Option<Poll>, ()> {
     let Some((generation, production_mode)) =
         crate::network_runtime::reactor_authority(host, level, pos, spec.item.id())
@@ -945,8 +981,22 @@ fn advance_cold(
     let mut data = data_at(host, storage).ok_or(())?;
     let mut result = Poll::default();
     let Some(mut operation) = Operation::load(&data, spec)? else {
-        if let Some((fuel_index, slot, fuel)) = next_fuel(host, &data, spec) {
-            write_stack(host, &mut data, slot, fuel.shrink(1))
+        if matches!(data.get(&PORT_RESTOCK_ROUND.into()), Some(Tag::Long(last)) if now <= *last) {
+            return Ok(Some(result));
+        }
+        // Find the fuel before restocking, as Paper does. A stack from the
+        // port alone must wait until the next round to start burning.
+        let fuel = next_fuel(host, &data, spec);
+        let restocked = match linked.as_mut() {
+            Some(port) => port.restock_fuel(host, &mut data, spec)?,
+            None => false,
+        };
+        if let Some((fuel_index, slot, original)) = fuel {
+            let resource = ItemResource::of(&original);
+            let current = stack_in(host, &data, slot)
+                .filter(|stack| resource.matches(stack))
+                .ok_or(())?;
+            write_stack(host, &mut data, slot, current.shrink(1))
                 .then_some(())
                 .ok_or(())?;
             Operation {
@@ -957,7 +1007,10 @@ fn advance_cold(
                 last_cold_round: Some(now),
             }
             .store(&mut data);
-            save(host, storage, data).then_some(()).ok_or(())?;
+            save_cold(host, storage, data, linked.as_deref())?;
+        } else if restocked {
+            data.insert(PORT_RESTOCK_ROUND.into(), Tag::Long(now));
+            save_cold(host, storage, data, linked.as_deref())?;
         }
         return Ok(Some(result));
     };
@@ -992,8 +1045,11 @@ fn advance_cold(
                     .ok_or(())?;
             }
         }
+        if let Some(port) = linked.as_mut() {
+            port.forward_output(host, &mut data)?;
+        }
         data.remove(&OPERATION.into());
-        save(host, storage, data).then_some(()).ok_or(())?;
+        save_cold(host, storage, data, linked.as_deref())?;
         result.deferred = spec.withers.then_some(deferred);
         return Ok(Some(result));
     }
@@ -1011,6 +1067,9 @@ fn advance_cold(
     operation.progress += 1;
     operation.last_cold_round = Some(now);
     if operation.progress % COOLANT_DURATION == 0 {
+        if let Some(port) = linked.as_mut() {
+            port.restock_coolant(host, &mut data, spec.coolant)?;
+        }
         let coolant = COOLANT_SLOTS.into_iter().find_map(|slot| {
             stack_in(host, &data, slot)
                 .filter(|stack| spec.coolant.matches(host, stack))
@@ -1019,7 +1078,7 @@ fn advance_cold(
         let Some((slot, stack)) = coolant else {
             operation.missing_water = true;
             operation.store(&mut data);
-            save(host, storage, data).then_some(()).ok_or(())?;
+            save_cold(host, storage, data, linked.as_deref())?;
             result.melt = true;
             deferred.action = DeferredAction::Melt;
             result.deferred = Some(deferred);
@@ -1031,7 +1090,7 @@ fn advance_cold(
     }
     operation.pending_water = true;
     operation.store(&mut data);
-    save(host, storage, data).then_some(()).ok_or(())?;
+    save_cold(host, storage, data, linked.as_deref())?;
     // Paper can advance a Production job even when its own buffer is full.
     if can_generate {
         result.energy = spec.generation;
@@ -1042,6 +1101,18 @@ fn advance_cold(
     };
     result.deferred = Some(deferred);
     Ok(Some(result))
+}
+
+fn save_cold(
+    host: &mut dyn ServerHost,
+    storage: Storage,
+    data: Compound,
+    linked: Option<&LinkedPort<'_>>,
+) -> Result<(), ()> {
+    if let Some(linked) = linked {
+        linked.save_port(host)?;
+    }
+    save(host, storage, data).then_some(()).ok_or(())
 }
 
 pub(crate) fn poll(
@@ -1305,7 +1376,7 @@ mod tests {
         host.level = FakeLevel::new("minecraft:overworld");
         let level = host.level.level();
         let poll = |host: &mut FakeHost, tick| {
-            host.transaction(|state, _| advance_cold(state, level, pos, &NUCLEAR, 0, 1, tick))
+            host.transaction(|state, _| advance_cold(state, level, pos, &NUCLEAR, 0, 1, tick, None))
                 .unwrap()
                 .unwrap()
         };
@@ -1327,7 +1398,7 @@ mod tests {
 
         let failed = host.transaction(|state, _| {
             assert_eq!(
-                advance_cold(state, level, pos, &NUCLEAR, 0, 1, 159)?
+                advance_cold(state, level, pos, &NUCLEAR, 0, 1, 159, None)?
                     .unwrap()
                     .energy,
                 250
@@ -1472,9 +1543,11 @@ mod tests {
         host.level = FakeLevel::new("minecraft:overworld");
 
         let poll = |host: &mut FakeHost, tick, charge| {
-            host.transaction(|state, _| advance_cold(state, level, pos, &NUCLEAR, charge, 1, tick))
-                .unwrap()
-                .expect("a verified reactor can run in Production focus while cold")
+            host.transaction(|state, _| {
+                advance_cold(state, level, pos, &NUCLEAR, charge, 1, tick, None)
+            })
+            .unwrap()
+            .expect("a verified reactor can run in Production focus while cold")
         };
         let start = poll(&mut host, 149, full);
         assert_eq!(start.energy, 0);
@@ -1484,7 +1557,7 @@ mod tests {
         assert_eq!(progress(&started, &NUCLEAR), Some((0, 2400)));
 
         let try_progress = host.transaction(|state, _| {
-            let outcome = advance_cold(state, level, pos, &NUCLEAR, full, 1, 159)?.unwrap();
+            let outcome = advance_cold(state, level, pos, &NUCLEAR, full, 1, 159, None)?.unwrap();
             assert_eq!(outcome.energy, 0);
             assert!(outcome.deferred.is_some());
             Err::<(), ()>(())
@@ -1653,9 +1726,11 @@ mod tests {
         host.level = FakeLevel::new("minecraft:overworld");
 
         let poll = |host: &mut FakeHost, tick, charge| {
-            host.transaction(|state, _| advance_cold(state, level, pos, &NETHER, charge, 1, tick))
-                .unwrap()
-                .unwrap()
+            host.transaction(|state, _| {
+                advance_cold(state, level, pos, &NETHER, charge, 1, tick, None)
+            })
+            .unwrap()
+            .unwrap()
         };
         let start = poll(&mut host, 149, 0);
         assert_eq!(start.energy, 0);
@@ -1792,7 +1867,7 @@ mod tests {
         assert_ne!(reactors[0].1, reactors[1].1);
         host.level = FakeLevel::new("minecraft:overworld");
         let poll = |host: &mut FakeHost, spec, pos, now| {
-            host.transaction(|host, _| advance_cold(host, level, pos, spec, 0, 1, now))
+            host.transaction(|host, _| advance_cold(host, level, pos, spec, 0, 1, now, None))
                 .unwrap()
                 .unwrap()
         };
