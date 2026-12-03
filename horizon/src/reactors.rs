@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::{collections::BTreeMap, sync::Mutex};
+
 use mod_api::{
     ActiveEffect, BlockUpdateFlags, Compound, ExplosionInteraction, ExplosionSettings, Host,
     ItemResource, ItemStack, LevelRef, SavedBlock, SavedBlockAttachment, SavedBlockReadError,
@@ -8,7 +10,7 @@ use mod_api::{
 
 use super::{
     ElectricMachine, INVENTORY, Position, RecipeFamily, Storage, VIEWERS, data_at, display_item,
-    max_stack, paper_progress_item, place, save, stack_in,
+    max_stack, output_space, paper_progress_item, place, save, stack_in, write_stack,
 };
 use crate::{
     elemental_staves::LAVA_CRYSTAL,
@@ -147,6 +149,19 @@ pub(crate) fn reactor(id: &str) -> Option<&'static Reactor> {
         .find(|reactor| reactor.item.id() == id)
 }
 
+pub(crate) fn cold_inventory(id: &str) -> bool {
+    id == NUCLEAR_REACTOR.id()
+}
+
+fn storage(level: LevelRef, pos: Position, spec: &Reactor) -> Storage {
+    Storage {
+        level,
+        pos,
+        plain: false,
+        fuel_generator: cold_inventory(spec.item.id()).then_some(spec.item.id()),
+    }
+}
+
 pub(crate) fn coolant(host: &dyn Host, stack: &ItemStack) -> bool {
     [REACTOR_COLLANT_CELL, NETHER_ICE_COOLANT_CELL]
         .iter()
@@ -221,6 +236,8 @@ pub(super) const OPERATION: &str = "reactor_operation";
 const COOLANT_PHASE: &str = "coolant_progress";
 const FUEL_INDEX: &str = "fuel_index";
 const MELTDOWN: &str = "missing_water";
+const PENDING_WATER: &str = "pending_water";
+const LAST_COLD_ROUND: &str = "last_cold_round";
 const COOLANT_DURATION: u32 = 50;
 const SURROUNDING: [[i32; 2]; 8] = [
     [0, -1],
@@ -238,6 +255,8 @@ pub(super) struct Operation {
     fuel_index: usize,
     progress: u32,
     missing_water: bool,
+    pending_water: bool,
+    last_cold_round: Option<i64>,
 }
 
 impl Operation {
@@ -262,18 +281,31 @@ impl Operation {
             fuel_index,
             progress,
             missing_water: matches!(value.get(&MELTDOWN.into()), Some(Tag::Byte(1))),
+            pending_water: matches!(value.get(&PENDING_WATER.into()), Some(Tag::Byte(1))),
+            last_cold_round: match value.get(&LAST_COLD_ROUND.into()) {
+                Some(Tag::Long(round)) => Some(*round),
+                None => None,
+                _ => return Err(()),
+            },
         }))
     }
 
     fn store(self, data: &mut Compound) {
-        data.insert(
-            OPERATION.into(),
-            Tag::compound([
-                (FUEL_INDEX, Tag::Int(self.fuel_index as i32)),
-                (COOLANT_PHASE, Tag::Int(self.progress as i32)),
-                (MELTDOWN, Tag::Byte(i8::from(self.missing_water))),
-            ]),
-        );
+        let mut value = Compound::from([
+            (FUEL_INDEX.into(), Tag::Int(self.fuel_index as i32)),
+            (COOLANT_PHASE.into(), Tag::Int(self.progress as i32)),
+            (MELTDOWN.into(), Tag::Byte(i8::from(self.missing_water))),
+            (PENDING_WATER.into(), Tag::Byte(i8::from(self.pending_water))),
+        ]);
+        if let Some(round) = self.last_cold_round {
+            value.insert(LAST_COLD_ROUND.into(), Tag::Long(round));
+        }
+        data.insert(OPERATION.into(), Tag::Compound(value));
+    }
+
+    fn finish_water(&mut self, water: bool) {
+        self.pending_water = false;
+        self.missing_water = !water;
     }
 }
 
@@ -288,15 +320,7 @@ pub(crate) fn cooling_percent(
     pos: Position,
     spec: &Reactor,
 ) -> Option<u32> {
-    let data = data_at(
-        host,
-        Storage {
-            level,
-            pos,
-            plain: false,
-            fuel_generator: None,
-        },
-    )?;
+    let data = data_at(host, storage(level, pos, spec))?;
     let (done, _) = progress(&data, spec)?;
     (done > 0).then_some(100 - (done % COOLANT_DURATION) * 2)
 }
@@ -571,6 +595,7 @@ pub(crate) struct Poll {
     pub(crate) energy: u32,
     pub(crate) wither: bool,
     pub(crate) melt: bool,
+    pub(crate) deferred: Option<Deferred>,
 }
 
 pub(crate) fn apply_effects(host: &mut dyn ServerHost, level: LevelRef, pos: Position, poll: Poll) {
@@ -586,8 +611,22 @@ pub(crate) fn apply_effects(host: &mut dyn ServerHost, level: LevelRef, pos: Pos
             }
         }
     }
-    if poll.melt
-        && let Some(lava) = host.block_state_id("minecraft:lava")
+    if let Some(effect) = poll.deferred {
+        if let Some(dimension) = level.dimension().id(host) {
+            DEFERRED
+                .lock()
+                .unwrap()
+                .entry(dimension)
+                .or_default()
+                .insert(pos, effect);
+        }
+    } else if poll.melt {
+        apply_melt(host, level, pos);
+    }
+}
+
+fn apply_melt(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {
+    if let Some(lava) = host.block_state_id("minecraft:lava")
         && matches!(
             level.set_block(
                 host,
@@ -608,7 +647,9 @@ pub(crate) fn apply_effects(host: &mut dyn ServerHost, level: LevelRef, pos: Pos
             ExplosionInteraction::Block,
             ExplosionSettings::default(),
         );
+        return true;
     }
+    false
 }
 
 fn water_sample(
@@ -624,6 +665,294 @@ fn water_sample(
     Some(block == "minecraft:water")
 }
 
+fn sample_at(host: &dyn Host, level: LevelRef, water: Position) -> Option<bool> {
+    water_sample(
+        level.is_loaded(host, water),
+        || {
+            level
+                .block_state(host, water)
+                .map(|state| state.block().id(host))
+        },
+        || {
+            level.saved_block_at(
+                host,
+                water,
+                SavedBlockAttachment::Chunk,
+                INVENTORY.namespace,
+                INVENTORY.name,
+            )
+        },
+    )
+}
+
+fn select_water(
+    host: &dyn Host,
+    level: LevelRef,
+    pos: Position,
+    rolls: &Rolls,
+) -> Option<Position> {
+    let [x, z] = SURROUNDING[rolls.next(host, level, 8)? as usize];
+    Some([pos[0] + x, pos[1], pos[2] + z])
+}
+
+fn next_fuel(
+    host: &dyn Host,
+    data: &Compound,
+    spec: &Reactor,
+) -> Option<(usize, usize, ItemStack)> {
+    spec.fuels.iter().enumerate().find_map(|(index, fuel)| {
+        (0..OUTPUT).find_map(|slot| {
+            let stack = stack_in(host, data, slot)?;
+            fuel.kind
+                .matches(host, &stack)
+                .then_some((index, slot, stack))
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+enum DeferredAction {
+    Water {
+        paid_at: i64,
+        progress: u32,
+        selected: Option<Position>,
+    },
+    Melt {
+        decided_at: i64,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Deferred {
+    world: u128,
+    generation: i64,
+    action: DeferredAction,
+}
+
+static DEFERRED: Mutex<BTreeMap<String, BTreeMap<Position, Deferred>>> =
+    Mutex::new(BTreeMap::new());
+
+pub(crate) fn clear_deferred() {
+    DEFERRED.lock().unwrap().clear();
+}
+
+pub(crate) fn tick_deferred(host: &mut dyn ServerHost, level: LevelRef, rolls: &Rolls) {
+    if DEFERRED.lock().unwrap().is_empty() {
+        return;
+    }
+    let (Some(dimension), Some(now), Some(world)) = (
+        level.dimension().id(host), level.game_time(host), level.world_uuid(host),
+    ) else {
+        return;
+    };
+    let Some(mut pending) = DEFERRED.lock().unwrap().remove(&dimension) else {
+        return;
+    };
+    pending.retain(|&pos, effect| {
+        effect.world == world && retry_deferred(host, level, pos, now, rolls, effect)
+    });
+    if !pending.is_empty() {
+        DEFERRED.lock().unwrap().insert(dimension, pending);
+    }
+}
+
+fn retry_deferred(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    now: i64,
+    rolls: &Rolls,
+    effect: &mut Deferred,
+) -> bool {
+    let made_at = match effect.action {
+        DeferredAction::Water { paid_at, .. } => paid_at,
+        DeferredAction::Melt { decided_at } => {
+            if !level.is_loaded(host, pos) {
+                return true;
+            }
+            decided_at
+        }
+    };
+    if now <= made_at {
+        return true;
+    }
+    let id = NUCLEAR_REACTOR.id();
+    let Some((generation, _)) = crate::network_runtime::reactor_authority(host, level, pos, id)
+    else {
+        // A missing live read or witness does not complete a committed sample.
+        return !crate::network_runtime::reactor_superseded(host, level, pos, id, effect.generation);
+    };
+    if generation != effect.generation {
+        return false;
+    }
+    let storage = storage(level, pos, &NUCLEAR);
+    let Some(mut data) = data_at(host, storage) else {
+        return true;
+    };
+    let Ok(Some(mut op)) = Operation::load(&data, &NUCLEAR) else {
+        return false;
+    };
+    match &mut effect.action {
+        DeferredAction::Water {
+            progress, selected, ..
+        } => {
+            if !op.pending_water || op.progress != *progress {
+                return false;
+            }
+            if selected.is_none() {
+                *selected = select_water(host, level, pos, rolls);
+            }
+            let Some(water) = selected.and_then(|at| sample_at(host, level, at)) else {
+                return true;
+            };
+            op.finish_water(water);
+            op.store(&mut data);
+            !save(host, storage, data)
+        }
+        DeferredAction::Melt { .. } => op.missing_water && !apply_melt(host, level, pos),
+    }
+}
+
+/// The cold route covers only a nuclear reactor whose saved carrier above it
+/// rules out an access port. It uses the same menu and operation as the live poll.
+pub(crate) fn poll_cold(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    charge: u32,
+) -> Result<Option<Poll>, ()> {
+    let (Some(world), Some(paid_at)) = (level.world_uuid(host), level.game_time(host)) else {
+        return Ok(None);
+    };
+    let port = [pos[0], pos[1] + 3, pos[2]];
+    let port_absent = level
+        .saved_block_at(
+            host,
+            port,
+            SavedBlockAttachment::Chunk,
+            INVENTORY.namespace,
+            INVENTORY.name,
+        )
+        .is_ok_and(|saved| {
+            saved.is_some_and(|block| block.block != REACTOR_ACCESS_PORT.material())
+        });
+    if !port_absent {
+        return Ok(None);
+    }
+    advance_cold(host, level, pos, charge, world, paid_at)
+}
+
+fn advance_cold(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    charge: u32,
+    world: u128,
+    paid_at: i64,
+) -> Result<Option<Poll>, ()> {
+    let Some((generation, false)) =
+        crate::network_runtime::reactor_authority(host, level, pos, NUCLEAR_REACTOR.id())
+    else {
+        return Ok(None);
+    };
+    let storage = storage(level, pos, &NUCLEAR);
+    let mut data = data_at(host, storage).ok_or(())?;
+    let mut result = Poll::default();
+    let Some(mut operation) = Operation::load(&data, &NUCLEAR)? else {
+        if let Some((fuel_index, slot, fuel)) = next_fuel(host, &data, &NUCLEAR) {
+            write_stack(host, &mut data, slot, fuel.shrink(1))
+                .then_some(())
+                .ok_or(())?;
+            Operation {
+                fuel_index,
+                progress: 0,
+                missing_water: false,
+                pending_water: false,
+                last_cold_round: Some(paid_at),
+            }
+            .store(&mut data);
+            save(host, storage, data).then_some(()).ok_or(())?;
+        }
+        return Ok(Some(result));
+    };
+    if operation.missing_water {
+        result.melt = true;
+        result.deferred = Some(Deferred {
+            world,
+            generation,
+            action: DeferredAction::Melt {
+                decided_at: paid_at,
+            },
+        });
+        return Ok(Some(result));
+    }
+    if operation.pending_water || operation.last_cold_round.is_some_and(|last| paid_at <= last) {
+        return Ok(Some(result));
+    }
+    let fuel = NUCLEAR.fuels[operation.fuel_index];
+    if operation.progress == fuel.ticks {
+        if let Some(product) = fuel.byproduct {
+            let product = product.stack(host, 1).ok_or(())?;
+            let resource = ItemResource::of(&product);
+            let output = stack_in(host, &data, OUTPUT);
+            if output_space(max_stack(host, &resource), &resource, output.as_ref()) > 0 {
+                let count = output.map_or(1, |stack| stack.count() + 1);
+                let next = resource.to_stack(count).ok_or(())?;
+                write_stack(host, &mut data, OUTPUT, Some(next))
+                    .then_some(())
+                    .ok_or(())?;
+            }
+        }
+        data.remove(&OPERATION.into());
+        save(host, storage, data).then_some(()).ok_or(())?;
+        return Ok(Some(result));
+    }
+    if NUCLEAR.capacity.saturating_sub(charge) < NUCLEAR.generation {
+        return Ok(Some(result));
+    }
+
+    operation.progress += 1;
+    operation.last_cold_round = Some(paid_at);
+    if operation.progress % COOLANT_DURATION == 0 {
+        let coolant = COOLANT_SLOTS.into_iter().find_map(|slot| {
+            stack_in(host, &data, slot)
+                .filter(|stack| NUCLEAR.coolant.matches(host, stack))
+                .map(|stack| (slot, stack))
+        });
+        let Some((slot, stack)) = coolant else {
+            operation.missing_water = true;
+            operation.store(&mut data);
+            save(host, storage, data).then_some(()).ok_or(())?;
+            result.melt = true;
+            result.deferred = Some(Deferred {
+                world,
+                generation,
+                action: DeferredAction::Melt {
+                    decided_at: paid_at,
+                },
+            });
+            return Ok(Some(result));
+        };
+        write_stack(host, &mut data, slot, stack.shrink(1))
+            .then_some(())
+            .ok_or(())?;
+    }
+    operation.pending_water = true;
+    operation.store(&mut data);
+    save(host, storage, data).then_some(()).ok_or(())?;
+    result.energy = NUCLEAR.generation;
+    result.deferred = Some(Deferred {
+        world,
+        generation,
+        action: DeferredAction::Water {
+            paid_at,
+            progress: operation.progress,
+            selected: None,
+        },
+    });
+    Ok(Some(result))
+}
+
 pub(crate) fn poll(
     host: &mut dyn ServerHost,
     tx: &Transaction,
@@ -634,12 +963,7 @@ pub(crate) fn poll(
     production_mode: bool,
     rolls: &Rolls,
 ) -> Result<Poll, ()> {
-    let storage = Storage {
-        level,
-        pos,
-        plain: false,
-        fuel_generator: None,
-    };
+    let storage = storage(level, pos, spec);
     let initial = data_at(host, storage).ok_or(())?;
     let port = [pos[0], pos[1] + 3, pos[2]];
     let port = crate::network_runtime::factory_identity(host, level, port)
@@ -648,14 +972,7 @@ pub(crate) fn poll(
     let Some(mut operation) = Operation::load(&initial, spec)? else {
         // Paper finds the next fuel before restocking, so port-only fuel
         // starts its operation on the following network tick.
-        let fuel = spec.fuels.iter().enumerate().find_map(|(index, fuel)| {
-            (0..OUTPUT).find_map(|slot| {
-                let stack = stack_in(host, &initial, slot)?;
-                fuel.kind
-                    .matches(host, &stack)
-                    .then_some((index, slot, stack))
-            })
-        });
+        let fuel = next_fuel(host, &initial, spec);
         if let Some(port) = port {
             let from = Storage {
                 level,
@@ -674,6 +991,8 @@ pub(crate) fn poll(
                 fuel_index,
                 progress: 0,
                 missing_water: false,
+                pending_water: false,
+                last_cold_round: None,
             }
             .store(&mut next);
             save(host, storage, next).then_some(()).ok_or(())?;
@@ -688,6 +1007,9 @@ pub(crate) fn poll(
     if operation.missing_water {
         outcome.melt = true;
         return Ok(outcome);
+    }
+    if operation.pending_water {
+        return Ok(Poll::default());
     }
     let fuel = spec.fuels[operation.fuel_index];
     if operation.progress == fuel.ticks {
@@ -712,23 +1034,10 @@ pub(crate) fn poll(
     if !can_generate && !production_mode {
         return Ok(outcome);
     }
-    let [x, z] = SURROUNDING[rolls.next(host, level, 8).ok_or(())? as usize];
-    let water = [pos[0] + x, pos[1], pos[2] + z];
+    let water = select_water(host, level, pos, rolls).ok_or(())?;
     // Paper samples the block even when it lies across a chunk edge. For a
     // nonresident column, only its authoritative saved block can supply a sample.
-    let Some(has_water) = water_sample(
-        level.is_loaded(host, water),
-        || level.block_state(host, water).map(|state| state.block().id(host)),
-        || {
-            level.saved_block_at(
-                host,
-                water,
-                SavedBlockAttachment::Chunk,
-                INVENTORY.namespace,
-                INVENTORY.name,
-            )
-        },
-    ) else {
+    let Some(has_water) = sample_at(host, level, water) else {
         return Ok(outcome);
     };
     operation.progress += 1;
@@ -880,6 +1189,108 @@ fn move_stack(
 mod tests {
     use super::*;
     use mod_api::{Identifier, testing::FakeHost};
+
+    #[test]
+    fn cold_nuclear_reactor_spends_once_then_waits_for_its_deferred_water_check() {
+        use mod_api::{Attachments, HostTransaction, testing::FakeLevel};
+
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let level = host.level.level();
+        let pos = [40, 64, 40];
+        host.level.block_entity(pos);
+        crate::network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            NUCLEAR_REACTOR.id(),
+            &toml::Table::new(),
+            true,
+        );
+        let mut menu = Compound::new();
+        let fuel = URANIUM.stack(&host, 2).unwrap();
+        assert!(write_stack(&host, &mut menu, 0, Some(fuel)));
+        let storage = storage(level, pos, &NUCLEAR);
+        assert!(save(&mut host, storage, menu));
+
+        host.level = FakeLevel::new("minecraft:overworld");
+        let level = host.level.level();
+        let poll = |host: &mut FakeHost, tick| {
+            host.transaction(|state, _| advance_cold(state, level, pos, 0, 1, tick))
+                .unwrap()
+                .unwrap()
+        };
+        let start = poll(&mut host, 149);
+        assert_eq!(start.energy, 0);
+        assert!(start.deferred.is_none());
+        let same_round = poll(&mut host, 149);
+        assert_eq!(same_round.energy, 0);
+        assert!(same_round.deferred.is_none());
+        let started = data_at(&mut host, storage).unwrap();
+        assert_eq!(stack_in(&host, &started, 0).unwrap().count(), 1);
+        assert_eq!(
+            Operation::load(&started, &NUCLEAR)
+                .unwrap()
+                .unwrap()
+                .progress,
+            0
+        );
+
+        let failed = host.transaction(|state, _| {
+            assert_eq!(
+                advance_cold(state, level, pos, 0, 1, 159)?.unwrap().energy,
+                250
+            );
+            Err::<(), _>(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(data_at(&mut host, storage), Some(started));
+        let paid = poll(&mut host, 159);
+        assert_eq!(paid.energy, 250);
+        let mut pending = paid.deferred.unwrap();
+        assert!(matches!(
+            pending.action,
+            DeferredAction::Water {
+                paid_at: 159,
+                progress: 1,
+                selected: None
+            }
+        ));
+        let blocked = poll(&mut host, 169);
+        assert_eq!(blocked.energy, 0);
+        assert!(blocked.deferred.is_none());
+        assert!(level.block_state(&host, pos).is_none());
+
+        // The durable account still exists, but the level is temporarily not in place.
+        host.level = FakeLevel::new("minecraft:the_nether");
+        assert!(!level.in_place(&host));
+        assert!(retry_deferred(&mut host, level, pos, 160, &Rolls::default(), &mut pending));
+        assert!(matches!(pending.action, DeferredAction::Water { selected: None, .. }));
+        host.level = FakeLevel::new("minecraft:overworld");
+        let mut data = data_at(&mut host, storage).unwrap();
+        let mut operation = Operation::load(&data, &NUCLEAR).unwrap().unwrap();
+        assert!(operation.pending_water);
+        operation.finish_water(false);
+        operation.store(&mut data);
+        assert!(save(&mut host, storage, data));
+        let dry = poll(&mut host, 179);
+        assert_eq!(dry.energy, 0);
+        assert!(dry.melt && matches!(dry.deferred.unwrap().action, DeferredAction::Melt { .. }));
+        assert!(level.block_state(&host, pos).is_none());
+
+        host.attachments = Attachments::from_nbt(host.attachments.to_nbt());
+        host.level.block_entity(pos);
+        let restarted = data_at(&mut host, storage).unwrap();
+        assert_eq!(stack_in(&host, &restarted, 0).unwrap().count(), 1);
+        assert_eq!(Operation::load(&restarted, &NUCLEAR), Ok(None));
+
+        crate::network_runtime::Networks::default().bind_fixture_node(
+            &mut host, level, pos, NUCLEAR_REACTOR.id(), &toml::Table::new(), true,
+        );
+        assert!(!retry_deferred(&mut host, level, pos, 180, &Rolls::default(), &mut pending));
+    }
 
     #[test]
     fn reactor_menus_restore_the_original_paper_button_descriptions() {
@@ -1091,6 +1502,8 @@ mod tests {
                 fuel_index: 0,
                 progress: reactor.fuels[0].ticks / 4,
                 missing_water: false,
+                pending_water: false,
+                last_cold_round: None,
             }
             .store(&mut data);
             let machine = ElectricMachine::for_item(reactor.item.id()).unwrap();
@@ -1145,6 +1558,8 @@ mod tests {
             fuel_index: 1,
             progress: 600,
             missing_water: false,
+            pending_water: false,
+            last_cold_round: None,
         };
         saved.store(&mut data);
         assert_eq!(progress(&data, nuclear), Some((600, 1_200)));
@@ -1166,12 +1581,15 @@ mod tests {
         let level = host.level.level();
         let pos = [0, 64, 0];
         host.level.block_entity(pos);
-        let storage = Storage {
+        crate::network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
             level,
             pos,
-            plain: false,
-            fuel_generator: None,
-        };
+            NUCLEAR_REACTOR.id(),
+            &toml::Table::new(),
+            true,
+        );
+        let storage = storage(level, pos, &NUCLEAR);
         let rolls = Rolls::default();
 
         for (elapsed, still_burning) in [(1_500, true), (3_000, false)] {
@@ -1179,6 +1597,8 @@ mod tests {
                 fuel_index: 2,
                 progress: elapsed,
                 missing_water: false,
+                pending_water: false,
+                last_cold_round: None,
             };
             let mut data = Compound::new();
             operation.store(&mut data);

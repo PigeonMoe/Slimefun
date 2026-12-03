@@ -734,6 +734,7 @@ impl Networks {
         self.pylon_phase = crate::rainbow::placed::Phase::default();
         self.machine_recipes = Arc::default();
         plain_network::clear();
+        reactors::clear_deferred();
     }
 
     pub(crate) fn unload_level(&mut self, dimension: &str) {
@@ -1730,7 +1731,7 @@ fn read_data(
     {
         let charge = data.charge;
         let name = energy_store::level_key(host, level, pos).ok()?;
-        if sync && data.energy_generation == 0 && energy_store::is_fuel_generator(&data.id) {
+        if sync && data.energy_generation == 0 && energy_store::has_authoritative_menu(&data.id) {
             host.transaction(|host, _| {
                 let inventory = crate::factory::take_legacy_fuel_inventory(
                     host,
@@ -1796,6 +1797,27 @@ pub(crate) fn fuel_inventory(
     energy_store::fuel_inventory(host, &name, id)
 }
 
+pub(crate) fn reactor_authority(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    id: &str,
+) -> Option<(i64, bool)> {
+    let name = fuel_account_key(host, level, pos, id)?;
+    energy_store::reactor_authority(host, &name, id)
+}
+
+pub(crate) fn reactor_superseded(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    id: &str,
+    generation: i64,
+) -> bool {
+    energy_store::level_key(host, level, pos)
+        .is_ok_and(|name| energy_store::reactor_superseded(host, &name, id, generation))
+}
+
 pub(crate) fn inspect_fuel_inventory(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -1844,7 +1866,7 @@ pub(crate) fn fuel_inventory_for_drops(
     marker: &Compound,
 ) -> Option<Option<Compound>> {
     let id = saved_id(marker)?;
-    if !energy_store::is_fuel_generator(&id) {
+    if !energy_store::has_authoritative_menu(&id) {
         return None;
     }
     let Ok(generation) = energy_store::counter(marker, "energy_generation") else {
@@ -2027,6 +2049,7 @@ pub(crate) fn tick(
     energy_store::flush_retired(host);
     crate::factory::discard_removed_operations(host);
     plain_network::clean_level(host, level);
+    reactors::tick_deferred(host, level, rolls);
     let Some(profile) = profile else {
         return;
     };
@@ -2587,11 +2610,24 @@ fn tick_energy(
                     Component::FuelGenerator { capacity, .. } => {
                         let (production, elapsed) = profile.measure(host, &node.id, pos, |host| {
                             if let Some(spec) = reactors::reactor(&node.id) {
-                                let focus = reactor_production(host, level, pos).ok_or(())?;
-                                let outcome =
-                                    reactors::poll(host, tx, level, pos, spec, charge, focus, rolls)?;
+                                let outcome = if !loaded.contains_key(&pos) {
+                                    if !reactors::cold_inventory(&node.id) {
+                                        return Ok(None);
+                                    }
+                                    let Some(outcome) =
+                                        reactors::poll_cold(host, level, pos, charge)?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    outcome
+                                } else {
+                                    let focus = reactor_production(host, level, pos).ok_or(())?;
+                                    reactors::poll(
+                                        host, tx, level, pos, spec, charge, focus, rolls,
+                                    )?
+                                };
                                 let (energy, melt) = (outcome.energy, outcome.melt);
-                                if outcome.wither || melt {
+                                if outcome.wither || melt || outcome.deferred.is_some() {
                                     effects.push((pos, outcome));
                                 }
                                 return Ok((!melt).then_some(energy));

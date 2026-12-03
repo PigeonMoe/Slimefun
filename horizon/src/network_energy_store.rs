@@ -27,6 +27,7 @@ struct Account {
     charge: u32,
     retired: bool,
     inventory: Option<Compound>,
+    reactor_production: bool,
 }
 
 static LAST_GENERATION: AttachmentType<i64> = AttachmentType {
@@ -66,11 +67,11 @@ pub(super) fn tracked(component: Component, id: &str) -> bool {
             | Component::GpsTransmitter { .. }
             | Component::Capacitor(_)
             | Component::EnergyConnector
-    ) || is_fuel_generator(id)
+    ) || has_authoritative_menu(id)
 }
 
-pub(super) fn is_fuel_generator(id: &str) -> bool {
-    crate::fuel_generators::generator(id).is_some()
+pub(super) fn has_authoritative_menu(id: &str) -> bool {
+    crate::fuel_generators::generator(id).is_some() || super::reactors::cold_inventory(id)
 }
 
 pub(super) fn counter(data: &Compound, field: &str) -> Result<i64, AttachmentError> {
@@ -89,6 +90,7 @@ impl Account {
             charge: data.charge,
             retired: false,
             inventory: None,
+            reactor_production: data.reactor_production,
         }
     }
 
@@ -116,6 +118,11 @@ impl Account {
                 None => None,
                 _ => return Err(AttachmentError::Decode),
             },
+            reactor_production: match data.get(&"reactor_production".into()) {
+                None => false,
+                Some(Tag::Byte(1)) if !retired => true,
+                _ => return Err(AttachmentError::Decode),
+            },
         })
     }
 
@@ -138,6 +145,9 @@ impl Account {
         }
         if let Some(inventory) = &self.inventory {
             encoded.insert("inventory".into(), Tag::Compound(inventory.clone()));
+        }
+        if self.reactor_production {
+            encoded.insert("reactor_production".into(), Tag::Byte(1));
         }
         host.attachments().store(
             Holder::Server,
@@ -307,7 +317,7 @@ fn witness_saved(
 ) -> Result<u32, AttachmentError> {
     host.transaction(|host, _| {
         if let Checkpoint::WriteAccount = reconcile(host, name, &mut marker)? {
-            if is_fuel_generator(&marker.id) {
+            if has_authoritative_menu(&marker.id) {
                 // Old generators need their menu and marker migrated together while loaded.
                 return Err(AttachmentError::Decode);
             }
@@ -359,7 +369,7 @@ pub(super) fn create(
     name: &str,
     data: &mut BlockData,
 ) -> Result<(), AttachmentError> {
-    let inventory = is_fuel_generator(&data.id).then(Compound::new);
+    let inventory = has_authoritative_menu(&data.id).then(Compound::new);
     create_account(host, name, data, inventory)
 }
 
@@ -424,6 +434,26 @@ pub(super) fn fuel_inventory(host: &mut dyn ServerHost, name: &str, id: &str) ->
     generator_account(host, name, id).ok()?.inventory
 }
 
+pub(super) fn reactor_authority(
+    host: &mut dyn ServerHost,
+    name: &str,
+    id: &str,
+) -> Option<(i64, bool)> {
+    let account = generator_account(host, name, id).ok()?;
+    Some((account.generation, account.reactor_production))
+}
+
+pub(super) fn reactor_superseded(
+    host: &mut dyn ServerHost,
+    name: &str,
+    id: &str,
+    generation: i64,
+) -> bool {
+    get(host, name).is_ok_and(|entry| {
+        entry.is_some_and(|entry| entry.retired || entry.id != id || entry.generation != generation)
+    })
+}
+
 pub(super) fn inspect_fuel_inventory(
     host: &mut dyn ServerHost,
     name: &str,
@@ -447,6 +477,9 @@ pub(super) fn save_fuel_inventory(
     inventory: Compound,
 ) -> Result<(), AttachmentError> {
     let mut entry = generator_account(host, name, id)?;
+    if super::reactors::cold_inventory(id) && entry.inventory.as_ref() == Some(&inventory) {
+        return Ok(());
+    }
     entry.inventory = Some(inventory);
     entry.write(host, name)
 }
@@ -478,7 +511,7 @@ pub(super) fn reconcile(
     if pending(name) {
         return Err(AttachmentError::Decode);
     }
-    if is_fuel_generator(&data.id) {
+    if has_authoritative_menu(&data.id) {
         let entry = get(host, name)?;
         if data.energy_generation == 0 {
             return match entry {
@@ -494,13 +527,17 @@ pub(super) fn reconcile(
                     && entry.inventory.is_some()
             })
             .ok_or(AttachmentError::Decode)?;
-        if data.energy_revision == entry.revision && data.charge == entry.charge {
+        if data.energy_revision == entry.revision
+            && data.charge == entry.charge
+            && data.reactor_production == entry.reactor_production
+        {
             return Ok(Checkpoint::Equal);
         }
         // The generator's charge and menu have a single save-wide authority.
         // The old chunk marker only binds the installed block to that account.
         data.energy_revision = entry.revision;
         data.charge = entry.charge;
+        data.reactor_production = entry.reactor_production;
         return Ok(Checkpoint::WriteMarker);
     }
     let Some(entry) = get(host, name)? else {
@@ -540,17 +577,18 @@ pub(super) fn persist(
     if pending(name) {
         return Err(AttachmentError::Decode);
     }
-    if is_fuel_generator(&data.id) {
+    if has_authoritative_menu(&data.id) {
         let mut entry = generator_account(host, name, &data.id)?;
         if entry.generation != data.energy_generation || entry.revision != data.energy_revision {
             return Err(AttachmentError::Decode);
         }
-        if entry.charge != data.charge {
+        if entry.charge != data.charge || entry.reactor_production != data.reactor_production {
             entry.revision = entry
                 .revision
                 .checked_add(1)
                 .ok_or(AttachmentError::Decode)?;
             entry.charge = data.charge;
+            entry.reactor_production = data.reactor_production;
             entry.write(host, name)?;
             data.energy_revision = entry.revision;
         }
@@ -619,6 +657,7 @@ fn discard(
         charge: 0,
         retired: true,
         inventory: None,
+        reactor_production: false,
     };
     dead.write(host, name)
 }
@@ -745,6 +784,105 @@ mod tests {
             block: block.to_owned(),
             attachment: Some((NETWORK_STATE.codec.as_ref().unwrap().encode)(marker).unwrap()),
         }
+    }
+
+    #[test]
+    fn a_saved_nuclear_reactor_owns_a_verified_cold_menu() {
+        let mut warm = FakeHost::new();
+        let root = [0, 70, 0];
+        let remote = [6, 70, 0];
+        let name = key(OVERWORLD, remote);
+        let id = "NUCLEAR_REACTOR";
+        let (reactor, mut marker) = imported(id, &toml::Table::new()).unwrap();
+        let regulator = imported("ENERGY_REGULATOR", &toml::Table::new()).unwrap().0;
+        create(&mut warm, &name, &mut marker).unwrap();
+
+        let mut cold = FakeHost::new();
+        cold.attachments = Attachments::from_nbt(warm.attachments.to_nbt());
+        assert!(fuel_inventory(&mut cold, &name, id).is_none());
+        let level = cold.level.level();
+        let nodes = Nodes::from([(root, regulator), (remote, reactor)]);
+        let loaded = BTreeMap::from([(root, (&nodes[&root], 0))]);
+        let mut candidates = Vec::new();
+        let mut connected = connected_nodes(
+            &mut cold,
+            level,
+            &nodes,
+            &loaded,
+            |_, _| false,
+            Some(&mut candidates),
+        );
+        assert!(!connected.contains_key(&remote));
+        ColdScan::default().connect(&mut cold, candidates, 1, &mut connected, |_, _, _, _, _| {
+            Ok(Some(saved_block("minecraft:player_head", &marker)))
+        });
+        assert!(connected.contains_key(&remote));
+        assert_eq!(fuel_inventory(&mut cold, &name, id), Some(Compound::new()));
+        assert!(level.block_state(&cold, remote).is_none());
+
+        let replaced = marker.clone();
+        create(&mut cold, &name, &mut marker).unwrap();
+        let mut reopened = FakeHost::new();
+        reopened.attachments = Attachments::from_nbt(cold.attachments.to_nbt());
+        assert!(witness_saved(&mut reopened, &name, replaced).is_err());
+        assert!(fuel_inventory(&mut reopened, &name, id).is_none());
+        assert_eq!(witness_saved(&mut reopened, &name, marker), Ok(0));
+        assert_eq!(
+            fuel_inventory(&mut reopened, &name, id),
+            Some(Compound::new())
+        );
+    }
+
+    #[test]
+    fn a_legacy_nuclear_menu_migrates_once_while_resident() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let level = host.level.level();
+        let pos = [20, 70, 20];
+        let id = "NUCLEAR_REACTOR";
+        let name = key(OVERWORLD, pos);
+        let (_, mut marker) = imported(id, &toml::Table::new()).unwrap();
+        marker.reactor_production = true;
+        host.level.block_entity(pos);
+        write_marker(&mut host, pos, marker.clone()).unwrap();
+        let fuel = crate::heated_pressure::URANIUM.stack(&host, 2).unwrap();
+        let inventory = Compound::from([("19".into(), Tag::Compound(fuel.to_nbt(&host).unwrap()))]);
+        let holder = Holder::BlockEntity(pos);
+        host.attachments()
+            .store(
+                holder,
+                NAMESPACE,
+                "electric_furnace",
+                Arc::new(inventory.clone()),
+                AttachmentForm {
+                    encoded: Some(inventory.clone()),
+                    write: AttachmentWrite::Set,
+                    policy: AttachmentPolicy {
+                        copy_on_death: false,
+                        sync: false,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(witness_saved(&mut host, &name, marker).is_err());
+        let migrated = read_data(&mut host, level, pos, true).unwrap();
+        assert!(migrated.energy_generation > 0 && migrated.reactor_production);
+        assert_eq!(fuel_inventory(&mut host, &name, id), Some(inventory));
+        assert!(
+            host.attachments()
+                .saved(holder, NAMESPACE, "electric_furnace")
+                .unwrap()
+                .is_none()
+        );
+
+        save_fuel_inventory(&mut host, &name, id, Compound::new()).unwrap();
+        let again = read_data(&mut host, level, pos, true).unwrap();
+        assert_eq!(again.energy_generation, migrated.energy_generation);
+        assert_eq!(again.energy_revision, migrated.energy_revision);
+        assert!(again.reactor_production);
+        assert_eq!(fuel_inventory(&mut host, &name, id), Some(Compound::new()));
     }
 
     #[test]

@@ -69,6 +69,7 @@ const TOTAL: &str = "total";
 const RETURNS_BUCKET: &str = "returns_bucket";
 const IMPORT: &str = "paper_inventory_import";
 const RUNNING: &str = "has_machine_operation";
+const OPERATION_GENERATION: &str = "generation";
 const OPERATION_FIELDS: [&str; 5] = [
     PENDING,
     REMAINING,
@@ -758,7 +759,9 @@ impl ElectricMachine {
             level,
             pos,
             plain: network_runtime::is_plain_carrier(self.carrier),
-            fuel_generator: matches!(self.family, RecipeFamily::Fuel(_)).then_some(self.id),
+            fuel_generator: (matches!(self.family, RecipeFamily::Fuel(_))
+                || reactors::cold_inventory(self.id))
+            .then_some(self.id),
         }
     }
 }
@@ -1356,7 +1359,18 @@ fn data_at(host: &mut dyn ServerHost, storage: Storage) -> Option<Compound> {
             .decoded(Holder::Server, "slimefun", &key)
             .ok()?
         {
-            data.extend(value.downcast_ref::<Compound>()?.clone());
+            let mut operation = value.downcast_ref::<Compound>()?.clone();
+            if let Some(id) = storage
+                .fuel_generator
+                .filter(|id| reactors::cold_inventory(id))
+            {
+                let (generation, _) =
+                    network_runtime::reactor_authority(host, storage.level, storage.pos, id)?;
+                if operation.remove(&OPERATION_GENERATION.into()) != Some(Tag::Long(generation)) {
+                    return Some(data);
+                }
+            }
+            data.extend(operation);
         }
     }
     Some(data)
@@ -1425,7 +1439,19 @@ fn save(host: &mut dyn ServerHost, storage: Storage, mut data: Compound) -> bool
     let Some(key) = operation_key(host, storage) else {
         return false;
     };
-    let operation = take_operation(&mut data);
+    let mut operation = take_operation(&mut data);
+    if !operation.is_empty()
+        && let Some(id) = storage
+            .fuel_generator
+            .filter(|id| reactors::cold_inventory(id))
+    {
+        let Some((generation, _)) =
+            network_runtime::reactor_authority(host, storage.level, storage.pos, id)
+        else {
+            return false;
+        };
+        operation.insert(OPERATION_GENERATION.into(), Tag::Long(generation));
+    }
     let store = host.attachments();
     if operation.is_empty() && matches!(store.holds(Holder::Server, "slimefun", &key), Ok(false)) {
         return save_inventory(host, storage, data);
