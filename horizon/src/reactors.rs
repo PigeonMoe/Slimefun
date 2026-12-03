@@ -3,9 +3,9 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
-    ActiveEffect, BlockUpdateFlags, Compound, ExplosionInteraction, ExplosionSettings, Host,
-    ItemResource, ItemStack, LevelRef, SavedBlock, SavedBlockAttachment, SavedBlockReadError,
-    ServerHost, Tag, Transaction,
+    ActiveEffect, BlockUpdateFlags, Compound, ExistingFullBlock, ExplosionInteraction,
+    ExplosionSettings, Host, ItemResource, ItemStack, LevelRef, SavedBlock, SavedBlockAttachment,
+    SavedBlockReadError, ServerHost, Tag, Transaction,
 };
 
 use super::{
@@ -598,12 +598,27 @@ pub(crate) struct Poll {
     pub(crate) deferred: Option<Deferred>,
 }
 
-pub(crate) fn apply_effects(host: &mut dyn ServerHost, level: LevelRef, pos: Position, poll: Poll) {
+pub(crate) fn apply_effects(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    rolls: &Rolls,
+    poll: Poll,
+) {
     if poll.wither {
         apply_wither(host, level, pos);
     }
-    if let Some(effect) = poll.deferred {
+    if let Some(mut effect) = poll.deferred {
         if let Some(dimension) = level.dimension().id(host) {
+            prepare_water_sample(
+                host,
+                level,
+                pos,
+                rolls,
+                &mut effect,
+                |host, level, at| level.is_loaded(host, at),
+                read_water_block,
+            );
             let mut pending = DEFERRED.lock().unwrap();
             let queue = pending.entry(dimension).or_default();
             // Once a cold reactor is known to need a meltdown, keep its first
@@ -742,6 +757,29 @@ pub(crate) struct Deferred {
     action: DeferredAction,
 }
 
+fn prepare_water_sample(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    rolls: &Rolls,
+    effect: &mut Deferred,
+    is_loaded: impl FnOnce(&dyn ServerHost, LevelRef, Position) -> bool,
+    read_water: impl FnOnce(&mut dyn ServerHost, LevelRef, Position)
+        -> Result<ExistingFullBlock, SavedBlockReadError>,
+) {
+    let DeferredAction::Water { selected, .. } = &mut effect.action else {
+        return;
+    };
+    *selected = select_water(host, level, pos, rolls);
+    if let Some(at) = *selected
+        && !is_loaded(host, level, at)
+    {
+        // Request after energy commits so the next level barrier can load the
+        // sample. A shared result from this tick is too early.
+        let _ = read_water(host, level, at);
+    }
+}
+
 static DEFERRED: Mutex<BTreeMap<String, BTreeMap<Position, Deferred>>> =
     Mutex::new(BTreeMap::new());
 
@@ -762,7 +800,17 @@ pub(crate) fn tick_deferred(host: &mut dyn ServerHost, level: LevelRef, rolls: &
         return;
     };
     pending.retain(|&pos, effect| {
-        effect.world == world && retry_deferred(host, level, pos, now, rolls, effect, apply_wither)
+        effect.world == world
+            && retry_deferred(
+                host,
+                level,
+                pos,
+                now,
+                rolls,
+                effect,
+                apply_wither,
+                read_water_block,
+            )
     });
     if !pending.is_empty() {
         DEFERRED.lock().unwrap().insert(dimension, pending);
@@ -777,6 +825,8 @@ fn retry_deferred(
     rolls: &Rolls,
     effect: &mut Deferred,
     wither: impl FnOnce(&mut dyn ServerHost, LevelRef, Position),
+    read_water: impl FnOnce(&mut dyn ServerHost, LevelRef, Position)
+        -> Result<ExistingFullBlock, SavedBlockReadError>,
 ) -> bool {
     if now <= effect.scheduled_at {
         return true;
@@ -815,25 +865,36 @@ fn retry_deferred(
         return false;
     };
     match &mut effect.action {
-        DeferredAction::Water {
-            progress, selected, ..
-        } => {
+        DeferredAction::Water { progress, selected } => {
             if !op.pending_water || op.progress != *progress {
                 return false;
             }
             if selected.is_none() {
                 *selected = select_water(host, level, pos, rolls);
             }
-            let Some(water) = selected.and_then(|at| sample_at(host, level, at)) else {
+            let Some(at) = *selected else {
                 return true;
             };
-            op.finish_water(water);
+            // The engine gives ordinary live residency precedence over a saved
+            // observation. Waiting, absent, and unreadable remain unknown.
+            let Ok(ExistingFullBlock::Present(block)) = read_water(host, level, at) else {
+                return true;
+            };
+            op.finish_water(block == "minecraft:water");
             op.store(&mut data);
             !save(host, storage, data)
         }
         DeferredAction::Melt => op.missing_water && !apply_melt(host, level, pos),
         DeferredAction::WitherOnly => false,
     }
+}
+
+fn read_water_block(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    at: Position,
+) -> Result<ExistingFullBlock, SavedBlockReadError> {
+    level.materialize_saved_full_block(host, at)
 }
 
 /// The cold route covers only a reactor whose saved block above it
@@ -1218,12 +1279,20 @@ fn move_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mod_api::{Identifier, testing::FakeHost};
+    use mod_api::{Identifier, LegacyRandom, testing::FakeHost};
+
+    fn seeded_rolls(seed: i64) -> Rolls {
+        let rolls = Rolls::default();
+        rolls.next_from(8, || Some(LegacyRandom::new(seed))).unwrap();
+        rolls
+    }
 
     #[test]
     fn cold_nuclear_reactor_spends_once_then_waits_for_its_deferred_water_check() {
         use mod_api::{Attachments, HostTransaction, testing::FakeLevel};
 
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let mut host = FakeHost::new();
         host.registries
             .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
@@ -1296,6 +1365,34 @@ mod tests {
         assert!(blocked.deferred.is_none());
         assert!(level.block_state(&host, pos).is_none());
 
+        let rolls = seeded_rolls(23);
+        let mut requested = None;
+        prepare_water_sample(
+            &mut host,
+            level,
+            pos,
+            &rolls,
+            &mut pending,
+            |_, _, _| false,
+            |host, _, at| {
+                let menu = data_at(host, storage).unwrap();
+                assert!(Operation::load(&menu, &NUCLEAR).unwrap().unwrap().pending_water);
+                requested = Some(at);
+                Ok(ExistingFullBlock::Waiting)
+            },
+        );
+        let requested = requested.expect("a committed cold sample must be requested at T");
+        assert!(retry_deferred(
+            &mut host,
+            level,
+            pos,
+            159,
+            &rolls,
+            &mut pending,
+            apply_wither,
+            |_, _, _| panic!("do not resolve the water check on the same tick as generation"),
+        ));
+
         // The durable account still exists, but the level is temporarily not in place.
         host.level = FakeLevel::new("minecraft:the_nether");
         assert!(!level.in_place(&host));
@@ -1304,18 +1401,30 @@ mod tests {
             level,
             pos,
             160,
-            &Rolls::default(),
+            &rolls,
             &mut pending,
             apply_wither,
+            |_, _, _| panic!("do not read water with the reactor's level out of place"),
         ));
-        assert!(matches!(pending.action, DeferredAction::Water { selected: None, .. }));
+        assert!(matches!(pending.action, DeferredAction::Water { selected: Some(at), .. }
+            if at == requested));
         host.level = FakeLevel::new("minecraft:overworld");
-        let mut data = data_at(&mut host, storage).unwrap();
-        let mut operation = Operation::load(&data, &NUCLEAR).unwrap().unwrap();
-        assert!(operation.pending_water);
-        operation.finish_water(false);
-        operation.store(&mut data);
-        assert!(save(&mut host, storage, data));
+        assert!(!retry_deferred(
+            &mut host,
+            level,
+            pos,
+            160,
+            &rolls,
+            &mut pending,
+            apply_wither,
+            |_, _, at| {
+                assert_eq!(at, requested, "poll the T request at T+1");
+                Ok(ExistingFullBlock::Present("minecraft:stone".into()))
+            },
+        ));
+        let data = data_at(&mut host, storage).unwrap();
+        let operation = Operation::load(&data, &NUCLEAR).unwrap().unwrap();
+        assert!(!operation.pending_water && operation.missing_water);
         let dry = poll(&mut host, 179);
         assert_eq!(dry.energy, 0);
         assert!(dry.melt && matches!(dry.deferred.unwrap().action, DeferredAction::Melt));
@@ -1338,6 +1447,7 @@ mod tests {
             &Rolls::default(),
             &mut pending,
             apply_wither,
+            |_, _, _| panic!("a replaced reactor must not read its old sample"),
         ));
     }
 
@@ -1345,6 +1455,8 @@ mod tests {
     fn a_cold_production_reactor_uses_fuel_and_coolant_with_no_new_charge() {
         use mod_api::{Attachments, HostTransaction, testing::FakeLevel};
 
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let mut host = FakeHost::new();
         host.registries
             .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
@@ -1400,6 +1512,24 @@ mod tests {
             pending.action,
             DeferredAction::Water { progress: 1, .. }
         ));
+        let rolls = seeded_rolls(51);
+        let mut queued = false;
+        prepare_water_sample(
+            &mut host,
+            level,
+            pos,
+            &rolls,
+            &mut pending,
+            |_, _, _| false,
+            |_, _, _| {
+                queued = true;
+                Ok(ExistingFullBlock::Waiting)
+            },
+        );
+        assert!(
+            queued,
+            "committed Production progress requests water even at 0 J"
+        );
         assert!(poll(&mut host, 159, full).deferred.is_none());
 
         let done = |host: &mut FakeHost, steps| {
@@ -1426,7 +1556,33 @@ mod tests {
         done(&mut host, COOLANT_DURATION);
         let with_storage_headroom = poll(&mut host, 659, full - NUCLEAR.generation);
         assert_eq!(with_storage_headroom.energy, 250);
-        assert!(with_storage_headroom.deferred.is_some());
+        let mut live_sample = with_storage_headroom.deferred.unwrap();
+        let mut selected = None;
+        prepare_water_sample(
+            &mut host,
+            level,
+            pos,
+            &rolls,
+            &mut live_sample,
+            |_, _, at| {
+                selected = Some(at);
+                true
+            },
+            |_, _, _| panic!("a live position needs no early saved-terrain request"),
+        );
+        assert!(!retry_deferred(
+            &mut host,
+            level,
+            pos,
+            660,
+            &rolls,
+            &mut live_sample,
+            apply_wither,
+            |_, _, at| {
+                assert_eq!(Some(at), selected);
+                Ok(ExistingFullBlock::Present("minecraft:water".into()))
+            },
+        ));
 
         done(&mut host, NUCLEAR.fuels[0].ticks);
         let completed = poll(&mut host, 24_159, full);
@@ -1468,6 +1624,7 @@ mod tests {
             &Rolls::default(),
             &mut pending,
             |_, _, _| panic!("the previous generation must not apply its callback"),
+            |_, _, _| panic!("the previous generation must not request its sample"),
         ));
         assert!(data_at(&mut host, storage).unwrap().is_empty());
     }
@@ -1562,6 +1719,7 @@ mod tests {
                 |_, level, pos| {
                     pulses.push((level, pos));
                 },
+                |_, _, _| panic!("a Wither-only effect must not sample water"),
             )
         };
         assert!(tick(&mut host, 639));
@@ -1607,7 +1765,122 @@ mod tests {
             &rolls,
             &mut stale_pulse,
             |_, _, _| panic!("a replaced reactor must not apply its old effect"),
+            |_, _, _| panic!("a replaced reactor must not request its sample"),
         ));
+    }
+
+    #[test]
+    fn cold_reactors_can_share_one_sample_without_replaying_progress_or_wither() {
+        use mod_api::{HostTransaction, testing::FakeLevel};
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                ["minecraft:player_head", "minecraft:nether_star"]
+                    .map(|item| Identifier::parse(item).unwrap()),
+            )
+            .unwrap();
+        let level = host.level.level();
+        let target = [64, 64, 64];
+        let reactors = [(&NUCLEAR, URANIUM, 5), (&NETHER, STAR, 11)].map(|(spec, fuel, seed)| {
+            let offset = select_water(&host, level, [0; 3], &seeded_rolls(seed)).unwrap();
+            let pos = std::array::from_fn(|axis| target[axis] - offset[axis]);
+            host.level.block_entity(pos);
+            crate::network_runtime::Networks::default().bind_fixture_node(
+                &mut host,
+                level,
+                pos,
+                spec.item.id(),
+                &toml::Table::new(),
+                true,
+            );
+            let mut menu = Compound::new();
+            assert!(write_stack(&host, &mut menu, 0, fuel.stack(&host, 2)));
+            assert!(save(&mut host, storage(level, pos, spec), menu));
+            (spec, pos, seeded_rolls(seed))
+        });
+        assert_ne!(reactors[0].1, reactors[1].1);
+        host.level = FakeLevel::new("minecraft:overworld");
+        let poll = |host: &mut FakeHost, spec, pos, now| {
+            host.transaction(|host, _| advance_cold(host, level, pos, spec, 0, 1, now))
+                .unwrap()
+                .unwrap()
+        };
+        let mut pending = reactors.each_ref().map(|(spec, pos, rolls)| {
+            assert!(poll(&mut host, *spec, *pos, 149).deferred.is_none());
+            let committed = poll(&mut host, *spec, *pos, 159);
+            assert_eq!(committed.energy, spec.generation);
+            let mut effect = committed.deferred.unwrap();
+            prepare_water_sample(
+                &mut host,
+                level,
+                *pos,
+                rolls,
+                &mut effect,
+                |_, _, _| false,
+                |_, _, at| {
+                    assert_eq!(at, target);
+                    // A third reader observed stone before these reactors paid for their work.
+                    Ok(ExistingFullBlock::Present("minecraft:stone".into()))
+                },
+            );
+            effect
+        });
+
+        let mut wither = Vec::new();
+        for (now, answer) in [
+            (160, Ok(ExistingFullBlock::Waiting)),
+            (161, Err(SavedBlockReadError::Busy)),
+            (162, Ok(ExistingFullBlock::Absent)),
+            (163, Err(SavedBlockReadError::ReadFailed)),
+            (164, Err(SavedBlockReadError::Unavailable)),
+            (165, Ok(ExistingFullBlock::Present("minecraft:water".into()))),
+        ] {
+            for ((spec, pos, rolls), effect) in reactors.iter().zip(&mut pending) {
+                let blocked = poll(&mut host, *spec, *pos, now);
+                assert_eq!(blocked.energy, 0);
+                assert!(blocked.deferred.is_none());
+                assert_eq!(
+                    retry_deferred(
+                        &mut host,
+                        level,
+                        *pos,
+                        now,
+                        rolls,
+                        effect,
+                        |_, _, pos| wither.push(pos),
+                        |_, _, at| {
+                            assert_eq!(at, target, "unknown outcomes must not reroll");
+                            answer.clone()
+                        },
+                    ),
+                    now != 165,
+                );
+                let menu = data_at(&mut host, storage(level, *pos, spec)).unwrap();
+                let op = Operation::load(&menu, spec).unwrap().unwrap();
+                assert_eq!(op.progress, 1);
+                assert_eq!(op.pending_water, now != 165);
+                assert!(!op.missing_water);
+                assert_eq!(stack_in(&host, &menu, 0).unwrap().count(), 1);
+            }
+            assert_eq!(wither, [reactors[1].1]);
+        }
+
+        for ((spec, pos, rolls), effect) in reactors.iter().zip(&mut pending) {
+            assert!(!retry_deferred(
+                &mut host,
+                level,
+                *pos,
+                166,
+                rolls,
+                effect,
+                |_, _, _| panic!("the previous Wither pulse is settled"),
+                |_, _, _| panic!("the completed sample is retired"),
+            ));
+            assert_eq!(poll(&mut host, *spec, *pos, 169).energy, spec.generation);
+        }
     }
 
     #[test]

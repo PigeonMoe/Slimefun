@@ -2681,7 +2681,7 @@ fn tick_energy(
         })
         .ok()?;
     for (pos, poll) in reactors {
-        reactors::apply_effects(host, level, pos, poll);
+        reactors::apply_effects(host, level, pos, rolls, poll);
     }
     Some(status)
 }
