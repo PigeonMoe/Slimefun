@@ -2,12 +2,13 @@
 
 use mod_api::{
     ActiveEffect, BlockUpdateFlags, Compound, ExplosionInteraction, ExplosionSettings, Host,
-    ItemResource, ItemStack, LevelRef, ServerHost, Tag, Transaction,
+    ItemResource, ItemStack, LevelRef, SavedBlock, SavedBlockAttachment, SavedBlockReadError,
+    ServerHost, Tag, Transaction,
 };
 
 use super::{
-    ElectricMachine, Position, RecipeFamily, Storage, VIEWERS, data_at, display_item, max_stack,
-    paper_progress_item, place, save, stack_in,
+    ElectricMachine, INVENTORY, Position, RecipeFamily, Storage, VIEWERS, data_at, display_item,
+    max_stack, paper_progress_item, place, save, stack_in,
 };
 use crate::{
     elemental_staves::LAVA_CRYSTAL,
@@ -556,6 +557,19 @@ pub(crate) fn apply_effects(host: &mut dyn ServerHost, level: LevelRef, pos: Pos
     }
 }
 
+fn water_sample(
+    resident: bool,
+    live_block: impl FnOnce() -> Option<String>,
+    saved_block: impl FnOnce() -> Result<Option<SavedBlock>, SavedBlockReadError>,
+) -> Option<bool> {
+    let block = if resident {
+        live_block()?
+    } else {
+        saved_block().ok()??.block
+    };
+    Some(block == "minecraft:water")
+}
+
 pub(crate) fn poll(
     host: &mut dyn ServerHost,
     tx: &Transaction,
@@ -646,13 +660,25 @@ pub(crate) fn poll(
     }
     let [x, z] = SURROUNDING[rolls.next(host, level, 8).ok_or(())? as usize];
     let water = [pos[0] + x, pos[1], pos[2] + z];
-    if !level.is_loaded(host, water) {
+    // Paper samples the block even when it lies across a chunk edge. For a
+    // nonresident column, only its authoritative saved block can supply a sample.
+    let Some(has_water) = water_sample(
+        level.is_loaded(host, water),
+        || level.block_state(host, water).map(|state| state.block().id(host)),
+        || {
+            level.saved_block_at(
+                host,
+                water,
+                SavedBlockAttachment::Chunk,
+                INVENTORY.namespace,
+                INVENTORY.name,
+            )
+        },
+    ) else {
         return Ok(outcome);
-    }
+    };
     operation.progress += 1;
-    operation.missing_water = !level
-        .block_state(host, water)
-        .is_some_and(|state| state.block().id(host) == "minecraft:water");
+    operation.missing_water = !has_water;
     if operation.progress % COOLANT_DURATION == 0 {
         if let Some(port) = port {
             let from = Storage {
@@ -802,6 +828,43 @@ mod tests {
     use mod_api::{Identifier, testing::FakeHost};
 
     #[test]
+    fn a_saved_neighbor_supplies_the_same_water_sample_as_a_live_neighbor() {
+        for (name, water) in [
+            ("minecraft:water", true),
+            ("minecraft:stone", false),
+            ("minecraft:air", false),
+            ("minecraft:oak_fence", false),
+        ] {
+            assert_eq!(
+                water_sample(true, || Some(name.into()), || panic!("live blocks take priority")),
+                Some(water),
+            );
+            assert_eq!(
+                water_sample(false, || panic!("the neighbor is not in memory"), || {
+                    Ok(Some(SavedBlock { block: name.into(), attachment: None }))
+                }),
+                Some(water),
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_neighbor_defers_the_water_check() {
+        for unavailable in [
+            Ok(None),
+            Err(SavedBlockReadError::Busy),
+            Err(SavedBlockReadError::ReadFailed),
+            Err(SavedBlockReadError::Resident),
+        ] {
+            assert_eq!(
+                water_sample(false, || panic!("the neighbor is not in memory"), || unavailable),
+                None,
+            );
+        }
+        assert_eq!(water_sample(true, || None, || panic!("live blocks take priority")), None);
+    }
+
+    #[test]
     fn reactor_indicators_use_the_paper_objects_without_losing_the_skull_profile() {
         let mut host = FakeHost::new();
         host.registries
@@ -844,7 +907,7 @@ mod tests {
     }
 
     #[test]
-    fn paper_reactors_keep_fuel_and_progress_through_a_snapshot() {
+    fn reactor_operation_round_trips_its_working_state() {
         let nuclear = reactor("NUCLEAR_REACTOR").unwrap();
         assert_eq!((nuclear.capacity, nuclear.generation), (16_384, 250));
         assert_eq!(
@@ -884,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_reactor_finishes_on_the_paper_duration_not_the_previous_cutoff() {
+    fn a_running_reactor_finishes_on_the_paper_duration_not_the_previous_cutoff() {
         use mod_api::HostTransaction;
 
         let mut host = FakeHost::new();
