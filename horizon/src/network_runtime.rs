@@ -1648,6 +1648,40 @@ pub(crate) fn saved_reactor_endpoint(
             NETWORK_STATE.name,
         )
         .ok()??;
+    reactor_inventory_endpoint(pos, saved, id, generation)
+}
+
+pub(crate) fn reactor_replacement_endpoint(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    id: &str,
+    generation: i64,
+) -> Option<InventoryTransferEndpoint> {
+    if !level.is_loaded(host, pos) {
+        return saved_reactor_endpoint(host, level, pos, id, generation);
+    }
+    if reactor_authority(host, level, pos, id)?.0 != generation {
+        return None;
+    }
+    let entity = host.block_entity(level, pos)?;
+    let saved = SavedBlock {
+        block: level.block(host, pos)?.id(host),
+        attachment: host.block_entity_saved_attachment(
+            entity,
+            NETWORK_STATE.namespace,
+            NETWORK_STATE.name,
+        ),
+    };
+    reactor_inventory_endpoint(pos, saved, id, generation)
+}
+
+fn reactor_inventory_endpoint(
+    pos: Position,
+    saved: SavedBlock,
+    id: &str,
+    generation: i64,
+) -> Option<InventoryTransferEndpoint> {
     let marker = saved.attachment.as_ref()?;
     if saved_id(marker).as_deref() != Some(id)
         || energy_store::counter(marker, "energy_generation").ok()? != generation

@@ -624,7 +624,7 @@ pub(crate) fn apply_effects(
     poll: Poll,
 ) {
     if poll.melt && poll.deferred.is_none() && owns_pending_melt(host, level, pos) {
-        // Ordinary streaming can load a reactor while its cold write is
+        // Ordinary streaming can load the missing columns while a write is
         // pending. The network still excludes it from power supply, but the
         // deferred request owns its effects until the write is resolved.
         return;
@@ -809,6 +809,15 @@ struct SavedMelt {
     effect: SavedBlockReplacementEffect,
 }
 
+fn needs_saved_melt(pos: Position, mut is_loaded: impl FnMut(Position) -> bool) -> bool {
+    let [x, y, z] = pos;
+    let column = (x >> 4, z >> 4);
+    !is_loaded(pos)
+        || [[x - 1, y, z], [x + 1, y, z], [x, y, z - 1], [x, y, z + 1]]
+            .into_iter()
+            .any(|at| (at[0] >> 4, at[2] >> 4) != column && !is_loaded(at))
+}
+
 fn prepare_saved_melt(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -817,11 +826,11 @@ fn prepare_saved_melt(
 ) {
     if !matches!(effect.action, DeferredAction::Melt)
         || effect.saved_melt.is_some()
-        || level.is_loaded(host, pos)
+        || !needs_saved_melt(pos, |at| level.is_loaded(host, at))
     {
         return;
     }
-    let Some(endpoint) = crate::network_runtime::saved_reactor_endpoint(
+    let Some(endpoint) = crate::network_runtime::reactor_replacement_endpoint(
         host,
         level,
         pos,
@@ -979,7 +988,8 @@ fn retry_deferred(
     // Paper schedules extraTick before its synchronous water check. Busy saved
     // samples or a pending physical meltdown must not replay the Wither pulse.
     if effect.wither
-        && (!matches!(effect.action, DeferredAction::Melt) || level.is_loaded(host, pos))
+        && (!matches!(effect.action, DeferredAction::Melt)
+            || !needs_saved_melt(pos, |at| level.is_loaded(host, at)))
     {
         effect.wither = false;
         wither(host, level, pos);
@@ -1018,7 +1028,14 @@ fn retry_deferred(
             if !op.missing_water {
                 return false;
             }
-            if level.is_loaded(host, pos) {
+            if !needs_saved_melt(pos, |at| level.is_loaded(host, at)) {
+                // If a mutable Wither hook replaced the reactor, the
+                // originally deferred write no longer owns this position.
+                if !crate::network_runtime::reactor_authority(host, level, pos, id)
+                    .is_some_and(|(current, _)| current == effect.generation)
+                {
+                    return false;
+                }
                 return !apply_melt(host, level, pos);
             }
             // A save may only become readable after the first scheduling round.
@@ -1302,12 +1319,36 @@ fn save_cold(
     save(host, storage, data).then_some(()).ok_or(())
 }
 
+fn warm_melt(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    spec: &'static Reactor,
+    mut outcome: Poll,
+) -> Result<Poll, ()> {
+    outcome.melt = true;
+    if needs_saved_melt(pos, |at| level.is_loaded(host, at)) {
+        let (generation, _) =
+            crate::network_runtime::reactor_authority(host, level, pos, spec.item.id()).ok_or(())?;
+        outcome.deferred = Some(Deferred {
+            world: level.world_uuid(host).ok_or(())?,
+            generation,
+            reactor: spec,
+            scheduled_at: level.game_time(host).ok_or(())?,
+            wither: std::mem::take(&mut outcome.wither),
+            action: DeferredAction::Melt,
+            saved_melt: None,
+        });
+    }
+    Ok(outcome)
+}
+
 pub(crate) fn poll(
     host: &mut dyn ServerHost,
     tx: &Transaction,
     level: LevelRef,
     pos: Position,
-    spec: &Reactor,
+    spec: &'static Reactor,
     charge: u32,
     production_mode: bool,
     rolls: &Rolls,
@@ -1348,8 +1389,7 @@ pub(crate) fn poll(
         ..Poll::default()
     };
     if operation.missing_water {
-        outcome.melt = true;
-        return Ok(outcome);
+        return warm_melt(host, level, pos, spec, outcome);
     }
     if operation.pending_water {
         return Ok(Poll::default());
@@ -1399,7 +1439,15 @@ pub(crate) fn poll(
             place(level, pos, slot).extract(host, tx, &ItemResource::of(&stack), 1) == 1
         });
         if !cooled {
-            outcome.melt = true;
+            let outcome = warm_melt(host, level, pos, spec, outcome)?;
+            if outcome.deferred.is_some() {
+                // A coolant failure can melt even with water. Record the
+                // terminal operation for a later guarded retry, as when cold.
+                operation.missing_water = true;
+                let mut next = data_at(host, storage).ok_or(())?;
+                operation.store(&mut next);
+                save(host, storage, next).then_some(()).ok_or(())?;
+            }
             return Ok(outcome);
         }
     }
@@ -1531,6 +1579,20 @@ mod tests {
         let rolls = Rolls::default();
         rolls.next_from(8, || Some(LegacyRandom::new(seed))).unwrap();
         rolls
+    }
+
+    #[test]
+    fn warm_melt_needs_saved_columns_only_at_a_cold_cardinal_boundary() {
+        let needs = |pos, resident: &[(i32, i32)]| {
+            needs_saved_melt(pos, |[x, _, z]| resident.contains(&(x >> 4, z >> 4)))
+        };
+        assert!(!needs([8, 64, 8], &[(0, 0)]));
+        assert!(needs([8, 64, 8], &[]));
+        assert!(needs([15, 64, 8], &[(0, 0)]));
+        assert!(!needs([15, 64, 8], &[(0, 0), (1, 0)]));
+        assert!(needs([-1, 64, -1], &[(-1, -1), (-1, 0)]));
+        // The diagonal column can stay cold, even at a corner.
+        assert!(!needs([-1, 64, -1], &[(-1, -1), (-1, 0), (0, -1)]));
     }
 
     #[test]
