@@ -2300,6 +2300,10 @@ impl Hooks for Slimefun {
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerTickEvent) {
         if let mod_api::ServerTickPhase::ServerTickStart { world_running, .. } = event.phase {
+            self.networks
+                .lock()
+                .unwrap()
+                .begin_tick(world_running.then(|| event.context.tick.get()));
             // The shared clock advances in the first level tick, after its pre hook.
             // Later dimensions already see the new time when their pre hooks run.
             let time = world_running
@@ -2395,7 +2399,15 @@ impl Hooks for Slimefun {
 
     fn level_tick_pre(&self, host: HostSide<'_>, event: &mut LevelTickPreEvent) {
         if let HostSide::Server(host) = host {
-            let interval = self.settings.lock().unwrap().block_ticker_delay;
+            let settings = *self.settings.lock().unwrap();
+            network_runtime::submit_cargo(
+                &self.networks,
+                host,
+                event.level,
+                settings.cargo_delete_excess_items,
+                &self.profiler,
+            );
+            let interval = settings.block_ticker_delay;
             if let Some(mut cycle) = self.profiler.before_level(host, event.level, interval) {
                 network_runtime::tick_enhanced_furnaces(
                     &self.networks,

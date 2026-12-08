@@ -10,8 +10,8 @@ use mod_api::{
 };
 
 use super::{
-    Component, Networks, Node, Position, factory_identity, item_id, network_paper_order::PaperLocations,
-    parse_uuid, read_stack,
+    Component, Networks, Node, Position, block_data, factory_identity, item_id,
+    network_paper_order::PaperLocations, parse_uuid, read_stack,
 };
 
 pub(super) const FILTER_SLOTS: [usize; 9] = [19, 20, 21, 28, 29, 30, 37, 38, 39];
@@ -835,16 +835,41 @@ fn inventory_kind(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> 
     InventoryKind::from_block(&state.block().id(host))
 }
 
+struct PlannedNode {
+    pos: Position,
+    block: Option<BlockEntityRef>,
+    node: Node,
+}
+
+impl PlannedNode {
+    fn at(host: &dyn ServerHost, level: LevelRef, pos: Position, node: &Node) -> Self {
+        Self {
+            pos,
+            block: host.block_entity(level, pos),
+            node: node.clone(),
+        }
+    }
+}
+
 fn terminal<'a>(
     host: &mut dyn ServerHost,
     level: LevelRef,
-    pos: Position,
-    node: &Node,
-    options: CargoSettings,
+    planned: &PlannedNode,
     networks: &'a Mutex<Networks>,
     network: (&'a str, Position),
 ) -> Option<Terminal<'a>> {
+    let PlannedNode { pos, node, .. } = planned;
+    let pos = *pos;
     let block = host.block_entity(level, pos)?;
+    // The queued handle is only an identity. Reloaded or replaced heads do not
+    // inherit a pending transfer, even if they are the same type.
+    if Some(block) != planned.block || !node.accepts_block(host, level, pos) {
+        return None;
+    }
+    let data = block_data(host, level, pos).filter(|data| data.id == node.id)?;
+    let options = data
+        .cargo
+        .unwrap_or_else(|| CargoSettings::legacy(node.channel, node.passes_unfiltered));
     let inventory = networks.lock().unwrap().discoveries.get_mut(network.0)?.cargo_target(
         network.1, pos, block, || attached_block(host, level, pos),
     )?;
@@ -874,55 +899,80 @@ fn terminal<'a>(
     })
 }
 
-pub(super) fn tick(
-    networks: &Mutex<Networks>,
+pub(super) struct Plan {
+    inputs: Vec<(PlannedNode, u8)>,
+    outputs: BTreeMap<u8, Vec<PlannedNode>>,
+}
+
+pub(super) fn plan(
     host: &mut dyn ServerHost,
     level: LevelRef,
-    network: (&str, Position),
     active: &BTreeMap<Position, (&Node, u32)>,
     (inputs, outputs): (&[Position], &[Position]),
     world_uuid: u128,
-    delete_excess_items: bool,
-    profile: &mut crate::timings::Cycle,
-) -> u64 {
+) -> Plan {
     let mut input_map = PaperLocations::default();
-    let mut input_settings = BTreeMap::new();
+    let mut input_channels = BTreeMap::new();
     for &pos in inputs {
         let node = active[&pos].0;
         if node.component != Component::CargoInput {
             continue;
         }
-        let options = node.cargo_settings(host, level, pos);
-        if options.channel >= 16 {
+        let channel = node.cargo_settings(host, level, pos).channel;
+        if channel >= 16 {
             continue;
         }
         // Paper builds a fresh location map from its persistent input set.
         // An unattached input still affects the fresh map's bucket order.
         input_map.insert(world_uuid, pos);
-        input_settings.insert(pos, (node, options));
+        input_channels.insert(pos, (PlannedNode::at(host, level, pos, node), channel));
     }
-    let mut output_channels = BTreeMap::<u8, Vec<_>>::new();
+    let inputs = input_map
+        .iter()
+        .filter_map(|pos| input_channels.remove(&pos))
+        .collect();
+    let mut output_channels = BTreeMap::<u8, Vec<PlannedNode>>::new();
     for &pos in outputs {
         let node = active[&pos].0;
         if !matches!(node.component, Component::CargoOutput { .. }) {
             continue;
         }
-        let options = node.cargo_settings(host, level, pos);
-        // Paper counts even temporarily unusable output nodes in this channel.
+        let channel = node.cargo_settings(host, level, pos).channel;
         output_channels
-            .entry(options.channel)
+            .entry(channel)
             .or_default()
-            .push((pos, node, options, OnceCell::new()));
+            .push(PlannedNode::at(host, level, pos, node));
     }
+    Plan { inputs, outputs: output_channels }
+}
+
+pub(super) fn submit(
+    plan: Plan,
+    networks: &Mutex<Networks>,
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    network: (&str, Position),
+    delete_excess_items: bool,
+    profile: &mut crate::timings::Cycle,
+) -> u64 {
+    // Keep unusable positions in their original output list. They still count
+    // toward Paper's round robin index even if they cannot take a stack now.
+    let output_channels: BTreeMap<_, Vec<_>> = plan
+        .outputs
+        .into_iter()
+        .map(|(channel, nodes)| {
+            let nodes = nodes.into_iter().map(|node| (node, OnceCell::new())).collect();
+            (channel, nodes)
+        })
+        .collect();
     let mut input_elapsed: u64 = 0;
-    for pos in input_map.iter() {
-        let (node, options) = input_settings.remove(&pos).expect("registered cargo input");
-        let (_, elapsed) = profile.measure(host, &node.id, pos, |host| {
-            let Some(input) = terminal(host, level, pos, node, options, networks, network) else {
+    for (planned, channel) in plan.inputs {
+        let (_, elapsed) = profile.measure(host, &planned.node.id, planned.pos, |host| {
+            let Some(input) = terminal(host, level, &planned, networks, network) else {
                 return;
             };
             let outputs = output_channels
-                .get(&input.options.channel)
+                .get(&channel)
                 .map_or(&[][..], Vec::as_slice);
             let cursor = if input.options.round_robin {
                 networks
@@ -940,10 +990,10 @@ pub(super) fn tick(
                 level,
                 &input,
                 outputs,
-                |host, (pos, node, options, resolved)| {
+                |host, (planned, resolved)| {
                     // An output never visited by Paper must not cache its facing.
                     resolved.get_or_init(|| {
-                        terminal(host, level, *pos, node, options.clone(), networks, network)
+                        terminal(host, level, planned, networks, network)
                     }).as_ref()
                 },
                 cursor,
@@ -1537,13 +1587,102 @@ fn insert_direct_slot(
 mod tests {
     use super::*;
     use crate::network_runtime::{
-        Discovery, NETWORK_STATE, Nodes, Order, SavedNetworkNodes, imported,
+        CargoDispatch, Discovery, NETWORK_STATE, Nodes, Order, SavedNetworkNodes, imported,
+        write_marker,
     };
     use mod_api::{
         Identifier, SavedBlock, SavedBlockReadError,
         prelude::{BlockEntitiesHost, ItemsHost},
         testing::FakeHost,
     };
+
+    #[test]
+    fn planned_cargo_reads_the_producers_result_after_the_next_running_tick_starts() {
+        let (mut host, item, mut input, outputs) = round_robin_fixture();
+        let output = outputs[0].as_ref().unwrap();
+        let level = host.level.level();
+        let dimension = "minecraft:overworld";
+        let root = [-1, 70, 0];
+        let manager_pos = (dimension, root);
+        let (node, mut data) = imported("CARGO_NODE_INPUT", &toml::Table::new()).unwrap();
+        let (output_node, _) = imported("CARGO_NODE_OUTPUT", &toml::Table::new()).unwrap();
+        let active = BTreeMap::from([(input.pos, (&node, 0)), (output.pos, (&output_node, 0))]);
+        let positions = (&[input.pos][..], &[output.pos][..]);
+        let mut networks = Networks::default();
+        host.level.block_entity(root);
+        let manager = host.block_entity(level, root).unwrap();
+        input.kind = InventoryKind::Factory { smeltery: false };
+        host.level.block_entity(input.inventory).with_items(4);
+
+        networks.begin_tick(Some(10));
+        let plan = plan(&mut host, level, &active, positions, 0);
+        networks.cargo_dispatches.insert(
+            dimension.into(),
+            vec![CargoDispatch {
+                tick: 10,
+                level,
+                root,
+                manager,
+                round: 10,
+                plan,
+            }],
+        );
+        assert!(networks.take_ready_cargo(dimension).is_empty());
+
+        // After cargo planning, the producer completes this round and the input
+        // node is reconfigured. The old plan retains its channel.
+        data.cargo.as_mut().unwrap().channel = 1;
+        write_marker(&mut host, input.pos, data).unwrap();
+        let mut completed = ItemStack::new(item, 1).unwrap();
+        completed
+            .set_components(Compound::from([(
+                "minecraft:lore".into(),
+                Tag::List(vec![Tag::String("原有说明".into())]),
+            )]))
+            .unwrap();
+        host.level.block_entity(input.inventory).items.as_mut().unwrap().slots[2] =
+            Some(completed.clone());
+
+        networks.begin_tick(None);
+        assert!(networks.take_ready_cargo(dimension).is_empty());
+        assert_eq!(cargo_test_count(&host, output.inventory), 0);
+
+        networks.begin_tick(Some(12));
+        let mut ready = networks.take_ready_cargo(dimension).into_iter();
+        let dispatch = ready.next().unwrap();
+        assert!(ready.next().is_none());
+        let (source, channel) = &dispatch.plan.inputs[0];
+        assert_eq!((source.pos, *channel), (input.pos, 0));
+        assert_eq!(node.cargo_settings(&mut host, level, input.pos).channel, 1);
+        assert_eq!(dispatch.plan.outputs[&0][0].pos, output.pos);
+        route(&mut host, level, &input, &outputs[..1], 0, |_, from, to, stack| {
+            assert_eq!((from, to, stack), (input.inventory, output.inventory, &completed));
+            true
+        });
+        let received = &host
+            .level
+            .block_entity_at(output.inventory)
+            .unwrap()
+            .items
+            .as_ref()
+            .unwrap()
+            .slots[0];
+        assert_eq!(received.as_ref(), Some(&completed));
+        assert!(networks.take_ready_cargo(dimension).is_empty());
+
+        host.level.remove_block_entity(output.pos);
+        let networks = Mutex::new(networks);
+        assert!(
+            terminal(
+                &mut host,
+                level,
+                &dispatch.plan.outputs[&0][0],
+                &networks,
+                manager_pos,
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn a_cold_cargo_relay_bridges_live_terminals_and_a_vanilla_head_breaks_the_route() {

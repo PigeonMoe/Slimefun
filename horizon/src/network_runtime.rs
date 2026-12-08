@@ -637,6 +637,8 @@ pub(crate) struct Networks {
     levels: BTreeMap<String, Arc<Nodes>>,
     menus: BTreeMap<u128, cargo_menu::Session>,
     discoveries: BTreeMap<String, Discovery>,
+    cargo_tick: Option<u64>,
+    cargo_dispatches: BTreeMap<String, Vec<CargoDispatch>>,
     cold_energy: BTreeMap<String, energy_store::ColdScan>,
     cargo_relays: BTreeMap<String, SavedNetworkNodes>,
     solar_sources: BTreeMap<String, SavedNetworkNodes>,
@@ -644,6 +646,15 @@ pub(crate) struct Networks {
     assembler_phases: BTreeMap<&'static str, assemblers::TickerPhase>,
     pylon_phase: crate::rainbow::placed::Phase,
     machine_recipes: Arc<MachineRecipes>,
+}
+
+struct CargoDispatch {
+    tick: u64,
+    level: LevelRef,
+    root: Position,
+    manager: BlockEntityRef,
+    round: i64,
+    plan: cargo_topology::Plan,
 }
 
 pub(crate) fn energy_or_cargo_device(id: &str) -> bool {
@@ -727,6 +738,8 @@ impl Networks {
         self.levels.clear();
         self.menus.clear();
         self.discoveries.clear();
+        self.cargo_tick = None;
+        self.cargo_dispatches.clear();
         self.cold_energy.clear();
         self.cargo_relays.clear();
         self.solar_sources.clear();
@@ -740,9 +753,28 @@ impl Networks {
 
     pub(crate) fn unload_level(&mut self, dimension: &str) {
         self.discoveries.remove(dimension);
+        self.cargo_dispatches.remove(dimension);
         self.cold_energy.remove(dimension);
         self.cargo_relays.remove(dimension);
         self.solar_sources.remove(dimension);
+    }
+
+    pub(crate) fn begin_tick(&mut self, running_tick: Option<u64>) {
+        self.cargo_tick = running_tick;
+    }
+
+    fn take_ready_cargo(&mut self, dimension: &str) -> Vec<CargoDispatch> {
+        let (Some(tick), Some(pending)) =
+            (self.cargo_tick, self.cargo_dispatches.get_mut(dimension))
+        else {
+            return Vec::new();
+        };
+        let count = pending.partition_point(|dispatch| dispatch.tick < tick);
+        let ready = pending.drain(..count).collect();
+        if pending.is_empty() {
+            self.cargo_dispatches.remove(dimension);
+        }
+        ready
     }
 
     pub(crate) fn invalidate_saved_network_column(&mut self, dimension: &str, column: [i32; 2]) {
@@ -2089,6 +2121,57 @@ pub(crate) fn tick_enhanced_furnaces(
     }
 }
 
+pub(crate) fn submit_cargo(
+    networks: &Mutex<Networks>,
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    delete_excess_items: bool,
+    profiler: &crate::timings::Profiler,
+) {
+    if !level.in_place(host) {
+        return;
+    }
+    let Some(dimension) = level.dimension().id(host) else {
+        return;
+    };
+    let ready = networks.lock().unwrap().take_ready_cargo(&dimension);
+    if !crate::availability::globally_enabled("CARGO_MANAGER") {
+        return;
+    }
+    for dispatch in ready {
+        let CargoDispatch {
+            level: planned_level,
+            root,
+            manager,
+            round,
+            plan,
+            ..
+        } = dispatch;
+        // Compare generation-bearing identities against the current level and
+        // manager. All reads and writes use current handles.
+        if level != planned_level
+            || host.block_entity(level, root) != Some(manager)
+            || !block_data(host, level, root).is_some_and(|data| data.id == "CARGO_MANAGER")
+            || networks.lock().unwrap().cargo_cursors((&dimension, root)).is_none()
+        {
+            continue;
+        }
+        let mut cycle = crate::timings::Cycle::new(dimension.clone(), round);
+        let started = host.server_monotonic_nanos();
+        let children = cargo_topology::submit(
+            plan,
+            networks,
+            host,
+            level,
+            (&dimension, root),
+            delete_excess_items,
+            &mut cycle,
+        );
+        cycle.record_parent(host, "CARGO_MANAGER", root, started, children);
+        profiler.record_deferred(cycle);
+    }
+}
+
 // The regulator can reach unloaded energy devices through verified accounts.
 // Machine processing and interactive inventories still use the live set.
 fn connected_nodes<'a>(
@@ -2398,18 +2481,31 @@ pub(crate) fn tick(
                                 discovery.ordered_members(start, Order::CargoOutput, &group),
                             )
                         };
-                        let inputs = cargo_topology::tick(
-                            networks,
-                            host,
-                            level,
-                            (&dimension, start),
-                            &active,
-                            (&ordered.0, &ordered.1),
-                            world_uuid,
-                            settings.cargo_delete_excess_items,
-                            profile,
-                        );
-                        profile.record_parent(host, &active[&start].0.id, start, started, inputs);
+                        if let Some(manager) = host.block_entity(level, start) {
+                            let plan = cargo_topology::plan(
+                                host,
+                                level,
+                                &active,
+                                (&ordered.0, &ordered.1),
+                                world_uuid,
+                            );
+                            let mut networks = networks.lock().unwrap();
+                            if let Some(tick) = networks.cargo_tick {
+                                networks
+                                    .cargo_dispatches
+                                    .entry(dimension.clone())
+                                    .or_default()
+                                    .push(CargoDispatch {
+                                        tick,
+                                        level,
+                                        root: start,
+                                        manager,
+                                        round: profile.round,
+                                        plan,
+                                    });
+                            }
+                        }
+                        profile.record_parent(host, &active[&start].0.id, start, started, 0);
                     }
                     Status::CargoOnline
                 } else {
