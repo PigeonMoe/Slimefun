@@ -62,7 +62,7 @@ impl Cycle {
         Some(Self::new(dimension, round))
     }
 
-    fn new(dimension: String, round: i64) -> Self {
+    pub(crate) fn new(dimension: String, round: i64) -> Self {
         Self {
             dimension,
             round,
@@ -157,6 +157,20 @@ impl Profiler {
 
     pub(crate) fn collect(&self, cycle: Cycle) {
         self.0.lock().unwrap().running.push(cycle);
+    }
+
+    pub(crate) fn record_deferred(&self, deferred: Cycle) {
+        // Cargo takes its timing in the tick after its device cycle ran.
+        let mut state = self.0.lock().unwrap();
+        if let Some(cycle) = state
+            .completed
+            .iter_mut()
+            .find(|cycle| cycle.dimension == deferred.dimension && cycle.round == deferred.round)
+        {
+            for (pos, (id, elapsed)) in deferred.locations {
+                cycle.record(&id, pos, elapsed);
+            }
+        }
     }
 
     pub(crate) fn finish_tick(&self) {
