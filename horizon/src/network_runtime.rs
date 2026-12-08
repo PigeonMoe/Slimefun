@@ -1882,6 +1882,15 @@ pub(crate) fn fuel_menu_snapshot(
     energy_store::menu_snapshot(host, &name, id)
 }
 
+pub(crate) fn reactor_account_attachment(
+    host: &dyn mod_api::Host,
+    level: LevelRef,
+    pos: Position,
+) -> Option<Identifier> {
+    let name = energy_store::level_key(host, level, pos).ok()?;
+    Identifier::from_parts(NETWORK_STATE.namespace, &name).ok()
+}
+
 pub(crate) fn reactor_authority(
     host: &mut dyn ServerHost,
     level: LevelRef,

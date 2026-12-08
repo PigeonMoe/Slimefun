@@ -4,8 +4,9 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
     ActiveEffect, BlockUpdateFlags, Compound, ExistingFullBlock, ExplosionInteraction,
-    ExplosionSettings, Host, HostTransaction, ItemResource, ItemStack, LevelRef, SavedBlock, SavedBlockAttachment,
-    SavedBlockReadError, ServerHost, Tag, Transaction,
+    ExplosionSettings, Host, HostTransaction, ItemResource, ItemStack, LevelRef, SavedBlock,
+    SavedBlockAttachment, SavedBlockEntityMarker, SavedBlockReadError, SavedBlockReplacement,
+    SavedBlockReplacementEffect, SavedServerAttachmentGuard, ServerHost, Tag, Transaction,
 };
 
 use super::{
@@ -622,6 +623,12 @@ pub(crate) fn apply_effects(
     rolls: &Rolls,
     poll: Poll,
 ) {
+    if poll.melt && poll.deferred.is_none() && owns_pending_melt(host, level, pos) {
+        // Ordinary streaming can load a reactor while its cold write is
+        // pending. The network still excludes it from power supply, but the
+        // deferred request owns its effects until the write is resolved.
+        return;
+    }
     if poll.wither {
         apply_wither(host, level, pos);
     }
@@ -638,20 +645,43 @@ pub(crate) fn apply_effects(
             );
             let mut pending = DEFERRED.lock().unwrap();
             let queue = pending.entry(dimension).or_default();
-            // Once a cold reactor is known to need a meltdown, keep its first
-            // queued outcome while waiting for the same block to become resident.
-            if !queue.get(&pos).is_some_and(|previous| {
-                matches!(previous.action, DeferredAction::Melt)
-                    && previous.world == effect.world
+            if let Some(previous) = queue.get(&pos)
+                && previous.world == effect.world
+            {
+                // Retain the original request and receipt across network rounds.
+                if matches!(previous.action, DeferredAction::Melt)
                     && previous.generation == effect.generation
                     && previous.reactor.item.id() == effect.reactor.item.id()
-            }) {
-                queue.insert(pos, effect);
+                {
+                    return;
+                }
+                if previous.saved_melt.is_some() {
+                    let _ = level.cancel_owned_saved_full_block(host, pos);
+                }
             }
+            prepare_saved_melt(host, level, pos, &mut effect);
+            queue.insert(pos, effect);
         }
     } else if poll.melt {
         apply_melt(host, level, pos);
     }
+}
+
+fn owns_pending_melt(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {
+    let (Some(dimension), Some(world)) = (level.dimension().id(host), level.world_uuid(host)) else {
+        return false;
+    };
+    let pending = DEFERRED
+        .lock()
+        .unwrap()
+        .get(&dimension)
+        .and_then(|queue| queue.get(&pos))
+        .filter(|effect| effect.world == world && matches!(effect.action, DeferredAction::Melt))
+        .map(|effect| (effect.reactor.item.id(), effect.generation));
+    pending.is_some_and(|(id, expected)| {
+        crate::network_runtime::reactor_authority(host, level, pos, id)
+            .is_some_and(|(generation, _)| generation == expected)
+    })
 }
 
 fn apply_wither(host: &mut dyn ServerHost, level: LevelRef, pos: Position) {
@@ -764,7 +794,6 @@ enum DeferredAction {
     WitherOnly,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct Deferred {
     world: u128,
     generation: i64,
@@ -772,6 +801,89 @@ pub(crate) struct Deferred {
     scheduled_at: i64,
     wither: bool,
     action: DeferredAction,
+    saved_melt: Option<SavedMelt>,
+}
+
+struct SavedMelt {
+    marker: SavedBlockEntityMarker,
+    effect: SavedBlockReplacementEffect,
+}
+
+fn prepare_saved_melt(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    effect: &mut Deferred,
+) {
+    if !matches!(effect.action, DeferredAction::Melt)
+        || effect.saved_melt.is_some()
+        || level.is_loaded(host, pos)
+    {
+        return;
+    }
+    let Some(endpoint) = crate::network_runtime::saved_reactor_endpoint(
+        host,
+        level,
+        pos,
+        effect.reactor.item.id(),
+        effect.generation,
+    ) else {
+        return;
+    };
+    let marker = SavedBlockEntityMarker {
+        carrier: endpoint.carrier,
+        marker: endpoint.marker,
+        expected: endpoint.expected,
+    };
+    let Some(attachment) = crate::network_runtime::reactor_account_attachment(host, level, pos)
+    else {
+        return;
+    };
+    let server_guard = SavedServerAttachmentGuard {
+        attachment,
+        expected_fields: Compound::from([
+            ("id".into(), Tag::String(effect.reactor.item.id().into())),
+            ("generation".into(), Tag::Long(effect.generation)),
+        ]),
+        absent_fields: vec!["retired".into()],
+    };
+    let action = if effect.wither {
+        let Some(wither) = host.effect_key("minecraft:wither") else {
+            return;
+        };
+        SavedBlockReplacementEffect::AmbientLivingEffectThenZeroRadiusExplosion {
+            server_guard,
+            effect: wither,
+            duration: 60,
+            amplifier: 1,
+            half_extent: 5,
+        }
+    } else {
+        SavedBlockReplacementEffect::GuardedZeroRadiusExplosion { server_guard }
+    };
+    let request = SavedMelt { marker, effect: action };
+    // Queue after energy commits. The next level barrier verifies the original
+    // installation after ChunkLoad callbacks and performs the ordered effects.
+    let _ = request_saved_melt(host, level, pos, &request);
+    effect.saved_melt = Some(request);
+}
+
+fn request_saved_melt(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    request: &SavedMelt,
+) -> Result<SavedBlockReplacement, SavedBlockReadError> {
+    let lava = host
+        .block_state_id("minecraft:lava")
+        .ok_or(SavedBlockReadError::InvalidBlockState)?;
+    level.replace_owned_saved_full_block_with_effect(
+        host,
+        pos,
+        &request.marker,
+        lava,
+        request.effect.clone(),
+    )
 }
 
 fn prepare_water_sample(
@@ -848,13 +960,14 @@ fn retry_deferred(
     if now <= effect.scheduled_at {
         return true;
     }
-    let waiting_for_residency =
-        matches!(effect.action, DeferredAction::Melt) && !level.is_loaded(host, pos);
-    if waiting_for_residency && !effect.wither {
-        return true;
-    }
     let spec = effect.reactor;
     let id = spec.item.id();
+    if let Some(request) = &effect.saved_melt {
+        // A successful CAS can already have retired the old account. Read its
+        // receipt before attempting to inspect the old inventory or marker.
+        let observed = request_saved_melt(host, level, pos, request);
+        return complete_saved_melt(host, level, pos, effect, observed);
+    }
     let Some((generation, _)) = crate::network_runtime::reactor_authority(host, level, pos, id)
     else {
         // A missing live read or witness does not complete a committed sample.
@@ -865,14 +978,14 @@ fn retry_deferred(
     }
     // Paper schedules extraTick before its synchronous water check. Busy saved
     // samples or a pending physical meltdown must not replay the Wither pulse.
-    if std::mem::take(&mut effect.wither) {
+    if effect.wither
+        && (!matches!(effect.action, DeferredAction::Melt) || level.is_loaded(host, pos))
+    {
+        effect.wither = false;
         wither(host, level, pos);
     }
     if matches!(effect.action, DeferredAction::WitherOnly) {
         return false;
-    }
-    if waiting_for_residency {
-        return true;
     }
     let storage = storage(level, pos, spec);
     let Some(mut data) = data_at(host, storage) else {
@@ -901,8 +1014,81 @@ fn retry_deferred(
             op.store(&mut data);
             !save(host, storage, data)
         }
-        DeferredAction::Melt => op.missing_water && !apply_melt(host, level, pos),
+        DeferredAction::Melt => {
+            if !op.missing_water {
+                return false;
+            }
+            if level.is_loaded(host, pos) {
+                return !apply_melt(host, level, pos);
+            }
+            // A save may only become readable after the first scheduling round.
+            prepare_saved_melt(host, level, pos, effect);
+            true
+        }
         DeferredAction::WitherOnly => false,
+    }
+}
+
+fn complete_saved_melt(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    effect: &mut Deferred,
+    observed: Result<SavedBlockReplacement, SavedBlockReadError>,
+) -> bool {
+    match observed {
+        Ok(SavedBlockReplacement::Applied) => {
+            effect.wither = false;
+            VIEWERS.close_at(host, level, pos);
+            false
+        }
+        Ok(SavedBlockReplacement::Refused) if level.is_loaded(host, pos) => {
+            // The next ordinary tick can recheck the live account and water flag.
+            effect.saved_melt = None;
+            true
+        }
+        Ok(result @ (SavedBlockReplacement::Changed | SavedBlockReplacement::PreEffectOnly)) => {
+            if result == SavedBlockReplacement::PreEffectOnly {
+                effect.wither = false;
+            }
+            effect.saved_melt = None;
+            let id = effect.reactor.item.id();
+            if crate::network_runtime::reactor_superseded(host, level, pos, id, effect.generation) {
+                return false;
+            }
+            // A normal load or checkpoint may change the exact raw marker on
+            // the same machine. Retry its operation only with a current witness
+            // of this generation, and check missing_water again before writing.
+            if level.is_loaded(host, pos) {
+                crate::network_runtime::reactor_authority(host, level, pos, id)
+                    .is_some_and(|(generation, _)| generation == effect.generation)
+            } else {
+                crate::network_runtime::saved_reactor_endpoint(
+                    host,
+                    level,
+                    pos,
+                    id,
+                    effect.generation,
+                )
+                .is_some()
+            }
+        }
+        Err(
+            SavedBlockReadError::Stale
+            | SavedBlockReadError::InvalidPosition
+            | SavedBlockReadError::ForeignAttachment
+            | SavedBlockReadError::InvalidBlockState,
+        ) => false,
+        _ => {
+            // The host owns the pulse while the exact request is queued.
+            let id = effect.reactor.item.id();
+            if crate::network_runtime::reactor_superseded(host, level, pos, id, effect.generation) {
+                // The caller owns at most one pending replacement at this position.
+                let _ = level.cancel_owned_saved_full_block(host, pos);
+                return false;
+            }
+            true
+        }
     }
 }
 
@@ -1024,6 +1210,7 @@ fn advance_cold(
         scheduled_at: now,
         wither: spec.withers,
         action: DeferredAction::WitherOnly,
+        saved_melt: None,
     };
     if operation.missing_water {
         result.melt = true;
@@ -1344,6 +1531,53 @@ mod tests {
         let rolls = Rolls::default();
         rolls.next_from(8, || Some(LegacyRandom::new(seed))).unwrap();
         rolls
+    }
+
+    #[test]
+    fn cold_melt_receipts_consume_only_the_effects_the_host_played() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let pos = [16, 64, 16];
+        let mut effect = Deferred {
+            world: 0,
+            generation: 14,
+            reactor: &NETHER,
+            scheduled_at: 4,
+            wither: true,
+            action: DeferredAction::Melt,
+            saved_melt: None,
+        };
+        // The engine can already have retired the energy account when the
+        // plugin receives a successful result.
+        assert!(complete_saved_melt(
+            &mut host, level, pos, &mut effect, Ok(SavedBlockReplacement::Waiting),
+        ));
+        assert!(effect.wither);
+        assert!(!complete_saved_melt(
+            &mut host, level, pos, &mut effect, Ok(SavedBlockReplacement::Applied),
+        ));
+        assert!(!effect.wither);
+
+        host.level.block_entity(pos);
+        crate::network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            NUCLEAR.item.id(),
+            &toml::Table::new(),
+            true,
+        );
+        effect.wither = true;
+        assert!(!complete_saved_melt(
+            &mut host, level, pos, &mut effect, Ok(SavedBlockReplacement::Changed),
+        ));
+        assert!(effect.wither);
+        assert!(!complete_saved_melt(
+            &mut host, level, pos, &mut effect, Ok(SavedBlockReplacement::PreEffectOnly),
+        ));
+        assert!(!effect.wither);
     }
 
     #[test]
@@ -1767,7 +2001,10 @@ mod tests {
         assert_eq!(full.energy, 0);
         let mut pulse = full.deferred.unwrap();
         assert!(pulse.wither && matches!(pulse.action, DeferredAction::WitherOnly));
-        let mut stale_pulse = pulse;
+        let mut stale_pulse = Deferred {
+            saved_melt: None,
+            ..pulse
+        };
         assert!(poll(&mut host, 639, NETHER.capacity).deferred.is_none());
         let rolls = Rolls::default();
         let mut pulses = Vec::new();
