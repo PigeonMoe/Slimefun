@@ -180,60 +180,162 @@ const GENERATORS: &[Generator] = &[
     },
 ];
 
-pub(crate) const COAL_BLOCK_TAGS: &[(&str, u32)] = &[
-    ("minecraft:logs", 4),
-    ("minecraft:planks", 1),
-    ("minecraft:wooden_slabs", 1),
-    ("minecraft:wooden_buttons", 1),
-    ("minecraft:wooden_fences", 1),
-    ("minecraft:wooden_trapdoors", 3),
-    ("minecraft:wooden_pressure_plates", 2),
-    ("minecraft:wooden_doors", 2),
-    ("minecraft:standing_signs", 2),
+#[derive(Clone, Copy)]
+pub(crate) enum FuelIngredient {
+    Item(Kind),
+    BlockTag(&'static str),
+    ItemTag(&'static str),
+}
+
+type FuelRecipe = (FuelIngredient, u32);
+
+const fn fuel(id: &'static str, seconds: u32) -> FuelRecipe {
+    (FuelIngredient::Item(Kind::Vanilla(id)), seconds)
+}
+
+// Paper scans its HashSet of MachineFuel identities before checking the input
+// slots. Identity order varies by JVM, so use the subclass declaration order
+// and Horizon's ordered tag members for a stable recipe priority.
+const COAL_FUELS: &[FuelRecipe] = &[
+    fuel("minecraft:coal_block", 80),
+    fuel("minecraft:blaze_rod", 12),
+    fuel("minecraft:dried_kelp_block", 20),
+    (FuelIngredient::ItemTag("minecraft:boats"), 5),
+    fuel("minecraft:coal", 8),
+    fuel("minecraft:charcoal", 8),
+    (FuelIngredient::BlockTag("minecraft:logs"), 4),
+    (FuelIngredient::BlockTag("minecraft:planks"), 1),
+    (FuelIngredient::BlockTag("minecraft:wooden_slabs"), 1),
+    (FuelIngredient::BlockTag("minecraft:wooden_buttons"), 1),
+    (FuelIngredient::BlockTag("minecraft:wooden_fences"), 1),
+    (FuelIngredient::BlockTag("minecraft:wooden_trapdoors"), 3),
+    (
+        FuelIngredient::BlockTag("minecraft:wooden_pressure_plates"),
+        2,
+    ),
+    (FuelIngredient::BlockTag("minecraft:wooden_doors"), 2),
+    (FuelIngredient::BlockTag("minecraft:standing_signs"), 2),
 ];
 
-pub(crate) const BIO_BLOCK_TAGS: &[(&str, u32)] = &[
-    ("minecraft:small_flowers", 1),
-    ("minecraft:leaves", 1),
-    ("minecraft:saplings", 1),
-    ("minecraft:corals", 2),
-    ("minecraft:coral_blocks", 2),
+const BIO_FUELS: &[FuelRecipe] = &[
+    fuel("minecraft:rotten_flesh", 2),
+    fuel("minecraft:spider_eye", 2),
+    fuel("minecraft:bone", 2),
+    fuel("minecraft:string", 2),
+    fuel("minecraft:apple", 3),
+    fuel("minecraft:melon_slice", 3),
+    fuel("minecraft:melon", 27),
+    fuel("minecraft:pumpkin", 3),
+    fuel("minecraft:pumpkin_seeds", 3),
+    fuel("minecraft:melon_seeds", 3),
+    fuel("minecraft:wheat", 3),
+    fuel("minecraft:wheat_seeds", 3),
+    fuel("minecraft:carrot", 3),
+    fuel("minecraft:potato", 3),
+    fuel("minecraft:sugar_cane", 3),
+    fuel("minecraft:nether_wart", 3),
+    fuel("minecraft:red_mushroom", 2),
+    fuel("minecraft:brown_mushroom", 2),
+    fuel("minecraft:vine", 2),
+    fuel("minecraft:cactus", 2),
+    fuel("minecraft:lily_pad", 2),
+    fuel("minecraft:chorus_fruit", 8),
+    fuel("minecraft:kelp", 1),
+    fuel("minecraft:dried_kelp", 2),
+    fuel("minecraft:dried_kelp_block", 20),
+    fuel("minecraft:seagrass", 1),
+    fuel("minecraft:sea_pickle", 2),
+    fuel("minecraft:bamboo", 1),
+    fuel("minecraft:sweet_berries", 2),
+    fuel("minecraft:cocoa_beans", 2),
+    fuel("minecraft:beetroot", 3),
+    fuel("minecraft:beetroot_seeds", 3),
+    (FuelIngredient::BlockTag("minecraft:small_flowers"), 1),
+    fuel("minecraft:honeycomb", 4),
+    fuel("minecraft:honeycomb_block", 40),
+    fuel("minecraft:shroomlight", 4),
+    fuel("minecraft:crimson_fungus", 2),
+    fuel("minecraft:warped_fungus", 2),
+    (FuelIngredient::Item(STRANGE_NETHER_GOO), 16),
+    fuel("minecraft:glow_berries", 2),
+    fuel("minecraft:small_dripleaf", 3),
+    fuel("minecraft:big_dripleaf", 3),
+    fuel("minecraft:glow_lichen", 2),
+    fuel("minecraft:spore_blossom", 20),
+    (FuelIngredient::BlockTag("minecraft:leaves"), 1),
+    (FuelIngredient::BlockTag("minecraft:saplings"), 1),
+    (FuelIngredient::BlockTag("minecraft:corals"), 2),
+    (FuelIngredient::BlockTag("minecraft:coral_blocks"), 2),
 ];
+
+const LAVA_FUELS: &[FuelRecipe] = &[fuel("minecraft:lava_bucket", 40)];
+const MAGNESIUM_FUELS: &[FuelRecipe] = &[(FuelIngredient::Item(MAGNESIUM_SALT), 20)];
+const COMBUSTION_FUELS: &[FuelRecipe] = &[
+    (FuelIngredient::Item(BUCKET_OF_OIL), 30),
+    (FuelIngredient::Item(BUCKET_OF_FUEL), 90),
+];
+
+#[derive(Clone, Copy)]
+struct RegisteredFuel {
+    order: (usize, usize),
+    seconds: u32,
+}
 
 #[derive(Default)]
 pub(crate) struct TagFuels {
-    coal: BTreeMap<String, u32>,
-    bio: BTreeMap<String, u32>,
+    coal: BTreeMap<String, RegisteredFuel>,
+    bio: BTreeMap<String, RegisteredFuel>,
 }
 
 impl TagFuels {
     /// Paper registers material fuel templates at generator construction.
     /// A datapack reload changes the tags but leaves those recipes in place.
     pub(crate) fn register(host: &dyn Host) -> Self {
-        let mut coal = block_fuels(host, COAL_BLOCK_TAGS);
-        let boats = Identifier::parse("minecraft:boats").expect("valid vanilla tag");
         let tags = host.tags();
-        if let Some(items) = tags.key(&boats).and_then(|tag| tags.items(tag)) {
-            for item in items {
-                coal.insert(item.id(host), 5);
+        let members = |ingredient| {
+            let id = match ingredient {
+                FuelIngredient::BlockTag(id) | FuelIngredient::ItemTag(id) => id,
+                FuelIngredient::Item(_) => return Vec::new(),
+            };
+            let id = Identifier::parse(id).expect("valid vanilla tag");
+            let Some(key) = tags.key(&id) else {
+                return Vec::new();
+            };
+            match ingredient {
+                FuelIngredient::BlockTag(_) => tags
+                    .blocks(key)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|block| block.id(host))
+                    .collect(),
+                FuelIngredient::ItemTag(_) => tags
+                    .items(key)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|item| item.id(host))
+                    .collect(),
+                FuelIngredient::Item(_) => Vec::new(),
             }
-        }
+        };
         Self {
-            coal,
-            bio: block_fuels(host, BIO_BLOCK_TAGS),
+            coal: tagged_fuels(COAL_FUELS, members),
+            bio: tagged_fuels(BIO_FUELS, members),
         }
     }
 }
 
-fn block_fuels(host: &dyn Host, groups: &[(&str, u32)]) -> BTreeMap<String, u32> {
-    let tags = host.tags();
+fn tagged_fuels(
+    recipes: &[FuelRecipe],
+    members: impl Fn(FuelIngredient) -> Vec<String>,
+) -> BTreeMap<String, RegisteredFuel> {
     let mut fuels = BTreeMap::new();
-    for &(id, seconds) in groups {
-        let id = Identifier::parse(id).expect("valid vanilla tag");
-        if let Some(blocks) = tags.key(&id).and_then(|tag| tags.blocks(tag)) {
-            for block in blocks {
-                fuels.entry(block.id(host)).or_insert(seconds);
-            }
+    for (recipe, &(ingredient, seconds)) in recipes.iter().enumerate() {
+        for (member, id) in members(ingredient).into_iter().enumerate() {
+            // One material can appear in several tags. Keep its first recipe.
+            fuels.entry(id).or_insert(RegisteredFuel {
+                order: (recipe, member),
+                seconds,
+            });
         }
     }
     fuels
@@ -242,6 +344,7 @@ fn block_fuels(host: &dyn Host, groups: &[(&str, u32)]) -> BTreeMap<String, u32>
 pub(crate) struct Fuel {
     pub ticks: u32,
     pub returns_bucket: bool,
+    pub order: (usize, usize),
 }
 
 impl Generator {
@@ -253,88 +356,101 @@ impl Generator {
         }
     }
 
+    pub(crate) fn recipes(self) -> &'static [FuelRecipe] {
+        match self.fuel {
+            FuelKind::Coal => COAL_FUELS,
+            FuelKind::Bio => BIO_FUELS,
+            FuelKind::Lava => LAVA_FUELS,
+            FuelKind::Magnesium => MAGNESIUM_FUELS,
+            FuelKind::Combustion => COMBUSTION_FUELS,
+        }
+    }
+
     pub(crate) fn fuel(
         self,
         host: &dyn Host,
         tagged: &TagFuels,
         stack: &ItemStack,
     ) -> Option<Fuel> {
-        let seconds = match self.fuel {
-            FuelKind::Coal => coal_fuel(host, &tagged.coal, stack),
-            FuelKind::Lava => Kind::Vanilla("minecraft:lava_bucket")
-                .matches(host, stack)
-                .then_some(40),
-            FuelKind::Magnesium => MAGNESIUM_SALT.matches(host, stack).then_some(20),
-            FuelKind::Bio if STRANGE_NETHER_GOO.matches(host, stack) => Some(16),
-            FuelKind::Bio => bio_fuel(host, &tagged.bio, stack),
-            FuelKind::Combustion if BUCKET_OF_OIL.matches(host, stack) => Some(30),
-            FuelKind::Combustion if BUCKET_OF_FUEL.matches(host, stack) => Some(90),
-            FuelKind::Combustion => None,
-        }?;
+        let vanilla = (stack.components().is_none() && stack.damage_component().is_none())
+            .then(|| stack.item().id(host));
+        let tagged = vanilla.as_deref().and_then(|id| match self.fuel {
+            FuelKind::Coal => tagged.coal.get(id).copied(),
+            FuelKind::Bio => tagged.bio.get(id).copied(),
+            _ => None,
+        });
+        let item =
+            self.recipes()
+                .iter()
+                .enumerate()
+                .find_map(|(recipe, &(ingredient, seconds))| {
+                    let matched = match ingredient {
+                        FuelIngredient::Item(Kind::Vanilla(id)) => vanilla.as_deref() == Some(id),
+                        FuelIngredient::Item(kind) => kind.matches(host, stack),
+                        FuelIngredient::BlockTag(_) | FuelIngredient::ItemTag(_) => false,
+                    };
+                    matched.then_some(RegisteredFuel {
+                        order: (recipe, 0),
+                        seconds,
+                    })
+                });
+        let first = [item, tagged]
+            .into_iter()
+            .flatten()
+            .min_by_key(|fuel| fuel.order)?;
         Some(Fuel {
-            ticks: seconds * 2,
+            ticks: first.seconds * 2,
             returns_bucket: matches!(self.fuel, FuelKind::Lava | FuelKind::Combustion),
+            order: first.order,
         })
     }
 }
 
-fn coal_fuel(host: &dyn Host, tagged: &BTreeMap<String, u32>, stack: &ItemStack) -> Option<u32> {
-    if stack.components().is_some() || stack.damage_component().is_some() {
-        return None;
-    }
-    match stack.item().id(host).as_str() {
-        "minecraft:coal_block" => Some(80),
-        "minecraft:blaze_rod" => Some(12),
-        "minecraft:dried_kelp_block" => Some(20),
-        "minecraft:coal" | "minecraft:charcoal" => Some(8),
-        id => tagged.get(id).copied(),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mod_api::testing::FakeHost;
 
-fn bio_fuel(host: &dyn Host, tagged: &BTreeMap<String, u32>, stack: &ItemStack) -> Option<u32> {
-    if stack.components().is_some() || stack.damage_component().is_some() {
-        return None;
-    }
-    match stack.item().id(host).as_str() {
-        "minecraft:rotten_flesh"
-        | "minecraft:spider_eye"
-        | "minecraft:bone"
-        | "minecraft:string"
-        | "minecraft:red_mushroom"
-        | "minecraft:brown_mushroom"
-        | "minecraft:vine"
-        | "minecraft:cactus"
-        | "minecraft:lily_pad"
-        | "minecraft:dried_kelp"
-        | "minecraft:sea_pickle"
-        | "minecraft:sweet_berries"
-        | "minecraft:cocoa_beans"
-        | "minecraft:crimson_fungus"
-        | "minecraft:warped_fungus"
-        | "minecraft:glow_berries"
-        | "minecraft:glow_lichen" => Some(2),
-        "minecraft:apple"
-        | "minecraft:melon_slice"
-        | "minecraft:pumpkin"
-        | "minecraft:pumpkin_seeds"
-        | "minecraft:melon_seeds"
-        | "minecraft:wheat"
-        | "minecraft:wheat_seeds"
-        | "minecraft:carrot"
-        | "minecraft:potato"
-        | "minecraft:sugar_cane"
-        | "minecraft:nether_wart"
-        | "minecraft:beetroot"
-        | "minecraft:beetroot_seeds"
-        | "minecraft:small_dripleaf"
-        | "minecraft:big_dripleaf" => Some(3),
-        "minecraft:kelp" | "minecraft:seagrass" | "minecraft:bamboo" => Some(1),
-        "minecraft:honeycomb" | "minecraft:shroomlight" => Some(4),
-        "minecraft:chorus_fruit" => Some(8),
-        "minecraft:dried_kelp_block" | "minecraft:spore_blossom" => Some(20),
-        "minecraft:melon" => Some(27),
-        "minecraft:honeycomb_block" => Some(40),
-        id => tagged.get(id).copied(),
+    #[test]
+    fn first_registered_group_preserves_member_order_and_overlapping_duration() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [
+                    "minecraft:spruce_log",
+                    "minecraft:oak_log",
+                    "minecraft:coal_block",
+                ]
+                .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let tagged = TagFuels {
+            coal: tagged_fuels(COAL_FUELS, |ingredient| {
+                let members: &[&str] = match ingredient {
+                    FuelIngredient::BlockTag("minecraft:logs") => &[
+                        "minecraft:spruce_log",
+                        "minecraft:oak_log",
+                        "minecraft:coal_block",
+                    ],
+                    FuelIngredient::BlockTag("minecraft:planks") => &["minecraft:oak_log"],
+                    _ => &[],
+                };
+                members.iter().map(|id| (*id).into()).collect()
+            }),
+            ..TagFuels::default()
+        };
+        let coal = generator("COAL_GENERATOR_2").unwrap();
+        let lookup = |id| {
+            let stack = Kind::Vanilla(id).stack(&host, 1).unwrap();
+            coal.fuel(&host, &tagged, &stack).unwrap()
+        };
+        let (spruce, oak, block) = (
+            lookup("minecraft:spruce_log"),
+            lookup("minecraft:oak_log"),
+            lookup("minecraft:coal_block"),
+        );
+        assert_eq!((spruce.ticks, oak.ticks, block.ticks), (8, 8, 160));
+        assert!(block.order < spruce.order && spruce.order < oak.order);
     }
 }
 

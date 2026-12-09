@@ -2475,11 +2475,15 @@ pub(crate) fn generate(
             produced = generator.production;
         }
         None => {
-            let Some((index, stack, fuel)) = INPUT.into_iter().find_map(|index| {
-                let stack = stack_in(host, &data, index)?;
-                let fuel = generator.fuel(host, tagged, &stack)?;
-                Some((index, stack, fuel))
-            }) else {
+            let Some((index, stack, fuel)) = INPUT
+                .into_iter()
+                .filter_map(|index| {
+                    let stack = stack_in(host, &data, index)?;
+                    let fuel = generator.fuel(host, tagged, &stack)?;
+                    Some((index, stack, fuel))
+                })
+                .min_by_key(|(_, _, fuel)| fuel.order)
+            else {
                 return Ok(0);
             };
             write_stack(host, &mut data, index, stack.shrink(1))
@@ -3270,6 +3274,52 @@ mod tests {
             .unwrap();
         assert_eq!(produced, 10);
         assert_eq!(remaining(&data_at(&mut host, storage).unwrap()), Some(1));
+    }
+
+    #[test]
+    fn a_fuel_generator_uses_recipe_priority_before_slot_priority() {
+        let mut host = recipe_host(["minecraft:player_head", "minecraft:bucket"]);
+        let level = host.level.level();
+        let id = "COMBUSTION_REACTOR";
+        let machine = ElectricMachine::for_item(id).unwrap();
+        let oil = crate::heated_pressure::BUCKET_OF_OIL;
+        let refined = fuel_generators::BUCKET_OF_FUEL;
+        let tagged = TagFuels::default();
+        for (offset, inputs, consumed) in [
+            (0, [oil, refined], 0),
+            (1, [refined, oil], 1),
+            (2, [oil, oil], 0),
+        ] {
+            let pos = [3 + offset, 64, 2];
+            let storage = machine.storage(level, pos);
+            host.level.block_entity(pos);
+            network_runtime::Networks::default().bind_fixture_node(
+                &mut host,
+                level,
+                pos,
+                id,
+                &toml::Table::new(),
+                true,
+            );
+            let mut data = Compound::new();
+            for (index, kind) in inputs.into_iter().enumerate() {
+                let stack = kind.stack(&host, 2).unwrap();
+                assert!(write_stack(&host, &mut data, INPUT[index], Some(stack)));
+            }
+            assert!(save(&mut host, storage, data));
+            assert_eq!(
+                host.transaction(|host, _| generate(host, level, pos, id, 0, &tagged)),
+                Ok(0)
+            );
+            let data = data_at(&mut host, storage).unwrap();
+            for (index, kind) in inputs.into_iter().enumerate() {
+                let stack = stack_in(&host, &data, INPUT[index]).unwrap();
+                assert!(kind.matches(&host, &stack));
+                assert_eq!(stack.count(), if index == consumed { 1 } else { 2 });
+            }
+            assert_eq!(remaining(&data), Some(60));
+            assert_eq!(data.get(&RETURNS_BUCKET.into()), Some(&Tag::Byte(1)));
+        }
     }
 
     #[test]
