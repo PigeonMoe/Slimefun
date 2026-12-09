@@ -219,7 +219,7 @@ pub(crate) fn blocks_villager_trade(item: &ItemStack) -> bool {
 }
 
 pub(crate) fn research_available(id: &str, tickers: Tickers, dimension: Option<&str>) -> bool {
-    if dimension.is_some_and(|dimension| !availability::world_enabled(dimension)) {
+    if !research::policy::required(id) || dimension.is_some_and(|dimension| !availability::world_enabled(dimension)) {
         return false;
     }
     let mut items = catalog::items_for_research(id).peekable();
@@ -444,6 +444,25 @@ impl Guide {
         colored_label(&format!("{}{message}", self.chat_prefix()))
     }
 
+    pub(crate) fn command_feedback(&self, host: &mut dyn ServerHost, source: &mod_api::CommandSource, message: &str) {
+        let text = match source {
+            mod_api::CommandSource::Player { .. } => self.prefixed_message(message),
+            _ => Text::literal(crate::hologram_projector::plain_label(&format!("{}{message}", self.chat_prefix()))),
+        };
+        let _ = host.commands().feedback(text);
+    }
+
+    pub(crate) fn finish_granted_research(
+        &self, host: &mut dyn ServerHost, player: PlayerRef, language: Language, name: &str, grant: Option<&str>,
+    ) {
+        let unlocked = language.research_message("unlocked").replace("%research%", name);
+        let _ = player.tell(host, self.prefixed_message(&unlocked));
+        if let Some(grant) = grant {
+            let _ = player.tell(host, self.prefixed_message(grant));
+        }
+        self.learning.celebrate(host, player);
+    }
+
     pub(crate) fn refuses_multiblock_item_use(
         &self,
         host: &mut dyn ServerHost,
@@ -463,7 +482,7 @@ impl Guide {
     }
 
     fn refuses_research(&self, host: &mut dyn ServerHost, player: PlayerRef, entry: &Entry) -> bool {
-        let Some(topic) = entry.research else {
+        let Some(topic) = entry.research.filter(|topic| research::policy::registered(topic.id)) else {
             return false;
         };
         let saved = player.persistent_data(host);
@@ -962,6 +981,11 @@ impl Guide {
         self.readers.lock().unwrap().remove(&player);
     }
 
+    pub(crate) fn unlock_research(&self, host: &mut dyn ServerHost, player: PlayerRef, topic: &Research) -> String {
+        let free = self.learning.free_for(host, player);
+        research::unlock(host, player, topic, free)
+    }
+
     pub(crate) fn cancel_research_animation(&self, player: PlayerRef) {
         self.learning.forget(player.uuid());
     }
@@ -989,7 +1013,7 @@ impl Menu {
 fn unlocked(saved: Option<&Compound>, entry: &Entry) -> bool {
     entry
         .research
-        .is_none_or(|topic| saved.is_some_and(|data| research::unlocked(data, topic)))
+        .is_none_or(|topic| !research::policy::required(topic.id) || saved.is_some_and(|data| research::unlocked(data, topic)))
 }
 
 fn learned(host: &dyn Host, player: PlayerRef, topic: &Research) -> bool {
@@ -1144,7 +1168,7 @@ fn render(
                 .enumerate()
             {
                 if let Some(topic) = entry.research.filter(|_| !cheat && !unlocked(saved, entry)) {
-                    let cost = language.message("research-cost").replace("%cost%", &topic.cost.to_string());
+                    let cost = language.message("research-cost").replace("%cost%", &research::policy::cost(topic).to_string());
                     let locked = format!("&4&l{}", language.message("locked"));
                     menu.set(
                         9 + slot,

@@ -20,8 +20,9 @@ def read_research_ids(path):
     keys = defaultdict(set)
     for research in catalog["researches"]:
         identifier = research["id"]
+        aliases = keys[research["legacy_id"]]
         if identifier.startswith("slimefun:"):
-            keys[research["legacy_id"]].add(identifier)
+            aliases.add(identifier)
     return keys
 
 
@@ -29,6 +30,13 @@ def collect(players, keys):
     exports = {}
     unknown = set()
     namespaced = {key for aliases in keys.values() for key in aliases}
+    # Paper omits disabled topics from its live catalog. A previously earned
+    # explicit key still names its topic. A bare number needs the receiving
+    # server's registered topics, since several stock topics share numbers.
+    definitions = Path(__file__).resolve().parents[1] / "src" / "knowledge_researches.tsv"
+    stock = {f"slimefun:{key}": int(number) for key, _, number in
+             (line.split("\t") for line in definitions.read_text(encoding="utf8").splitlines())}
+    stock_numbers = set(stock.values())
     seen = set()
     for source in sorted(players.glob("*.yml")):
         try:
@@ -55,7 +63,7 @@ def collect(players, keys):
                     or len(set(keys_in_snapshot)) != len(keys_in_snapshot)):
                 raise ValueError(f"{source.name} contains invalid PM-Sync research metadata.")
             for identifier in keys_in_snapshot:
-                if identifier in namespaced:
+                if identifier in namespaced or identifier in stock:
                     unlocked.add(identifier)
                 elif identifier.startswith("slimefun:"):
                     raise ValueError(f"The Paper catalog is missing research {identifier} in {source.name}.")
@@ -64,9 +72,12 @@ def collect(players, keys):
             if stored is None:
                 continue
             key = int(legacy_id)
-            if key not in keys:
+            if keys.get(key):
+                unlocked.update(keys[key])
+            elif key not in keys and key in stock_numbers:
+                unlocked.add(f"legacy:{key}")
+            else:
                 unknown.add(key)
-            unlocked.update(keys.get(key, ()))
         if not unlocked:
             continue
         exports[player_id] = unlocked
@@ -75,10 +86,10 @@ def collect(players, keys):
 
 def write_imports(path, exports):
     path.mkdir(parents=True, exist_ok=True)
-    rows = {
-        f"{player_id}.txt": "\n".join(["slimefun-research-import-v1", player_id, *sorted(ids), ""])
-        for player_id, ids in exports.items()
-    }
+    rows = {}
+    for player_id, ids in exports.items():
+        version = 2 if any(key.startswith("legacy:") for key in ids) else 1
+        rows[f"{player_id}.txt"] = "\n".join([f"slimefun-research-import-v{version}", player_id, *sorted(ids), ""])
     for filename, text in rows.items():
         destination = path / filename
         if destination.is_symlink() or (destination.exists() and destination.read_text(encoding="utf-8") != text):

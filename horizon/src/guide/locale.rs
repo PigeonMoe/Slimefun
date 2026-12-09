@@ -195,7 +195,7 @@ impl Language {
             .unwrap_or("")
     }
 
-    pub(super) fn research(self, id: &str) -> &'static str {
+    pub(crate) fn research(self, id: &str) -> &'static str {
         if self == Self::CHINESE
             && let Some(name) = ZH_CN["researches"][id].as_str()
         {

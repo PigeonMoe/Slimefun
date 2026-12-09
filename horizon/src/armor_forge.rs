@@ -952,29 +952,19 @@ fn footwear_rule(action: &str, id: &str) -> Option<(&'static Research, Option<&'
 fn footwear_response(
     action: &str,
     boots: &mod_api::ItemStack,
-    mode: mod_api::GameMode,
     persisted: Option<&Compound>,
 ) -> Option<Option<&'static str>> {
     let (unlock, sound) = footwear_rule(action, &crate::items::item_id(boots)?)?;
-    equipment_researched(mode, persisted, unlock).then_some(sound)
-}
-
-fn equipment_researched(
-    mode: mod_api::GameMode,
-    persisted: Option<&Compound>,
-    unlock: &Research,
-) -> bool {
-    mode == mod_api::GameMode::Creative
-        || persisted.is_some_and(|saved| research::unlocked_persisted(saved, unlock))
+    research::unlocked_persisted(persisted, unlock).then_some(sound)
 }
 
 pub(crate) fn stomp_unlocked(boots: &mod_api::ItemStack, persisted: Option<&Compound>) -> bool {
     crate::items::item_id(boots).as_deref() == Some("BOOTS_OF_THE_STOMPER")
-        && persisted.is_some_and(|saved| research::unlocked_persisted(saved, &STOMPER_RESEARCH))
+        && research::unlocked_persisted(persisted, &STOMPER_RESEARCH)
 }
 
 pub(crate) fn footwear(event: &mut mod_api::PlayerFootwearReactionEvent<'_>) -> mod_api::Flow {
-    let Some(sound) = footwear_response(event.action, event.boots, event.actor.1, event.persisted)
+    let Some(sound) = footwear_response(event.action, event.boots, event.persisted)
     else {
         return mod_api::Flow::Continue;
     };
@@ -984,15 +974,14 @@ pub(crate) fn footwear(event: &mut mod_api::PlayerFootwearReactionEvent<'_>) -> 
 
 fn protects_gliding_impact(
     helmet: &mod_api::ItemStack,
-    mode: mod_api::GameMode,
     persisted: Option<&Compound>,
 ) -> bool {
     crate::items::item_id(helmet).as_deref() == Some(ELYTRA_CAP.id())
-        && equipment_researched(mode, persisted, &ELYTRA_CAP_RESEARCH)
+        && research::unlocked_persisted(persisted, &ELYTRA_CAP_RESEARCH)
 }
 
 pub(crate) fn gliding_impact(event: &mut mod_api::PlayerGlidingImpactEvent<'_>) -> mod_api::Flow {
-    if !protects_gliding_impact(event.helmet, event.actor.1, event.persisted) {
+    if !protects_gliding_impact(event.helmet, event.persisted) {
         return mod_api::Flow::Continue;
     }
     *event.reaction = (Some("minecraft:block.stone.hit".into()), true);
@@ -1064,14 +1053,12 @@ mod tests {
             .stack(&host, 1)
             .unwrap();
         let research = Compound::from([("slimefun:elytra_cap".into(), Tag::Byte(1))]);
-        let survival = mod_api::GameMode::Survival;
-        assert!(!protects_gliding_impact(&cap, survival, None));
+        assert!(!protects_gliding_impact(&cap, None));
         assert!(!protects_gliding_impact(
             &vanilla,
-            survival,
             Some(&research)
         ));
-        assert!(protects_gliding_impact(&cap, survival, Some(&research)));
+        assert!(protects_gliding_impact(&cap, Some(&research)));
     }
 
     #[test]
@@ -1111,12 +1098,11 @@ mod tests {
         ] {
             assert_eq!(footwear_rule(action, kind.id()).unwrap().0.id, unlock);
             let boots = kind.stack(&host, 1).unwrap();
-            let mode = mod_api::GameMode::Survival;
-            assert_eq!(footwear_response(action, &boots, mode, None), None);
+            assert_eq!(footwear_response(action, &boots, None), None);
             let saved =
                 Compound::from([(format!("slimefun:{unlock}").as_str().into(), Tag::Byte(1))]);
             assert_eq!(
-                footwear_response(action, &boots, mode, Some(&saved)),
+                footwear_response(action, &boots, Some(&saved)),
                 Some(sound)
             );
         }

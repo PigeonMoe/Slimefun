@@ -112,6 +112,10 @@ impl LevelsBackendMut for PanHost {
     }
 }
 impl PlayersBackend for PanHost {
+    fn player_persistent_data(&self, player: PlayerRef) -> Option<mod_api::Compound> {
+        player.persistent_data(&self.game)
+    }
+
     fn player_game_mode(&self, player: PlayerRef) -> Option<GameMode> {
         assert_eq!(Some(player), self.game.player(1));
         Some(GameMode::Creative)
@@ -164,6 +168,10 @@ fn protected_panning_preserves_block_and_random_stream_while_allowed_drops_use_p
             )
             .unwrap();
         game.join(1, 1);
+        game.players.get_mut(1).unwrap().persistent_data.insert(
+            "PlayerPersisted".into(),
+            mod_api::Tag::compound([(format!("slimefun:{}", pan.research.id).as_str(), mod_api::Tag::Byte(1))]),
+        );
         let player = game.player(1).unwrap();
         let level = game.level.level();
         let mut host = PanHost {

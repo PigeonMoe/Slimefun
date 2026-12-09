@@ -25,6 +25,34 @@ RESEARCH_SPEC.loader.exec_module(RESEARCH)
 
 
 class BlockStorageTest(unittest.TestCase):
+    def test_research_migration_keeps_disabled_stock_keys_and_unresolved_stock_numbers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = "341da016-f646-4030-af46-6e652265fa34"
+            profile = root / f"{owner}.yml"
+            profile.write_text(yaml.safe_dump({
+                "pm-snapshot-revision": 1, "pm-research-keys": ["slimefun:energy_connectors"],
+                "researches": {269: False, 99999: True},
+            }))
+            records, unknown = RESEARCH.collect(root, {})
+            self.assertEqual(unknown, {99999})
+            player = owner.replace("-", "")
+            self.assertEqual(records[player], {"slimefun:energy_connectors", "legacy:269"})
+            output = root / "import"
+            RESEARCH.write_imports(output, records)
+            self.assertEqual((output / f"{player}.txt").read_text().splitlines(), [
+                "slimefun-research-import-v2", player, "legacy:269", "slimefun:energy_connectors",
+            ])
+            # A registered addon owning this number makes it a foreign legacy
+            # ID; the missing stock connector must not acquire its unlock.
+            catalog = root / "catalog.json"
+            catalog.write_text(json.dumps({"format": 1, "researches": [
+                {"id": "addon:custom", "legacy_id": 269},
+            ]}))
+            records, unknown = RESEARCH.collect(root, RESEARCH.read_research_ids(catalog))
+            self.assertEqual(records[player], {"slimefun:energy_connectors"})
+            self.assertEqual(unknown, {269, 99999})
+
     def test_imports_paper_item_and_world_switches_under_distinct_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -75,6 +103,35 @@ another-addon:
             (world / "migrated.yml").write_text('slimefun: {ENERGY_REGULATOR: "off"}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "slimefun.ENERGY_REGULATOR must be a boolean"):
                 IMPORT.availability_fragment(items, world, mappings)
+
+    def test_research_settings_preserve_global_gate_free_topics_and_disabled_costs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = directory / "Researches.yml"
+            source.write_text(
+                "enable-researching: false\nslimefun:\n"
+                "  cargo_basics: {enabled: true, cost: 0}\n"
+                "  energy_connectors: {enabled: false, cost: -1}\n"
+                "  with.dots: {cost: 2147483647}\naddon: {other: {cost: 1}}\n",
+                encoding="utf-8",
+            )
+            fragment = IMPORT.research_fragment(source)
+            dest = directory / "snapshot"
+            IMPORT.publish(dest, {}, researches=fragment)
+            IMPORT.publish(dest, {}, researches=fragment)
+            data = tomllib.loads((dest / "settings-researches.toml").read_text())["researches"]
+            self.assertEqual(data, {"enable-researching": False, "slimefun": {
+                "cargo_basics": {"enabled": True, "cost": 0},
+                "energy_connectors": {"enabled": False},
+                "with.dots": {"cost": 2147483647},
+            }})
+            for value in ("-1", "2147483648", "true", "'2'"):
+                source.write_text(f"slimefun: {{cargo_basics: {{cost: {value}}}}}")
+                with self.assertRaisesRegex(ValueError, "cargo_basics.cost"):
+                    IMPORT.research_fragment(source)
+            source.write_text("enable-researching: 'no'")
+            with self.assertRaisesRegex(ValueError, "enable-researching must be a boolean"):
+                IMPORT.research_fragment(source)
 
     def test_machine_settings_survive_migration_with_per_tier_rules_and_original_lore(self):
         lore = ['&7保留 "充能" ⚡', "§c第二行", "", "§c第二行", "§7𠀀"]

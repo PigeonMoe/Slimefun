@@ -89,7 +89,7 @@ impl Learning {
         player: PlayerRef,
         option: Preference,
     ) -> Option<bool> {
-        if !option.available(*self.settings.lock().unwrap()) {
+        if !research::policy::enabled() || !option.available(*self.settings.lock().unwrap()) {
             return None;
         }
         let local = player
@@ -114,6 +114,10 @@ impl Learning {
         }
     }
 
+    pub(super) fn free_for(&self, host: &dyn Host, player: PlayerRef) -> bool {
+        self.settings.lock().unwrap().free_in_creative && player.game_mode(host) == Some(GameMode::Creative)
+    }
+
     /// Returns whether the guide should immediately redraw the current page.
     pub(super) fn start(
         &self,
@@ -124,10 +128,7 @@ impl Learning {
         presentation: Presentation,
         language: Language,
     ) -> bool {
-        let Settings {
-            free_in_creative, ..
-        } = *self.settings.lock().unwrap();
-        let free = free_in_creative && player.game_mode(host) == Some(GameMode::Creative);
+        let free = self.free_for(host, player);
         let delayed = !free && self.option(host, player, Preference::Animation) == Some(true);
         if let Err(message) = research::begin(host, player, topic, free, delayed) {
             let _ = player.tell(host, colored_label(&format!("&4{message}")));
@@ -257,15 +258,19 @@ impl Learning {
         name: &str,
         language: Language,
     ) {
-        if self.option(host, player, Preference::Fireworks) == Some(true) {
-            fireworks::launch_random(host, player, &self.rolls, 1);
-        }
+        self.celebrate(host, player);
         let notice = if language == Language::CHINESE {
             format!("&b已解锁“{name}”")
         } else {
             language.research_message("unlocked").replace("%research%", name)
         };
         let _ = player.tell(host, colored_label(&notice));
+    }
+
+    pub(super) fn celebrate(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+        if self.option(host, player, Preference::Fireworks) == Some(true) {
+            fireworks::launch_random(host, player, &self.rolls, 1);
+        }
     }
 
     pub(super) fn forget(&self, player: u128) {
@@ -474,6 +479,115 @@ mod tests {
                 self.state = state;
             }
         }
+    }
+
+    #[test]
+    fn configured_research_cost_registration_and_existing_progress_follow_paper() {
+        use mod_api::{CommandInvocation, CommandSource, Flow, Hooks, PermissionLevel, RunModCommandEvent};
+        use crate::{Slimefun, ticker_policy::Tickers};
+
+        // Configuration belongs to a whole server. Give this test a process of
+        // its own so concurrently running stock-config tests never see the overrides.
+        const NAME: &str = "guide::learning::tests::configured_research_cost_registration_and_existing_progress_follow_paper";
+        const CHILD: &str = "SLIMEFUN_RESEARCH_CONFIG_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env(CHILD, "1")
+                .status().unwrap().success());
+            return;
+        }
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut identity = FakeHost::new();
+        identity.join(1, 100);
+        let player = identity.player(1).unwrap();
+        let topic = catalog::research_topic("grind_stone").unwrap();
+        let entry = catalog::lookup("GRIND_STONE").unwrap();
+        let slimefun = Slimefun::default();
+        let player_source = CommandSource::Player { player, permission: PermissionLevel::All };
+        let command = |name: &str| CommandInvocation::new(
+            vec!["sf".into(), name.into()], vec![], identity.level.level().dimension(), [0.0; 3],
+        );
+        let stats = command("stats");
+        let research_command = command("research");
+        let configure = |settings: &str| {
+            let table: toml::Table = settings.parse().unwrap();
+            research::policy::configure(Some(&toml::Value::Table(table)));
+        };
+        let mut host = StudyHost {
+            state: (Compound::new(), 7),
+            journal: FakeJournal::default(),
+            deny_experience_write: false,
+            sounds: 0,
+            messages: 0,
+            titles: vec![],
+            permission: 0,
+        };
+        let mut profile = crate::pm_profile::Profile {
+            guide_issued: false,
+            researches: Default::default(),
+            legacy_researches: Default::default(),
+            backpacks: Default::default(),
+        };
+        let (_, legacy) = crate::pm_profile::paper_researches().find(|(id, _)| *id == topic.id).unwrap();
+        profile.legacy_researches.insert(legacy);
+        configure("[slimefun.grind_stone]\ncost = 8");
+        assert!(research::begin(&mut host, player, topic, false, false).is_err());
+        assert_eq!(host.state, (Compound::new(), 7));
+        assert!(!super::super::unlocked(None, entry));
+        assert!(!research::unlocked_persisted(None, topic));
+        assert!(super::super::research_available(topic.id, Tickers::current(), None));
+        configure("[slimefun.grind_stone]\ncost = 3");
+        research::begin(&mut host, player, topic, false, false).unwrap();
+        assert_eq!(host.state.1, 4);
+        assert!(research::unlocked(&host.state.0, topic));
+        identity.join(1, 100).persistent_data = host.state.0.clone();
+        assert_eq!(slimefun.research_ranks.stats(&identity, &player_source, &stats).last().unwrap(), "已解锁研究的经验等级合计：3");
+        configure("[slimefun.grind_stone]\nenabled = false");
+        assert!(!research::policy::registered(topic.id));
+        assert!(research::unlocked(&Compound::new(), topic));
+        assert!(super::super::unlocked(None, entry));
+        assert!(research::unlocked_persisted(None, topic));
+        assert!(!super::super::research_available(topic.id, Tickers::current(), None));
+        assert_eq!(slimefun.research_ranks.stats(&identity, &player_source, &stats).last().unwrap(), "已解锁研究的经验等级合计：0");
+        assert_eq!(research::bulk_change(&mut host, player, research::BulkChange::Clear).unwrap(), 0);
+        assert!(!profile.slimefun_researches().contains("slimefun:grind_stone"));
+        research::update_capture(&host.state.0, &mut profile).unwrap();
+        assert!(profile.legacy_researches.contains(&legacy));
+        assert!(profile.researches.contains("slimefun:grind_stone"));
+        configure("enable-researching = false");
+        assert!(research::policy::registered(topic.id));
+        assert!(!research::policy::required(topic.id));
+        assert!(!super::super::research_available(topic.id, Tickers::current(), None));
+        assert_eq!(slimefun.guide.learning.option(&host, player, Preference::Animation), None);
+        assert!(profile.slimefun_researches().contains("slimefun:grind_stone"));
+        assert!(research::begin(&mut host, player, topic, false, false).is_err());
+        assert_eq!(host.state.1, 4);
+        identity.join(1, 100).persistent_data = Compound::from([(
+            PERSISTED.into(), Tag::compound([("slimefun:language", Tag::String("zh-CN".into()))]),
+        )]);
+        let console = CommandSource::Console { permission: PermissionLevel::Owners };
+        let label = "researching-is-disabled";
+        let console_message = Text::literal(crate::hologram_projector::plain_label(&format!(
+            "{}{}", slimefun.guide.chat_prefix(), slimefun.guide.command_language(&identity, &console).command_message(label),
+        )));
+        let player_message = slimefun.guide.prefixed_message(Language::CHINESE.command_message(label));
+        for (source, expected) in [(&player_source, player_message), (&console, console_message)] {
+            for command in [&stats, &research_command] {
+                assert_eq!(slimefun.run_mod_command(&mut identity, &mut RunModCommandEvent {
+                    source, command, cancelled: false,
+                }), Flow::Cancel);
+                assert_eq!(identity.commands.feedback.pop(), Some(expected.clone()));
+            }
+        }
+        configure("[slimefun.grind_stone]\ncost = 0");
+        let earned = std::mem::take(&mut host.state.0);
+        assert!(research::unlocked(&earned, topic));
+        assert!(!research::unlocked(&host.state.0, topic));
+        research::begin(&mut host, player, topic, false, false).unwrap();
+        assert_eq!(host.state.1, 4);
     }
 
     #[test]
