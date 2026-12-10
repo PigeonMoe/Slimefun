@@ -161,6 +161,15 @@ enum RecipeFamily {
     ReactorPort,
 }
 
+impl RecipeFamily {
+    fn menu_refresh_due(self, network_round: bool, regular_refresh: bool) -> bool {
+        match self {
+            Self::Fuel(_) => network_round,
+            _ => regular_refresh,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Viewer {
     furnace: ElectricMachine,
@@ -348,8 +357,12 @@ impl FactoryViewers {
         })
     }
 
-    pub fn refresh(&self, host: &mut dyn ServerHost, level: LevelRef) {
-        if !level.in_place(host) || !level.game_time(host).is_some_and(|tick| tick % 10 == 0) {
+    pub fn refresh(&self, host: &mut dyn ServerHost, level: LevelRef, network_round: bool) {
+        if !level.in_place(host) {
+            return;
+        }
+        let regular_refresh = level.game_time(host).is_some_and(|tick| tick % 10 == 0);
+        if !network_round && !regular_refresh {
             return;
         }
         let viewers: Vec<_> = self
@@ -357,10 +370,13 @@ impl FactoryViewers {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, viewer)| viewer.storage.level == level)
-            .map(|(&uuid, &viewer)| (uuid, viewer))
+            .filter_map(|(&uuid, &viewer)| {
+                let update = viewer.furnace.family.menu_refresh_due(network_round, regular_refresh);
+                (viewer.storage.level == level && (regular_refresh || update))
+                    .then_some((uuid, viewer, update))
+            })
             .collect();
-        for (uuid, viewer) in viewers {
+        for (uuid, viewer, update) in viewers {
             if host.menu(uuid, viewer.window).is_none() {
                 self.0.lock().unwrap().remove(&uuid);
                 continue;
@@ -371,6 +387,9 @@ impl FactoryViewers {
                     != Some(viewer.furnace.id)
             {
                 host.close_menu(uuid);
+                continue;
+            }
+            if !update {
                 continue;
             }
             let Some(data) = data_at(host, viewer.storage) else {
@@ -3357,6 +3376,16 @@ mod tests {
             assert_eq!(remaining(&data), Some(60));
             assert_eq!(data.get(&RETURNS_BUCKET.into()), Some(&Tag::Byte(1)));
         }
+    }
+
+    #[test]
+    fn generator_menu_uses_network_rounds_instead_of_the_regular_ui_interval() {
+        let generator = ElectricMachine::for_item("LAVA_GENERATOR").unwrap().family;
+        let furnace = ElectricMachine::for_item("ELECTRIC_FURNACE").unwrap().family;
+        assert!(generator.menu_refresh_due(true, false));
+        assert!(!generator.menu_refresh_due(false, true));
+        assert!(!furnace.menu_refresh_due(true, false));
+        assert!(furnace.menu_refresh_due(false, true));
     }
 
     #[test]

@@ -2366,7 +2366,7 @@ impl Hooks for Slimefun {
                 &self.butcher_androids,
                 cycle.as_mut(),
             );
-            factory::VIEWERS.refresh(host, event.level);
+            factory::VIEWERS.refresh(host, event.level, cycle.is_some());
             self.crucibles.tick(host, event.level);
             self.industrial_miners.tick(host, event.level, &self.rolls, &self.guide);
             self.composters.tick(host, event.level, &self.rolls);
