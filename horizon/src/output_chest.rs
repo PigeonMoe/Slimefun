@@ -155,15 +155,46 @@ pub(crate) fn route_hand_output(
     chest_probe: Option<&ItemStack>,
     stack: &ItemStack,
 ) -> bool {
-    let probe = chest_probe.map(|stack| (ItemResource::of(stack), stack.count()));
-    if visit_output_chests(host, level, adjacent_to, |host, pos| {
-        let Some(handler) = level.capability(host, &ITEMS, pos, None) else {
-            return false;
-        };
-        let slots = handler.size(host);
-        // Dough InvUtils.fits accepts an empty slot or one matching stack with room.
-        // The panner probes with its original roll, including AIR (empty slots only).
-        let fits = (0..slots).any(|slot| {
+    if let Some((pos, slots)) = paper_output_chest(host, level, adjacent_to, chest_probe) {
+        // Paper ignores Inventory.addItem's leftover after picking this chest.
+        let _: Result<(), ()> = host.transaction(|host, tx| {
+            let _ = deposit_into(host, tx, level, pos, 0..slots, stack, stack.count());
+            Ok(())
+        });
+        return true;
+    }
+    let [x, y, z] = crate::random::natural_drop_position(host, level, drop_at);
+    level
+        .spawn_item(host, x, y, z, stack.clone(), 10)
+        .is_ok_and(|item| item.is_some())
+}
+
+pub(crate) fn paper_output_chest(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    anchor: [i32; 3],
+    stack: Option<&ItemStack>,
+) -> Option<([i32; 3], usize)> {
+    let mut output = None;
+    visit_output_chests(host, level, anchor, |host, pos| {
+        output = paper_fitting_slots(host, level, pos, stack).map(|slots| (pos, slots));
+        output.is_some()
+    });
+    output
+}
+
+pub(crate) fn paper_fitting_slots(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    stack: Option<&ItemStack>,
+) -> Option<usize> {
+    let handler = level.capability(host, &ITEMS, pos, None)?;
+    let slots = handler.size(host);
+    let probe = stack.map(|stack| (ItemResource::of(stack), stack.count()));
+    // InvUtils.fits accepts one empty or compatible slot. AIR only finds empty slots.
+    (0..slots)
+        .any(|slot| {
             let Some(current) = handler.resource(host, slot) else {
                 return true;
             };
@@ -172,22 +203,8 @@ pub(crate) fn route_hand_output(
                     && handler.capacity(host, slot, probe).saturating_sub(handler.amount(host, slot))
                         >= *count
             })
-        });
-        if fits {
-            // Paper ignores Inventory.addItem's leftover after picking this chest.
-            let _: Result<(), ()> = host.transaction(|host, tx| {
-                let _ = deposit_into(host, tx, level, pos, 0..slots, stack, stack.count());
-                Ok(())
-            });
-        }
-        fits
-    }) {
-        return true;
-    }
-    let [x, y, z] = crate::random::natural_drop_position(host, level, drop_at);
-    level
-        .spawn_item(host, x, y, z, stack.clone(), 10)
-        .is_ok_and(|item| item.is_some())
+        })
+        .then_some(slots)
 }
 
 pub(crate) fn try_deposit_with_extra(

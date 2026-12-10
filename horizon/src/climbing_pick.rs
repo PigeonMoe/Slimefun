@@ -289,7 +289,7 @@ impl Climbing {
             "dimension": dimension,
             "position": position,
             "pick": CLIMBING_PICK.id(),
-            "item": crate::multiblock_craft::stack_value(host, tool)?,
+            "item": crate::item_action::stack_value(host, tool)?,
         });
         let proposed = serde_json::to_string(&[0.0, power, 0.0]).ok()?;
         let result = host.edit_mod_action(
@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(context["pick"], "CLIMBING_PICK");
         assert_eq!(
             context["item"],
-            crate::multiblock_craft::stack_value(&host, &tool).unwrap()
+            crate::item_action::stack_value(&host, &tool).unwrap()
         );
         assert!(context["item"]["components_nbt"].is_string());
 

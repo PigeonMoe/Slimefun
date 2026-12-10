@@ -33,6 +33,8 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 
 台锯用替换后的物品选择输出箱。自动淘金机按 Paper 行为用原始抽取结果选择输出箱，再尝试把替换后的物品放进去。箱子接收失败的余量按 Paper 行为舍弃。
 
+磨石、榨汁机、矿石粉碎机、压缩机及压力舱也会发送 `slimefun:multiblock_craft`。它们会先用原配方产物选择输出容器，再发布事件。磨石、榨汁机及矿石粉碎机将替换产物直接交给预选容器，容器保留放得下的部分。压缩机及压力舱在 60 刻后用实际产物重新查找输出箱，并在发射器无法完全接收时掉落余量。取消或无有效结果会保留原料。
+
 `[options]` 的 `drop-block-creative` 默认为 `true`。设为 `false` 时，创造模式破坏远古工艺机器不掉落机器本身，机器菜单中原本会直接掉落的物品照常掉落。
 
 ## 覆盖范围
@@ -313,6 +315,8 @@ geo-environment = "normal"
 矿工 Android 有向前、向上和向下挖掘及挖后移动两类指令，按无附魔钻石镐计算原版战利品。方块变更前会检查设备离线属主的领地权限，识别已登记的 Slimefun 方块并跳过。默认按 Paper 优化保留符合周边方块条件的圆石、石头和玄武岩发生器，管理员可用配置 `[miner-android]` 中的 `reduced-block-updates` 关闭。Bukkit 的方块形成扩展事件由 Paper 插件监听，当前 Horizon 矿工未转接该扩展。
 
 Horizon 附属插件可在 `mod_action_pre` 中监听 `slimefun:android_mine`。事件的 `dimension` 是维度 ID，`android` 包含设备的 `item`、`position` 和属主 UUID `owner`，`target` 包含目标的 `block` 与 `position`。返回 `Flow::Cancel` 可阻止本次挖掘及其后续移动，燃料和脚本进度已经按本条指令结算。
+
+普通与高级农夫 Android 可通过 `mod_action_edit` 发送 `slimefun:android_farm`。事件沿用 `dimension`、`android` 和 `target` 字段，并用 `advanced` 表示本条指令是高级农耕。边界与设备权限允许时，未成熟作物和无默认产物的目标也会发布事件。结果采用与多方块合成相同的物品格式，`null` 表示无产物。取消会保留作物和库存，脚本进度与燃料已经结算。只放得下一部分时，设备保留已入库的产物，作物维持原年龄。整份产物入库后才播放收获效果并把可生长目标的年龄重置为零。
 
 伐木 Android 用 `CHOP_TREE` 沿 Paper 的十个相邻方向按深度优先查找，最多访问 160 根连通原木。设备每步砍一根，完成前继续同一条指令。它按属主的领地权限砍伐，最低层按原树种和土壤补苗，土壤不合适时掉落幼苗。Paper 当前植树表能够识别的树种沿用其默认值，新版本原木若没有已知幼苗则只砍伐。进阶农夫使用液体燃料及两个原进阶指令，能收获并补种原版作物。旧 ExoticGarden 作物需要该附加插件，原脚本指令仍可导入。
 

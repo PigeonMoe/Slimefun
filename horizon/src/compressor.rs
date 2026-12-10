@@ -10,7 +10,7 @@ use mod_api::{
 
 use crate::guide::strip_colors;
 use crate::lifeskills::Production;
-use crate::machine::{Dispenser, Machine, Refusal, deposit_stack};
+use crate::machine::{Dispenser, Machine, Refusal, deposit_into, deposit_stack};
 use crate::network_runtime::paper_text;
 use crate::output_chest;
 use crate::random::Rolls;
@@ -473,12 +473,19 @@ impl Output {
         let same_unlocked_dispenser =
             loaded.is_some_and(|holder| holder == self.holder && holder.lock(host).is_none());
         let result: Result<(), ()> = host.transaction(|host, tx| {
-            if output_chest::try_deposit(
-                host,
-                self.dispenser.level,
-                self.dispenser.position,
-                &self.stack,
-            ) {
+            if let Some((destination, slots)) =
+                self.dispenser.paper_output_inventory(host, &self.stack, same_unlocked_dispenser)
+            {
+                // handleCraftedItem picks a new inventory using the final product.
+                let _ = deposit_into(
+                    host,
+                    tx,
+                    self.dispenser.level,
+                    destination,
+                    0..slots,
+                    &self.stack,
+                    self.stack.count(),
+                );
                 return Ok(());
             }
             let remaining = if same_unlocked_dispenser {
@@ -491,7 +498,11 @@ impl Output {
             }
             let mut stack = self.stack.clone();
             stack.set_count(remaining).map_err(|_| ())?;
-            let [x, y, z] = self.dispenser.position.map(|axis| f64::from(axis) + 0.5);
+            let [x, y, z] = crate::random::natural_drop_position(
+                host,
+                self.dispenser.level,
+                self.dispenser.position,
+            );
             self.dispenser
                 .level
                 .spawn_item(host, x, y, z, stack, 10)
