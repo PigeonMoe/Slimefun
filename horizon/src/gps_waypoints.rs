@@ -2,22 +2,28 @@
 
 use std::{collections::BTreeMap, fmt::Write as _};
 
-use mod_api::{ConfigFileError, ConfigPath, Identifier, ServerHost, SoundSource, Text};
+use mod_api::{ConfigFileError, ConfigPath, Identifier, PlayerRef, ServerHost, SoundSource};
+use serde::{Deserialize, Serialize};
 
-use crate::geology::GPS_EMERGENCY_TRANSMITTER;
+use crate::{
+    geology::GPS_EMERGENCY_TRANSMITTER,
+    guide::{Guide, Language},
+};
 
 pub(crate) const MAX_PLAYER_WAYPOINTS: usize = 20;
 const MAX_FILE: usize = 512 * 1024;
 const MAX_RECORDS: usize = 1024;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Location {
     pub dimension: String,
     pub position: [f64; 3],
     pub rotation: [f32; 2],
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Waypoint {
     pub name: String,
     pub location: Location,
@@ -95,34 +101,77 @@ pub(crate) fn save(host: &dyn ServerHost, owner: u128, points: &Waypoints) -> Re
         .map_err(|error| format!("Could not save the GPS waypoints: {error}"))
 }
 
-pub(crate) fn add(
-    host: &dyn ServerHost,
+fn add(
+    host: &mut dyn ServerHost,
     owner: u128,
+    language: Language,
     name: &str,
     location: Location,
-) -> Result<(), String> {
-    let id = point_id(name).ok_or("Enter a valid GPS waypoint name.")?;
-    if !location.valid() {
-        return Err("Invalid GPS waypoint location.".to_owned());
-    }
+) -> Result<bool, String> {
     let mut points = load(host, owner)?;
     if points.entries.len() >= MAX_PLAYER_WAYPOINTS {
-        return Err("Your GPS network already has 20 waypoints.".to_owned());
+        return Err(language.command_message("gps.waypoint.max").to_owned());
+    }
+    // Paper checks capacity before the event and checks the edited name for duplicates after it.
+    let context = serde_json::json!({
+        "player": crate::pm_profile::uuid_string(owner),
+        "deathpoint": name.starts_with("player:death "),
+    });
+    let proposed = Waypoint {
+        name: name.to_owned(),
+        location,
+    };
+    let json = serde_json::to_string(&proposed).map_err(|error| error.to_string())?;
+    let Some(result) =
+        host.edit_mod_action("slimefun:waypoint_create", &context.to_string(), &json)
+    else {
+        return Ok(false);
+    };
+    let waypoint: Waypoint =
+        serde_json::from_str(&result).map_err(|_| "Invalid GPS waypoint result.")?;
+    let id = point_id(&waypoint.name).ok_or("Enter a valid GPS waypoint name.")?;
+    if !waypoint.location.valid() {
+        return Err("Invalid GPS waypoint location.".to_owned());
     }
     if points.entries.contains_key(&id) {
-        return Err(format!("A waypoint called {name} already exists."));
+        return Err(language
+            .command_message("gps.waypoint.duplicate")
+            .replace("%waypoint%", &waypoint.name));
     }
-    points.entries.insert(
-        id,
-        Waypoint {
-            name: name.to_owned(),
-            location,
-        },
-    );
-    save(host, owner, &points)
+    points.entries.insert(id, waypoint);
+    save(host, owner, &points)?;
+    Ok(true)
 }
 
-fn deathpoint_name([year, month, day, hour, minute]: [i32; 5]) -> Option<String> {
+pub(crate) fn create(
+    guide: &Guide,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    name: &str,
+    location: Location,
+) {
+    let language = guide.player_language(host, player);
+    let message = match add(host, player.uuid(), language, name, location) {
+        Ok(false) => return,
+        Ok(true) => {
+            let _ = player.play_sound(
+                host,
+                "minecraft:block.note_block.pling",
+                SoundSource::Players,
+                1.0,
+                1.0,
+            );
+            language.command_message("gps.waypoint.added").to_owned()
+        }
+        Err(error) => error,
+    };
+    let _ = player.tell(host, guide.prefixed_message(&message));
+}
+
+fn deathpoint_name(
+    language: Language,
+    [year, month, day, hour, minute]: [i32; 5],
+) -> Option<String> {
     let months = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -131,12 +180,16 @@ fn deathpoint_name([year, month, day, hour, minute]: [i32; 5]) -> Option<String>
         return None;
     }
     let hour = (hour + 11) % 12 + 1;
+    let date = format!("({month} {day:02}, {year:04} @ {hour:02}:{minute:02})");
     Some(format!(
-        "player:death &4Deathpoint &7({month} {day:02}, {year:04} @ {hour:02}:{minute:02})"
+        "player:death {}",
+        language
+            .command_message("gps.deathpoint")
+            .replace("%date%", &date)
     ))
 }
 
-pub(crate) fn deathpoint(host: &mut dyn ServerHost, uuid: u128) {
+pub(crate) fn deathpoint(guide: &Guide, host: &mut dyn ServerHost, uuid: u128) {
     let Some(player) = host.player(uuid) else {
         return;
     };
@@ -150,7 +203,10 @@ pub(crate) fn deathpoint(host: &mut dyn ServerHost, uuid: u128) {
     }
     let (Some(death), Some(name)) = (
         player.last_death_location(host),
-        deathpoint_name(host.server_local_minute()),
+        deathpoint_name(
+            guide.player_language(host, player),
+            host.server_local_minute(),
+        ),
     ) else {
         return;
     };
@@ -160,20 +216,7 @@ pub(crate) fn deathpoint(host: &mut dyn ServerHost, uuid: u128) {
         position: [pos.x, pos.y, pos.z].map(f64::from),
         rotation: [0.0, 0.0],
     };
-    let message = match add(host, uuid, &name, location) {
-        Ok(()) => {
-            let _ = player.play_sound(
-                host,
-                "minecraft:block.note_block.pling",
-                SoundSource::Master,
-                1.0,
-                1.0,
-            );
-            "Successfully added a new waypoint".to_owned()
-        }
-        Err(error) => error,
-    };
-    let _ = player.tell(host, Text::literal(message));
+    create(guide, host, player, &name, location);
 }
 
 pub(crate) fn import(host: &dyn ServerHost, owner: u128) -> Result<(), String> {
@@ -290,18 +333,154 @@ pub(crate) fn quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mod_api::{
+        BackendRef, ConfigEntry, ConfigFiles, ConfigStat, Host,
+        prelude::{ConfigServerHost, ModStateServerHost},
+    };
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct WaypointHost {
+        data: Mutex<Option<Vec<u8>>>,
+        requests: Vec<(serde_json::Value, Waypoint)>,
+        response: Option<String>,
+    }
+
+    impl Host for WaypointHost {
+        fn backend(&self) -> Option<BackendRef<'_>> {
+            None
+        }
+    }
+    impl ServerHost for WaypointHost {}
+    mod_api::impl_host_areas!(WaypointHost);
+    mod_api::impl_server_host_areas!(WaypointHost, except(config, mod_state));
+    impl ConfigServerHost for WaypointHost {
+        fn world_data_files(&self) -> &dyn ConfigFiles {
+            self
+        }
+    }
+    impl ConfigFiles for WaypointHost {
+        fn read(&self, file: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
+            assert_eq!(file, &path(31, false));
+            self.data
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(ConfigFileError::NotFound)
+        }
+        fn write(&self, file: &ConfigPath, bytes: &[u8]) -> Result<(), ConfigFileError> {
+            assert_eq!(file, &path(31, false));
+            *self.data.lock().unwrap() = Some(bytes.to_vec());
+            Ok(())
+        }
+        fn list(
+            &self,
+            _: &ConfigPath,
+            _: Option<&str>,
+            _: u32,
+        ) -> Result<Vec<ConfigEntry>, ConfigFileError> {
+            panic!("waypoints are opened by owner")
+        }
+        fn stat(&self, _: &ConfigPath) -> Result<Option<ConfigStat>, ConfigFileError> {
+            panic!("waypoints use direct reads")
+        }
+    }
+    impl ModStateServerHost for WaypointHost {
+        fn edit_mod_action(
+            &mut self,
+            topic: &str,
+            context: &str,
+            proposed: &str,
+        ) -> Option<String> {
+            assert_eq!(topic, "slimefun:waypoint_create");
+            self.requests.push((
+                serde_json::from_str(context).unwrap(),
+                serde_json::from_str(proposed).unwrap(),
+            ));
+            self.response.clone()
+        }
+    }
+
+    #[test]
+    fn waypoint_listener_edits_or_cancels_before_duplicate_checks_and_world_data_writes() {
+        let mut host = WaypointHost::default();
+        let origin = Location {
+            dimension: "minecraft:overworld".into(),
+            position: [8.0, 64.0, 4.0],
+            rotation: [0.0, 0.0],
+        };
+        let edited = Waypoint {
+            name: "&bWest Gate".into(),
+            location: Location {
+                dimension: "minecraft:the_nether".into(),
+                position: [-3.25, 72.0, 8.5],
+                rotation: [90.0, -3.0],
+            },
+        };
+        assert!(!add(&mut host, 31, Language::ENGLISH, "Canceled", origin.clone()).unwrap());
+        assert!(host.data.lock().unwrap().is_none());
+        assert_eq!(host.requests[0].0["deathpoint"], false);
+        let death = "player:death First";
+        host.response = Some(serde_json::to_string(&edited).unwrap());
+        assert!(add(&mut host, 31, Language::ENGLISH, death, origin.clone()).unwrap());
+        let (context, proposed) = &host.requests[1];
+        assert_eq!(
+            context,
+            &serde_json::json!({
+                "player": "00000000-0000-0000-0000-00000000001f", "deathpoint": true
+            })
+        );
+        assert_eq!(proposed.name, death);
+        assert_eq!(proposed.location, origin);
+        assert_eq!(load(&host, 31).unwrap().entries["WEST_GATE"], edited);
+        let saved = host.data.lock().unwrap().clone();
+        assert!(
+            add(
+                &mut host,
+                31,
+                Language::ENGLISH,
+                "Another Name",
+                origin.clone()
+            )
+            .unwrap_err()
+            .contains("&bWest Gate")
+        );
+        host.response = Some("{}".into());
+        assert!(add(&mut host, 31, Language::ENGLISH, "Invalid", origin.clone()).is_err());
+        assert_eq!(*host.data.lock().unwrap(), saved);
+        let mut full = load(&host, 31).unwrap();
+        for index in 1..MAX_PLAYER_WAYPOINTS {
+            full.entries
+                .insert(format!("OTHER_{index}"), edited.clone());
+        }
+        save(&host, 31, &full).unwrap();
+        let calls = host.requests.len();
+        assert!(
+            add(&mut host, 31, Language::ENGLISH, "Full", origin)
+                .unwrap_err()
+                .contains("maximum amount of waypoints")
+        );
+        assert_eq!(host.requests.len(), calls);
+    }
 
     #[test]
     fn deathpoint_names_keep_the_original_paper_prefix_and_civil_minute() {
-        let name = deathpoint_name([2026, 11, 19, 13, 7]).unwrap();
+        let name = deathpoint_name(Language::ENGLISH, [2026, 11, 19, 13, 7]).unwrap();
         assert_eq!(name, "player:death &4Deathpoint &7(Nov 19, 2026 @ 01:07)");
         assert_eq!(
             point_id(&name).as_deref(),
             Some("PLAYER:DEATH_DEATHPOINT_(NOV_19,_2026_@_01:07)")
         );
-        let midnight = deathpoint_name([2027, 1, 1, 0, 0]).unwrap();
+        assert_eq!(
+            deathpoint_name(Language::CHINESE, [2026, 11, 19, 13, 7]).unwrap(),
+            "player:death &4死亡点 &7(Nov 19, 2026 @ 01:07)"
+        );
+        let midnight = deathpoint_name(Language::ENGLISH, [2027, 1, 1, 0, 0]).unwrap();
         assert!(midnight.ends_with("(Jan 01, 2027 @ 12:00)"));
-        assert_eq!(deathpoint_name([2026, 0, 24, 1, 0]), None);
+        assert_eq!(
+            deathpoint_name(Language::ENGLISH, [2026, 0, 24, 1, 0]),
+            None
+        );
     }
 
     #[test]

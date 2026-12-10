@@ -63,6 +63,10 @@ def main():
         command_pack = {name: messages.get("messages", {}).get(name)
                         for name in ("no-permission", "not-researched", "only-players", "researching-is-disabled",
                                      "give-research", "invalid-research", "not-online", "usage")}
+        gps = messages.get("gps", {})
+        command_pack["gps.deathpoint"] = gps.get("deathpoint")
+        for key in ("new", "added", "max", "duplicate"):
+            command_pack[f"gps.waypoint.{key}"] = gps.get("waypoint", {}).get(key)
         command_pack["research.reset"] = commands.get("research", {}).get("reset")
         command_pack["villagers.no-trading"] = messages.get("villagers", {}).get("no-trading")
         for rune, keys_to_import in [
