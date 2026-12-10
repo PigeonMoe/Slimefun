@@ -227,15 +227,21 @@ impl Radiation {
                 ));
             let _ = player.tell(host, warning);
         }
-        for (_, effect, amplifier) in SYMPTOMS
-            .into_iter()
-            .filter(|(threshold, _, _)| after >= *threshold)
-        {
-            if let Some(effect) = host.effect_key(effect) {
-                living.add_effect(
-                    host,
-                    &ActiveEffect::new(effect, rules.duration(), amplifier, false, true, true),
-                );
+        let payload = serde_json::json!({
+            "player": crate::pm_profile::uuid_string(player.uuid()),
+            "exposure": after,
+        });
+        if !host.mod_action_cancelled("slimefun:radiation_damage", &payload.to_string()) {
+            for (_, effect, amplifier) in SYMPTOMS
+                .into_iter()
+                .filter(|(threshold, _, _)| after >= *threshold)
+            {
+                if let Some(effect) = host.effect_key(effect) {
+                    living.add_effect(
+                        host,
+                        &ActiveEffect::new(effect, rules.duration(), amplifier, false, true, true),
+                    );
+                }
             }
         }
         if before > 0 || after > 0 {
@@ -423,7 +429,156 @@ fn sting_durability(mut item: ItemStack, maximum: u32, wear: u32) -> Option<Item
 mod tests {
     use super::*;
     use crate::{armor_forge, heated_pressure, items::Kind, network_recipes};
-    use mod_api::testing::FakeHost;
+    use mod_api::{
+        AttachmentStore, Attachments, Backend, BackendMut, BackendMutRef, BackendRef, EffectKey,
+        Host, TextFormError,
+        __private::game::{BackendMutRefOf, BackendRefOf},
+        prelude::{
+            KeysHost, LivingBackend, LivingClientBackend, ModStateHost, ModStateServerHost,
+            PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut,
+            PlayersHost,
+        },
+        testing::FakeHost,
+    };
+    use std::cell::RefCell;
+
+    struct RadiationHost {
+        attachments: Attachments,
+        item: ItemStack,
+        cancelled: bool,
+        samples: Vec<(serde_json::Value, u8)>,
+        requested_effects: RefCell<Vec<String>>,
+        meters: Vec<Text>,
+    }
+
+    impl Host for RadiationHost {
+        fn backend(&self) -> Option<BackendRef<'_>> {
+            Some(BackendRef::of(self))
+        }
+    }
+
+    impl ServerHost for RadiationHost {
+        fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
+            Some(BackendMutRef::of(self))
+        }
+    }
+    impl Backend for RadiationHost {}
+    impl BackendMut for RadiationHost {}
+    mod_api::impl_host_areas!(RadiationHost, except(keys, mod_state));
+    mod_api::impl_server_host_areas!(RadiationHost, except(mod_state));
+    mod_api::impl_backend_areas!(RadiationHost, except(living, players));
+    mod_api::impl_backend_mut_areas!(RadiationHost, except(players));
+    impl LivingClientBackend for RadiationHost {}
+    impl PlayersClientBackend for RadiationHost {}
+    impl PlayersClientBackendMut for RadiationHost {}
+
+    impl ModStateHost for RadiationHost {
+        fn attachments(&mut self) -> &mut dyn AttachmentStore {
+            &mut self.attachments
+        }
+    }
+
+    impl ModStateServerHost for RadiationHost {
+        fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+            assert_eq!(topic, "slimefun:radiation_damage");
+            let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let holder = Holder::Player(1);
+            let saved = EXPOSURE
+                .get_existing(&mut self.attachments, holder)
+                .unwrap()
+                .unwrap();
+            self.samples.push((payload, saved));
+            self.cancelled
+        }
+    }
+
+    impl KeysHost for RadiationHost {
+        fn effect_key(&self, id: &str) -> Option<EffectKey> {
+            self.requested_effects.borrow_mut().push(id.to_owned());
+            None
+        }
+    }
+
+    impl LivingBackend for RadiationHost {
+        fn living_health(&self, _: LivingRef) -> Option<f32> {
+            Some(20.0)
+        }
+    }
+
+    impl PlayersBackend for RadiationHost {
+        fn player_is_fake(&self, _: PlayerRef) -> Option<bool> {
+            Some(false)
+        }
+
+        fn player_game_mode(&self, _: PlayerRef) -> Option<GameMode> {
+            Some(GameMode::Survival)
+        }
+
+        fn player_inventory_slots(&self, _: PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
+            Some(vec![(0, self.item.clone())])
+        }
+
+        fn player_paper_persistent_value(&self, _: PlayerRef, _: &Identifier) -> Option<Tag> {
+            None
+        }
+    }
+
+    impl PlayersBackendMut for RadiationHost {
+        fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, TextFormError> {
+            Ok(true)
+        }
+
+        fn player_action_bar(&mut self, _: PlayerRef, meter: Text) -> Result<bool, TextFormError> {
+            self.meters.push(meter);
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn radiation_veto_preserves_the_committed_exposure_and_meter() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut game = FakeHost::new();
+        let uranium = heated_pressure::TINY_URANIUM;
+        game.registries
+            .resolve_items([Identifier::parse(uranium.material()).unwrap()])
+            .unwrap();
+        game.join(1, 1);
+        let player = game.player(1).unwrap();
+        let mut host = RadiationHost {
+            attachments: Attachments::default(),
+            item: uranium.stack(&game, 25).unwrap(),
+            cancelled: true,
+            samples: Vec::new(),
+            requested_effects: RefCell::new(Vec::new()),
+            meters: Vec::new(),
+        };
+        let radiation = Radiation::default();
+        radiation.begin_tick(|| 0);
+        radiation.player_tick(&mut host, player);
+        assert_eq!(
+            host.samples,
+            [(serde_json::json!({
+                "player": "00000000-0000-0000-0000-000000000001",
+                "exposure": 25,
+            }), 25)],
+        );
+        assert!(host.requested_effects.borrow().is_empty());
+        assert_eq!(host.meters.len(), 1);
+
+        host.cancelled = false;
+        for _ in 0..20 {
+            radiation.begin_tick(|| 0);
+        }
+        radiation.player_tick(&mut host, player);
+        assert_eq!(host.samples[1].1, 50);
+        assert_eq!(host.samples[1].0["exposure"], 50);
+        assert_eq!(
+            *host.requested_effects.borrow(),
+            ["minecraft:slowness", "minecraft:wither", "minecraft:blindness"],
+        );
+        assert_eq!(host.meters.len(), 2);
+    }
 
     #[test]
     fn counts_paper_item_ids_and_actual_carried_stacks_but_requires_worn_hazmat() {

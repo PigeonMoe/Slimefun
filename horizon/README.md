@@ -277,6 +277,8 @@ slots = [0, 8, 17]
 
 携带放射性物品会按 Paper 原物品的辐射等级和实际数量增加暴露，最高 100。穿齐深潜头盔、防护服胸甲、护腿和橡胶靴，或处于创造与旁观模式时，不再增加暴露或施加新症状，暴露每轮下降一级。原 Paper 玩家存档里的 `slimefun:radiation` 会被读取一次，随后由 Horizon 玩家存档保存。死亡将暴露清零，默认保护 15 秒，该保护期按实际经过的时间计算。可在 `[options]` 设置 Paper 的 `enable-radiation`、`radiation-update-interval` 和 `radiation-grace-period`，默认每 20 游戏刻计算一次。已有的 `[radiation]` 中 `enabled`、`interval-seconds` 和 `grace-seconds` 可覆盖对应设置。完整防护服也能抵消蜂蜇的直接伤害，每件按 Paper 耐久规则磨损。获准的蜇击仍会留下蜂针并施加原版毒素。
 
+Horizon 附属插件可在 `mod_action_pre` 中监听 `slimefun:radiation_damage`。事件的 `player` 是玩家 UUID，`exposure` 是本轮更新后的暴露值。返回 `Flow::Cancel` 可阻止本轮施加的辐射症状，暴露值及其状态栏仍会照常更新。
+
 装甲自动合成器与手动装甲锻台共享配方，每次成功耗电 32 J，最多储存 256 J。可用带原 Slimefun ID 的锻台产物在菜单选择配方，或从已导入的 Paper 头颅保留选方与暂停状态。普通锁链甲是原版物品，可从旧头颅的 `CHAIN_*` 配方 ID 恢复自动合成。
 
 Paper 的 `stored-chunks/chunks.sfc` 会随快照导出。生成导入档案后，操作员可在对应维度的已加载区块执行 `/sf storage restore-geo minecraft:overworld -1 64 -17`，恢复原油、下界冰、小块铀和盐的已扫描储量。旧档案和 `/sf storage restore-oil` 仍可用于单独恢复原油。耗尽的储量保持为零，重复恢复同一档案会显示当前剩余量。
