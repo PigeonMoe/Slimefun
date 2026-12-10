@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use mod_api::{
-    BlockUpdateFlags, HostTransaction, LevelRef, ParticleKey, ParticleOptions, Registrar,
+    BlockUpdateFlags, Flow, HostTransaction, LevelRef, ParticleKey, ParticleOptions, Registrar,
     ServerHost, SoundSource,
 };
 
@@ -25,24 +25,45 @@ pub(crate) fn dig(
     level: LevelRef,
     from: Position,
     target: Position,
+    android: &str,
     owner: u128,
     reduced_block_updates: bool,
-) -> Option<()> {
-    let old = level.block_state(host, target)?;
+) -> Flow {
+    let Some(old) = level.block_state(host, target) else {
+        return Flow::Continue;
+    };
     let kind = old.block().id(host);
-    if unbreakable(&kind) {
-        return None;
+    let Some(pickaxe) = Kind::Vanilla("minecraft:diamond_pickaxe").stack(host, 1) else {
+        return Flow::Continue;
+    };
+    let Ok(Some(drops)) = level.block_drops(host, target, Some(&pickaxe), None) else {
+        return Flow::Continue;
+    };
+    if unbreakable(&kind) || drops.is_empty() || !level.allow_device_breaking(host, owner, target) {
+        return Flow::Continue;
     }
-    let pickaxe = Kind::Vanilla("minecraft:diamond_pickaxe").stack(host, 1)?;
-    let drops = level
-        .block_drops(host, target, Some(&pickaxe), None)
-        .ok()??;
-    if drops.is_empty()
-        || !android_machine::inside_border(host, level, target)
+    let Some(dimension) = level.dimension().id(host) else {
+        return Flow::Cancel;
+    };
+    let payload = serde_json::json!({
+        "dimension": dimension,
+        "android": {
+            "item": android,
+            "position": from,
+            "owner": crate::pm_profile::uuid_string(owner),
+        },
+        "target": {
+            "block": kind.as_str(),
+            "position": target,
+        },
+    });
+    if host.mod_action_cancelled("slimefun:android_mine", &payload.to_string())
         || network_runtime::has_block_marker(host, level, target)
-        || !level.allow_device_breaking(host, owner, target)
     {
-        return None;
+        return Flow::Cancel;
+    }
+    if !android_machine::inside_border(host, level, target) {
+        return Flow::Continue;
     }
     let retained = reduced_block_updates
         && infinite_generator(&kind, |offset| {
@@ -81,7 +102,7 @@ pub(crate) fn dig(
             generator_effect(host, level, target);
         }
     }
-    Some(())
+    Flow::Continue
 }
 
 fn generator_effect(host: &mut dyn ServerHost, level: LevelRef, [x, y, z]: Position) {

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use mod_api::{
     AttachmentCodec, AttachmentError, AttachmentType, BlockDropsEvent, BlockState,
-    BlockUpdateFlags, Compound, Holder, Host, HostBlockStates, HostTransaction, ITEMS, Identifier,
+    BlockUpdateFlags, Compound, Flow, Holder, Host, HostBlockStates, HostTransaction, ITEMS, Identifier,
     ItemDrop, ItemResource, ItemStack, LevelHost, LevelRef, PlayerRef, Registrar, ResourceHandler,
     ServerHost, Tag, Transaction,
 };
@@ -698,13 +698,16 @@ pub(crate) fn tick(
                 _ => facing.offset(),
             };
             let target = offset(pos, direction)?;
-            android_mining::dig(host, level, pos, target, owner, reduced_block_updates);
-            if matches!(
-                instruction,
-                Instruction::MoveAndDigUp
-                    | Instruction::MoveAndDigForward
-                    | Instruction::MoveAndDigDown
-            ) {
+            let outcome =
+                android_mining::dig(host, level, pos, target, item, owner, reduced_block_updates);
+            if outcome == Flow::Continue
+                && matches!(
+                    instruction,
+                    Instruction::MoveAndDigUp
+                        | Instruction::MoveAndDigForward
+                        | Instruction::MoveAndDigDown
+                )
+            {
                 return Some(Movement {
                     from: pos,
                     to: target,
@@ -987,6 +990,237 @@ fn interface_fuel(host: &mut dyn ServerHost, level: LevelRef, to: Position, sour
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mod_api::{
+        AttachmentStore, Backend, BackendMut, BackendMutRef, BackendRef, BlockEntityRef,
+        BlockKey, BlockStateRecord, DimensionKey, EntityRef, ItemKey, LevelWriteError,
+        StackWriteError, TransactionSeal,
+        __private::{game::{BackendMutRefOf, BackendRefOf}, parts_installation::block_key},
+        prelude::{
+            BlockEntitiesHost, BlockStatesHost, ItemsHost, KeysBackend, LevelsBackend,
+            LevelsBackendMut, ModStateHost, ModStateServerHost,
+        },
+        testing::FakeHost,
+    };
+    use std::cell::RefCell;
+
+    const MINER: &str = "PROGRAMMABLE_ANDROID_MINER";
+    const MINER_POS: Position = [0, 64, 0];
+    const MINING_TARGET: Position = [0, 64, -1];
+
+    struct MinerHost {
+        game: FakeHost,
+        target: BlockKey,
+        allowed: bool,
+        veto: bool,
+        trace: RefCell<Vec<&'static str>>,
+    }
+
+    impl Host for MinerHost {
+        fn backend(&self) -> Option<BackendRef<'_>> {
+            Some(BackendRef::of(self))
+        }
+    }
+
+    impl ServerHost for MinerHost {
+        fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
+            Some(BackendMutRef::of(self))
+        }
+    }
+
+    impl Backend for MinerHost {}
+    impl BackendMut for MinerHost {}
+    mod_api::impl_host_areas!(MinerHost, except(block_entities, block_states, items, mod_state));
+    mod_api::impl_server_host_areas!(MinerHost, except(mod_state));
+    mod_api::impl_backend_areas!(MinerHost, except(keys, levels));
+    mod_api::impl_backend_mut_areas!(MinerHost, except(levels));
+
+    impl BlockEntitiesHost for MinerHost {
+        fn block_entity(&self, level: LevelRef, pos: Position) -> Option<BlockEntityRef> {
+            self.game.block_entity(level, pos)
+        }
+    }
+
+    impl BlockStatesHost for MinerHost {
+        fn block_state_id(&self, id: &str) -> Option<BlockState> {
+            (id == "minecraft:air").then(|| BlockStateRecord::new(block_key(0), 0).into())
+        }
+    }
+
+    impl ItemsHost for MinerHost {
+        fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
+            self.game.item_key(id)
+        }
+
+        fn max_stack_size(&self, item: ItemKey) -> Option<u32> {
+            self.game.max_stack_size(item)
+        }
+
+        fn item_default_component(&self, item: ItemKey, id: &str) -> Option<Tag> {
+            self.game.item_default_component(item, id)
+        }
+    }
+
+    impl KeysBackend for MinerHost {
+        fn block_key_id(&self, block: BlockKey) -> String {
+            if block == block_key(0) {
+                "minecraft:air".into()
+            } else {
+                assert_eq!(block, block_key(1));
+                "minecraft:stone".into()
+            }
+        }
+
+        fn item_key_id(&self, item: ItemKey) -> String {
+            self.game.item_key_id(item)
+        }
+    }
+
+    impl LevelsBackend for MinerHost {
+        fn dimension_key_id(&self, _: DimensionKey) -> Option<String> {
+            Some("minecraft:overworld".into())
+        }
+
+        fn level_in_place(&self, level: LevelRef) -> bool {
+            self.game.level_in_place(level)
+        }
+
+        fn level_block(&self, level: LevelRef, pos: Position) -> Option<BlockKey> {
+            (self.level_in_place(level) && pos == MINING_TARGET).then_some(self.target)
+        }
+
+        fn level_block_state(&self, level: LevelRef, pos: Position) -> Option<BlockState> {
+            Some(BlockStateRecord::new(self.level_block(level, pos)?, 0).into())
+        }
+
+        fn level_allow_device_breaking(&self, _: LevelRef, owner: u128, pos: Position) -> bool {
+            self.trace.borrow_mut().push("protection");
+            assert_eq!((owner, pos), (1, MINING_TARGET));
+            self.allowed
+        }
+
+        fn level_world_border(&self, _: LevelRef) -> Option<[f64; 4]> {
+            Some([-10.0, -10.0, 10.0, 10.0])
+        }
+    }
+
+    impl LevelsBackendMut for MinerHost {
+        fn level_block_drops(
+            &mut self,
+            _: LevelRef,
+            pos: Position,
+            tool: Option<&ItemStack>,
+            _: Option<EntityRef>,
+        ) -> Result<Option<Vec<ItemStack>>, StackWriteError> {
+            self.trace.get_mut().push("drops");
+            assert_eq!(pos, MINING_TARGET);
+            assert!(Kind::Vanilla("minecraft:diamond_pickaxe").matches(self, tool.unwrap()));
+            let drops = (self.target == block_key(1))
+                .then(|| Kind::Vanilla("minecraft:cobblestone").stack(self, 1).unwrap())
+                .into_iter()
+                .collect();
+            Ok(Some(drops))
+        }
+
+        fn level_set_block(
+            &mut self,
+            _: LevelRef,
+            pos: Position,
+            state: BlockState,
+            _: BlockUpdateFlags,
+        ) -> Result<bool, LevelWriteError> {
+            self.trace.get_mut().push("break");
+            assert_eq!((pos, state.block()), (MINING_TARGET, block_key(0)));
+            self.target = state.block();
+            Ok(true)
+        }
+
+        fn level_block_break_effect(&mut self, _: LevelRef, _: Position, _: BlockState) -> bool {
+            true
+        }
+    }
+
+    impl ModStateHost for MinerHost {
+        fn attachments(&mut self) -> &mut dyn AttachmentStore {
+            self.game.attachments()
+        }
+    }
+
+    impl ModStateServerHost for MinerHost {
+        fn transaction_open(&mut self) -> TransactionSeal {
+            self.game.transaction_open()
+        }
+
+        fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
+            self.game.transaction_close(seal, commit);
+        }
+
+        fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+            self.trace.get_mut().push("event");
+            assert_eq!(topic, "slimefun:android_mine");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+                serde_json::json!({
+                    "dimension": "minecraft:overworld",
+                    "android": {
+                        "item": MINER,
+                        "position": MINER_POS,
+                        "owner": "00000000-0000-0000-0000-000000000001",
+                    },
+                    "target": {"block": "minecraft:stone", "position": MINING_TARGET},
+                }),
+            );
+            let level = self.game.level.level();
+            let state = data(self, level, MINER_POS).unwrap();
+            assert_eq!((state.index, state.fuel), (1, 2.0));
+            assert!(slot(self, &state, 0).is_none());
+            self.veto
+        }
+    }
+
+    #[test]
+    fn miner_event_runs_after_protection_and_gates_digging_and_movement() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (instruction, stone, allowed, veto, expected_move, expected_trace) in [
+            ("DIG_FORWARD", true, true, true, false, &["drops", "protection", "event"][..]),
+            ("MOVE_AND_DIG_FORWARD", true, true, true, false, &["drops", "protection", "event"][..]),
+            ("DIG_FORWARD", true, true, false, false, &["drops", "protection", "event", "break"][..]),
+            ("MOVE_AND_DIG_FORWARD", true, true, false, true, &["drops", "protection", "event", "break"][..]),
+            ("MOVE_AND_DIG_FORWARD", true, false, false, true, &["drops", "protection"][..]),
+            ("MOVE_AND_DIG_FORWARD", false, true, false, true, &["drops"][..]),
+        ] {
+            let mut game = FakeHost::new();
+            game.registries
+                .resolve_items(["minecraft:diamond_pickaxe", "minecraft:cobblestone"]
+                    .map(|id| Identifier::parse(id).unwrap()))
+                .unwrap();
+            game.level.block_entity(MINER_POS);
+            let level = game.level.level();
+            let mut host = MinerHost {
+                game,
+                target: block_key(u32::from(stone)),
+                allowed,
+                veto,
+                trace: RefCell::new(Vec::new()),
+            };
+            let mut state = Machine::new(1, Facing::North);
+            state.paused = false;
+            state.fuel = 3.0;
+            state.script = Script::parse(&format!("START-{instruction}-REPEAT")).unwrap();
+            assert!(save(&mut host, MINER_POS, state));
+
+            let movement = tick(
+                &mut host, level, MINER_POS, MINER, &Rolls::default(), false, &Butchers::default(),
+            );
+            assert_eq!(movement.map(|step| step.to), expected_move.then_some(MINING_TARGET));
+            assert_eq!(&*host.trace.borrow(), expected_trace);
+            let state = data(&mut host, level, MINER_POS).unwrap();
+            assert_eq!((state.index, state.fuel), (1, 2.0));
+            let mined = stone && allowed && !veto;
+            assert_eq!(slot(&host, &state, 0).map(|stack| stack.count()), mined.then_some(1));
+            assert_eq!(host.target, block_key(u32::from(stone && !mined)));
+        }
+    }
 
     #[test]
     fn scripted_farming_keeps_paper_maturity_outputs_and_rates() {
