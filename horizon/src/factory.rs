@@ -67,14 +67,16 @@ const PENDING: &str = "pending";
 const REMAINING: &str = "remaining";
 const TOTAL: &str = "total";
 const RETURNS_BUCKET: &str = "returns_bucket";
+const FUEL_DISPLAY_REMAINING: &str = "fuel_display_remaining";
 const IMPORT: &str = "paper_inventory_import";
 const RUNNING: &str = "has_machine_operation";
 const OPERATION_GENERATION: &str = "generation";
-const OPERATION_FIELDS: [&str; 6] = [
+const OPERATION_FIELDS: [&str; 7] = [
     PENDING,
     REMAINING,
     TOTAL,
     RETURNS_BUCKET,
+    FUEL_DISPLAY_REMAINING,
     reactors::OPERATION,
     reactors::PORT_RESTOCK_ROUND,
 ];
@@ -185,7 +187,7 @@ impl ViewState {
         data: &Compound,
     ) -> Self {
         let mut view = Self {
-            progress: remaining(data),
+            progress: displayed_operation(data, machine),
             enchantment_warning: None,
             production: false,
             link: None,
@@ -918,9 +920,21 @@ pub(crate) fn open(
 }
 
 fn remaining(data: &Compound) -> Option<u32> {
-    match data.get(&REMAINING.into()) {
+    nonnegative_tick(data, REMAINING)
+}
+
+fn nonnegative_tick(data: &Compound, field: &str) -> Option<u32> {
+    match data.get(&field.into()) {
         Some(Tag::Int(value @ 0..)) => Some(*value as u32),
         _ => None,
+    }
+}
+
+fn displayed_operation(data: &Compound, machine: ElectricMachine) -> Option<u32> {
+    if matches!(machine.family, RecipeFamily::Fuel(_)) {
+        nonnegative_tick(data, FUEL_DISPLAY_REMAINING)
+    } else {
+        remaining(data)
     }
 }
 
@@ -995,14 +1009,17 @@ fn menu_items(
 }
 
 fn progress_item(host: &dyn Host, data: &Compound, furnace: ElectricMachine) -> Option<ItemStack> {
-    let Some(remaining) = remaining(data) else {
+    let Some(remaining) = displayed_operation(data, furnace) else {
         return display_item(host, "minecraft:black_stained_glass_pane", " ");
     };
     let total = match data.get(&TOTAL.into()) {
         Some(Tag::Int(total @ 0..)) => *total as u32,
         _ => furnace.work_ticks,
     };
-    let displayed_remaining = if matches!(furnace.family, RecipeFamily::GeoMiner) {
+    let displayed_remaining = if matches!(
+        furnace.family,
+        RecipeFamily::GeoMiner | RecipeFamily::Fuel(_)
+    ) {
         remaining
     } else {
         remaining.saturating_add(1).min(total)
@@ -2466,13 +2483,14 @@ pub(crate) fn generate(
             data.remove(&RETURNS_BUCKET.into());
             data.remove(&REMAINING.into());
             data.remove(&TOTAL.into());
+            data.remove(&FUEL_DISPLAY_REMAINING.into());
         }
         Some(remaining) => {
-            if generator.capacity.saturating_sub(charge) < generator.production {
+            let viewed = VIEWERS.has_viewer(host, storage, machine);
+            let Some(energy) = advance_fuel(&mut data, generator, remaining, charge, viewed) else {
                 return Ok(0);
-            }
-            data.insert(REMAINING.into(), Tag::Int(remaining as i32 - 1));
-            produced = generator.production;
+            };
+            produced = energy;
         }
         None => {
             let Some((index, stack, fuel)) = INPUT
@@ -2499,6 +2517,25 @@ pub(crate) fn generate(
         }
     }
     save(host, storage, data).then_some(produced).ok_or(())
+}
+
+fn advance_fuel(
+    data: &mut Compound,
+    generator: &Generator,
+    remaining: u32,
+    charge: u32,
+    viewed: bool,
+) -> Option<u32> {
+    // Paper updates the menu only if it is open, before checking room for energy.
+    let changed = viewed && nonnegative_tick(data, FUEL_DISPLAY_REMAINING) != Some(remaining);
+    if changed {
+        data.insert(FUEL_DISPLAY_REMAINING.into(), Tag::Int(remaining as i32));
+    }
+    if generator.capacity.saturating_sub(charge) < generator.production {
+        return changed.then_some(0);
+    }
+    data.insert(REMAINING.into(), Tag::Int(remaining as i32 - 1));
+    Some(generator.production)
 }
 
 pub(crate) fn prepare_paper_inventory(
@@ -3320,6 +3357,77 @@ mod tests {
             assert_eq!(remaining(&data), Some(60));
             assert_eq!(data.get(&RETURNS_BUCKET.into()), Some(&Tag::Byte(1)));
         }
+    }
+
+    #[test]
+    fn generator_slot_stays_idle_on_start_and_updates_when_a_viewed_burn_is_paused() {
+        let mut host = recipe_host([
+            "minecraft:black_stained_glass_pane",
+            "minecraft:flint_and_steel",
+            "minecraft:lava_bucket",
+            "minecraft:bucket",
+        ]);
+        let level = host.level.level();
+        let pos = [3, 64, 2];
+        let id = "LAVA_GENERATOR";
+        let machine = ElectricMachine::for_item(id).unwrap();
+        let generator = fuel_generators::generator(id).unwrap();
+        let storage = machine.storage(level, pos);
+        host.level.block_entity(pos);
+        network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            id,
+            &toml::Table::new(),
+            true,
+        );
+        let mut data = Compound::new();
+        let lava = Kind::Vanilla("minecraft:lava_bucket").stack(&host, 1);
+        assert!(write_stack(&host, &mut data, INPUT[0], lava));
+        assert!(save(&mut host, storage, data));
+        let tagged = TagFuels::default();
+        assert_eq!(
+            host.transaction(|host, _| generate(host, level, pos, id, 0, &tagged)),
+            Ok(0)
+        );
+
+        let mut data = data_at(&mut host, storage).unwrap();
+        let slot = |data: &Compound| {
+            progress_item(&host, data, machine)
+                .unwrap()
+                .item()
+                .id(&host)
+        };
+        assert_eq!(remaining(&data), Some(80));
+        assert_eq!(slot(&data), "minecraft:black_stained_glass_pane");
+        assert_eq!(advance_fuel(&mut data, generator, 80, 0, false), Some(10));
+        assert_eq!(remaining(&data), Some(79));
+        assert_eq!(slot(&data), "minecraft:black_stained_glass_pane");
+        assert_eq!(advance_fuel(&mut data, generator, 79, 512, true), Some(0));
+        assert_eq!(remaining(&data), Some(79));
+        assert_eq!(slot(&data), "minecraft:flint_and_steel");
+        assert_eq!(advance_fuel(&mut data, generator, 79, 0, true), Some(10));
+        assert_eq!(remaining(&data), Some(78));
+        assert_eq!(displayed_operation(&data, machine), Some(79));
+        assert_eq!(advance_fuel(&mut data, generator, 78, 512, true), Some(0));
+        assert_eq!(displayed_operation(&data, machine), Some(78));
+        assert_eq!(
+            ViewState::read(&mut host, storage, machine, &data).progress,
+            Some(78)
+        );
+        data.insert(REMAINING.into(), Tag::Int(0));
+        assert!(save(&mut host, storage, data));
+        assert_eq!(
+            host.transaction(|host, _| generate(host, level, pos, id, 0, &tagged)),
+            Ok(0)
+        );
+        let data = data_at(&mut host, storage).unwrap();
+        assert_eq!(displayed_operation(&data, machine), None);
+        assert!(
+            Kind::Vanilla("minecraft:bucket")
+                .matches(&host, &stack_in(&host, &data, OUTPUT[0]).unwrap())
+        );
     }
 
     #[test]
