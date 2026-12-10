@@ -6,12 +6,13 @@ license = "GPL-3.0-only"
 publish = false
 
 [package.metadata.horizon]
-sdk = "5ae319ea602df064452d3aacf01a007d0f5be479"
+sdk = "1c5af2b7790f9bb38d2a272c29598f22f7ba28f4"
 
 [lib]
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+base64 = "0.22"
 horizon-mod-api = { path = ".horizon/sdk/crates/horizon-mod-api" }
 serde_json = "1"
 sha2 = "0.10"

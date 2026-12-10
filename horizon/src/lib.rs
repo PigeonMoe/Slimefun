@@ -84,6 +84,7 @@ mod magic_eye;
 mod magic_weapons;
 mod medical;
 mod multi_tool;
+mod multiblock_craft;
 mod nether_goo;
 mod network_recipes;
 mod network_runtime;

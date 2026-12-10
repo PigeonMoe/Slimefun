@@ -69,6 +69,7 @@ enum Action {
         level: LevelRef,
         position: [i32; 3],
         cauldron: [i32; 3],
+        original: Option<ItemStack>,
         stack: Option<ItemStack>,
     },
     Output(Output),
@@ -202,7 +203,7 @@ impl DelayedCrafts {
         position: [i32; 3],
         cauldron: [i32; 3],
         sound: &'static str,
-        stack: Option<ItemStack>,
+        (original, stack): (Option<ItemStack>, Option<ItemStack>),
     ) -> Result<(), Refusal> {
         // Dough schedules five successive 20-tick delays, then 20 ticks for output.
         let steps = (1..=5).map(|step| {
@@ -225,6 +226,7 @@ impl DelayedCrafts {
                     level,
                     position,
                     cauldron,
+                    original,
                     stack,
                 },
             ),
@@ -355,6 +357,7 @@ impl DelayedCrafts {
                 level,
                 position,
                 cauldron,
+                original,
                 stack,
             }) => {
                 let location = position.map(|axis| f64::from(axis) + 0.5);
@@ -369,7 +372,9 @@ impl DelayedCrafts {
                     );
                     return;
                 };
-                if output_chest::route_or_drop(host, level, cauldron, position, &stack) {
+                if output_chest::route_hand_output(
+                    host, level, cauldron, position, original.as_ref(), &stack,
+                ) {
                     let _ = level.play_sound(
                         host,
                         "minecraft:entity.arrow.hit_player",
@@ -385,6 +390,7 @@ impl DelayedCrafts {
                             level,
                             position,
                             cauldron,
+                            original,
                             stack: Some(stack),
                         },
                     );
@@ -522,6 +528,7 @@ mod tests {
                 level: host.level.level(),
                 position: [1, 65, 2],
                 cauldron: [1, 64, 2],
+                original: None,
                 stack: None,
             },
         );

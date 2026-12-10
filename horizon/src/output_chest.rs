@@ -5,8 +5,8 @@ use std::sync::RwLock;
 
 use mod_api::{
     AttachmentCodec, AttachmentError, AttachmentType, BlockDropsEvent, Compound, Holder, Host,
-    HostSide, HostTransaction, ITEMS, InteractionResult, ItemPart, ItemStack, LevelHost,
-    LevelRef, OnBlockPlacedByEvent, ServerHost, Tag, Text, UseOnEvent,
+    HostSide, HostTransaction, ITEMS, InteractionResult, ItemPart, ItemResource, ItemStack,
+    LevelHost, LevelRef, OnBlockPlacedByEvent, ServerHost, Tag, Text, UseOnEvent,
 };
 
 use crate::items::OUTPUT_CHEST;
@@ -147,18 +147,47 @@ pub(crate) fn try_deposit(
     try_deposit_with_extra(host, level, dispenser, stack, None, false)
 }
 
-pub(crate) fn route_or_drop(
+pub(crate) fn route_hand_output(
     host: &mut dyn ServerHost,
     level: LevelRef,
     adjacent_to: [i32; 3],
     drop_at: [i32; 3],
+    chest_probe: Option<&ItemStack>,
     stack: &ItemStack,
 ) -> bool {
-    let [x, y, z] = drop_at.map(|axis| f64::from(axis) + 0.5);
-    try_deposit(host, level, adjacent_to, stack)
-        || level
-            .spawn_item(host, x, y, z, stack.clone(), 10)
-            .is_ok_and(|item| item.is_some())
+    let probe = chest_probe.map(|stack| (ItemResource::of(stack), stack.count()));
+    if visit_output_chests(host, level, adjacent_to, |host, pos| {
+        let Some(handler) = level.capability(host, &ITEMS, pos, None) else {
+            return false;
+        };
+        let slots = handler.size(host);
+        // Dough InvUtils.fits accepts an empty slot or one matching stack with room.
+        // The panner probes with its original roll, including AIR (empty slots only).
+        let fits = (0..slots).any(|slot| {
+            let Some(current) = handler.resource(host, slot) else {
+                return true;
+            };
+            probe.as_ref().is_some_and(|(probe, count)| {
+                probe.matches(current.as_stack())
+                    && handler.capacity(host, slot, probe).saturating_sub(handler.amount(host, slot))
+                        >= *count
+            })
+        });
+        if fits {
+            // Paper ignores Inventory.addItem's leftover after picking this chest.
+            let _: Result<(), ()> = host.transaction(|host, tx| {
+                let _ = deposit_into(host, tx, level, pos, 0..slots, stack, stack.count());
+                Ok(())
+            });
+        }
+        fits
+    }) {
+        return true;
+    }
+    let [x, y, z] = crate::random::natural_drop_position(host, level, drop_at);
+    level
+        .spawn_item(host, x, y, z, stack.clone(), 10)
+        .is_ok_and(|item| item.is_some())
 }
 
 pub(crate) fn try_deposit_with_extra(
@@ -235,6 +264,17 @@ fn try_deposit_matching(
     require_empty: bool,
     mut allowed: impl FnMut(&mut dyn ServerHost, [i32; 3]) -> bool,
 ) -> bool {
+    visit_output_chests(host, level, dispenser, |host, pos| {
+        allowed(host, pos) && try_store(host, level, pos, stack, extra, require_empty)
+    })
+}
+
+fn visit_output_chests(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    anchor: [i32; 3],
+    mut accept: impl FnMut(&mut dyn ServerHost, [i32; 3]) -> bool,
+) -> bool {
     if !level.in_place(host)
         || !enabled(host.dimension())
         || crate::availability::use_denial(host.dimension(), OUTPUT_CHEST.id()).is_some()
@@ -244,7 +284,7 @@ fn try_deposit_matching(
     let Some(chest) = host.block_key("minecraft:chest") else {
         return false;
     };
-    for pos in adjacent(dispenser) {
+    for pos in adjacent(anchor) {
         if level
             .block_state(host, pos)
             .is_none_or(|state| state.block() != chest)
@@ -257,7 +297,7 @@ fn try_deposit_matching(
         ) {
             continue;
         }
-        if allowed(host, pos) && try_store(host, level, pos, stack, extra, require_empty) {
+        if accept(host, pos) {
             return true;
         }
     }

@@ -8,10 +8,15 @@ use mod_api::{
 use crate::compressor::DelayedCrafts;
 use crate::gold_pan::{PANS, Weights};
 use crate::machine::{has_block, opposite_blocks};
+use crate::multiblock_craft::edit_hand_output;
 use crate::output_chest;
 use crate::random::Rolls;
 use crate::recipes::{AUTOMATED_PANNING_MACHINE, TABLE_SAW};
 use crate::research;
+
+#[cfg(test)]
+#[path = "hand_machine_tests.rs"]
+mod craft_tests;
 
 pub(crate) enum HandMachine {
     TableSaw,
@@ -83,9 +88,9 @@ impl HandMachine {
             return;
         };
         let material = input.item().id(host);
-        let creative = player.game_mode(host) == Some(GameMode::Creative);
         let consume = |host: &mut dyn ServerHost, tx: &mod_api::Transaction| {
-            creative || hand.extract(host, tx, &ItemResource::of(&input), 1) == 1
+            player.game_mode(host) == Some(GameMode::Creative)
+                || hand.extract(host, tx, &ItemResource::of(&input), 1) == 1
         };
         let result = match self {
             Self::TableSaw => {
@@ -93,9 +98,16 @@ impl HandMachine {
                     wrong_item(host, player);
                     return;
                 };
+                let Some(Some(output)) =
+                    edit_hand_output(host, player, level, id, pos, &input, Some(&output))
+                else {
+                    return;
+                };
                 host.transaction(|host, tx| {
                     if !consume(host, tx)
-                        || !output_chest::route_or_drop(host, level, pos, pos, &output)
+                        || !output_chest::route_hand_output(
+                            host, level, pos, pos, Some(&output), &output,
+                        )
                     {
                         return Err(());
                     }
@@ -115,12 +127,17 @@ impl HandMachine {
                 else {
                     return;
                 };
+                let Some(result) =
+                    edit_hand_output(host, player, level, id, pos, &input, output.as_ref())
+                else {
+                    return;
+                };
                 host.transaction(|host, tx| {
                     if !consume(host, tx) {
                         return Err(());
                     }
                     delayed_crafts
-                        .queue_panning(host, player, level, pos, cauldron, sound, output)
+                        .queue_panning(host, player, level, pos, cauldron, sound, (output, result))
                         .map_err(|_| ())
                 })
             }
