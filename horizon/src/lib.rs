@@ -1751,9 +1751,7 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if player.entity().is_crouching(host) != Some(false) {
-            return Flow::Continue;
-        }
+        // Paper's MultiBlockListener also checks structures during sneak-use.
         if self.use_multiblock(host, player, level, event.click.pos, event.click.hit.face) {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
@@ -2841,18 +2839,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multiblock_veto_consumes_matched_clicks_before_their_machine_handler() {
+    fn multiblock_listener_admits_main_hand_clicks_and_respects_prior_denials() {
         use mod_api::{
-            Backend, BackendMut, BackendMutRef, BackendRef, BlockEntityRef, BlockKey,
-            BlockState, BlockStateRecord, DimensionKey, Host, LevelRef, PlayerRef, RegistryEntry,
-            TextFormError,
+            AttachmentStore, Backend, BackendMut, BackendMutRef, BackendRef, BlockClick,
+            BlockEntityRef, BlockHit, BlockKey, BlockState, BlockStateRecord, DimensionKey,
+            EntityRef, Host, Identifier, ItemKey, ItemPlace, ItemStack, LevelDimension, LevelRef,
+            LogicalSide, PlayerRef, RegistryEntry, TextFormError,
             __private::{
                 game::{BackendMutRefOf, BackendRefOf},
                 parts_installation::block_key,
             },
             prelude::{
-                BlockEntitiesHost, ConfigHost, KeysBackend, KeysHost, LevelsBackend,
-                ModStateServerHost, PlayersBackendMut, PlayersClientBackendMut, PlayersHost,
+                BlockEntitiesHost, ConfigHost, EntitiesBackend, ItemsBackendMut, ItemsHost,
+                KeysBackend, KeysHost, LevelsBackend, ModStateHost, ModStateServerHost,
+                PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut,
+                PlayersHost,
             },
             testing::FakeHost,
         };
@@ -2883,8 +2884,10 @@ mod tests {
             ([1, 64, 0], "minecraft:diamond_block"),
         ];
         struct Fixture {
+            game: FakeHost,
             level: LevelRef,
             blocks: &'static [([i32; 3], &'static str)],
+            crouching: bool,
             veto: bool,
             events: Vec<serde_json::Value>,
             handler_messages: Vec<Text>,
@@ -2902,10 +2905,14 @@ mod tests {
         }
         impl Backend for Fixture {}
         impl BackendMut for Fixture {}
-        mod_api::impl_host_areas!(Fixture, except(block_entities, config, keys));
+        mod_api::impl_host_areas!(
+            Fixture,
+            except(block_entities, config, items, keys, mod_state, players)
+        );
         mod_api::impl_server_host_areas!(Fixture, except(mod_state));
-        mod_api::impl_backend_areas!(Fixture, except(keys, levels));
-        mod_api::impl_backend_mut_areas!(Fixture, except(players));
+        mod_api::impl_backend_areas!(Fixture, except(entities, keys, levels, players));
+        mod_api::impl_backend_mut_areas!(Fixture, except(items, players));
+        impl PlayersClientBackend for Fixture {}
         impl PlayersClientBackendMut for Fixture {}
 
         impl BlockEntitiesHost for Fixture {
@@ -2916,6 +2923,39 @@ mod tests {
         impl ConfigHost for Fixture {
             fn dimension(&self) -> &'static str {
                 "minecraft:overworld"
+            }
+        }
+        impl PlayersHost for Fixture {
+            fn player(&self, uuid: u128) -> Option<PlayerRef> {
+                self.game.player(uuid)
+            }
+        }
+        impl PlayersBackend for Fixture {
+            fn player_game_mode(&self, _: PlayerRef) -> Option<GameMode> {
+                Some(GameMode::Survival)
+            }
+        }
+        impl ItemsHost for Fixture {
+            fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
+                self.game.item_key(id)
+            }
+        }
+        impl ItemsBackendMut for Fixture {
+            fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
+                ItemsBackendMut::game_stack(&mut self.game, place)
+            }
+        }
+        impl EntitiesBackend for Fixture {
+            fn entity_level(&self, entity: EntityRef) -> Option<LevelRef> {
+                EntitiesBackend::entity_level(&self.game, entity)
+            }
+
+            fn entity_is_crouching(&self, _: EntityRef) -> Option<bool> {
+                Some(self.crouching)
+            }
+
+            fn entity_is_shift_key_down(&self, _: EntityRef) -> Option<bool> {
+                Some(self.crouching)
             }
         }
         impl KeysHost for Fixture {
@@ -2929,6 +2969,10 @@ mod tests {
             }
         }
         impl KeysBackend for Fixture {
+            fn item_key_id(&self, key: ItemKey) -> String {
+                KeysBackend::item_key_id(&self.game, key)
+            }
+
             fn block_key_id(&self, block: BlockKey) -> String {
                 MATERIALS.iter().enumerate()
                     .find(|(index, _)| block_key(*index as u32) == block)
@@ -2937,6 +2981,10 @@ mod tests {
             }
         }
         impl LevelsBackend for Fixture {
+            fn level_in_place(&self, level: LevelRef) -> bool {
+                self.level == level
+            }
+
             fn dimension_key_id(&self, _: DimensionKey) -> Option<String> {
                 Some("minecraft:overworld".into())
             }
@@ -2959,6 +3007,11 @@ mod tests {
                 self.veto
             }
         }
+        impl ModStateHost for Fixture {
+            fn attachments(&mut self) -> &mut dyn AttachmentStore {
+                &mut self.game.attachments
+            }
+        }
         impl PlayersBackendMut for Fixture {
             fn player_tell(&mut self, _: PlayerRef, text: Text) -> Result<bool, TextFormError> {
                 self.handler_messages.push(text);
@@ -2969,23 +3022,74 @@ mod tests {
         mod_api::__private::initialize().unwrap();
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let mut game = FakeHost::new();
+        game.registries
+            .resolve_items(
+                ["minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material()]
+                    .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
         game.join(1, 1);
-        let player = game.player(1).unwrap();
-        let level = game.level.level();
         let slimefun = Slimefun::default();
+        let mut host = Fixture {
+            level: game.level.level(),
+            game,
+            blocks: &[],
+            crouching: true,
+            veto: true,
+            events: Vec::new(),
+            handler_messages: Vec::new(),
+        };
+        let click = |host: &mut Fixture, hand, mut use_block, mut use_item, cancelled, stack| {
+            let click = BlockClick::from(mod_api::__private::built::BlockClick {
+                side: LogicalSide::Server,
+                dimension: LevelDimension::Overworld,
+                pos: POS,
+                hit: BlockHit::new(POS.map(f64::from), FACE, false),
+                hand,
+                stack,
+                player: 1,
+                player_entity_id: 1,
+            });
+            let mut result = if cancelled {
+                InteractionResult::Fail
+            } else {
+                InteractionResult::Pass
+            };
+            let flow = slimefun.right_click_block(
+                HostSide::Server(host),
+                &mut RightClickBlockEvent {
+                    click: &click,
+                    use_block: &mut use_block,
+                    use_item: &mut use_item,
+                    cancellation_result: &mut result,
+                    cancelled,
+                },
+            );
+            (flow, result)
+        };
+        let ordinary_stack = ItemStack::new(
+            host.item_key(&Identifier::parse("minecraft:stick").unwrap())
+                .unwrap(),
+            1,
+        )
+        .unwrap();
         for (blocks, machine) in [
             (WORKBENCH, "ENHANCED_CRAFTING_TABLE"),
             (SAW, "TABLE_SAW"),
             (MINER, "ADVANCED_INDUSTRIAL_MINER"),
         ] {
-            let mut host = Fixture {
-                level,
-                blocks,
-                veto: true,
-                events: Vec::new(),
-                handler_messages: Vec::new(),
-            };
-            assert!(slimefun.use_multiblock(&mut host, player, level, POS, FACE));
+            host.blocks = blocks;
+            assert_eq!(
+                click(
+                    &mut host,
+                    Hand::Main,
+                    TriState::Default,
+                    TriState::Default,
+                    false,
+                    Some(&ordinary_stack),
+                ),
+                (Flow::Cancel, InteractionResult::Consume)
+            );
             assert!(host.handler_messages.is_empty());
             assert_eq!(host.events, [serde_json::json!({
                 "player": "00000000-0000-0000-0000-000000000001",
@@ -2994,19 +3098,70 @@ mod tests {
                 "position": POS,
                 "face": FACE,
             })]);
+            host.events.clear();
         }
 
-        let mut host = Fixture {
-            level,
-            blocks: &[],
-            veto: false,
-            events: Vec::new(),
-            handler_messages: Vec::new(),
-        };
-        assert!(!slimefun.use_multiblock(&mut host, player, level, POS, FACE));
-        assert!(host.events.is_empty());
+        host.blocks = &[];
+        assert_eq!(
+            click(
+                &mut host,
+                Hand::Main,
+                TriState::Default,
+                TriState::Default,
+                false,
+                None,
+            ),
+            (Flow::Continue, InteractionResult::Pass)
+        );
         host.blocks = WORKBENCH;
-        assert!(slimefun.use_multiblock(&mut host, player, level, POS, FACE));
+        for (hand, use_block, cancelled, prior) in [
+            (Hand::Off, TriState::Default, false, InteractionResult::Pass),
+            (Hand::Main, TriState::False, false, InteractionResult::Pass),
+            (Hand::Main, TriState::Default, true, InteractionResult::Fail),
+        ] {
+            assert_eq!(
+                click(
+                    &mut host,
+                    hand,
+                    use_block,
+                    TriState::Default,
+                    cancelled,
+                    Some(&ordinary_stack),
+                ),
+                (Flow::Continue, prior)
+            );
+        }
+        assert!(host.events.is_empty());
+        assert!(host.handler_messages.is_empty());
+
+        let pills = zombie_pills::MAGICAL_ZOMBIE_PILLS.stack(&host, 1).unwrap();
+        assert_eq!(
+            click(
+                &mut host,
+                Hand::Main,
+                TriState::Default,
+                TriState::Default,
+                false,
+                Some(&pills),
+            ),
+            (Flow::Cancel, InteractionResult::Fail)
+        );
+        assert!(host.events.is_empty());
+        assert!(host.handler_messages.is_empty());
+
+        host.crouching = false;
+        host.veto = false;
+        assert_eq!(
+            click(
+                &mut host,
+                Hand::Main,
+                TriState::Default,
+                TriState::False,
+                false,
+                Some(&ordinary_stack),
+            ),
+            (Flow::Cancel, InteractionResult::Consume)
+        );
         assert_eq!(host.events.len(), 1);
         assert_eq!(host.handler_messages.len(), 1);
     }
