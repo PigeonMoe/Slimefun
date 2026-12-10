@@ -1560,7 +1560,7 @@ impl Hooks for Slimefun {
                 *event.cancellation_result = InteractionResult::Consume;
                 return Flow::Cancel;
             }
-            self.climbing.use_on(host, player, event, &self.rolls);
+            self.climbing.use_on(host, player, event, &self.rolls, &self.guide);
             if self.guide.right_click(host, player, event.click.hand, held) {
                 *event.cancellation_result = InteractionResult::Consume;
                 return Flow::Cancel;

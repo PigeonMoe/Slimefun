@@ -27,6 +27,8 @@
 
 Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact`。找到匹配的多方块机器后，事件会提供玩家 UUID `player`、维度 ID `dimension`、机器 ID `multiblock`、点击坐标 `position` 与点击面偏移 `face`。返回 `Flow::Cancel` 会阻止机器处理本次点击，并消耗该次交互。
 
+攀岩镐在玩家右击可攀爬的侧面时发布 `slimefun:climbing_pick_launch`。附属插件可通过 `mod_action_edit` 读取玩家 UUID、维度、方块坐标 `position`、镐的 ID `pick` 和带组件的物品 `item`。结果为 XYZ 速度数组，允许修改三个方向。取消起跳会保留四游戏刻的冷却，镐的耐久与玩家的下落距离保持原值。双持和材质提示使用玩家选择的语言。
+
 台锯和自动淘金机会在扣料前通过 `mod_action_edit` 发送 `slimefun:multiblock_craft`。上下文包含 `player`、`dimension`、`multiblock`、`position` 和 `input` 物品数组。输入和结果使用带 `id` 和 `count` 的物品对象。可选的 `components_nbt` 是 SDK 将组件复合标签编码成的网络 NBT 字节，再做标准 Base64 编码。替换结果须能作为一个合法物品堆叠写入，两个 JSON 文档各限 64 KiB。取消时会保留原料。自动淘金机的 `null` 结果表示淘洗完成后没有产物。
 
 台锯用替换后的物品选择输出箱。自动淘金机按 Paper 行为用原始抽取结果选择输出箱，再尝试把替换后的物品放进去。箱子接收失败的余量按 Paper 行为舍弃。

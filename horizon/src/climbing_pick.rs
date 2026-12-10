@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
-    Compound, GameMode, Hand, ItemPlace, LivingRef, PlayerRef, RightClickBlockEvent,
+    Compound, GameMode, Hand, ItemPlace, ItemStack, LivingRef, PlayerRef, RightClickBlockEvent,
     ScheduledTaskEvent, ServerHost, Tag, TaskId, Text,
 };
 
@@ -178,6 +178,7 @@ impl Climbing {
         player: PlayerRef,
         event: &RightClickBlockEvent<'_>,
         rolls: &Rolls,
+        guide: &crate::guide::Guide,
     ) {
         let Some(tool) = event
             .click
@@ -220,10 +221,10 @@ impl Climbing {
                 .as_ref()
                 .is_none_or(|item| !CLIMBING_PICK.matches(host, item))
         {
-            let _ = player.tell(
-                host,
-                Text::literal("You must hold a Climbing Pick in both hands."),
-            );
+            let message = guide
+                .player_language(host, player)
+                .command_message("climbing-pick.dual-wielding");
+            let _ = player.tell(host, guide.prefixed_message(message));
             return;
         }
         if event.click.hit.face[1] != 0 {
@@ -236,21 +237,22 @@ impl Climbing {
         let power = settings.power(&state.block().id(host), efficiency);
         if power <= 0.05 {
             if !settings.dual_wielding || held_hand == Hand::Main {
-                let _ = player.tell(host, Text::literal("You cannot climb this material."));
+                let message = guide
+                    .player_language(host, player)
+                    .command_message("climbing-pick.wrong-material");
+                let _ = player.tell(host, guide.prefixed_message(message));
             }
             return;
         }
-        {
-            let mut cooldown = self.cooldown.lock().unwrap();
-            if cooldown.contains_key(&player.uuid()) {
-                return;
-            }
-            let Ok(task) = host.schedule_task(4, 0) else {
-                return;
-            };
-            cooldown.insert(player.uuid(), task);
-        }
-        if !entity.set_velocity(host, [0.0, power, 0.0]) {
+        let Some(dimension) = level.dimension().id(host) else {
+            return;
+        };
+        let Some(velocity) =
+            self.launch_velocity(host, player.uuid(), &dimension, pos, tool, power)
+        else {
+            return;
+        };
+        if !entity.set_velocity(host, velocity) {
             return;
         }
         let _ = entity.reset_fall_distance(host);
@@ -263,6 +265,43 @@ impl Climbing {
         }
         let _ = level.block_break_effect(host, pos, state);
         let _ = LivingRef::new(entity).swing(host, swing, true);
+    }
+
+    fn launch_velocity(
+        &self,
+        host: &mut dyn ServerHost,
+        player: u128,
+        dimension: &str,
+        position: [i32; 3],
+        tool: &ItemStack,
+        power: f64,
+    ) -> Option<[f64; 3]> {
+        {
+            let mut cooldown = self.cooldown.lock().unwrap();
+            let std::collections::btree_map::Entry::Vacant(slot) = cooldown.entry(player) else {
+                return None;
+            };
+            // Paper starts the four-tick cooldown even if a listener cancels the launch.
+            slot.insert(host.schedule_task(4, 0).ok()?);
+        }
+        let context = serde_json::json!({
+            "player": crate::pm_profile::uuid_string(player),
+            "dimension": dimension,
+            "position": position,
+            "pick": CLIMBING_PICK.id(),
+            "item": crate::multiblock_craft::stack_value(host, tool)?,
+        });
+        let proposed = serde_json::to_string(&[0.0, power, 0.0]).ok()?;
+        let result = host.edit_mod_action(
+            "slimefun:climbing_pick_launch",
+            &context.to_string(),
+            &proposed,
+        )?;
+        let velocity: [f64; 3] = serde_json::from_str(&result).ok()?;
+        velocity
+            .iter()
+            .all(|axis| axis.is_finite())
+            .then_some(velocity)
     }
 
     pub(crate) fn due(&self, event: &ScheduledTaskEvent<'_>) {
@@ -311,6 +350,111 @@ pub(crate) fn decorate(id: &str, components: &mut Compound) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use mod_api::{
+        BackendRef, Host, Identifier, ScheduleError, prelude::ModStateServerHost, testing::FakeHost,
+    };
+    use serde_json::{Value, json};
+
+    struct LaunchHost {
+        game: FakeHost,
+        response: Option<String>,
+        tasks: Vec<TaskId>,
+        calls: Vec<(Value, Value)>,
+    }
+
+    impl Host for LaunchHost {
+        fn backend(&self) -> Option<BackendRef<'_>> {
+            self.game.backend()
+        }
+    }
+    impl ServerHost for LaunchHost {}
+    mod_api::impl_host_areas!(LaunchHost);
+    mod_api::impl_server_host_areas!(LaunchHost, except(mod_state));
+
+    impl ModStateServerHost for LaunchHost {
+        fn schedule_task(&mut self, delay: u32, token: u64) -> Result<TaskId, ScheduleError> {
+            assert_eq!((delay, token), (4, 0));
+            let id = TaskId(self.tasks.len() as u64 + 1);
+            self.tasks.push(id);
+            Ok(id)
+        }
+        fn edit_mod_action(
+            &mut self,
+            topic: &str,
+            context: &str,
+            proposed: &str,
+        ) -> Option<String> {
+            assert_eq!(topic, "slimefun:climbing_pick_launch");
+            assert_eq!(self.tasks.len(), self.calls.len() + 1);
+            self.calls.push((
+                serde_json::from_str(context).unwrap(),
+                serde_json::from_str(proposed).unwrap(),
+            ));
+            self.response.clone()
+        }
+    }
+
+    #[test]
+    fn listeners_edit_all_velocity_axes_and_cancel_without_restarting_the_cooldown() {
+        mod_api::__private::initialize().unwrap();
+        let mut game = FakeHost::new();
+        game.registries
+            .resolve_items([Identifier::parse("minecraft:iron_pickaxe").unwrap()])
+            .unwrap();
+        let tool = CLIMBING_PICK.stack(&game, 1).unwrap();
+        let mut host = LaunchHost {
+            game,
+            response: None,
+            tasks: Vec::new(),
+            calls: Vec::new(),
+        };
+        let climbing = Climbing::default();
+        let launch = |host: &mut LaunchHost| {
+            climbing.launch_velocity(host, 31, "minecraft:the_end", [7, 70, -3], &tool, 1.25)
+        };
+
+        assert_eq!(launch(&mut host), None);
+        let (context, proposed) = &host.calls[0];
+        assert_eq!(proposed, &json!([0.0, 1.25, 0.0]));
+        assert_eq!(context["player"], crate::pm_profile::uuid_string(31));
+        assert_eq!(context["dimension"], "minecraft:the_end");
+        assert_eq!(context["position"], json!([7, 70, -3]));
+        assert_eq!(context["pick"], "CLIMBING_PICK");
+        assert_eq!(
+            context["item"],
+            crate::multiblock_craft::stack_value(&host, &tool).unwrap()
+        );
+        assert!(context["item"]["components_nbt"].is_string());
+
+        host.response = Some("[-1.5,0.75,2]".into());
+        let id = host.tasks[0];
+        climbing.due(&ScheduledTaskEvent {
+            id,
+            owner: "another_mod",
+            token: 0,
+        });
+        assert_eq!(launch(&mut host), None);
+        assert_eq!(host.calls.len(), 1);
+        climbing.due(&ScheduledTaskEvent {
+            id,
+            owner: "slimefun",
+            token: 0,
+        });
+        assert_eq!(launch(&mut host), Some([-1.5, 0.75, 2.0]));
+
+        for invalid in ["null", "[1,2]", "[0,1e999,0]"] {
+            let id = *host.tasks.last().unwrap();
+            climbing.due(&ScheduledTaskEvent {
+                id,
+                owner: "slimefun",
+                token: 0,
+            });
+            host.response = Some(invalid.into());
+            assert_eq!(launch(&mut host), None);
+        }
+        assert_eq!(host.calls.len(), 5);
+    }
 
     #[test]
     fn paces_match_paper_tags_overrides_and_efficiency() {

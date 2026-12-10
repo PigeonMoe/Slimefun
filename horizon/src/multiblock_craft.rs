@@ -52,7 +52,7 @@ pub(crate) fn edit_hand_output(
     }
 }
 
-fn stack_value(host: &dyn Host, stack: &ItemStack) -> Option<Value> {
+pub(crate) fn stack_value(host: &dyn Host, stack: &ItemStack) -> Option<Value> {
     let mut value = json!({
         "id": stack.item().id(host),
         "count": stack.count(),

@@ -69,13 +69,14 @@ def main():
             command_pack[f"gps.waypoint.{key}"] = gps.get("waypoint", {}).get(key)
         command_pack["research.reset"] = commands.get("research", {}).get("reset")
         command_pack["villagers.no-trading"] = messages.get("villagers", {}).get("no-trading")
-        for rune, keys_to_import in [
+        for item, keys_to_import in [
+            ("climbing-pick", ("dual-wielding", "wrong-material")),
             ("enchantment-rune", ("fail", "no-enchantment", "success")),
             ("soulbound-rune", ("fail", "success")),
         ]:
-            outcomes = messages.get("messages", {}).get(rune, {})
+            outcomes = messages.get("messages", {}).get(item, {})
             for key in keys_to_import:
-                command_pack[f"{rune}.{key}"] = outcomes.get(key)
+                command_pack[f"{item}.{key}"] = outcomes.get(key)
         for machine, keys_to_import in [
             ("CARGO_NODES", ("connected", "not-connected", "must-be-placed")),
             ("INDUSTRIAL_MINER", ("already-running", "no-fuel", "no-permission", "full-chest",
