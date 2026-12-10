@@ -390,6 +390,19 @@ CARGO_NODE_OUTPUT_ADVANCED = false
 
 导入 Paper 配置时，可给 `horizon/tools/import-block-storage.py` 附加 `--item-config <Paper 的 Items.yml>` 和 `--world-settings <Paper 的 world-settings 目录>`。自定义世界使用相同的 `--map-world` 参数。将生成的 `settings-item-availability.toml` 按同名键合并到 `slimefun-server.toml` 后重启。片段内的顶层键应放在第一个表头之前。
 
+Paper 的逐物品权限可用 `--permission-config <Paper 的 permissions.yml>` 导出。将 `settings-item-permissions.toml` 合并到 `slimefun-server.toml` 并重启。也可以直接配置，例如
+
+```toml
+[item-permissions.STAFF_ELEMENTAL_STORM]
+permission = "example.item.storm"
+lore = ["&4你没有权限使用此物品"]
+```
+
+未配置或值为 `none` 的物品无需命名权限。权限名按 Bukkit 的规则转小写，同一节点可以被多个物品引用。内置策略保留 Slimefun 已声明的公开节点，其他节点按 Bukkit 未注册权限的 OP 默认处理。服务器也可通过 `server.toml` 的 `[permissions]` 选择自定义策略。Horizon 当前要求每个有类型的节点只注册一次，来自其他模组的同名注册会使启动报告重复。权限检查先于研究，拒绝使用时按当前玩家的指南语言发出提示。禁用的原版回退物品继续使用原版规则。
+
+已接入手持物品交互、受支持的放置物品和设备、部分手动合成输出，以及生存指南分类和配方材料。分类拒绝图标使用权限配置的描述。搜索保留原版搜索行为。部分被动装备、战斗、自动加工，以及使用基础宿主的酿造台、原版配方结果和库存移动等路径仍待接入。
+
+
 `--item-config` 还保留两档工业矿机各自的远古残骸与深层矿开关，以及已移植机器和道具的行为设置。矿工 Android 的圆石等方块生成器优化、碎矿机的矿物翻倍、冶炼炉熄火概率、坩埚的下界用水、淘金掉落权重和放置器的材料名单均按原值导出。
 
 给同一命令添加 `--server-config <Paper 的 config.yml>` 会另写 `settings-server.toml`。片段包含服务器语言、指南、研究显示、网络与设备更新、护甲和辐射等设置。普通和彩虹护甲周期从 Paper 的秒数换算为 Horizon 的 tick。太阳能头盔继续使用 Paper 的原 tick 数。合并时把顶层键放在首个表头之前，并把分属不同片段的同名表合并成一张表，例如 `[solar-helmet]` 下的充电量和更新周期。

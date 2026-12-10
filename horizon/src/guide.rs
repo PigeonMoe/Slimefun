@@ -361,6 +361,7 @@ struct Reader {
 }
 
 pub(crate) struct Guide {
+    pub(crate) item_permissions: crate::item_permissions::ItemPermissions,
     readers: Mutex<BTreeMap<u128, Reader>>,
     receive_on_first_join: AtomicBool,
     show_hidden_groups_in_search: AtomicBool,
@@ -375,6 +376,7 @@ pub(crate) struct Guide {
 impl Default for Guide {
     fn default() -> Self {
         Self {
+            item_permissions: crate::item_permissions::ItemPermissions::default(),
             readers: Mutex::new(BTreeMap::new()),
             receive_on_first_join: AtomicBool::new(true),
             show_hidden_groups_in_search: AtomicBool::new(false),
@@ -481,6 +483,42 @@ impl Guide {
             let _ = player.tell(host, self.prefixed_message(grant));
         }
         self.learning.celebrate(host, player);
+    }
+
+    pub(crate) fn tell_use_message(&self, host: &mut dyn ServerHost, player: PlayerRef, key: &str) {
+        let language = self.player_language(host, player);
+        let notice = self.prefixed_message(language.command_message(key));
+        let _ = player.tell(host, notice);
+    }
+
+    pub(crate) fn refuses_item_permission(
+        &self, host: &mut dyn ServerHost, player: PlayerRef, id: &str,
+    ) -> bool {
+        if self.item_permissions.denial(host, player, id).is_none() {
+            return false;
+        }
+        self.tell_use_message(host, player, "no-permission");
+        true
+    }
+
+    pub(crate) fn refuses_item_use(
+        &self, host: &mut dyn ServerHost, player: PlayerRef, dimension: &str, id: &str,
+    ) -> bool {
+        if availability::falls_back_to_vanilla(id) {
+            return false;
+        }
+        if let Some(denied) = availability::use_denial(dimension, id) {
+            self.tell_use_message(host, player, denied.message_key());
+            return true;
+        }
+        self.refuses_item_permission(host, player, id) || self.refuses_item_research(host, player, id)
+    }
+
+    pub(crate) fn refuses_stack_use(
+        &self, host: &mut dyn ServerHost, player: PlayerRef, stack: &ItemStack,
+    ) -> bool {
+        let dimension = host.dimension();
+        crate::items::item_id(stack).is_some_and(|id| self.refuses_item_use(host, player, dimension, &id))
     }
 
     pub(crate) fn refuses_multiblock_item_use(
@@ -716,13 +754,16 @@ impl Guide {
         };
         let research = player.persistent_data(host);
         let show_hidden = self.show_hidden_groups_in_search.load(Ordering::Relaxed);
+        let denied_items = screen_permission_denials(
+            &self.item_permissions, host, player, page, availability, cheat,
+        );
         let mut menu = render(
             host,
             research.as_ref(),
             page,
             month,
             show_hidden || cheat,
-            availability,
+            Availability { denied_items: Some(&denied_items), ..availability },
             cheat,
         );
         if matches!(page, Page::VanillaRecipe(_, _)) && !menu.vanilla_recipe_exists {
@@ -900,6 +941,10 @@ impl Guide {
                 path.pop();
             }
             Action::Research(topic, item) => {
+                if self.refuses_item_permission(host, player, item) {
+                    self.show(host, player, path, presentation);
+                    return;
+                }
                 let availability = Availability::for_dimension(host.dimension());
                 if (topic.id == crate::recipes::CHEST_RESEARCH.id && !availability.output_chest)
                     || !research_available(topic.id, availability.tickers, availability.dimension)
@@ -1055,6 +1100,7 @@ struct Availability<'a> {
     dimension: Option<&'a str>,
     machine_settings: crate::machine::Settings,
     machine_recipes: Option<&'a MachineRecipes>,
+    denied_items: Option<&'a BTreeMap<&'static str, crate::item_permissions::BlockedItem>>,
     show_vanilla_recipes: bool,
     language: Language,
 }
@@ -1068,6 +1114,7 @@ impl<'a> Availability<'a> {
             dimension: Some(dimension),
             machine_settings: crate::machine::Settings::default(),
             machine_recipes: None,
+            denied_items: None,
             show_vanilla_recipes: true,
             language: Language::CHINESE,
         }
@@ -1087,6 +1134,36 @@ impl<'a> Availability<'a> {
     fn lists(self, entry: &Entry) -> bool {
         self.allows_search(entry) && !availability::hidden_in_guide(entry.id)
     }
+}
+
+fn screen_permission_denials(
+    rules: &crate::item_permissions::ItemPermissions,
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    page: &Page,
+    availability: Availability<'_>,
+    cheat: bool,
+) -> BTreeMap<&'static str, crate::item_permissions::BlockedItem> {
+    if !rules.configured() {
+        return BTreeMap::new();
+    }
+    let entries: Vec<_> = match page {
+        Page::Group(group, page) if !cheat => {
+            let entries = group_entries(group).filter(|entry| availability.lists(entry)).collect::<Vec<_>>();
+            let page = (*page).min(entries.len().div_ceil(DISCOVERY_SLOTS).max(1));
+            entries.into_iter().skip((page - 1) * DISCOVERY_SLOTS).take(DISCOVERY_SLOTS).collect()
+        }
+        Page::Recipe(entry) | Page::ProcessingRecipes(entry, _) => entry.ingredients.into_iter()
+            .flatten().filter_map(|stack| lookup(stack.kind.id())).collect(),
+        _ => return BTreeMap::new(),
+    };
+    entries.into_iter()
+        .filter(|entry| availability.allows(entry))
+        .map(|entry| entry.id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|id| rules.denial(host, player, id).map(|blocked| (id, blocked)))
+        .collect()
 }
 
 fn render(
@@ -1191,7 +1268,10 @@ fn render(
                 .filter(visible_entry)
                 .enumerate()
             {
-                if let Some(topic) = entry.research.filter(|_| !cheat && !unlocked(saved, entry)) {
+                if let Some(blocked) = availability.denied_items.and_then(|items| items.get(entry.id)) {
+                    let lore = blocked.lore.iter().map(String::as_str).collect::<Vec<_>>();
+                    menu.set(9 + slot, icon(host, "minecraft:barrier", &entry_name(entry, language), &lore), None);
+                } else if let Some(topic) = entry.research.filter(|_| !cheat && !unlocked(saved, entry)) {
                     let cost = language.message("research-cost").replace("%cost%", &research::policy::cost(topic).to_string());
                     let locked = format!("&4&l{}", language.message("locked"));
                     menu.set(
@@ -1226,7 +1306,19 @@ fn render(
                 let linked = input
                     .and_then(|stack| lookup(stack.kind.id()))
                     .filter(visible_entry);
-                if let Some(locked) = linked.filter(|entry| !unlocked(saved, entry)) {
+                if let Some(blocked) = linked.filter(|entry| {
+                    availability.denied_items.is_some_and(|items| items.contains_key(entry.id))
+                }) {
+                    menu.set(
+                        slot,
+                        icon(host, "minecraft:barrier", &entry_name(blocked, language), &[
+                            &format!("&4&l{}", language.message("locked")),
+                            "",
+                            language.command_message("no-permission"),
+                        ]),
+                        None,
+                    );
+                } else if let Some(locked) = linked.filter(|entry| !unlocked(saved, entry)) {
                     menu.set(
                         slot,
                         icon(
@@ -3182,6 +3274,7 @@ mod tests {
             dimension: None,
             machine_settings: crate::machine::Settings::default(),
             machine_recipes: None,
+            denied_items: None,
             show_vanilla_recipes: true,
             language: Language::CHINESE,
         }

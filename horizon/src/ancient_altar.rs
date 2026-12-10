@@ -936,6 +936,7 @@ fn locked(records: &Compound, pos: Pos) -> Result<bool, &'static str> {
 }
 
 fn start_ritual(
+    guide: &crate::guide::Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
@@ -969,8 +970,11 @@ fn start_ritual(
     let items: [ItemStack; 8] = items.try_into().map_err(|_| "Incomplete pedestal ring.")?;
     let recipe =
         ritual_recipe(host, &catalyst, &items).ok_or("No Ancient Altar recipe matched.")?;
-    if crate::availability::output_denial(host.dimension(), recipe.output.kind).is_some() {
-        return Err("This item has been disabled in this world.");
+    let dimension = host.dimension();
+    if matches!(recipe.output.kind, Kind::Slimefun(_))
+        && guide.refuses_item_use(host, player, dimension, recipe.output.kind.id())
+    {
+        return Ok(());
     }
     // Paper checks the output's Slimefun PDC. VanillaItem outputs do not carry it.
     if matches!(recipe.output.kind, Kind::Slimefun(_))
@@ -1037,6 +1041,7 @@ fn start_ritual(
 }
 
 pub(crate) fn use_at(
+    guide: &crate::guide::Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
@@ -1046,8 +1051,8 @@ pub(crate) fn use_at(
     let Some((kind, marker)) = device(host, level, pos) else {
         return false;
     };
-    if let Some(denied) = crate::availability::use_denial(host.dimension(), kind.id()) {
-        denied.tell(host, player);
+    let dimension = host.dimension();
+    if guide.refuses_item_use(host, player, dimension, kind.id()) {
         return true;
     }
     let activate = |host: &mut dyn ServerHost| {
@@ -1057,7 +1062,7 @@ pub(crate) fn use_at(
             return Err("This Ancient Altar or Pedestal is in use.");
         }
         if kind == ANCIENT_ALTAR {
-            start_ritual(host, player, level, pos, use_item, all, active)
+            start_ritual(guide, host, player, level, pos, use_item, all, active)
         } else {
             use_pedestal(host, player, level, pos, marker, use_item)
         }

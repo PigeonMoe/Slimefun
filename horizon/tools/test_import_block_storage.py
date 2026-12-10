@@ -25,6 +25,25 @@ RESEARCH_SPEC.loader.exec_module(RESEARCH)
 
 
 class BlockStorageTest(unittest.TestCase):
+    def test_imports_paper_permission_nodes_and_custom_lore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "permissions.yml"
+            config.write_text(yaml.safe_dump({
+                "POWER_CRYSTAL": {"permission": "Group.Crystal", "lore": ["&4仅限工匠", 'Say "hello"']},
+                "IRON_DUST": {"permission": "none"},
+                "GOLD_DUST": {"lore": ["Unused"]},
+                "COPPER_DUST": {"permission": "NONE", "lore": []},
+            }), encoding="utf-8")
+            fragment = IMPORT.permission_fragment(config)
+            self.assertEqual(tomllib.loads(fragment), {"item-permissions": {
+                "POWER_CRYSTAL": {"permission": "Group.Crystal", "lore": ["&4仅限工匠", 'Say "hello"']},
+                "COPPER_DUST": {"permission": "NONE", "lore": []},
+            }})
+            output = root / "import"
+            IMPORT.publish(output, {}, permissions=fragment)
+            self.assertEqual((output / "settings-item-permissions.toml").read_text(), fragment)
+
     def test_research_migration_keeps_disabled_stock_keys_and_unresolved_stock_numbers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

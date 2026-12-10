@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, RwLock},
+};
+
+use mod_api::{
+    PermissionContexts, PermissionNode, PermissionNodeRegistration, PermissionTarget, PlayerRef,
+    ServerHost,
+};
+
+#[derive(Default)]
+pub(crate) struct ItemPermissions(RwLock<BTreeMap<String, Rule>>);
+
+#[derive(Clone)]
+struct Rule {
+    node: Arc<str>,
+    lore: Arc<[String]>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BlockedItem {
+    pub(crate) lore: Arc<[String]>,
+}
+
+impl ItemPermissions {
+    pub(crate) fn configure(&self, config: &toml::Table) {
+        let rules = config
+            .get("item-permissions")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flatten()
+            .filter_map(|(item, config)| {
+                let node = config.get("permission")?.as_str().unwrap_or("");
+                if node == "none" {
+                    return None;
+                }
+                let lore = config
+                    .get("lore")
+                    .and_then(toml::Value::as_array)
+                    .map_or_else(
+                        || {
+                            vec![
+                                "&rYou do not have the permission".into(),
+                                "&rto access this item.".into(),
+                            ]
+                        },
+                        |lines| {
+                            lines
+                                .iter()
+                                .filter_map(toml::Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        },
+                    );
+                Some((
+                    item.clone(),
+                    Rule {
+                        node: node.to_lowercase().into(),
+                        lore: lore.into(),
+                    },
+                ))
+            })
+            .collect();
+        *self.0.write().unwrap() = rules;
+    }
+
+    pub(crate) fn register(&self, out: &mut Vec<PermissionNodeRegistration>) {
+        let rules = self.0.read().unwrap();
+        let nodes = rules
+            .values()
+            .map(|rule| rule.node.as_ref())
+            .collect::<BTreeSet<_>>();
+        for node in nodes {
+            if !valid_name(node) {
+                continue;
+            }
+            // In Paper, registered public Slimefun permissions are public;
+            // any other unregistered name gets Bukkit's OP default.
+            let public = matches!(node, "slimefun.command.guide" | "slimefun.command.search");
+            out.push(PermissionNodeRegistration::new(
+                &PermissionNode::<bool>::owned(node.to_owned()),
+                [],
+                move |host, player, _, _| {
+                    Ok(public
+                        || player
+                            .and_then(|p| p.permission_level(host))
+                            .is_some_and(|level| level > 0))
+                },
+            ));
+        }
+    }
+
+    pub(crate) fn configured(&self) -> bool {
+        !self.0.read().unwrap().is_empty()
+    }
+
+    pub(crate) fn denial(
+        &self,
+        host: &dyn ServerHost,
+        player: PlayerRef,
+        id: &str,
+    ) -> Option<BlockedItem> {
+        let rule = self.0.read().unwrap().get(id).cloned()?;
+        let allowed = valid_name(&rule.node)
+            && matches!(
+                PermissionNode::<bool>::owned(rule.node.to_string()).query(
+                    host,
+                    PermissionTarget::Online(player),
+                    &PermissionContexts::default(),
+                ),
+                Ok(true)
+            );
+        if allowed {
+            None
+        } else {
+            Some(BlockedItem { lore: rule.lore })
+        }
+    }
+}
+
+fn valid_name(node: &str) -> bool {
+    !node.split('.').any(str::is_empty)
+        && !node.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guide::Guide;
+    use mod_api::{
+        __private::{
+            game::{BackendMutRefOf, BackendRefOf, player_ref},
+            permission_service::{
+                PermissionDefinition, PermissionHandler, PermissionQuery, PermissionService,
+            },
+        },
+        Backend, BackendMut, BackendMutRef, BackendRef, Compound, EntityRef, Host, PermissionKey,
+        PermissionQueryError, PermissionValue, Tag, Text, TextFormError, WorldEpoch,
+        prelude::{
+            PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersHost, PlayersServerHost,
+        },
+    };
+
+    #[derive(Default)]
+    struct World {
+        service: PermissionService,
+        permission_level: u8,
+        messages: Vec<Text>,
+    }
+    impl Host for World {
+        fn backend(&self) -> Option<BackendRef<'_>> {
+            Some(BackendRef::of(self))
+        }
+    }
+    impl PlayersHost for World {
+        fn player(&self, uuid: u128) -> Option<PlayerRef> {
+            (uuid == 11).then(|| player_ref(EntityRef::new(WorldEpoch::new(1), 1), uuid))
+        }
+    }
+    mod_api::impl_host_areas!(World, except(players));
+
+    impl Backend for World {}
+    impl PlayersBackend for World {
+        fn player_permission_level(&self, _: PlayerRef) -> Option<u8> {
+            Some(self.permission_level)
+        }
+
+        fn player_persistent_data(&self, _: PlayerRef) -> Option<Compound> {
+            Some(Compound::from([(
+                "PlayerPersisted".into(),
+                Tag::compound([("slimefun:language", Tag::String("zh-CN".into()))]),
+            )]))
+        }
+    }
+    impl PlayersClientBackend for World {}
+    mod_api::impl_backend_areas!(World, except(players));
+
+    impl ServerHost for World {
+        fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
+            Some(BackendMutRef::of(self))
+        }
+    }
+    impl PlayersServerHost for World {
+        fn permission_value(
+            &self,
+            key: &PermissionKey,
+            player: PermissionTarget,
+            contexts: &PermissionContexts,
+        ) -> Result<PermissionValue, PermissionQueryError> {
+            self.service.query_wire(self, key, player, contexts)
+        }
+    }
+    mod_api::impl_server_host_areas!(World, except(players));
+
+    impl BackendMut for World {}
+    impl PlayersBackendMut for World {
+        fn player_tell(&mut self, _: PlayerRef, message: Text) -> Result<bool, TextFormError> {
+            self.messages.push(message);
+            Ok(true)
+        }
+    }
+    mod_api::impl_backend_mut_areas!(World, except(players));
+
+    struct RefusingPolicy;
+    impl PermissionHandler for RefusingPolicy {
+        fn resolve(
+            &self,
+            _: &PermissionDefinition,
+            _: &PermissionQuery<'_>,
+        ) -> Result<PermissionValue, String> {
+            Err("policy unavailable".into())
+        }
+    }
+
+    fn registered(rules: &ItemPermissions, policy: Option<&str>) -> PermissionService {
+        let mut service = PermissionService::default();
+        service
+            .open(
+                policy,
+                |factories| {
+                    factories
+                        .register("policy", "fixture.policy", |_| Ok(Box::new(RefusingPolicy)))
+                        .map_err(|error| format!("{error:?}"))
+                },
+                |registry| {
+                    let mut declarations = Vec::new();
+                    rules.register(&mut declarations);
+                    for node in declarations {
+                        registry
+                            .register_wire("slimefun", node.key, node.contexts, move |query| {
+                                node.default.resolve(
+                                    query.host,
+                                    query.player,
+                                    query.uuid,
+                                    query.contexts,
+                                )
+                            })
+                            .map_err(|error| format!("{error:?}"))?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        service
+    }
+
+    #[test]
+    fn paper_item_permissions_are_checked_before_research_and_use_the_players_language() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let guide = Guide::default();
+        guide.item_permissions.configure(
+            &r#"
+            [item-permissions.STAFF_ELEMENTAL_STORM]
+            permission = "Example.Staff"
+            lore = ["&4Craftsmen only"]
+            [item-permissions.DUPLICATE]
+            permission = "example.staff"
+            [item-permissions.PUBLIC]
+            permission = "slimefun.command.guide"
+            [item-permissions.UNRESTRICTED]
+            permission = "none"
+        "#
+            .parse()
+            .unwrap(),
+        );
+        let mut world = World {
+            service: registered(&guide.item_permissions, None),
+            ..World::default()
+        };
+        let player = world.player(11).unwrap();
+        let item = "STAFF_ELEMENTAL_STORM";
+        let dimension = "minecraft:overworld";
+        assert!(
+            guide
+                .item_permissions
+                .denial(&world, player, "PUBLIC")
+                .is_none()
+        );
+        assert!(
+            guide
+                .item_permissions
+                .denial(&world, player, "UNRESTRICTED")
+                .is_none()
+        );
+        assert_eq!(
+            guide
+                .item_permissions
+                .denial(&world, player, item)
+                .unwrap()
+                .lore
+                .as_ref(),
+            &["&4Craftsmen only"],
+        );
+        assert!(guide.refuses_item_use(&mut world, player, dimension, item));
+        let permission = guide.prefixed_message("&4你没有足够的权限这么做");
+        assert_eq!(world.messages, [permission.clone()]);
+
+        world.permission_level = 4;
+        world.messages.clear();
+        assert!(
+            guide
+                .item_permissions
+                .denial(&world, player, item)
+                .is_none()
+        );
+        assert!(guide.refuses_item_use(&mut world, player, dimension, item));
+        assert_eq!(world.messages.len(), 1);
+        assert_ne!(world.messages[0], permission);
+
+        world.service = registered(&guide.item_permissions, Some("fixture.policy"));
+        world.messages.clear();
+        assert!(guide.refuses_item_use(&mut world, player, dimension, item));
+        assert_eq!(world.messages, [permission]);
+    }
+}

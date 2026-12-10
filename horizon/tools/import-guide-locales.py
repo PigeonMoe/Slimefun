@@ -61,7 +61,8 @@ def main():
         messages = files["messages"]
         commands = messages.get("commands", {})
         command_pack = {name: messages.get("messages", {}).get(name)
-                        for name in ("no-permission", "not-researched", "only-players", "researching-is-disabled",
+                        for name in ("no-permission", "disabled-item", "disabled-in-world", "not-researched",
+                                     "only-players", "researching-is-disabled",
                                      "give-research", "invalid-research", "not-online", "usage")}
         gps = messages.get("gps", {})
         command_pack["gps.deathpoint"] = gps.get("deathpoint")

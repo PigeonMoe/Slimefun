@@ -28,6 +28,7 @@ mod auto_anvil;
 mod auto_brewer;
 mod auto_crafter;
 mod availability;
+mod item_permissions;
 mod backpacks;
 mod bee_wings;
 mod beheading;
@@ -243,9 +244,10 @@ impl Slimefun {
             return true;
         }
         if let Some(machine) = hand_machine::HandMachine::at(host, level, pos) {
+            let dimension = host.dimension();
             if !machine::multiblock_interaction_cancelled(
                 host, player, level, machine.paper_id(), pos, face,
-            ) {
+            ) && !self.guide.refuses_item_use(host, player, dimension, machine.paper_id()) {
                 let weights = self.settings.lock().unwrap().pan_weights;
                 machine.activate(host, player, level, pos, &self.delayed_crafts, &self.rolls, &weights);
             }
@@ -258,7 +260,7 @@ impl Slimefun {
             host, player, level, machine.paper_id(), pos, face,
         ) {
             let settings = *self.settings.lock().unwrap();
-            machine.activate(host, player, dispenser, pos, &self.delayed_crafts, settings, &self.rolls);
+            machine.activate(host, player, dispenser, pos, &self.delayed_crafts, settings, &self.rolls, &self.guide);
         }
         true
     }
@@ -324,6 +326,7 @@ impl Slimefun {
         if fresh {
             ticker_policy::load(true, None);
             availability::configure(&toml::Table::new());
+            self.guide.item_permissions.configure(&toml::Table::new());
             research::policy::configure(None);
             geo_deposits::load_config(true, None);
             *settings = Settings::default();
@@ -347,6 +350,7 @@ impl Slimefun {
         };
         if fresh {
             availability::configure(&table);
+            self.guide.item_permissions.configure(&table);
         }
         geo_deposits::load_config(fresh, Some(&table));
         output_chest::configure(&table);
@@ -624,6 +628,12 @@ impl Hooks for Slimefun {
         ));
     }
 
+    fn permission_gather_nodes(
+        &self, _: &dyn ServerHost, event: &mut mod_api::PermissionGatherNodesEvent<'_>,
+    ) {
+        self.guide.item_permissions.register(event.nodes);
+    }
+
     fn config_loading(&self, _: HostSide<'_>, event: &mut ConfigLoadingEvent<'_>) {
         self.read_config(event.config, true);
     }
@@ -843,16 +853,11 @@ impl Hooks for Slimefun {
             return None;
         };
         if let Some(stack) = event.stack
-            && let Some(pan) = gold_pan::held(host, stack)
             && let Some(player) = host.players().acting_player()
+            && (self.guide.refuses_stack_use(host, player, stack)
+                || gold_pan::held(host, stack).is_some_and(|pan| !pan.allows_entity_use(host, player, event.kind)))
         {
-            if let Some(denied) = availability::stack_denial(host.dimension(), stack) {
-                denied.tell(host, player);
-                return Some(InteractionResult::Consume);
-            }
-            if !pan.allows_entity_use(host, player, event.kind) {
-                return Some(InteractionResult::Consume);
-            }
+            return Some(InteractionResult::Consume);
         }
         if let Some(result) = nether_goo::interact(host, event)
             .or_else(|| zombie_pills::interact(host, event))
@@ -1488,11 +1493,10 @@ impl Hooks for Slimefun {
         }
         if *event.use_item != TriState::False
             && let Some(held) = event.click.stack
-            && let Some(denied) = availability::stack_denial(host.dimension(), held)
+            && self.guide.refuses_stack_use(host, player, held)
         {
             *event.use_item = TriState::False;
             self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
-            denied.tell(host, player);
         }
         if *event.use_item != TriState::False
             && let Some(held) = event.click.stack
@@ -1641,6 +1645,7 @@ impl Hooks for Slimefun {
                 event.click.pos,
                 *event.use_item != TriState::False,
             ) || ancient_altar::use_at(
+                &self.guide,
                 host,
                 player,
                 level,
@@ -1778,26 +1783,17 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if let Some(denied) = availability::stack_denial(host.dimension(), event.click.stack) {
-            if !self.item_clicks.consume_fallthrough(
-                host,
-                event.click.player,
-                event.click.hand,
-                event.click.stack,
-            ) {
-                denied.tell(host, player);
-            }
+        if self.item_clicks.consume_fallthrough(
+            host, event.click.player, event.click.hand, event.click.stack,
+        ) {
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
+        }
+        if self.guide.refuses_stack_use(host, player, event.click.stack) {
             *event.cancellation_result = InteractionResult::Fail;
             return Flow::Cancel;
         }
         if self.guide.right_click(host, player, event.click.hand, event.click.stack)
-            || self.item_clicks.consume_fallthrough(
-                host,
-                event.click.player,
-                event.click.hand,
-                event.click.stack,
-            )
-            || self.guide.refuses_multiblock_item_use(host, player, event.click.stack)
             || seasonal_gifts::open(
                 host,
                 player,
@@ -2538,32 +2534,23 @@ fn refuses_placed_use(
     pos: [i32; 3],
     dimension: &str,
 ) -> bool {
-    let denied = if let Some(id) = network_runtime::placed_id(host, level, pos) {
-        let denied = availability::use_denial(dimension, &id);
-        if denied.is_none() && network_runtime::energy_or_cargo_device(&id) {
-            return guide.refuses_item_research(host, player, &id);
-        }
-        denied
-    } else if !availability::has_use_restrictions(dimension) {
-        None
-    } else if let Some(id) = rainbow::placed::placed_id(host, level, pos) {
-        availability::use_denial(dimension, id)
-    } else if let Some(entity) = host.block_entity(level, pos) {
+    if let Some(id) = network_runtime::placed_id(host, level, pos) {
+        return guide.refuses_item_use(host, player, dimension, &id);
+    }
+    if !availability::has_use_restrictions(dimension) && !guide.item_permissions.configured() {
+        return false;
+    }
+    let id = rainbow::placed::placed_id(host, level, pos).or_else(|| {
+        let entity = host.block_entity(level, pos)?;
         if output_chest::live_marker(host, entity) {
-            availability::use_denial(dimension, items::OUTPUT_CHEST.id())
+            Some(items::OUTPUT_CHEST.id())
         } else if block_placer::marked(host, entity) {
-            availability::use_denial(dimension, block_placer::BLOCK_PLACER.id())
+            Some(block_placer::BLOCK_PLACER.id())
         } else {
             None
         }
-    } else {
-        None
-    };
-    if let Some(denied) = denied {
-        denied.tell(host, player);
-        return true;
-    }
-    false
+    });
+    id.is_some_and(|id| guide.refuses_item_use(host, player, dimension, id))
 }
 
 fn describe_recipe(id: &str, settings: Settings) -> Vec<String> {
@@ -2937,6 +2924,10 @@ mod tests {
             fn player_game_mode(&self, _: PlayerRef) -> Option<GameMode> {
                 Some(GameMode::Survival)
             }
+
+            fn player_persistent_data(&self, player: PlayerRef) -> Option<mod_api::Compound> {
+                PlayersBackend::player_persistent_data(&self.game, player)
+            }
         }
         impl ItemsHost for Fixture {
             fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
@@ -3031,7 +3022,13 @@ mod tests {
                     .map(|id| Identifier::parse(id).unwrap()),
             )
             .unwrap();
-        game.join(1, 1);
+        game.join(1, 1).persistent_data.insert(
+            "PlayerPersisted".into(),
+            mod_api::Tag::compound([(
+                format!("slimefun:{}", zombie_pills::RESEARCH.id).as_str(),
+                mod_api::Tag::Byte(1),
+            )]),
+        );
         let slimefun = Slimefun::default();
         let mut host = Fixture {
             level: game.level.level(),

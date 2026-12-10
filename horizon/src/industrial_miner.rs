@@ -306,11 +306,8 @@ impl Miners {
         if multiblock_interaction_cancelled(host, player, level, id, pos, face) {
             return true;
         }
-        if let Some(denied) = crate::availability::use_denial(host.dimension(), id) {
-            denied.tell(host, player);
-            return true;
-        }
-        if guide.refuses_item_research(host, player, id) {
+        let dimension = host.dimension();
+        if guide.refuses_item_use(host, player, dimension, id) {
             return true;
         }
         let Some(now) = level.game_time(host) else {

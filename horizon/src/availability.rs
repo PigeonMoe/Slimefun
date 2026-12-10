@@ -19,6 +19,13 @@ pub(crate) enum Denied {
 }
 
 impl Denied {
+    pub(crate) fn message_key(self) -> &'static str {
+        match self {
+            Self::Item => "disabled-item",
+            Self::World => "disabled-in-world",
+        }
+    }
+
     pub(crate) fn tell(self, host: &mut dyn ServerHost, player: PlayerRef) {
         let message = match self {
             Self::Item => "This item has been disabled.",
@@ -174,10 +181,14 @@ pub(crate) fn stack_denial(dimension: &str, stack: &ItemStack) -> Option<Denied>
 pub(crate) fn use_paper_item_denial(dimension: &str, id: &str) -> Option<Denied> {
     // VanillaItem outputs have no Slimefun PDC. A Paper fallback stays vanilla
     // even if an old or externally supplied copy carries a Slimefun identity.
-    if vanilla_fallback(id) && !globally_enabled(id) {
+    if falls_back_to_vanilla(id) {
         return None;
     }
     use_denial(dimension, id)
+}
+
+pub(crate) fn falls_back_to_vanilla(id: &str) -> bool {
+    vanilla_fallback(id) && !globally_enabled(id)
 }
 
 fn vanilla_fallback(id: &str) -> bool {

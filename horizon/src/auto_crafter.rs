@@ -1017,12 +1017,16 @@ pub(crate) fn use_at(
     pos: Pos,
     use_item: bool,
 ) -> bool {
-    let Some(variant) = network_runtime::factory_identity(host, level, pos)
-        .as_deref()
-        .and_then(Variant::from_item)
-    else {
+    let Some(id) = network_runtime::factory_identity(host, level, pos) else {
         return false;
     };
+    let Some(variant) = Variant::from_item(&id) else {
+        return false;
+    };
+    let dimension = host.dimension();
+    if guide.refuses_item_use(host, player, dimension, &id) {
+        return true;
+    }
     let language = guide.player_language(host, player);
     let activate = |host: &mut dyn ServerHost| {
         if !research::can_use(host, player, &RESEARCH) {

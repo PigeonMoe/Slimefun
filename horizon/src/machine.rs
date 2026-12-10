@@ -139,11 +139,29 @@ pub(crate) enum Refusal {
     Locked,
     Disabled,
     DeniedItem(crate::availability::Denied),
+    MissingPermission,
     MissingRecipe,
     MissingResearch(&'static str),
     NoOutputSpace,
     Backpack(String),
     Unavailable,
+}
+
+fn authorize_output(
+    permissions: &crate::item_permissions::ItemPermissions,
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    kind: crate::items::Kind,
+) -> Result<(), Refusal> {
+    if let Some(denied) = crate::availability::output_denial(host.dimension(), kind) {
+        return Err(Refusal::DeniedItem(denied));
+    }
+    if matches!(kind, crate::items::Kind::Slimefun(_))
+        && permissions.denial(host, player, kind.id()).is_some()
+    {
+        return Err(Refusal::MissingPermission);
+    }
+    Ok(())
 }
 
 impl Machine {
@@ -261,12 +279,13 @@ impl Machine {
         delayed_crafts: &DelayedCrafts,
         settings: Settings,
         rolls: &Rolls,
+        guide: &crate::guide::Guide,
     ) {
-        if let Some(denied) = crate::availability::use_denial(host.dimension(), self.paper_id()) {
-            denied.tell(host, player);
+        let dimension = host.dimension();
+        if guide.refuses_item_use(host, player, dimension, self.paper_id()) {
             return;
         }
-        let outcome = self.process(host, player, dispenser, delayed_crafts, settings, rolls);
+        let outcome = self.process(host, player, dispenser, delayed_crafts, settings, rolls, &guide.item_permissions);
 
         let message = match outcome {
             Ok(())
@@ -319,7 +338,11 @@ impl Machine {
             Err(Refusal::Locked) => "The dispenser is locked.".to_owned(),
             Err(Refusal::Disabled) => "The machine output is disabled in this world.".to_owned(),
             Err(Refusal::DeniedItem(denied)) => {
-                denied.tell(host, player);
+                guide.tell_use_message(host, player, denied.message_key());
+                return;
+            }
+            Err(Refusal::MissingPermission) => {
+                guide.tell_use_message(host, player, "no-permission");
                 return;
             }
             Err(Refusal::MissingRecipe) => {
@@ -343,6 +366,7 @@ impl Machine {
         delayed_crafts: &DelayedCrafts,
         settings: Settings,
         rolls: &Rolls,
+        permissions: &crate::item_permissions::ItemPermissions,
     ) -> Result<(), Refusal> {
         let required = match self {
             Self::Pressing => Some(&PRESSURE_CHAMBER),
@@ -503,6 +527,7 @@ impl Machine {
                             smelting_inputs(host, &slots, recipe).map(|slots| (recipe, slots))
                         })
                         .ok_or(Refusal::MissingRecipe)?;
+                    authorize_output(permissions, host, player, recipe.output.kind)?;
                     if let Some(research) = output_research(recipe.output.kind)
                         && !research::can_use(host, player, research)
                     {
@@ -539,9 +564,7 @@ impl Machine {
                         _ => crafting().find(matches_inputs),
                     }
                     .ok_or(Refusal::MissingRecipe)?;
-                    if let Some(denied) = crate::availability::output_denial(host.dimension(), recipe.output.kind) {
-                        return Err(Refusal::DeniedItem(denied));
-                    }
+                    authorize_output(permissions, host, player, recipe.output.kind)?;
                     if recipe.output.kind == OUTPUT_CHEST
                         && !output_chest::enabled(host.dimension())
                     {

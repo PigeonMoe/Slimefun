@@ -373,7 +373,11 @@ impl ItemPart for NetworkPlacement {
             return Some(InteractionResult::Fail);
         }
         if let HostSide::Server(host) = host {
-            if crate::availability::stack_denial(host.dimension(), event.stack).is_some() {
+            if let Some(player) = host.player(event.player) {
+                if self.guide.refuses_stack_use(host, player, event.stack) {
+                    return Some(InteractionResult::Fail);
+                }
+            } else if crate::availability::stack_denial(host.dimension(), event.stack).is_some() {
                 return Some(InteractionResult::Fail);
             }
             if crate::items::GOLD_24K_BLOCK.matches(host, event.stack)
@@ -417,7 +421,9 @@ impl ItemPart for NetworkPlacement {
         host: &mut dyn ServerHost,
         event: &mut BlockItemPlacePreEvent<'_>,
     ) -> Flow {
-        if cargo_topology::deny_cargo_placement(&self.guide, host, event) {
+        if self.guide.refuses_stack_use(host, event.player, event.stack)
+            || cargo_topology::deny_cargo_placement(&self.guide, host, event)
+        {
             Flow::Cancel
         } else {
             Flow::Continue

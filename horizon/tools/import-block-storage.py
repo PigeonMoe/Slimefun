@@ -331,6 +331,28 @@ def server_settings_fragment(config):
     return "\n\n".join(sections) + "\n" if sections else None
 
 
+def permission_fragment(config):
+    settings = mapping(config.read_text(encoding="utf-8"), config)
+    sections = []
+    for item, rule in sorted(settings.items(), key=lambda row: str(row[0])):
+        if not isinstance(item, str) or not isinstance(rule, dict):
+            raise ValueError(f"{config}: invalid permission entry {item!r}.")
+        node = rule.get("permission")
+        if node is None or node == "none":
+            continue
+        if not isinstance(node, str):
+            raise ValueError(f"{config}: {item}.permission must be a string.")
+        lines = [f"[item-permissions.{json.dumps(item, ensure_ascii=False)}]",
+                 f"permission = {json.dumps(node, ensure_ascii=False)}"]
+        if "lore" in rule:
+            lore = rule["lore"]
+            if not isinstance(lore, list) or any(not isinstance(line, str) for line in lore):
+                raise ValueError(f"{config}: {item}.lore must be a list of strings.")
+            lines.append(f"lore = {json.dumps(lore, ensure_ascii=False)}")
+        sections.append("\n".join(lines))
+    return "\n\n".join(sections) + ("\n" if sections else "")
+
+
 def research_fragment(config):
     settings = mapping(config.read_text(encoding="utf8"), config)
     sections = []
@@ -686,7 +708,7 @@ def backpack_record(key, bag):
 
 
 def render(records, universal=None, players=None, geo=None, geo_settings=None, availability=None,
-           researches=None, server_settings=None):
+           researches=None, server_settings=None, permissions=None):
     chunks = defaultdict(list)
     for (dimension, position), record in sorted(records.items()):
         x, _, z = position
@@ -777,15 +799,17 @@ def render(records, universal=None, players=None, geo=None, geo_settings=None, a
         yield "settings-researches.toml", researches
     if server_settings is not None:
         yield "settings-server.toml", server_settings
+    if permissions is not None:
+        yield "settings-item-permissions.toml", permissions
 
 
 def publish(output, records, universal=None, players=None, geo=None, geo_settings=None,
-            availability=None, researches=None, server_settings=None):
+            availability=None, researches=None, server_settings=None, permissions=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".storage-import-", dir=output.parent) as temp:
         stage = Path(temp) / "snapshot"
         stage.mkdir()
-        fragments = render(records, universal, players, geo, geo_settings, availability, researches, server_settings)
+        fragments = render(records, universal, players, geo, geo_settings, availability, researches, server_settings, permissions)
         for name, text in fragments:
             data = text.encode("utf-8")
             if len(data) > DATA_FILE_MAX:
@@ -859,6 +883,8 @@ def main():
                         help="export Paper Researches.yml topic enable and cost overrides")
     parser.add_argument("--item-config", type=Path, metavar="ITEMS_YML",
                         help="convert Paper Items.yml availability and supported item behavior settings")
+    parser.add_argument("--permission-config", type=Path, metavar="PERMISSIONS_YML",
+                        help="export per-item Paper permission nodes and guide lore")
     parser.add_argument("--server-config", type=Path, metavar="CONFIG_YML",
                         help="export supported Paper config.yml behavior settings to a separate TOML fragment")
     parser.add_argument("--world-settings", type=Path, metavar="WORLD_SETTINGS_DIRECTORY",
@@ -877,7 +903,8 @@ def main():
     if profiles is not None and not profiles.is_dir():
         parser.error("--player-profiles must point to an exported Players directory.")
     world_settings = args.world_settings.resolve() if args.world_settings else None
-    for original in (source, profiles, world_settings):
+    permission_config = args.permission_config.resolve() if args.permission_config else None
+    for original in (source, profiles, world_settings, permission_config):
         if original is not None and (output.is_relative_to(original) or original.is_relative_to(output)):
             parser.error("The import directory and Paper data must be separate.")
     try:
@@ -893,7 +920,8 @@ def main():
             geo = collect_geo(root, worlds)
         research_settings = research_fragment(args.research_config) if args.research_config else None
         server_settings = server_settings_fragment(args.server_config)
-        publish(output, records, universal, players, geo, geo_settings, availability, research_settings, server_settings)
+        permissions = permission_fragment(permission_config) if permission_config else None
+        publish(output, records, universal, players, geo, geo_settings, availability, research_settings, server_settings, permissions)
     except (OSError, ValueError, BadZipFile, yaml.YAMLError) as error:
         parser.error(str(error))
     print(f"Prepared an import with {len(records)} block or inventory locations, "
@@ -907,6 +935,9 @@ def main():
               "into slimefun-server.toml.")
     if research_settings is not None:
         print(f"Merge the research overrides in {output / 'settings-researches.toml'} "
+              "into slimefun-server.toml.")
+    if permissions is not None:
+        print(f"Merge the item permissions in {output / 'settings-item-permissions.toml'} "
               "into slimefun-server.toml.")
 
 
