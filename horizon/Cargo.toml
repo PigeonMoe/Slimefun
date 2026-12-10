@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [package.metadata.horizon]
-sdk = "87a132e80e56764aa60cc830b5b78fffe5643bb2"
+sdk = "5ae319ea602df064452d3aacf01a007d0f5be479"
 
 [lib]
 crate-type = ["rlib", "cdylib"]
