@@ -5,7 +5,7 @@ use crate::{
     android_machine,
     android_program::{self, Tier},
     factory::reactors,
-    fuel_generators::{self, FuelIngredient, Generator, TagFuels},
+    fuel_generators::{self, TagFuels},
 };
 
 pub(super) fn has_fuels(id: &str) -> bool {
@@ -17,10 +17,10 @@ pub(super) fn has_fuels(id: &str) -> bool {
 
 pub(super) fn entries(host: &dyn Host, id: &str, registered: Option<&TagFuels>) -> DisplayItems {
     if let Some(generator) = fuel_generators::generator(id) {
-        let candidates = generator_inputs(host, *generator);
         let fallback = TagFuels::default();
         let tags = registered.unwrap_or(&fallback);
-        return candidates
+        return generator
+            .fuel_inputs(host, tags)
             .into_iter()
             .filter_map(|fuel| {
                 let ticks = generator.fuel(host, tags, &fuel)?.ticks;
@@ -165,22 +165,4 @@ fn android_inputs(host: &dyn Host, tier: Tier) -> Vec<ItemStack> {
             ],
         ),
     }
-}
-
-fn generator_inputs(host: &dyn Host, generator: Generator) -> Vec<ItemStack> {
-    let mut fuels = Vec::new();
-    for &(ingredient, _) in generator.recipes() {
-        match ingredient {
-            FuelIngredient::Item(kind) => fuels.extend(item(host, stack(kind, 1))),
-            FuelIngredient::BlockTag(tag) => fuels.extend(kinds_in_tag(host, tag, 1)),
-            FuelIngredient::ItemTag(tag) => {
-                let tags = host.tags();
-                let id = Identifier::parse(tag).expect("built-in tag");
-                if let Some(items) = tags.key(&id).and_then(|tag| tags.items(tag)) {
-                    fuels.extend(items.into_iter().filter_map(|item| ItemStack::new(item, 1)));
-                }
-            }
-        }
-    }
-    fuels
 }

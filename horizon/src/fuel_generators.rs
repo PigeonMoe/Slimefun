@@ -181,7 +181,7 @@ const GENERATORS: &[Generator] = &[
 ];
 
 #[derive(Clone, Copy)]
-pub(crate) enum FuelIngredient {
+enum FuelIngredient {
     Item(Kind),
     BlockTag(&'static str),
     ItemTag(&'static str),
@@ -281,10 +281,12 @@ struct RegisteredFuel {
     seconds: u32,
 }
 
+type RegisteredTags = BTreeMap<String, Vec<RegisteredFuel>>;
+
 #[derive(Default)]
 pub(crate) struct TagFuels {
-    coal: BTreeMap<String, RegisteredFuel>,
-    bio: BTreeMap<String, RegisteredFuel>,
+    coal: RegisteredTags,
+    bio: RegisteredTags,
 }
 
 impl TagFuels {
@@ -327,12 +329,11 @@ impl TagFuels {
 fn tagged_fuels(
     recipes: &[FuelRecipe],
     members: impl Fn(FuelIngredient) -> Vec<String>,
-) -> BTreeMap<String, RegisteredFuel> {
-    let mut fuels = BTreeMap::new();
+) -> RegisteredTags {
+    let mut fuels = RegisteredTags::new();
     for (recipe, &(ingredient, seconds)) in recipes.iter().enumerate() {
         for (member, id) in members(ingredient).into_iter().enumerate() {
-            // One material can appear in several tags. Keep its first recipe.
-            fuels.entry(id).or_insert(RegisteredFuel {
+            fuels.entry(id).or_default().push(RegisteredFuel {
                 order: (recipe, member),
                 seconds,
             });
@@ -356,7 +357,7 @@ impl Generator {
         }
     }
 
-    pub(crate) fn recipes(self) -> &'static [FuelRecipe] {
+    fn recipes(self) -> &'static [FuelRecipe] {
         match self.fuel {
             FuelKind::Coal => COAL_FUELS,
             FuelKind::Bio => BIO_FUELS,
@@ -364,6 +365,39 @@ impl Generator {
             FuelKind::Magnesium => MAGNESIUM_FUELS,
             FuelKind::Combustion => COMBUSTION_FUELS,
         }
+    }
+
+    fn fuel_tags(self, tagged: &TagFuels) -> Option<&RegisteredTags> {
+        match self.fuel {
+            FuelKind::Coal => Some(&tagged.coal),
+            FuelKind::Bio => Some(&tagged.bio),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn fuel_inputs(self, host: &dyn Host, tagged: &TagFuels) -> Vec<ItemStack> {
+        let mut inputs = Vec::new();
+        for (recipe, &(ingredient, _)) in self.recipes().iter().enumerate() {
+            if let FuelIngredient::Item(kind) = ingredient
+                && let Some(stack) = kind.stack(host, 1)
+            {
+                inputs.push(((recipe, 0), stack));
+            }
+        }
+        if let Some(tags) = self.fuel_tags(tagged) {
+            for (id, recipes) in tags {
+                let Some(stack) = Identifier::parse(id)
+                    .ok()
+                    .and_then(|id| host.item_key(&id))
+                    .and_then(|key| ItemStack::new(key, 1))
+                else {
+                    continue;
+                };
+                inputs.extend(recipes.iter().map(|fuel| (fuel.order, stack.clone())));
+            }
+        }
+        inputs.sort_unstable_by_key(|(order, _)| *order);
+        inputs.into_iter().map(|(_, stack)| stack).collect()
     }
 
     pub(crate) fn fuel(
@@ -374,11 +408,11 @@ impl Generator {
     ) -> Option<Fuel> {
         let vanilla = (stack.components().is_none() && stack.damage_component().is_none())
             .then(|| stack.item().id(host));
-        let tagged = vanilla.as_deref().and_then(|id| match self.fuel {
-            FuelKind::Coal => tagged.coal.get(id).copied(),
-            FuelKind::Bio => tagged.bio.get(id).copied(),
-            _ => None,
-        });
+        // The guide keeps each registration. A burn uses the first match.
+        let tagged = self
+            .fuel_tags(tagged)
+            .and_then(|tags| tags.get(vanilla.as_deref()?))
+            .and_then(|recipes| recipes.first().copied());
         let item =
             self.recipes()
                 .iter()
@@ -451,6 +485,29 @@ mod tests {
         );
         assert_eq!((spruce.ticks, oak.ticks, block.ticks), (8, 8, 160));
         assert!(block.order < spruce.order && spruce.order < oak.order);
+
+        // FakeHost's current tags are empty. The guide still lists the
+        // original registrations in order, including overlapping entries.
+        let display = |tags| {
+            coal.fuel_inputs(&host, tags)
+                .into_iter()
+                .map(|stack| stack.item().id(&host))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            display(&tagged),
+            [
+                "minecraft:coal_block",
+                "minecraft:spruce_log",
+                "minecraft:oak_log",
+                "minecraft:coal_block",
+                "minecraft:oak_log",
+            ]
+        );
+        assert_eq!(
+            display(&TagFuels::register(&host)),
+            ["minecraft:coal_block"]
+        );
     }
 }
 
