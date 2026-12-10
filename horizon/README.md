@@ -350,7 +350,9 @@ Horizon 附属插件可在 `mod_action_pre` 中监听 `slimefun:android_mine`。
 
 GEO 矿机在方块上方显示待机、需要扫描、正在开采的资源或开采完毕。产物放不进输出槽时，矿机保留现有提示，等待腾出空间。
 
-GPS 标记工具会记录右击方块对应的相邻位置，随后使用玩家下一条聊天消息作为名称。GPS 控制面板可查看自己的在线发射器、复杂度并删除航点。迁移 Paper 航点时运行 `horizon/tools/import-waypoints.py <Paper数据目录> <Slimefun世界数据目录>/waypoints-import --world <Paper世界名>=<Horizon维度>`。使用 PM-Sync 的快照可加 `--server-id`，并用 Paper 世界 UUID 提供对应的映射。玩家须以同一 UUID 加入，导入保留已有同名航点，之后删除的航点不会从同一档案重新加入。
+GPS 标记工具会记录右击方块对应的相邻位置，随后使用玩家下一条聊天消息作为名称。命名提示、重名提醒、成功提示和死亡航点名称使用玩家所选的 Paper 语言包。GPS 控制面板可查看自己的在线发射器、复杂度并删除航点。迁移 Paper 航点时运行 `horizon/tools/import-waypoints.py <Paper数据目录> <Slimefun世界数据目录>/waypoints-import --world <Paper世界名>=<Horizon维度>`。使用 PM-Sync 的快照可加 `--server-id`，并用 Paper 世界 UUID 提供对应的映射。玩家须以同一 UUID 加入，导入保留已有同名航点，之后删除的航点不会从同一档案重新加入。
+
+附属插件可监听 `mod_action_edit` 的 `slimefun:waypoint_create` 主题。手动命名和紧急发射器死亡标记均触发该事件。只读上下文包含玩家 UUID `player` 和按原始名称确定的布尔值 `deathpoint`。结果 JSON 包含 `name` 及 `location`，其中 `dimension` 为维度 ID，`position` 依次为 X、Y、Z，`rotation` 依次为 yaw、pitch。附属插件可修改结果或返回 `Flow::Cancel`。达到航点上限时会先提示玩家。容量允许时才触发事件，随后用修改后的名称检查重名并保存。取消事件会静默结束本次创建。
 
 将传送矩阵放在八个 GPS 支柱中间，把个人或共享激活板放在矩阵上即可打开传送菜单。共享激活板会显示矩阵放置者的航点，个人激活板还要求玩家本人是激活板的放置者。便携传送器使用自己的航点，默认在打开菜单时扣除 10 J，并可在配置项 `[portable-teleporter]` 的 `teleportation-cost` 中调整。选择航点后须留在传送源附近，Horizon 会在实际传送时检查出发地与目的地的领地权限。传送矩阵和个人激活板的旧所有者可随 Paper 方块记录恢复。
 

@@ -1681,7 +1681,7 @@ impl Hooks for Slimefun {
                 );
             } else {
                 self.gps
-                    .start_waypoint(host, player, level, event.click.pos, event.click.hit.face);
+                    .start_waypoint(&self.guide, host, player, level, event.click.pos, event.click.hit.face);
             }
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
@@ -1955,10 +1955,12 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::ServerChatEvent<'_>,
     ) -> Flow {
+        if self.gps.take_chat(&self.guide, host, event.player, event.raw_text) {
+            return Flow::Cancel;
+        }
         if let Some(reply) = self
-            .gps
+            .androids
             .take_chat(host, event.player, event.raw_text)
-            .or_else(|| self.androids.take_chat(host, event.player, event.raw_text))
             .or_else(|| self.holograms.take_chat(host, event.player, event.raw_text))
             .or_else(|| self.elevators.chat(host, event.player, event.raw_text))
         {
@@ -2338,7 +2340,7 @@ impl Hooks for Slimefun {
 
     fn player_died(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerDiedEvent<'_>) {
         self.grapple.abandon(host, event.player);
-        gps_waypoints::deathpoint(host, event.player);
+        gps_waypoints::deathpoint(&self.guide, host, event.player);
     }
 
     fn living_death_post(

@@ -10,6 +10,7 @@ use mod_api::{
 use crate::{
     geology::{GPS_SETUP, GPS_TRANSMITTER},
     gps_waypoints::{self, Location, MAX_PLAYER_WAYPOINTS, Waypoint},
+    guide::Guide,
     hologram_projector::colored_lore,
     items::{
         ADVANCED_CIRCUIT_BOARD, ALUMINUM_BRASS_INGOT, COBALT_INGOT, ELECTRO_MAGNET, HeadTexture,
@@ -104,6 +105,7 @@ pub(crate) struct Controls {
 impl Controls {
     pub fn start_waypoint(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         level: LevelRef,
@@ -115,7 +117,10 @@ impl Controls {
         }
         match gps_waypoints::load(host, player.uuid()) {
             Ok(waypoints) if waypoints.entries.len() >= MAX_PLAYER_WAYPOINTS => {
-                tell(host, player, "Your GPS network already has 20 waypoints.");
+                let message = guide
+                    .player_language(host, player)
+                    .command_message("gps.waypoint.max");
+                let _ = player.tell(host, guide.prefixed_message(message));
                 return;
             }
             Err(error) => {
@@ -141,36 +146,33 @@ impl Controls {
             rotation: [yaw, 0.0],
         };
         self.naming.lock().unwrap().insert(player.uuid(), location);
-        tell(host, player, "Type the new waypoint name in chat.");
+        let message = guide
+            .player_language(host, player)
+            .command_message("gps.waypoint.new");
+        let _ = player.tell(host, guide.prefixed_message(message));
         let _ = player.play_sound(
             host,
             "minecraft:block.note_block.pling",
-            SoundSource::Master,
+            SoundSource::Players,
             0.5,
             1.0,
         );
     }
 
-    pub fn take_chat(&self, host: &mut dyn ServerHost, uuid: u128, name: &str) -> Option<Text> {
-        let location = self.naming.lock().unwrap().remove(&uuid)?;
-        let player = host.player(uuid)?;
-        if !research::can_use(host, player, &GPS_SETUP) {
-            return Some(Text::literal("Unlock Basic GPS Setup to create waypoints."));
+    pub fn take_chat(
+        &self,
+        guide: &Guide,
+        host: &mut dyn ServerHost,
+        uuid: u128,
+        name: &str,
+    ) -> bool {
+        let Some(location) = self.naming.lock().unwrap().remove(&uuid) else {
+            return false;
+        };
+        if let Some(player) = host.player(uuid) {
+            gps_waypoints::create(guide, host, player, name, location);
         }
-        let result = gps_waypoints::add(host, uuid, name, location);
-        match result {
-            Ok(()) => {
-                let _ = player.play_sound(
-                    host,
-                    "minecraft:block.note_block.pling",
-                    SoundSource::Master,
-                    1.0,
-                    1.0,
-                );
-                Some(Text::literal(format!("Created GPS waypoint {name}.")))
-            }
-            Err(error) => Some(Text::literal(error)),
-        }
+        true
     }
 
     pub fn use_panel(
