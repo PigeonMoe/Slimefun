@@ -227,6 +227,41 @@ impl Default for Slimefun {
 }
 
 impl Slimefun {
+    fn use_multiblock(
+        &self,
+        host: &mut dyn ServerHost,
+        player: mod_api::PlayerRef,
+        level: mod_api::LevelRef,
+        pos: [i32; 3],
+        face: [i32; 3],
+    ) -> bool {
+        if self
+            .industrial_miners
+            .activate(host, level, player, pos, face, &self.guide)
+        {
+            return true;
+        }
+        if let Some(machine) = hand_machine::HandMachine::at(host, level, pos) {
+            if !machine::multiblock_interaction_cancelled(
+                host, player, level, machine.paper_id(), pos, face,
+            ) {
+                let weights = self.settings.lock().unwrap().pan_weights;
+                machine.activate(host, player, level, pos, &self.delayed_crafts, &self.rolls, &weights);
+            }
+            return true;
+        }
+        let Some((machine, dispenser)) = Machine::at(host, level, pos) else {
+            return false;
+        };
+        if !machine::multiblock_interaction_cancelled(
+            host, player, level, machine.paper_id(), pos, face,
+        ) {
+            let settings = *self.settings.lock().unwrap();
+            machine.activate(host, player, dispenser, pos, &self.delayed_crafts, settings, &self.rolls);
+        }
+        true
+    }
+
     fn use_multi_tool(
         &self,
         host: &mut dyn ServerHost,
@@ -1719,42 +1754,11 @@ impl Hooks for Slimefun {
         if player.entity().is_crouching(host) != Some(false) {
             return Flow::Continue;
         }
-        if self
-            .industrial_miners
-            .activate(host, level, player, event.click.pos, &self.guide)
-        {
+        if self.use_multiblock(host, player, level, event.click.pos, event.click.hit.face) {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if let Some(machine) = hand_machine::HandMachine::at(host, level, event.click.pos) {
-            let weights = self.settings.lock().unwrap().pan_weights;
-            machine.activate(
-                host,
-                player,
-                level,
-                event.click.pos,
-                &self.delayed_crafts,
-                &self.rolls,
-                &weights,
-            );
-            *event.cancellation_result = InteractionResult::Consume;
-            return Flow::Cancel;
-        }
-        let Some((machine, dispenser)) = Machine::at(host, level, event.click.pos) else {
-            return Flow::Continue;
-        };
-        let settings = *self.settings.lock().unwrap();
-        machine.activate(
-            host,
-            player,
-            dispenser,
-            event.click.pos,
-            &self.delayed_crafts,
-            settings,
-            &self.rolls,
-        );
-        *event.cancellation_result = InteractionResult::Consume;
-        Flow::Cancel
+        Flow::Continue
     }
 
     #[listener(priority = -100)]
@@ -2835,6 +2839,177 @@ fn describe_available_recipe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiblock_veto_consumes_matched_clicks_before_their_machine_handler() {
+        use mod_api::{
+            Backend, BackendMut, BackendMutRef, BackendRef, BlockEntityRef, BlockKey,
+            BlockState, BlockStateRecord, DimensionKey, Host, LevelRef, PlayerRef, RegistryEntry,
+            TextFormError,
+            __private::{
+                game::{BackendMutRefOf, BackendRefOf},
+                parts_installation::block_key,
+            },
+            prelude::{
+                BlockEntitiesHost, ConfigHost, KeysBackend, KeysHost, LevelsBackend,
+                ModStateServerHost, PlayersBackendMut, PlayersClientBackendMut, PlayersHost,
+            },
+            testing::FakeHost,
+        };
+
+        const POS: [i32; 3] = [0, 64, 0];
+        const FACE: [i32; 3] = [0, 0, -1];
+        const MATERIALS: &[&str] = &[
+            "minecraft:crafting_table", "minecraft:dispenser", "minecraft:stonecutter",
+            "minecraft:iron_block", "minecraft:smooth_stone_slab", "minecraft:blast_furnace",
+            "minecraft:chest", "minecraft:piston", "minecraft:diamond_block",
+        ];
+        const WORKBENCH: &[([i32; 3], &str)] = &[
+            (POS, "minecraft:crafting_table"),
+            ([0, 63, 0], "minecraft:dispenser"),
+        ];
+        const SAW: &[([i32; 3], &str)] = &[
+            (POS, "minecraft:stonecutter"),
+            ([0, 63, 0], "minecraft:iron_block"),
+            ([-1, 64, 0], "minecraft:smooth_stone_slab"),
+            ([1, 64, 0], "minecraft:smooth_stone_slab"),
+        ];
+        const MINER: &[([i32; 3], &str)] = &[
+            (POS, "minecraft:blast_furnace"),
+            ([0, 65, 0], "minecraft:chest"),
+            ([-1, 65, 0], "minecraft:piston"),
+            ([1, 65, 0], "minecraft:piston"),
+            ([-1, 64, 0], "minecraft:diamond_block"),
+            ([1, 64, 0], "minecraft:diamond_block"),
+        ];
+        struct Fixture {
+            level: LevelRef,
+            blocks: &'static [([i32; 3], &'static str)],
+            veto: bool,
+            events: Vec<serde_json::Value>,
+            handler_messages: Vec<Text>,
+        }
+
+        impl Host for Fixture {
+            fn backend(&self) -> Option<BackendRef<'_>> {
+                Some(BackendRef::of(self))
+            }
+        }
+        impl ServerHost for Fixture {
+            fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
+                Some(BackendMutRef::of(self))
+            }
+        }
+        impl Backend for Fixture {}
+        impl BackendMut for Fixture {}
+        mod_api::impl_host_areas!(Fixture, except(block_entities, config, keys));
+        mod_api::impl_server_host_areas!(Fixture, except(mod_state));
+        mod_api::impl_backend_areas!(Fixture, except(keys, levels));
+        mod_api::impl_backend_mut_areas!(Fixture, except(players));
+        impl PlayersClientBackendMut for Fixture {}
+
+        impl BlockEntitiesHost for Fixture {
+            fn block_entity(&self, _: LevelRef, _: [i32; 3]) -> Option<BlockEntityRef> {
+                None
+            }
+        }
+        impl ConfigHost for Fixture {
+            fn dimension(&self) -> &'static str {
+                "minecraft:overworld"
+            }
+        }
+        impl KeysHost for Fixture {
+            fn block_key(&self, name: &str) -> Option<BlockKey> {
+                MATERIALS.iter().position(|material| *material == name)
+                    .map(|index| block_key(index as u32))
+            }
+
+            fn registry_entry(&self, _: &str, _: &str) -> Option<RegistryEntry> {
+                None
+            }
+        }
+        impl KeysBackend for Fixture {
+            fn block_key_id(&self, block: BlockKey) -> String {
+                MATERIALS.iter().enumerate()
+                    .find(|(index, _)| block_key(*index as u32) == block)
+                    .map(|(_, name)| (*name).to_owned())
+                    .unwrap()
+            }
+        }
+        impl LevelsBackend for Fixture {
+            fn dimension_key_id(&self, _: DimensionKey) -> Option<String> {
+                Some("minecraft:overworld".into())
+            }
+
+            fn level_block(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockKey> {
+                assert_eq!(level, self.level);
+                let material = self.blocks.iter().find(|(at, _)| *at == pos)?.1;
+                self.block_key(material)
+            }
+
+            fn level_block_state(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockState> {
+                Some(BlockStateRecord::new(self.level_block(level, pos)?, 0).into())
+            }
+        }
+        impl ModStateServerHost for Fixture {
+            fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+                assert_eq!(topic, "slimefun:multiblock_interact");
+                assert!(self.handler_messages.is_empty());
+                self.events.push(serde_json::from_str(payload).unwrap());
+                self.veto
+            }
+        }
+        impl PlayersBackendMut for Fixture {
+            fn player_tell(&mut self, _: PlayerRef, text: Text) -> Result<bool, TextFormError> {
+                self.handler_messages.push(text);
+                Ok(true)
+            }
+        }
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut game = FakeHost::new();
+        game.join(1, 1);
+        let player = game.player(1).unwrap();
+        let level = game.level.level();
+        let slimefun = Slimefun::default();
+        for (blocks, machine) in [
+            (WORKBENCH, "ENHANCED_CRAFTING_TABLE"),
+            (SAW, "TABLE_SAW"),
+            (MINER, "ADVANCED_INDUSTRIAL_MINER"),
+        ] {
+            let mut host = Fixture {
+                level,
+                blocks,
+                veto: true,
+                events: Vec::new(),
+                handler_messages: Vec::new(),
+            };
+            assert!(slimefun.use_multiblock(&mut host, player, level, POS, FACE));
+            assert!(host.handler_messages.is_empty());
+            assert_eq!(host.events, [serde_json::json!({
+                "player": "00000000-0000-0000-0000-000000000001",
+                "dimension": "minecraft:overworld",
+                "multiblock": machine,
+                "position": POS,
+                "face": FACE,
+            })]);
+        }
+
+        let mut host = Fixture {
+            level,
+            blocks: &[],
+            veto: false,
+            events: Vec::new(),
+            handler_messages: Vec::new(),
+        };
+        assert!(!slimefun.use_multiblock(&mut host, player, level, POS, FACE));
+        assert!(host.events.is_empty());
+        host.blocks = WORKBENCH;
+        assert!(slimefun.use_multiblock(&mut host, player, level, POS, FACE));
+        assert_eq!(host.events.len(), 1);
+        assert_eq!(host.handler_messages.len(), 1);
+    }
 
     #[test]
     fn nether_pan_recipe_and_uses_have_the_paper_ingredients_and_targets() {

@@ -25,6 +25,8 @@
 
 磨石与增强工作台优先使用已标记的输出箱，其次使用发射器。受保护的发射器会检查领地权限，产物空间不足时回滚库存变更。支持的自定义物品使用原来的 `slimefun:slimefun_item` 持久键和原始 ID。
 
+Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact`。找到匹配的多方块机器后，事件会提供玩家 UUID `player`、维度 ID `dimension`、机器 ID `multiblock`、点击坐标 `position` 与点击面偏移 `face`。返回 `Flow::Cancel` 会阻止机器处理本次点击，并消耗该次交互。
+
 `[options]` 的 `drop-block-creative` 默认为 `true`。设为 `false` 时，创造模式破坏远古工艺机器不掉落机器本身，机器菜单中原本会直接掉落的物品照常掉落。
 
 ## 覆盖范围

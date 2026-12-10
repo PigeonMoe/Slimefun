@@ -19,6 +19,13 @@ pub(crate) enum HandMachine {
 }
 
 impl HandMachine {
+    pub(crate) fn paper_id(&self) -> &'static str {
+        match self {
+            Self::TableSaw => "TABLE_SAW",
+            Self::AutomatedPan { .. } => "AUTOMATED_PANNING_MACHINE",
+        }
+    }
+
     pub(crate) fn at(host: &dyn Host, level: LevelRef, [x, y, z]: [i32; 3]) -> Option<Self> {
         let pos = [x, y, z];
         let below = [x, y.checked_sub(1)?, z];
@@ -47,9 +54,10 @@ impl HandMachine {
         rolls: &Rolls,
         weights: &Weights,
     ) {
-        let (id, required) = match self {
-            Self::TableSaw => ("TABLE_SAW", &TABLE_SAW),
-            Self::AutomatedPan { .. } => ("AUTOMATED_PANNING_MACHINE", &AUTOMATED_PANNING_MACHINE),
+        let id = self.paper_id();
+        let required = match self {
+            Self::TableSaw => &TABLE_SAW,
+            Self::AutomatedPan { .. } => &AUTOMATED_PANNING_MACHINE,
         };
         if let Some(denied) = crate::availability::use_denial(host.dimension(), id) {
             denied.tell(host, player);

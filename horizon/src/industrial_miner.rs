@@ -14,7 +14,7 @@ use mod_api::{
 
 use crate::{
     fuel_generators::BUCKET_OF_FUEL, guide::Guide, heated_pressure::BUCKET_OF_OIL, items::Kind,
-    machine::{chest_half_slots, deposit_into},
+    machine::{chest_half_slots, deposit_into, multiblock_interaction_cancelled},
     random::Rolls,
     recipes::Research,
 };
@@ -296,12 +296,16 @@ impl Miners {
         level: LevelRef,
         player: PlayerRef,
         pos: Pos,
+        face: Pos,
         guide: &Guide,
     ) -> bool {
         let Some((advanced, pistons)) = structure(host, level, pos) else {
             return false;
         };
         let id = if advanced { "ADVANCED_INDUSTRIAL_MINER" } else { "INDUSTRIAL_MINER" };
+        if multiblock_interaction_cancelled(host, player, level, id, pos, face) {
+            return true;
+        }
         if let Some(denied) = crate::availability::use_denial(host.dimension(), id) {
             denied.tell(host, player);
             return true;

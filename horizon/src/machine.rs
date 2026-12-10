@@ -147,7 +147,7 @@ pub(crate) enum Refusal {
 }
 
 impl Machine {
-    fn paper_id(self) -> &'static str {
+    pub(crate) fn paper_id(self) -> &'static str {
         match self {
             Self::Grinding => "GRIND_STONE",
             Self::Crafting => "ENHANCED_CRAFTING_TABLE",
@@ -615,6 +615,27 @@ fn magic_dispenser(
         }
     }
     None
+}
+
+pub(crate) fn multiblock_interaction_cancelled(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    level: LevelRef,
+    machine: &str,
+    position: [i32; 3],
+    face: [i32; 3],
+) -> bool {
+    let Some(dimension) = level.dimension().id(host) else {
+        return true;
+    };
+    let payload = serde_json::json!({
+        "player": crate::pm_profile::uuid_string(player.uuid()),
+        "dimension": dimension,
+        "multiblock": machine,
+        "position": position,
+        "face": face,
+    });
+    host.mod_action_cancelled("slimefun:multiblock_interact", &payload.to_string())
 }
 
 pub(crate) fn has_block(host: &dyn Host, level: LevelRef, pos: [i32; 3], name: &str) -> bool {
