@@ -7,8 +7,7 @@ use mod_api::{
 
 use crate::compressor::DelayedCrafts;
 use crate::gold_pan::{PANS, Weights};
-use crate::item_action::{edit_output, stack_value};
-use crate::machine::{has_block, opposite_blocks};
+use crate::machine::{edit_multiblock_output, has_block, opposite_blocks};
 use crate::output_chest;
 use crate::random::Rolls;
 use crate::recipes::{AUTOMATED_PANNING_MACHINE, TABLE_SAW};
@@ -21,25 +20,6 @@ mod craft_tests;
 pub(crate) enum HandMachine {
     TableSaw,
     AutomatedPan { cauldron: [i32; 3] },
-}
-
-fn edit_hand_output(
-    host: &mut dyn ServerHost,
-    player: PlayerRef,
-    level: LevelRef,
-    machine: &str,
-    position: [i32; 3],
-    input: &ItemStack,
-    proposed: Option<&ItemStack>,
-) -> Option<Option<ItemStack>> {
-    let context = serde_json::json!({
-        "player": crate::pm_profile::uuid_string(player.uuid()),
-        "dimension": level.dimension().id(host)?,
-        "multiblock": machine,
-        "position": position,
-        "input": [stack_value(host, input)?],
-    });
-    edit_output(host, "slimefun:multiblock_craft", context, proposed)
 }
 
 impl HandMachine {
@@ -118,7 +98,7 @@ impl HandMachine {
                     return;
                 };
                 let Some(Some(output)) =
-                    edit_hand_output(host, player, level, id, pos, &input, Some(&output))
+                    edit_multiblock_output(host, player, level, id, pos, &input, Some(&output))
                 else {
                     return;
                 };
@@ -147,7 +127,7 @@ impl HandMachine {
                     return;
                 };
                 let Some(result) =
-                    edit_hand_output(host, player, level, id, pos, &input, output.as_ref())
+                    edit_multiblock_output(host, player, level, id, pos, &input, output.as_ref())
                 else {
                     return;
                 };
