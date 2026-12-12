@@ -232,6 +232,16 @@ pub(crate) fn import(host: &dyn ServerHost, owner: u128) -> Result<(), String> {
 }
 
 impl Waypoints {
+    pub(crate) fn replace_entries(&mut self, entries: BTreeMap<String, Waypoint>) -> bool {
+        if entries.len() > MAX_RECORDS || entries.iter().any(|(id, point)| {
+            !valid_name(id) || !valid_name(&point.name) || !point.location.valid()
+        }) {
+            return false;
+        }
+        self.entries = entries;
+        true
+    }
+
     fn merge_once(&mut self, archive: Self) {
         if self.imported {
             return;

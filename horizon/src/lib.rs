@@ -61,6 +61,7 @@ mod gps_controls;
 mod gps_transport;
 mod gps_waypoints;
 mod pm_profile;
+mod profile_load;
 mod grappling_hook;
 mod guide;
 mod hand_machine;
@@ -1905,14 +1906,17 @@ impl Hooks for Slimefun {
             });
             research::import_legacy(host, player);
             research::import_synchronized_profile(host, player);
+            match gps_waypoints::import(host, event.player) {
+                Ok(()) => profile_load::loaded(host, player),
+                Err(error) => {
+                    let _ = player.tell(host, Text::literal(error));
+                }
+            }
             if let Err(error) = self.guide.initialize_transferred_guide(host, player) {
                 let _ = player.disconnect(host, Text::literal(error));
                 return;
             }
             self.guide.logged_in(host, player);
-            if let Err(error) = gps_waypoints::import(host, event.player) {
-                let _ = player.tell(host, Text::literal(error));
-            }
         }
     }
 
