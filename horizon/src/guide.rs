@@ -26,6 +26,7 @@ use crate::{
 };
 
 mod catalog;
+mod events;
 mod learning;
 mod locale;
 mod processing;
@@ -702,6 +703,17 @@ impl Guide {
         } else if mode == CHEAT {
             self.open_cheat(host, player);
             return true;
+        } else {
+            // Paper only raises GuideOpen for a normal survival book click.
+            // Cancelling it leaves the underlying right click unclaimed.
+            match events::open_layout(host, player, stack) {
+                Some(SURVIVAL) => {}
+                Some(CHEAT) => {
+                    self.open_cheat(host, player);
+                    return true;
+                }
+                _ => return false,
+            }
         }
         self.show(
             host,
@@ -966,7 +978,7 @@ impl Guide {
             }
             Action::SelectLanguage(selected) => {
                 let settings = *self.languages.lock().unwrap();
-                if !settings.enabled || !locale::select(host, player, selected) {
+                if !settings.enabled || !locale::select(host, player, settings, selected) {
                     return;
                 }
                 let language = settings.player(host, player);

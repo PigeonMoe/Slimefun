@@ -472,8 +472,15 @@ fn remember(data: &mut Compound, language: Option<Language>) -> bool {
 pub(super) fn select(
     host: &mut dyn mod_api::ServerHost,
     player: mod_api::PlayerRef,
+    settings: Settings,
     language: Option<Language>,
 ) -> bool {
+    // Paper notifies before updating the selection. Clearing a choice reports
+    // the configured server default, even if client detection resolves differently.
+    let previous = settings.player(host, player);
+    super::events::language_change(
+        host, player, previous.code, language.unwrap_or(settings.default).code,
+    );
     let Some(mut data) = player.persistent_data(host) else {
         return false;
     };

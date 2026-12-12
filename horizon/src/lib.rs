@@ -2478,6 +2478,8 @@ impl Hooks for Slimefun {
     }
 
     fn server_started(&self, host: &mut dyn ServerHost, _: &mut mod_api::ServerStartedEvent) {
+        // The server's event queue opens after the initial registry and recipe load.
+        let _ = host.publish_mod_event("slimefun:item_registry_finalized", "{}");
         DelayedCrafts::remove_saved_progress(host);
     }
 
