@@ -298,7 +298,7 @@ fn edit_additional_blocks(
             Tool::Pickaxe => EXPLOSIVE_PICKAXE.id(),
             Tool::Shovel => EXPLOSIVE_SHOVEL.id(),
         },
-        "item_in_hand": crate::item_action::stack_value(host, stack)?,
+        "item_in_hand": crate::item_action::described_stack_value(host, stack),
     });
     let result = host.edit_mod_action(
         "slimefun:explosive_tool_break_blocks",

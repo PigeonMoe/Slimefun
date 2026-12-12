@@ -4,6 +4,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mod_api::{Compound, Host, HostTransaction, Identifier, ItemStack, ServerHost, Tag};
 use serde_json::{Value, json};
 
+const MAX_DESCRIBED_COMPONENTS: usize = 60 * 1024;
+
 /// None vetoes the action. An approved empty output leaves the action without an item.
 pub(crate) fn edit_output(
     host: &mut dyn ServerHost,
@@ -38,6 +40,41 @@ pub(crate) fn validated_stack(host: &mut dyn ServerHost, value: &Value) -> Optio
     })
     .ok()?;
     Some(stack)
+}
+
+/// An unchanged bounded proposal keeps the full original stack. To replace it,
+/// a listener must return an actual stack rather than an edited description.
+pub(crate) fn edit_bounded_stack(
+    host: &mut dyn ServerHost,
+    topic: &str,
+    context: Value,
+    original: &ItemStack,
+) -> Option<ItemStack> {
+    let proposed = described_stack_value(host, original);
+    let result = host.edit_mod_action(topic, &context.to_string(), &proposed.to_string())?;
+    let result: Value = serde_json::from_str(&result).ok()?;
+    if result == proposed {
+        return Some(original.clone());
+    }
+    if result.get("components_omitted").is_some() {
+        return None;
+    }
+    validated_stack(host, &result)
+}
+
+pub(crate) fn described_stack_value(host: &dyn Host, stack: &ItemStack) -> Value {
+    if let Some(value) = stack_value(host, stack)
+        && value["components_nbt"]
+            .as_str()
+            .is_none_or(|encoded| encoded.len() <= MAX_DESCRIBED_COMPONENTS)
+    {
+        return value;
+    }
+    json!({
+        "id": stack.item().id(host),
+        "count": stack.count(),
+        "components_omitted": true,
+    })
 }
 
 pub(crate) fn stack_value(host: &dyn Host, stack: &ItemStack) -> Option<Value> {

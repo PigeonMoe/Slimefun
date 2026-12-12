@@ -378,6 +378,8 @@ Horizon 附属插件可在 `mod_action_pre` 中监听 `slimefun:android_mine`。
 
 附属插件可通过 `mod_action_edit` 监听 `slimefun:explosive_tool_break_blocks`。`player`、`dimension`、`primary`、`tool` 和 `item_in_hand` 描述本次挖掘，提议结果为通过初始检查的附加方块坐标数组。监听器可删除、重排或加入同一维度中获准破坏的方块。取消会跳过附加破坏和相应的工具磨损，中心挖掘、先行的爆炸效果与普通爆炸监听器仍按原流程结算。
 
+工具的组件过大时，`item_in_hand` 只发送 `id`、`count` 和 `components_omitted: true`。实际挖掘仍使用完整原工具。
+
 次元偏转卷轴在魔法工作台制作。右键后，将范围内的其他玩家和生物原地转向 180°，忽略盔甲架，保持卷轴数量、实体坐标和俯仰角。玩家位移检查仍可拒绝转向。半径可在 `[scroll-of-dimensional-teleposition]` 下设置，默认 10 格。
 
 斩首剑在增强工作台制作。解锁研究后，系统以受害者的原版玩家击杀归属和击杀者当前主手判断头颅掉落。六种支持的目标分别使用 `[sword-of-beheading.chance]` 的整数百分比，玩家头颅继承真实 UUID、名称和登录皮肤属性。
@@ -472,5 +474,7 @@ lore = ["&4你没有权限使用此物品"]
 使用 `/sf research block_placer` 解锁方块放置器，合成后放置发射器并从侧面输入红石信号。它使用实际库存中选中的物品，两 tick 后在朝向的空格放置。库存打开时暂停开始新操作。发射器下方有漏斗以及原版潜影盒使用普通发射行为。
 
 通过放置资格检查后，`slimefun:block_placer_place` 在排定延时操作前提供 `dimension`、`block_placer`、`target` 和一件待放物品。附属插件可通过 `mod_action_edit` 取消或替换事件物品。取消会保留库存与目标方块。按 Paper 的调用方式，延时操作仍使用原物品扣料和选择方块类型，强化刷怪笼的处理器从替换后的物品读取生物类型。
+
+待放物品的组件过大时，提议值使用 `components_omitted: true` 标记。原样返回会保留完整物品。替换时请返回合法物品对象并移除该标记。
 
 Paper 存档可用 `/sf storage restore-network` 或分块恢复命令恢复方块放置器及其属主。属主离线时仍按 UUID 检查建造许可。早期未保存属主的记录保留 Paper 的行为。可在 `[block-placer]` 的 `unplaceable-blocks` 配置额外的材料名单，覆盖默认不可破坏材料名单。

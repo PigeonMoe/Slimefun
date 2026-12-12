@@ -53,6 +53,7 @@ const MATERIALS: [&str; 5] = [
 struct EventHost {
     game: FakeHost,
     reply: Option<Value>,
+    reply_unchanged: bool,
     events: Vec<(String, Value, Value)>,
     trace: Vec<&'static str>,
     broken: Vec<[i32; 3]>,
@@ -79,6 +80,7 @@ impl EventHost {
         Self {
             game,
             reply,
+            reply_unchanged: false,
             events: Vec::new(),
             trace: Vec::new(),
             broken: Vec::new(),
@@ -106,6 +108,41 @@ impl EventHost {
             .unwrap()
             .slots
     }
+}
+
+fn with_large_components(host: &EventHost, mut stack: ItemStack) -> ItemStack {
+    let mut patch = stack
+        .components()
+        .map(|patch| patch.as_nbt().clone())
+        .unwrap_or_default();
+    let key = "minecraft:custom_data".into();
+    let mut custom = match patch.remove(&key) {
+        Some(Tag::Compound(custom)) => custom,
+        None => Compound::new(),
+        _ => unreachable!("the fixture uses a valid item"),
+    };
+    custom.insert(
+        "long_note".into(),
+        Tag::String("a".repeat(50 * 1024).as_str().into()),
+    );
+    patch.insert(key, Tag::Compound(custom));
+    stack.set_components(patch).unwrap();
+    let value = crate::item_action::stack_value(host, &stack).unwrap();
+    assert!(value.to_string().len() > 64 * 1024);
+    stack
+}
+
+fn spawner_with_species(host: &EventHost, species: &str, count: u32) -> ItemStack {
+    let mut stack = REINFORCED_SPAWNER.stack(host, count).unwrap();
+    stack
+        .apply_components(&Compound::from([(
+            "minecraft:lore".into(),
+            Tag::List(vec![Tag::String(
+                format!("Type: {species}").as_str().into(),
+            )]),
+        )]))
+        .unwrap();
+    stack
 }
 
 impl Host for EventHost {
@@ -270,13 +307,17 @@ impl PlayersBackend for EventHost {
 impl PlayersBackendMut for EventHost {
     fn player_break_block_naturally(
         &mut self,
-        _: PlayerRef,
+        player: PlayerRef,
         pos: [i32; 3],
         _: BlockState,
-        _: Option<&ItemStack>,
+        tool: Option<&ItemStack>,
     ) -> bool {
         assert_eq!(self.trace.last(), Some(&"edit"));
         assert_ne!(pos, LOCKED);
+        assert_eq!(
+            tool,
+            self.game.players.get(player.uuid()).unwrap().main_hand()
+        );
         self.broken.push(pos);
         true
     }
@@ -430,13 +471,21 @@ impl ModStateHost for EventHost {
 }
 impl ModStateServerHost for EventHost {
     fn edit_mod_action(&mut self, topic: &str, context: &str, proposed: &str) -> Option<String> {
+        // The host refuses payloads above this limit before invoking listeners.
+        if context.len() > 64 * 1024 || proposed.len() > 64 * 1024 {
+            return None;
+        }
         self.trace.push("edit");
         self.events.push((
             topic.into(),
             serde_json::from_str(context).unwrap(),
             serde_json::from_str(proposed).unwrap(),
         ));
-        self.reply.as_ref().map(Value::to_string)
+        if self.reply_unchanged {
+            Some(proposed.to_owned())
+        } else {
+            self.reply.as_ref().map(Value::to_string)
+        }
     }
     fn schedule_task(&mut self, delay: u32, _: u64) -> Result<TaskId, ScheduleError> {
         assert_eq!(delay, 2);
@@ -499,10 +548,31 @@ fn geo_generation_edits_saved_zeros_and_is_only_dispatched_for_new_reserves() {
 #[test]
 fn explosive_tool_edits_only_additional_breaks_after_the_ordinary_blast() {
     let _phase = PhaseOwner::scope(ModPhase::World);
-    for reply in [None, Some(json!([SECOND, PRIMARY, AFTER_EDIT, LOCKED]))] {
-        let accepted = reply.is_some();
+    for (large, unchanged, reply, broken) in [
+        (false, false, None, &[][..]),
+        (
+            false,
+            false,
+            Some(json!([SECOND, PRIMARY, AFTER_EDIT, LOCKED])),
+            &[SECOND, AFTER_EDIT][..],
+        ),
+        (true, true, None, &[FIRST, SECOND][..]),
+        (true, false, None, &[][..]),
+        (
+            true,
+            false,
+            Some(json!([SECOND, AFTER_EDIT])),
+            &[SECOND, AFTER_EDIT][..],
+        ),
+    ] {
         let mut host = EventHost::new(reply);
+        host.reply_unchanged = unchanged;
         let stack = EXPLOSIVE_PICKAXE.stack(&host, 1).unwrap();
+        let stack = if large {
+            with_large_components(&host, stack)
+        } else {
+            stack
+        };
         let player = host.game.join(1, 1);
         player.slots.insert(0, stack);
         player.persistent_data.insert(
@@ -537,14 +607,16 @@ fn explosive_tool_edits_only_additional_breaks_after_the_ordinary_blast() {
         assert_eq!(host.events[0].0, "slimefun:explosive_tool_break_blocks");
         assert_eq!(host.events[0].1["primary"], json!(PRIMARY));
         assert_eq!(host.events[0].2, json!([FIRST, SECOND]));
-        assert_eq!(
-            host.broken.as_slice(),
-            if accepted {
-                &[SECOND, AFTER_EDIT][..]
-            } else {
-                &[]
-            }
-        );
+        let item = &host.events[0].1["item_in_hand"];
+        if large {
+            assert_eq!(
+                item,
+                &json!({"id": EXPLOSIVE_PICKAXE.material(), "count": 1, "components_omitted": true})
+            );
+        } else {
+            assert!(item["components_nbt"].is_string());
+        }
+        assert_eq!(host.broken, broken);
     }
 }
 
@@ -620,19 +692,8 @@ fn placer_keeps_original_ordinary_item_and_consumes_one_only_after_the_event_and
 fn placer_replaces_the_spawner_handlers_species_using_the_edited_item_components() {
     let _phase = PhaseOwner::scope(ModPhase::World);
     let mut host = EventHost::new(None);
-    let spawner = |species: &str, count| {
-        let mut stack = REINFORCED_SPAWNER.stack(&host, count).unwrap();
-        let patch = Compound::from([(
-            "minecraft:lore".into(),
-            Tag::List(vec![Tag::String(
-                format!("Type: {species}").as_str().into(),
-            )]),
-        )]);
-        stack.apply_components(&patch).unwrap();
-        stack
-    };
-    let original = spawner("Pig", 3);
-    let replacement = spawner("Zombie", 1);
+    let original = spawner_with_species(&host, "Pig", 3);
+    let replacement = spawner_with_species(&host, "Zombie", 1);
     host.reply = crate::item_action::stack_value(&host, &replacement);
     host.original_material = MATERIALS[4];
     host.game
@@ -677,4 +738,87 @@ fn placer_replaces_the_spawner_handlers_species_using_the_edited_item_components
             )]),
         )]))
     );
+}
+
+#[test]
+fn placer_dispatches_an_oversized_original_without_losing_its_spawner_species() {
+    let _phase = PhaseOwner::scope(ModPhase::World);
+    for (unchanged, edited_species, reply) in [
+        (true, None, None),
+        (false, None, None),
+        (false, Some("Zombie"), None),
+        (
+            false,
+            None,
+            Some(json!({"id": "minecraft:spawner", "count": 2, "components_omitted": true})),
+        ),
+    ] {
+        let mut host = EventHost::new(reply);
+        host.reply_unchanged = unchanged;
+        let original = with_large_components(&host, spawner_with_species(&host, "Pig", 3));
+        if let Some(species) = edited_species {
+            host.reply =
+                crate::item_action::stack_value(&host, &spawner_with_species(&host, species, 1));
+        }
+        host.original_material = MATERIALS[4];
+        host.game
+            .level
+            .block_entity(SOURCE)
+            .with_items(9)
+            .items
+            .as_mut()
+            .unwrap()
+            .slots[0] = Some(original.clone());
+        let event = DispenserSelectedEvent {
+            dimension: WORLD,
+            pos: SOURCE,
+            target: TARGET,
+            slot: 0,
+            stack: &original,
+            viewed: false,
+            cancelled: false,
+        };
+        let placer = Placers::default();
+        assert_eq!(placer.selected(&mut host, &event), Flow::Cancel);
+        assert_eq!(host.events.len(), 1);
+        assert_eq!(
+            host.events[0].2,
+            json!({
+                "id": "minecraft:spawner", "count": 1, "components_omitted": true,
+            })
+        );
+        assert_eq!(host.source_items()[0], Some(original.clone()));
+        placer.due(
+            &mut host,
+            &ScheduledTaskEvent {
+                id: TaskId(71),
+                owner: "slimefun",
+                token: 0,
+            },
+            &Mutex::default(),
+        );
+        let expected = if unchanged {
+            Some("minecraft:pig")
+        } else {
+            edited_species.map(|_| "minecraft:zombie")
+        };
+        if let Some(species) = expected {
+            assert_eq!(host.source_items()[0], original.shrink(1));
+            assert_eq!(host.placed_material.as_deref(), Some("minecraft:spawner"));
+            assert_eq!(
+                host.spawner_data,
+                Some(Compound::from([(
+                    "SpawnData".into(),
+                    Tag::compound([(
+                        "entity",
+                        Tag::compound([("id", Tag::String(species.into()))])
+                    )]),
+                )]))
+            );
+        } else {
+            assert_eq!(host.source_items()[0], Some(original));
+            assert!(host.spawner_data.is_none());
+            assert_eq!(host.trace, ["edit"]);
+        }
+    }
 }

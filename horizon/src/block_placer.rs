@@ -522,12 +522,12 @@ fn edit_placement(
         "block_placer": event.pos,
         "target": event.target,
     });
-    crate::item_action::edit_output(
+    crate::item_action::edit_bounded_stack(
         host,
         "slimefun:block_placer_place",
         context,
-        Some(&original),
-    )?
+        &original,
+    )
 }
 
 impl Attempt {
