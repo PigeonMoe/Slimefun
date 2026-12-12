@@ -194,7 +194,7 @@ pub(crate) fn lore(id: &str) -> Option<Tag> {
     ])]))
 }
 
-fn product(id: &str) -> Option<(Kind, &'static Research)> {
+pub(crate) fn product(id: &str) -> Option<(Kind, &'static Research)> {
     if id.starts_with("ORGANIC_FOOD_") {
         PRODUCE
             .iter()

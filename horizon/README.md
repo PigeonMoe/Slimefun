@@ -27,6 +27,12 @@
 
 Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact`。找到匹配的多方块机器后，事件会提供玩家 UUID `player`、维度 ID `dimension`、机器 ID `multiblock`、点击坐标 `position` 与点击面偏移 `face`。返回 `Flow::Cancel` 会阻止机器处理本次点击，并消耗该次交互。
 
+附属插件可通过 `mod_action_pre` 监听 `slimefun:block_place` 和 `slimefun:block_break`。玩家放置支持的 Slimefun 方块时，事件在领地保护和物品使用许可通过后派发，取消会保留手中物品。玩家破坏已有 Slimefun 标记的方块时，事件先于 Slimefun 工具处理、拆除和掉落派发，取消会保留方块。两者提供 `player`、`dimension`、`position`、方块材料 `block`、Slimefun 方块 ID `slimefun_block` 和物品 `item`。放置的 `item` 是当时准备放置的物品堆叠，破坏的 `item` 是玩家主手（空手时为 `null`）。自然移除、自动放置和普通原版方块不会触发这两项事件。
+
+`slimefun:player_right_click` 通过 `mod_action_edit` 提供 `use_item` 和 `use_block`，每个字段可以是 `default`、`allow` 或 `deny`。两个字段分别控制本次点击的物品及方块行为。取消或无效回复会把两个字段设为 `deny`，原有保护拒绝继续有效。上下文提供 `action`（`RIGHT_CLICK_BLOCK` 或 `RIGHT_CLICK_AIR`）、`player`、`dimension`、`hand`（`MAIN_HAND` 或 `OFF_HAND`）、`position`、`face`、`block`、`slimefun_block`、`slimefun_item` 和 `item`；缺失对象均为 `null`。空气点击没有方块行为。Debug Fish 仍由专门的监听器处理。
+
+当前 SDK 没有空手对空气的服务端交互回调。对方块点击后短时间内收到的同玩家、同手、同维度、同物品补续请求沿用该次点击结果，仅派发一次事件。物品组件编码过长时，事件仍提供物品 ID 和数量。
+
 攀岩镐在玩家右击可攀爬的侧面时发布 `slimefun:climbing_pick_launch`。附属插件可通过 `mod_action_edit` 读取玩家 UUID、维度、方块坐标 `position`、镐的 ID `pick` 和带组件的物品 `item`。结果为 XYZ 速度数组，允许修改三个方向。取消起跳会保留四游戏刻的冷却，镐的耐久与玩家的下落距离保持原值。双持和材质提示使用玩家选择的语言。
 
 台锯和自动淘金机会在扣料前通过 `mod_action_edit` 发送 `slimefun:multiblock_craft`。上下文包含 `player`、`dimension`、`multiblock`、`position` 和 `input` 物品数组。输入和结果使用带 `id` 和 `count` 的物品对象。可选的 `components_nbt` 是 SDK 将组件复合标签编码成的网络 NBT 字节，再做标准 Base64 编码。替换结果须能作为一个合法物品堆叠写入，两个 JSON 文档各限 64 KiB。取消时会保留原料。自动淘金机的 `null` 结果表示淘洗完成后没有产物。

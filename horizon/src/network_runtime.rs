@@ -345,6 +345,22 @@ pub(crate) struct NetworkPlacement {
     pub(crate) guide: Arc<crate::guide::Guide>,
 }
 
+pub(crate) const PLACEMENT_CARRIERS: &[&str] = &[
+    "minecraft:player_head",
+    "minecraft:daylight_detector",
+    "minecraft:furnace",
+    "minecraft:hopper",
+    "minecraft:smoker",
+    "minecraft:enchanting_table",
+    "minecraft:dropper",
+    "minecraft:dispenser",
+];
+
+pub(crate) fn placeable_item(id: &str) -> Option<Kind> {
+    Component::for_item(id)?;
+    network_item(id)
+}
+
 #[mod_api::horizon_part]
 impl ItemPart for NetworkPlacement {
     fn use_on(&self, host: HostSide<'_>, event: &mut UseOnEvent<'_>) -> Option<InteractionResult> {
