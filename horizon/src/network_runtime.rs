@@ -36,7 +36,7 @@ mod energy_store;
 mod cargo_menu;
 #[path = "cargo_topology.rs"]
 mod cargo_topology;
-pub(crate) use cargo_topology::paper_text;
+pub(crate) use cargo_topology::{paper_model_data, paper_text, same_text as same_paper_text};
 #[path = "network_discovery.rs"]
 mod network_discovery;
 #[path = "network_paper_order.rs"]

@@ -1004,12 +1004,12 @@ fn opposite_on_axis(
 }
 
 fn shaped_dispenser_fits(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     slots: &[Option<ItemStack>; 9],
     output: &ItemStack,
 ) -> Result<bool, Refusal> {
-    let resource = ItemResource::of(output);
-    let limit = crate::factory::max_stack(host, &resource);
+    let mut fit = output_chest::PaperFit::new(output);
+    let limit = crate::factory::max_stack(host, &ItemResource::of(output));
     for item in slots {
         // Paper's virtual dispenser simulates container returns for all three
         // workbenches. The Magic Workbench does not return them when it pays.
@@ -1020,9 +1020,11 @@ fn shaped_dispenser_fits(
             },
             None => None,
         };
-        if remainder.as_ref().is_none_or(|stack| {
-            resource.matches(stack) && limit.saturating_sub(stack.count()) >= output.count()
-        }) {
+        let amount = remainder.as_ref().map_or(0, ItemStack::count);
+        let current_limit = remainder.as_ref().map_or(0, |stack| {
+            crate::factory::max_stack(host, &ItemResource::of(stack))
+        });
+        if fit.add_slot(host, remainder.as_ref(), amount, current_limit, limit) {
             return Ok(true);
         }
     }

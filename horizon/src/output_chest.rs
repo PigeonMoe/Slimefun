@@ -191,20 +191,141 @@ pub(crate) fn paper_fitting_slots(
 ) -> Option<usize> {
     let handler = level.capability(host, &ITEMS, pos, None)?;
     let slots = handler.size(host);
-    let probe = stack.map(|stack| (ItemResource::of(stack), stack.count()));
-    // InvUtils.fits accepts one empty or compatible slot. AIR only finds empty slots.
-    (0..slots)
-        .any(|slot| {
-            let Some(current) = handler.resource(host, slot) else {
-                return true;
-            };
-            probe.as_ref().is_some_and(|(probe, count)| {
-                probe.matches(current.as_stack())
-                    && handler.capacity(host, slot, probe).saturating_sub(handler.amount(host, slot))
-                        >= *count
-            })
-        })
-        .then_some(slots)
+    let Some(stack) = stack else {
+        return (0..slots)
+            .any(|slot| handler.resource(host, slot).is_none())
+            .then_some(slots);
+    };
+    let mut fit = PaperFit::new(stack);
+    for slot in 0..slots {
+        let current = handler.resource(host, slot);
+        let amount = current.as_ref().map_or(0, |_| handler.amount(host, slot));
+        let current_limit = current
+            .as_ref()
+            .map_or(0, |current| handler.capacity(host, slot, current));
+        let output_limit = handler.capacity(host, slot, &fit.resource);
+        if fit.add_slot(
+            host,
+            current.as_ref().map(ItemResource::as_stack),
+            amount,
+            current_limit,
+            output_limit,
+        ) {
+            return Some(slots);
+        }
+    }
+    None
+}
+
+/// Dough admits one empty slot or one comparable pile with room. The actual
+/// insertion may use several slots, but still requires exact Minecraft components.
+pub(crate) struct PaperFit<'a> {
+    stack: &'a ItemStack,
+    resource: ItemResource,
+    paper_eligible: bool,
+    exact_room: u32,
+}
+
+impl<'a> PaperFit<'a> {
+    pub(crate) fn new(stack: &'a ItemStack) -> Self {
+        Self {
+            stack,
+            resource: ItemResource::of(stack),
+            paper_eligible: false,
+            exact_room: 0,
+        }
+    }
+
+    pub(crate) fn add_slot(
+        &mut self,
+        host: &dyn ServerHost,
+        current: Option<&ItemStack>,
+        amount: u32,
+        current_limit: u32,
+        output_limit: u32,
+    ) -> bool {
+        self.paper_eligible |= current.is_none_or(|current| {
+            current_limit.saturating_sub(amount) >= self.stack.count()
+                && paper_can_stack(host, current, self.stack)
+        });
+        if current.is_none_or(|current| self.resource.matches(current)) {
+            self.exact_room = self
+                .exact_room
+                .saturating_add(output_limit.saturating_sub(amount));
+        }
+        self.paper_eligible && self.exact_room >= self.stack.count()
+    }
+}
+
+fn paper_can_stack(host: &dyn ServerHost, a: &ItemStack, b: &ItemStack) -> bool {
+    let has_meta =
+        |item: &ItemStack| item.components().is_some() || item.damage_component().is_some();
+    if a.item() != b.item() || has_meta(a) != has_meta(b) || a.damage() != b.damage() {
+        return false;
+    }
+    if matches!(
+        a.item().id(host).as_str(),
+        "minecraft:leather_helmet"
+            | "minecraft:leather_chestplate"
+            | "minecraft:leather_leggings"
+            | "minecraft:leather_boots"
+            | "minecraft:leather_horse_armor"
+    ) && leather_color(a) != leather_color(b)
+    {
+        return false;
+    }
+    let same_name = match (
+        component(a, "minecraft:custom_name"),
+        component(b, "minecraft:custom_name"),
+    ) {
+        (Some(a), Some(b)) => crate::network_runtime::same_paper_text(host, a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    let a_lore = lore(a);
+    let b_lore = lore(b);
+    same_name
+        && crate::network_runtime::paper_model_data(a)
+            == crate::network_runtime::paper_model_data(b)
+        && enchantments(a) == enchantments(b)
+        && a_lore.len() == b_lore.len()
+        && a_lore
+            .iter()
+            .zip(b_lore)
+            .all(|(a, b)| crate::network_runtime::same_paper_text(host, a, b))
+}
+
+fn component<'a>(stack: &'a ItemStack, key: &str) -> Option<&'a Tag> {
+    stack.components()?.as_nbt().get(&key.into())
+}
+
+fn leather_color(stack: &ItemStack) -> i32 {
+    match component(stack, "minecraft:dyed_color") {
+        Some(Tag::Int(color)) => *color,
+        Some(color) => match color.get("rgb") {
+            Some(Tag::Int(color)) => *color,
+            _ => 0xa06540,
+        },
+        None => 0xa06540,
+    }
+}
+
+fn enchantments(stack: &ItemStack) -> Option<&Compound> {
+    let Tag::Compound(data) = component(stack, "minecraft:enchantments")? else {
+        return None;
+    };
+    let levels = match data.get(&"levels".into()) {
+        Some(Tag::Compound(levels)) => levels,
+        _ => data,
+    };
+    (!levels.is_empty()).then_some(levels)
+}
+
+fn lore(stack: &ItemStack) -> &[Tag] {
+    match component(stack, "minecraft:lore") {
+        Some(Tag::List(lines)) => lines,
+        _ => &[],
+    }
 }
 
 pub(crate) fn try_deposit_with_extra(
@@ -459,6 +580,65 @@ mod tests {
                 [5, 64, -3]
             ],
         );
+    }
+
+    #[test]
+    fn dough_compares_visible_item_meta_and_ignores_other_components() {
+        let mut host = FakeHost::new();
+        let leather = Kind::Vanilla("minecraft:leather_helmet");
+        host.registries
+            .resolve_items([Identifier::parse(leather.id()).unwrap()])
+            .unwrap();
+        let plain = leather.stack(&host, 1).unwrap();
+        let meta = |key: &str, value: Tag| {
+            let mut item = plain.clone();
+            item.apply_components(&Compound::from([(key.into(), value)]))
+                .unwrap();
+            item
+        };
+        let hidden = meta(
+            "minecraft:custom_data",
+            Tag::compound([("marker", Tag::Int(1))]),
+        );
+        assert!(!paper_can_stack(&host, &plain, &hidden));
+        let other_hidden = meta(
+            "minecraft:custom_data",
+            Tag::compound([("marker", Tag::Int(2))]),
+        );
+        assert!(paper_can_stack(&host, &hidden, &other_hidden));
+        assert!(!ItemResource::of(&hidden).matches(&other_hidden));
+
+        for (key, first, second) in [
+            ("minecraft:custom_model_data", Tag::Int(10), Tag::Int(11)),
+            (
+                "minecraft:dyed_color",
+                Tag::Int(0x112233),
+                Tag::Int(0x332211),
+            ),
+            (
+                "minecraft:custom_name",
+                Tag::String("first".into()),
+                Tag::String("second".into()),
+            ),
+            (
+                "minecraft:lore",
+                Tag::List(vec![Tag::String("first".into())]),
+                Tag::List(vec![Tag::String("second".into())]),
+            ),
+            (
+                "minecraft:enchantments",
+                Tag::compound([("minecraft:unbreaking", Tag::Int(1))]),
+                Tag::compound([("minecraft:unbreaking", Tag::Int(2))]),
+            ),
+        ] {
+            assert!(
+                !paper_can_stack(&host, &meta(key, first), &meta(key, second)),
+                "{key}"
+            );
+        }
+        let mut damaged = hidden.clone();
+        damaged.set_damage(1);
+        assert!(!paper_can_stack(&host, &hidden, &damaged));
     }
 
     #[test]

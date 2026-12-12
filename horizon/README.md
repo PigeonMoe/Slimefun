@@ -25,6 +25,8 @@
 
 磨石与增强工作台优先使用已标记的输出箱，其次使用发射器。受保护的发射器会检查领地权限，产物空间不足时回滚库存变更。支持的自定义物品使用原来的 `slimefun:slimefun_item` 持久键和原始 ID。
 
+筛选输出箱时，已占用的槽位按 Dough 比较材质、损伤、皮革色、数字模型、附魔、名称和物品说明。实际入库仍要求物品组件完全相同。候选箱中的隐藏数据不同、空余容量又不足以完整收下用来探测的产物时，机器会继续检查下一只箱。
+
 Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact`。找到匹配的多方块机器后，事件会提供玩家 UUID `player`、维度 ID `dimension`、机器 ID `multiblock`、点击坐标 `position` 与点击面偏移 `face`。返回 `Flow::Cancel` 会阻止机器处理本次点击，并消耗该次交互。
 
 玩家登录并完成旧研究和 GPS 数据导入后，会通过 `mod_action_edit` 发布 `slimefun:async_profile_load`。Horizon 在游戏线程上处理这一步。上下文和提案的 `player` 都是同一个带连字符的 UUID。附属插件可编辑提案中的研究键集合 `researches` 和按 ID 保存的航点 `waypoints`。玩家 UUID 不可替换，未注册的研究、不合法的坐标和超过事件大小限制的档案都保留原值。取消编辑仍会加载原档案。保存航点失败时会一并撤销本次研究和背包更改。

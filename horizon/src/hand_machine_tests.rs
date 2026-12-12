@@ -963,6 +963,69 @@ fn original_output(host: &CraftHost, recipe: SingleRecipe) -> ItemStack {
     recipe.output.kind.stack(host, recipe.output.count).unwrap()
 }
 
+#[test]
+fn output_chest_uses_dough_eligibility_without_merging_hidden_components() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let mut host = CraftHost::new("minecraft:oak_log", None);
+    let level = host.active_level;
+    let hidden = |host: &CraftHost, count, marker| {
+        let mut stack = host.stock("minecraft:diamond", count);
+        stack
+            .apply_components(&Compound::from([(
+                "minecraft:custom_data".into(),
+                Tag::compound([("machine_tag", Tag::Int(marker))]),
+            )]))
+            .unwrap();
+        stack
+    };
+    let output = hidden(&host, 4, 1);
+    let different = hidden(&host, 60, 2);
+    let exact = hidden(&host, 62, 1);
+    host.chest(FIRST, vec![Some(different.clone()), Some(exact.clone())]);
+    host.chest(SECOND, vec![None]);
+
+    // Dough accepts the hidden-data pile, but only two items can actually be inserted.
+    assert_eq!(
+        output_chest::paper_output_chest(&mut host, level, CAULDRON, Some(&output)),
+        Some((SECOND, 1))
+    );
+    assert_eq!(
+        host.slots(FIRST),
+        [Some(different.clone()), Some(exact.clone())]
+    );
+
+    // The same Paper probe now admits the first chest, with four exact spaces
+    // split across two other piles. The hidden-data pile must stay untouched.
+    host.inventory(
+        FIRST,
+        vec![Some(different.clone()), Some(exact.clone()), Some(exact)],
+    );
+    let (destination, slots) =
+        output_chest::paper_output_chest(&mut host, level, CAULDRON, Some(&output)).unwrap();
+    assert_eq!((destination, slots), (FIRST, 3));
+    let _: Result<(), ()> = (&mut host as &mut dyn ServerHost).transaction(|host, tx| {
+        assert_eq!(
+            crate::machine::deposit_into(
+                host,
+                tx,
+                level,
+                destination,
+                0..slots,
+                &output,
+                output.count()
+            ),
+            0
+        );
+        Ok(())
+    });
+    let full = hidden(&host, 64, 1);
+    assert_eq!(
+        host.slots(FIRST),
+        [Some(different), Some(full.clone()), Some(full)]
+    );
+    assert_eq!(host.slots(SECOND), [None]);
+}
+
 fn shaped_recipes() -> [(Machine, CraftingRecipe); 3] {
     let heavy_cream = crate::recipes::crafting()
         .find(|recipe| recipe.output.kind == crate::medical::HEAVY_CREAM)
