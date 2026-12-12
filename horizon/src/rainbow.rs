@@ -191,12 +191,14 @@ pub(super) fn block(id: &str) -> Option<(usize, Rainbow)> {
 }
 
 pub(crate) fn register(registrar: &mut dyn mod_api::Registrar) {
-    for family in &BLOCKS {
-        for index in [0, 2, 3] {
-            let key = registrar.item_key(family[index].kind.material());
-            registrar.item_part(key, placed::Placement);
-        }
+    for carrier in placement_carriers() {
+        let key = registrar.item_key(carrier);
+        registrar.item_part(key, placed::Placement);
     }
+}
+
+pub(crate) fn placement_carriers() -> impl Iterator<Item = &'static str> {
+    BLOCKS.iter().flat_map(|family| [0, 2, 3].map(|index| family[index].kind.material()))
 }
 
 pub(crate) fn item(id: &str) -> Option<Kind> {

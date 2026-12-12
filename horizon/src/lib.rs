@@ -34,6 +34,7 @@ mod bee_wings;
 mod beheading;
 mod block_placer;
 mod block_drops;
+mod block_events;
 mod book_binder;
 mod circuits;
 mod climbing_pick;
@@ -146,6 +147,8 @@ struct Slimefun {
     magnets: infused::Magnets,
     settings: Mutex<Settings>,
     item_clicks: item_clicks::ItemClicks,
+    block_event_clicks: block_events::Clicks,
+    block_event_placements: Arc<block_events::Placements>,
     climbing: climbing_pick::Climbing,
     snacks: snacks::Snacks,
     jet_boots: sneak_equipment::Task<jet_boots::JetBoots>,
@@ -196,6 +199,8 @@ impl Default for Slimefun {
             magnets: infused::Magnets::default(),
             settings: Mutex::new(Settings::default()),
             item_clicks: item_clicks::ItemClicks::default(),
+            block_event_clicks: block_events::Clicks::default(),
+            block_event_placements: Arc::default(),
             climbing: climbing_pick::Climbing::default(),
             snacks: snacks::Snacks::default(),
             jet_boots: sneak_equipment::Task::default(),
@@ -571,18 +576,10 @@ impl Hooks for Slimefun {
         let chest = registrar.item_key("minecraft:chest");
         registrar.item_part(chest, output_chest::ChestPlacement);
         inventory_destruction::register(registrar);
-        for id in [
-            "minecraft:player_head",
-            "minecraft:daylight_detector",
-            "minecraft:furnace",
-            "minecraft:hopper",
-            "minecraft:smoker",
-            "minecraft:enchanting_table",
-            "minecraft:dropper",
-            "minecraft:dispenser",
-        ]
-        .into_iter()
-        .chain(network_runtime::PLAIN_CARRIERS.iter().copied())
+        for id in network_runtime::PLACEMENT_CARRIERS
+            .iter()
+            .copied()
+            .chain(network_runtime::PLAIN_CARRIERS.iter().copied())
         {
             let key = registrar.item_key(id);
             registrar.item_part(
@@ -612,6 +609,7 @@ impl Hooks for Slimefun {
         auto_crafter::register(registrar);
         self.universal.register(registrar);
         talismans::register(registrar);
+        block_events::register(registrar, self.block_event_placements.clone());
     }
 
     fn register_configs(&self, _: HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
@@ -659,6 +657,26 @@ impl Hooks for Slimefun {
         let Some(level) = player.entity().level(host) else {
             return Flow::Continue;
         };
+        if !event.cancelled {
+            let placed = block_events::placed_id(host, level, event.pos);
+            let hand = mod_api::ItemPlace::PlayerHand {
+                player: player.uuid(),
+                hand: Hand::Main,
+            };
+            let held = hand.stack(host);
+            if let Some(id) = placed
+                && block_events::break_action(host, player, event.pos, event.state, id, held.as_ref())
+                    == Flow::Cancel
+            {
+                return Flow::Cancel;
+            }
+            if held
+                .as_ref()
+                .is_some_and(|stack| self.guide.refuses_stack_use(host, player, stack))
+            {
+                return Flow::Cancel;
+            }
+        }
         self.talismans.caveman(host, player, level, event.state, &self.rolls);
         if event.cancelled {
             return Flow::Continue;
@@ -911,6 +929,7 @@ impl Hooks for Slimefun {
             .replace_piglin_drop(host, event.piglin, &self.rolls)
     }
 
+    #[listener(priority = -100, receive_cancelled)]
     fn entity_place(
         &self,
         host: &mut dyn ServerHost,
@@ -919,6 +938,11 @@ impl Hooks for Slimefun {
         let Some(player) = host.players().acting_player() else {
             return Flow::Continue;
         };
+        if event.cancelled {
+            return self
+                .block_event_placements
+                .finish(host, event, player, &self.guide);
+        }
         let Some(level) = player.entity().level(host) else {
             return Flow::Continue;
         };
@@ -929,13 +953,15 @@ impl Hooks for Slimefun {
             _ => ancient_altar::denies_placement(host, level, event.pos),
         };
         if denied {
+            self.block_event_placements.forget(player.uuid());
             let _ = player.tell(
                 host,
                 Text::literal("You cannot place blocks on an Ancient Pedestal."),
             );
             Flow::Cancel
         } else {
-            Flow::Continue
+            self.block_event_placements
+                .finish(host, event, player, &self.guide)
         }
     }
 
@@ -1483,6 +1509,7 @@ impl Hooks for Slimefun {
         let HostSide::Server(host) = host else {
             return Flow::Continue;
         };
+        self.block_event_placements.forget(event.click.player);
         if let Some(held) = event.click.stack
             && (grappling_hook::GRAPPLING_HOOK.matches(host, held)
                 || seismic_axe::SEISMIC_AXE.matches(host, held)
@@ -1490,12 +1517,42 @@ impl Hooks for Slimefun {
         {
             self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
         }
-        if event.cancelled {
-            return Flow::Continue;
-        }
         let Some(player) = host.player(event.click.player) else {
             return Flow::Continue;
         };
+        let target_level = player.entity().level(host);
+        if !event
+            .click
+            .stack
+            .is_some_and(|held| debug_fish::DEBUG_FISH.matches(host, held))
+        {
+            let block = target_level
+                .and_then(|level| level.block(host, event.click.pos))
+                .map(|block| block.id(host));
+            let clicked_id = target_level
+                .and_then(|level| block_events::placed_id(host, level, event.click.pos));
+            let prior = |value| if event.cancelled { TriState::False } else { value };
+            let (item, block) = block_events::block_click(
+                host,
+                event.click,
+                block.as_deref(),
+                clicked_id,
+                prior(*event.use_item),
+                prior(*event.use_block),
+            );
+            self.block_event_clicks
+                .remember(host, event.click, item == TriState::False);
+            if !event.cancelled {
+                *event.use_item = item;
+                *event.use_block = block;
+                if item == TriState::False && block == TriState::False {
+                    return Flow::Continue;
+                }
+            }
+        }
+        if event.cancelled {
+            return Flow::Continue;
+        }
         if debug_fish::held(host, event.click.hand, event.click.stack) {
             self.item_clicks.record_block_use(host, event.click.player, event.click.hand, event.click.stack.unwrap());
             if *event.use_item != TriState::False && *event.use_block != TriState::False {
@@ -1548,15 +1605,15 @@ impl Hooks for Slimefun {
         {
             *event.use_item = TriState::False;
         }
-        if *event.use_block == TriState::False {
-            return Flow::Continue;
-        }
-        if nether_goo::stop_sign_use(host, player, event) {
+        if *event.use_block != TriState::False
+            && *event.use_item != TriState::False
+            && nether_goo::stop_sign_use(host, player, event)
+        {
             *event.cancellation_result = InteractionResult::Fail;
             return Flow::Cancel;
         }
         let fertilizer = infernal_bonemeal::use_on(host, player, event);
-        if fertilizer == Flow::Cancel || *event.use_block == TriState::False {
+        if fertilizer == Flow::Cancel {
             return fertilizer;
         }
         if *event.use_item != TriState::False && let Some(held) = event.click.stack {
@@ -1641,14 +1698,16 @@ impl Hooks for Slimefun {
             return Flow::Cancel;
         }
         let dimension = network_runtime::dimension_name(&event.click.dimension);
-        if event.click.hand == Hand::Main
-            && let Some(level) = player.entity().level(host)
+        if *event.use_block != TriState::False
+            && event.click.hand == Hand::Main
+            && let Some(level) = target_level
             && refuses_placed_use(&self.guide, host, player, level, event.click.pos, dimension)
         {
             *event.cancellation_result = InteractionResult::Fail;
             return Flow::Cancel;
         }
-        if event.click.hand == Hand::Main
+        if *event.use_block != TriState::False
+            && event.click.hand == Hand::Main
             && let Some(level) = player.entity().level(host)
             && (auto_crafter::use_at(
                 &self.guide,
@@ -1704,7 +1763,7 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if event.click.hand != Hand::Main {
+        if event.click.hand != Hand::Main || *event.use_block == TriState::False {
             return Flow::Continue;
         }
         if self.composters.use_at(
@@ -1778,7 +1837,7 @@ impl Hooks for Slimefun {
         Flow::Continue
     }
 
-    #[listener(priority = -100)]
+    #[listener(priority = -100, receive_cancelled)]
     fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
         let HostSide::Server(host) = host else {
             return Flow::Continue;
@@ -1786,6 +1845,18 @@ impl Hooks for Slimefun {
         let Some(player) = host.player(event.click.player) else {
             return Flow::Continue;
         };
+        let continuation = self.block_event_clicks.take(host, event.click);
+        let denied = continuation == Some(true)
+            || (continuation.is_none()
+                && !debug_fish::DEBUG_FISH.matches(host, event.click.stack)
+                && block_events::air_click(host, event.click, event.cancelled) == TriState::False);
+        if event.cancelled {
+            return Flow::Continue;
+        }
+        if denied {
+            *event.cancellation_result = InteractionResult::Pass;
+            return Flow::Cancel;
+        }
         if debug_fish::held(host, event.click.hand, Some(event.click.stack)) {
             let blocked = self.item_clicks.consume_fallthrough(
                 host, event.click.player, event.click.hand, event.click.stack,
@@ -1947,6 +2018,8 @@ impl Hooks for Slimefun {
         event: &mut mod_api::PlayerLoggedOutEvent<'_>,
     ) {
         self.item_clicks.logout(event.player);
+        self.block_event_clicks.forget(event.player);
+        self.block_event_placements.forget(event.player);
         self.grapple.abandon(host, event.player);
         self.jet_boots.forget(host, event.player);
         self.jetpacks.forget(host, event.player);
@@ -2504,6 +2577,8 @@ impl Hooks for Slimefun {
         self.debug_fish.clear();
         self.profiler.clear();
         self.item_clicks.clear();
+        self.block_event_clicks.clear();
+        self.block_event_placements.clear();
         self.climbing.clear();
         self.snacks.clear();
         self.jet_boots.clear();
@@ -2859,10 +2934,10 @@ mod tests {
                 parts_installation::block_key,
             },
             prelude::{
-                BlockEntitiesHost, ConfigHost, EntitiesBackend, ItemsBackendMut, ItemsHost,
+                BlockEntitiesHost, ConfigHost, ConfigServerHost, EntitiesBackend, ItemsBackendMut, ItemsHost,
                 KeysBackend, KeysHost, LevelsBackend, ModStateHost, ModStateServerHost,
                 PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut,
-                PlayersHost,
+                PlayersHost, ServicesServerHost,
             },
             testing::FakeHost,
         };
@@ -2899,6 +2974,10 @@ mod tests {
             crouching: bool,
             veto: bool,
             events: Vec<serde_json::Value>,
+            click_events: Vec<(serde_json::Value, serde_json::Value)>,
+            click_reply: Option<serde_json::Value>,
+            block_events: Vec<(String, serde_json::Value)>,
+            marked_output: bool,
             handler_messages: Vec<Text>,
         }
 
@@ -2918,21 +2997,34 @@ mod tests {
             Fixture,
             except(block_entities, config, items, keys, mod_state, players)
         );
-        mod_api::impl_server_host_areas!(Fixture, except(mod_state));
+        mod_api::impl_server_host_areas!(Fixture, except(config, mod_state, services));
         mod_api::impl_backend_areas!(Fixture, except(entities, keys, levels, players));
         mod_api::impl_backend_mut_areas!(Fixture, except(items, players));
         impl PlayersClientBackend for Fixture {}
         impl PlayersClientBackendMut for Fixture {}
 
         impl BlockEntitiesHost for Fixture {
-            fn block_entity(&self, _: LevelRef, _: [i32; 3]) -> Option<BlockEntityRef> {
-                None
+            fn block_entity(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockEntityRef> {
+                self.game.block_entity(level, pos)
             }
+
+            fn block_entity_saved_attachment(
+                &self, _: BlockEntityRef, namespace: &str, name: &str,
+            ) -> Option<mod_api::Compound> {
+                (self.marked_output && namespace == "slimefun" && name == "output_chest")
+                    .then(|| mod_api::Compound::from([("placed".into(), mod_api::Tag::Byte(1))]))
+            }
+        }
+        impl ServicesServerHost for Fixture {
+            fn players(&self) -> &dyn mod_api::Players { &self.game.players }
         }
         impl ConfigHost for Fixture {
             fn dimension(&self) -> &'static str {
                 "minecraft:overworld"
             }
+        }
+        impl ConfigServerHost for Fixture {
+            fn server_monotonic_millis(&self) -> u64 { 0 }
         }
         impl PlayersHost for Fixture {
             fn player(&self, uuid: u128) -> Option<PlayerRef> {
@@ -3013,7 +3105,17 @@ mod tests {
             }
         }
         impl ModStateServerHost for Fixture {
+            fn edit_mod_action(&mut self, topic: &str, context: &str, result: &str) -> Option<String> {
+                assert_eq!(topic, "slimefun:player_right_click");
+                self.click_events.push((serde_json::from_str(context).unwrap(), serde_json::from_str(result).unwrap()));
+                Some(self.click_reply.as_ref().map_or_else(|| result.to_owned(), serde_json::Value::to_string))
+            }
+
             fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+                if matches!(topic, "slimefun:block_place" | "slimefun:block_break") {
+                    self.block_events.push((topic.into(), serde_json::from_str(payload).unwrap()));
+                    return self.veto;
+                }
                 assert_eq!(topic, "slimefun:multiblock_interact");
                 assert!(self.handler_messages.is_empty());
                 self.events.push(serde_json::from_str(payload).unwrap());
@@ -3037,16 +3139,16 @@ mod tests {
         let mut game = FakeHost::new();
         game.registries
             .resolve_items(
-                ["minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material()]
+                ["minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(), items::OUTPUT_CHEST.material()]
                     .map(|id| Identifier::parse(id).unwrap()),
             )
             .unwrap();
         game.join(1, 1).persistent_data.insert(
             "PlayerPersisted".into(),
-            mod_api::Tag::compound([(
-                format!("slimefun:{}", zombie_pills::RESEARCH.id).as_str(),
-                mod_api::Tag::Byte(1),
-            )]),
+            mod_api::Tag::compound([
+                (format!("slimefun:{}", zombie_pills::RESEARCH.id).as_str(), mod_api::Tag::Byte(1)),
+                (format!("slimefun:{}", recipes::CHEST_RESEARCH.id).as_str(), mod_api::Tag::Byte(1)),
+            ]),
         );
         let slimefun = Slimefun::default();
         let mut host = Fixture {
@@ -3056,6 +3158,10 @@ mod tests {
             crouching: true,
             veto: true,
             events: Vec::new(),
+            click_events: Vec::new(),
+            click_reply: None,
+            block_events: Vec::new(),
+            marked_output: false,
             handler_messages: Vec::new(),
         };
         let click = |host: &mut Fixture, hand, mut use_block, mut use_item, cancelled, stack| {
@@ -3183,6 +3289,90 @@ mod tests {
         );
         assert_eq!(host.events.len(), 1);
         assert_eq!(host.handler_messages.len(), 1);
+
+        host.events.clear();
+        host.handler_messages.clear();
+        host.veto = true;
+        host.click_reply = Some(serde_json::json!({"use_item": "deny", "use_block": "allow"}));
+        assert_eq!(click(&mut host, Hand::Main, TriState::Default, TriState::Default, false, Some(&pills)),
+            (Flow::Cancel, InteractionResult::Consume));
+        assert_eq!(host.events.len(), 1);
+        let (context, _) = host.click_events.last().unwrap();
+        assert_eq!(context["slimefun_item"], "MAGICAL_ZOMBIE_PILLS");
+
+        host.events.clear();
+        host.click_reply = Some(serde_json::json!({"use_item": "allow", "use_block": "deny"}));
+        assert_eq!(click(&mut host, Hand::Main, TriState::Default, TriState::Default, false, Some(&pills)),
+            (Flow::Cancel, InteractionResult::Fail));
+        assert!(host.events.is_empty());
+        assert_eq!(click(&mut host, Hand::Main, TriState::Default, TriState::False, false, Some(&pills)),
+            (Flow::Continue, InteractionResult::Pass));
+        assert!(host.events.is_empty());
+
+        let player = host.player(1).unwrap();
+        let air = mod_api::ItemClick::from(mod_api::__private::built::ItemClick {
+            side: LogicalSide::Server,
+            dimension: LevelDimension::Overworld,
+            pos: POS,
+            hand: Hand::Main,
+            stack: &pills,
+            player: 1,
+            player_entity_id: 1,
+        });
+        host.click_reply = Some(serde_json::json!({"use_item": "deny", "use_block": "allow"}));
+        for continuation in [true, false] {
+            let count = host.click_events.len();
+            let mut result = InteractionResult::Pass;
+            let flow = slimefun.right_click_item(HostSide::Server(&mut host), &mut RightClickItemEvent {
+                click: &air, cancellation_result: &mut result, cancelled: false,
+            });
+            assert_eq!((flow, result), (Flow::Cancel, InteractionResult::Pass));
+            assert_eq!(host.click_events.len(), count + usize::from(!continuation));
+        }
+        let (context, proposal) = host.click_events.last().unwrap();
+        assert_eq!(context["action"], "RIGHT_CLICK_AIR");
+        assert_eq!(context["position"], serde_json::Value::Null);
+        assert_eq!(proposal["use_block"], "deny");
+
+        let stack = items::OUTPUT_CHEST.stack(&host, 2).unwrap();
+        let state = BlockStateRecord::new(host.block_key("minecraft:chest").unwrap(), 0).into();
+        let capture = mod_api::BlockItemPlacePreEvent {
+            stack: &stack, player, pos: POS, clicked_pos: [0, 63, 0], state, face: mod_api::BlockFace::Up,
+        };
+        let mut placement = mod_api::EntityPlaceEvent {
+            placer: Some(player.entity()), pos: mod_api::BlockPos::new(0, 64, 0), state,
+            placed_against: state, placement: mod_api::Placement::Single, cancelled: true,
+        };
+        let pending = &slimefun.block_event_placements;
+        pending.capture(&mut host, &capture);
+        assert_eq!(pending.finish(&mut host, &placement, player, &slimefun.guide), Flow::Continue);
+        placement.cancelled = false;
+        assert_eq!(pending.finish(&mut host, &placement, player, &slimefun.guide), Flow::Continue);
+        assert!(host.block_events.is_empty());
+        pending.capture(&mut host, &capture);
+        assert_eq!(pending.finish(&mut host, &placement, player, &slimefun.guide), Flow::Cancel);
+        let (topic, payload) = host.block_events.last().unwrap();
+        assert_eq!(topic, "slimefun:block_place");
+        assert_eq!(payload["slimefun_block"], "OUTPUT_CHEST");
+        assert_eq!(payload["item"]["count"], 2);
+
+        host.blocks = &[(POS, "minecraft:chest")];
+        host.game.level.block_entity(POS);
+        host.game.players.acting = Some(player.uuid());
+        host.marked_output = true;
+        let mut experience = None;
+        let mut breaking = mod_api::BreakBlockEvent { pos: POS, state, exp_to_drop: &mut experience, cancelled: true };
+        assert_eq!(slimefun.break_block(&mut host, &mut breaking), Flow::Continue);
+        assert_eq!(host.block_events.len(), 1);
+        breaking.cancelled = false;
+        assert_eq!(slimefun.break_block(&mut host, &mut breaking), Flow::Cancel);
+        let (topic, payload) = host.block_events.last().unwrap();
+        assert_eq!(topic, "slimefun:block_break");
+        assert_eq!(payload["block"], "minecraft:chest");
+        assert_eq!(payload["item"], serde_json::Value::Null);
+        host.marked_output = false;
+        let level = host.level;
+        assert_eq!(block_events::placed_id(&mut host, level, POS), None);
     }
 
     #[test]
