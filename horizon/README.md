@@ -39,6 +39,12 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 
 该事件覆盖 `GOLD_PAN_USE`、`CHRISTMAS_PRESENT_OPENED`、`EASTER_EGG_OPENED`、`BROKEN_SPAWNER_DROP`、`MULTIBLOCK_MACHINE_OVERFLOW`、`CARGO_OVERFLOW` 和 `ANCIENT_PEDESTAL_PLACE_ITEM`。取消溢出掉落会保留机器或货运已入库的部分，并结束本次掉落。祭坛基座按 Paper 顺序先从生存玩家手中扣除一件物品，取消时基座保持为空。获准的祭坛物品通过 Horizon 的投影实体显示，跨维度投影随目标区块加载。
 
+古代祭坛完成仪式时发送 `slimefun:ancient_altar_craft`。上下文提供发起人 UUID `player`、`dimension` 和祭坛坐标 `position`，提案为产物堆叠。旧版存档中未记录发起人的仪式使用 `null`。取消会解除祭坛和基座的锁定，已经消耗的材料仍视为已使用。
+
+冷藏器发送 `slimefun:cooler_feed_player`，上下文包含 `player`、冷藏器物品 `cooler` 和饮料所在的 `slot`。附属插件可取消饮用，或替换用于计算药效的药水。获准时只清空原饮料所在的槽，取消时不清空。
+
+护符发送 `slimefun:talisman_activate`，上下文含 `player`、实际触发的护符 `talisman`、护符模板 `item`、所在的 `storage` 和 `consumable`。提案的 `prevent_consumption` 默认为 `false`。设为 `true` 可以保留消耗型护符。取消会阻止护符本身的消耗、消息和直接效果。Paper 在外层监听器中执行的触发后处理仍会继续，包括铁砧修复与追加经验。
+
 `[options]` 的 `drop-block-creative` 默认为 `true`。设为 `false` 时，创造模式破坏远古工艺机器不掉落机器本身，机器菜单中原本会直接掉落的物品照常掉落。
 
 ## 覆盖范围

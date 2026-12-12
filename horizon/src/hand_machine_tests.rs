@@ -31,20 +31,23 @@ const FIRST: [i32; 3] = [4, 63, 8];
 const SECOND: [i32; 3] = [5, 63, 9];
 const SAW_CHEST: [i32; 3] = [5, 64, 9];
 
-struct CraftHost {
+pub(crate) struct CraftHost {
     game: FakeHost,
     response: Option<Value>,
     calls: Vec<(Value, Value, u32)>,
     spawn_calls: Vec<(Value, Value)>,
     cancel_spawn: bool,
     spawn_response: Option<String>,
-    active_level: LevelRef,
+    pub(crate) auxiliary_response: Option<Option<String>>,
+    pub(crate) auxiliary_actions: Vec<(String, Value, Value)>,
+    pub(crate) reject_entity: bool,
+    pub(crate) active_level: LevelRef,
     level_loaded: bool,
     chests: Vec<[i32; 3]>,
     dispenser: Option<[i32; 3]>,
     dispenser_at_event: Option<Vec<Option<ItemStack>>>,
     locked: bool,
-    drops: Vec<([f64; 3], ItemStack, u32)>,
+    pub(crate) drops: Vec<([f64; 3], ItemStack, u32)>,
     tasks: Vec<(u32, TaskId)>,
     sounds: Vec<String>,
     messages: Vec<Text>,
@@ -231,6 +234,9 @@ impl LevelsBackendMut for CraftHost {
         delay: u32,
     ) -> Result<Option<EntityRef>, StackWriteError> {
         assert_eq!(level, self.active_level);
+        if self.reject_entity {
+            return Ok(None);
+        }
         self.drops.push(([x, y, z], stack, delay));
         Ok(Some(EntityRef::new(level.epoch(), 2)))
     }
@@ -315,6 +321,20 @@ impl ModStateServerHost for CraftHost {
                     .unwrap_or_else(|| proposed.to_owned())
             });
         }
+        if matches!(
+            topic,
+            "slimefun:ancient_altar_craft" | "slimefun:cooler_feed_player"
+        ) {
+            self.auxiliary_actions.push((
+                topic.to_owned(),
+                serde_json::from_str(context).unwrap(),
+                serde_json::from_str(proposed).unwrap(),
+            ));
+            return self
+                .auxiliary_response
+                .clone()
+                .unwrap_or_else(|| Some(proposed.to_owned()));
+        }
         assert_eq!(topic, "slimefun:multiblock_craft");
         assert!(self.tasks.is_empty() && self.drops.is_empty() && self.sounds.is_empty());
         self.calls.push((
@@ -346,7 +366,7 @@ impl ModStateServerHost for CraftHost {
 }
 
 impl CraftHost {
-    fn new(input: &str, response: Option<Value>) -> Self {
+    pub(crate) fn new(input: &str, response: Option<Value>) -> Self {
         mod_api::__private::initialize().unwrap();
         let mut game = FakeHost::new();
         game.registries
@@ -358,6 +378,9 @@ impl CraftHost {
                     "minecraft:gravel",
                     "minecraft:flint",
                     "minecraft:magma_block",
+                    "minecraft:player_head",
+                    "minecraft:potion",
+                    "minecraft:splash_potion",
                     crate::items::SULFATE.material(),
                 ]
                 .into_iter()
@@ -406,6 +429,9 @@ impl CraftHost {
             spawn_calls: Vec::new(),
             cancel_spawn: false,
             spawn_response: None,
+            auxiliary_response: None,
+            auxiliary_actions: Vec::new(),
+            reject_entity: false,
             active_level,
             level_loaded: true,
             chests: Vec::new(),
@@ -435,7 +461,7 @@ impl CraftHost {
         self.game.players.get(1).unwrap().main_hand().unwrap()
     }
 
-    fn stock(&self, id: &str, count: u32) -> ItemStack {
+    pub(crate) fn stock(&self, id: &str, count: u32) -> ItemStack {
         ItemStack::new(
             self.item_key(&Identifier::parse(id).unwrap()).unwrap(),
             count,

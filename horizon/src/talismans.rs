@@ -855,15 +855,22 @@ impl Talismans {
         let Some(level) = player.level(host) else {
             return false;
         };
-        if !chance(host, level, &WHIRLWIND, rolls) || !present(host, player, &WHIRLWIND) {
+        if !chance(host, level, &WHIRLWIND, rolls) {
             return false;
         }
+        let Some(approved) = activate(host, player, &WHIRLWIND, false) else {
+            return false;
+        };
+        // Paper reflects the projectile in the caller when trigger() finds a
+        // talisman, even if the plugin event suppressed its damage cancellation.
         if !host.return_player_damage_projectile(player) {
             return false;
         }
-        let actionbar = self.0.lock().unwrap().actionbar;
-        notify(host, player, &WHIRLWIND, actionbar);
-        true
+        if approved {
+            let actionbar = self.0.lock().unwrap().actionbar;
+            notify(host, player, &WHIRLWIND, actionbar);
+        }
+        approved
     }
 
     pub(crate) fn hunter_drops(
@@ -881,12 +888,17 @@ impl Talismans {
         let Some(level) = host.level(host.dimension()) else {
             return;
         };
-        if !chance(host, level, &HUNTER, rolls) || !present(host, player, &HUNTER) {
+        if !chance(host, level, &HUNTER, rolls) {
             return;
         }
-        // Paper sends the activation even when every drop is protected.
-        let actionbar = self.0.lock().unwrap().actionbar;
-        notify(host, player, &HUNTER, actionbar);
+        let Some(approved) = activate(host, player, &HUNTER, false) else {
+            return;
+        };
+        // Paper's listener adds drops outside the cancellable activation.
+        if approved {
+            let actionbar = self.0.lock().unwrap().actionbar;
+            notify(host, player, &HUNTER, actionbar);
+        }
         event.bonus_drops.extend(hunter_copies(
             host,
             event.kind,
@@ -914,7 +926,7 @@ impl Talismans {
         };
         if !chance(host, level, &CAVEMAN, rolls)
             || living.effect(host, haste).is_some()
-            || !present(host, player, &CAVEMAN)
+            || activate(host, player, &CAVEMAN, false) != Some(true)
         {
             return;
         }
@@ -956,7 +968,9 @@ impl Talismans {
         let fortune = enchantment(host, &tool, "minecraft:fortune");
         // Paper tries Miner first, then Farmer, always against the original event drops.
         for talisman in talismans.into_iter().flatten() {
-            if !chance(host, level, talisman, rolls) || !present(host, player, talisman) {
+            if !chance(host, level, talisman, rolls)
+                || activate(host, player, talisman, false).is_none()
+            {
                 continue;
             }
             let amount = fortune_amount(fortune, false, &block, |bound| {
@@ -1055,6 +1069,7 @@ impl Talismans {
                     .next(host, level, candidates.len() as u32)
                     .and_then(|index| candidates.get(index as usize).cloned())
                 && chance(host, level, &MAGICIAN, rolls)
+                && let Some(approved) = activate(host, player, &MAGICIAN, false)
             {
                 let output = if loose_book {
                     book_extra
@@ -1062,13 +1077,15 @@ impl Talismans {
                     &mut *enchants
                 };
                 set_enchantment(output, selected);
-                notify(host, player, &MAGICIAN, rules.actionbar);
+                if approved {
+                    notify(host, player, &MAGICIAN, rules.actionbar);
+                }
             }
         }
 
         if !enchants.iter().any(|(id, _)| id == "minecraft:silk_touch")
             && host.enchantment_supports("minecraft:fortune", input.item())
-            && activated(host, player, level, &WIZARD, rolls)
+            && let Some(approved) = rolled_activation(host, player, level, &WIZARD, rolls)
         {
             for (_, level_value) in enchants.iter_mut() {
                 if *level_value > 1 && rolls.next(host, level, 100).is_some_and(|roll| roll < 40) {
@@ -1077,7 +1094,9 @@ impl Talismans {
             }
             if let Some(bonus) = rolls.next(host, level, 3) {
                 set_enchantment(enchants, ("minecraft:fortune".into(), bonus + 3));
-                notify(host, player, &WIZARD, rules.actionbar);
+                if approved {
+                    notify(host, player, &WIZARD, rules.actionbar);
+                }
             }
         }
     }
@@ -1104,7 +1123,9 @@ impl Talismans {
             return false;
         }
         let activated = host.transaction(|host, _| {
-            consume_carried(host, player, spec)?;
+            activate(host, player, spec, true)
+                .filter(|approved| *approved)
+                .ok_or(())?;
             let effect = ActiveEffect::new(effect, 3600, 4, true, true, true);
             living.add_effect(host, &effect).then_some(()).ok_or(())
         });
@@ -1126,7 +1147,9 @@ impl Talismans {
         let Some(level) = player.level(host) else {
             return false;
         };
-        if !chance(host, level, &ANGEL, rolls) || !present(host, player, &ANGEL) {
+        if !chance(host, level, &ANGEL, rolls)
+            || activate(host, player, &ANGEL, false) != Some(true)
+        {
             return false;
         }
         let actionbar = self.0.lock().unwrap().actionbar;
@@ -1149,7 +1172,7 @@ impl Talismans {
         };
         if !chance(host, level, &TRAVELLER, rolls)
             || living.effect(host, speed).is_some()
-            || !present(host, player, &TRAVELLER)
+            || activate(host, player, &TRAVELLER, false) != Some(true)
         {
             return;
         }
@@ -1168,10 +1191,12 @@ impl Talismans {
     ) -> i32 {
         if amount > 0
             && let Some(level) = player.level(host)
-            && activated(host, player, level, &WISE, rolls)
+            && let Some(approved) = rolled_activation(host, player, level, &WISE, rolls)
         {
-            let actionbar = self.0.lock().unwrap().actionbar;
-            notify(host, player, &WISE, actionbar);
+            if approved {
+                let actionbar = self.0.lock().unwrap().actionbar;
+                notify(host, player, &WISE, actionbar);
+            }
             amount.saturating_mul(2)
         } else {
             amount
@@ -1286,6 +1311,7 @@ fn can_activate(dimension: &str, spec: &Talisman, data: &mod_api::Compound) -> b
         && research::unlocked(data, spec.research)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StorageSlot {
     Inventory(u32),
     EnderChest(u32),
@@ -1307,18 +1333,50 @@ fn carried_talisman(
         .map(|(slot, stack)| (StorageSlot::EnderChest(slot), stack))
 }
 
-fn consume_carried(
+/// Returns whether the cancellable activation ran once a usable talisman was
+/// found. Paper's trigger() still reports a match if the event was cancelled.
+fn activate(
     host: &mut dyn ServerHost,
     player: PlayerRef,
     spec: &Talisman,
-) -> Result<(), ()> {
-    let (slot, current) = carried_talisman(host, player, spec).ok_or(())?;
-    let remainder = current.shrink(1);
-    match slot {
-        StorageSlot::Inventory(slot) => player.set_inventory_slot(host, slot, remainder),
-        StorageSlot::EnderChest(slot) => player.set_ender_chest_slot(host, slot, remainder),
+    consumable: bool,
+) -> Option<bool> {
+    if !learned(host, player, spec) {
+        return None;
     }
-    .map_err(|_| ())
+    let (slot, current) = carried_talisman(host, player, spec)?;
+    let (kind, storage) = match slot {
+        StorageSlot::Inventory(_) => (spec.normal, "inventory"),
+        StorageSlot::EnderChest(_) => (spec.ender, "ender_chest"),
+    };
+    let template = kind.stack(host, 1)?;
+    let context = serde_json::json!({
+        "player": crate::pm_profile::uuid_string(player.uuid()),
+        "talisman": kind.id(),
+        "item": crate::item_action::stack_value(host, &template)?,
+        "storage": storage,
+        "consumable": consumable,
+    });
+    let proposal = r#"{"prevent_consumption":false}"#;
+    let result = host.edit_mod_action("slimefun:talisman_activate", &context.to_string(), proposal);
+    let Some(prevent_consumption) = result
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .and_then(|result| result.get("prevent_consumption")?.as_bool())
+    else {
+        return Some(false);
+    };
+    if consumable && !prevent_consumption {
+        if carried_talisman(host, player, spec) != Some((slot, current.clone())) {
+            return None;
+        }
+        let remainder = current.shrink(1);
+        match slot {
+            StorageSlot::Inventory(slot) => player.set_inventory_slot(host, slot, remainder),
+            StorageSlot::EnderChest(slot) => player.set_ender_chest_slot(host, slot, remainder),
+        }
+        .ok()?;
+    }
+    Some(true)
 }
 
 fn first_matching(
@@ -1333,14 +1391,18 @@ fn first_matching(
         .min_by_key(|(slot, _)| *slot)
 }
 
-fn activated(
-    host: &dyn ServerHost,
+fn rolled_activation(
+    host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
     spec: &Talisman,
     rolls: &Rolls,
-) -> bool {
-    present(host, player, spec) && chance(host, level, spec, rolls)
+) -> Option<bool> {
+    if present(host, player, spec) && chance(host, level, spec, rolls) {
+        activate(host, player, spec, false)
+    } else {
+        None
+    }
 }
 
 fn chance(host: &dyn Host, level: LevelRef, spec: &Talisman, rolls: &Rolls) -> bool {

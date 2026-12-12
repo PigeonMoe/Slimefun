@@ -3,7 +3,7 @@
 use mod_api::{ActiveEffect, HostTransaction, PlayerEntityDamagePreEvent, ServerHost};
 
 use super::{
-    COMMON_TALISMAN, LUMP_3, Talisman, Talismans, chance, consume_carried, infused, notify, recipe,
+    COMMON_TALISMAN, LUMP_3, Talisman, Talismans, activate, chance, infused, notify, recipe,
 };
 use crate::{
     items::{GILDED_IRON, REINFORCED_ALLOY_INGOT, item},
@@ -171,7 +171,9 @@ pub(crate) fn react(
             continue;
         }
         let granted = host.transaction(|host, _| {
-            consume_carried(host, player, talisman)?;
+            activate(host, player, talisman, true)
+                .filter(|approved| *approved)
+                .ok_or(())?;
             let effect = ActiveEffect::new(key, ticks, amplifier, true, true, true);
             living.add_effect(host, &effect).then_some(()).ok_or(())
         });

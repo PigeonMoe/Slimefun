@@ -4,9 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{Host, HostTransaction, ItemStack, PlayerRef, ServerHost, Tag, TaskId};
 
-use super::{
-    COMMON_TALISMAN, LUMP_3, Talisman, Talismans, consume_carried, infused, learned, notify, recipe,
-};
+use super::{COMMON_TALISMAN, LUMP_3, Talisman, Talismans, activate, infused, notify, recipe};
 use crate::{
     hologram_projector::colored_lore,
     items::{Kind, item},
@@ -113,36 +111,39 @@ impl Repairs {
         let Some(player) = host.player(uuid) else {
             return;
         };
-        if !learned(host, player, &TALISMAN) {
-            return;
-        }
-
         // Anvil succeeds on every Paper roll. Consumption precedes identifying the
         // target, but a supported target only pays if its next-tick job can be queued.
-        let Ok(pending) = host.transaction(|host, _| -> Result<_, ()> {
-            consume_carried(host, player, &TALISMAN)?;
+        let Ok((approved, pending)) = host.transaction(|host, _| -> Result<_, ()> {
+            let approved = activate(host, player, &TALISMAN, true).ok_or(())?;
+            // The repair runs in the Paper listener after trigger(), including
+            // when the activation itself was cancelled.
             let Some(slot) = repair_slot(host, player, inventory_slot, stack) else {
-                return Ok(None);
+                return Ok((approved, None));
             };
             let id = host.schedule_task(1, 0).map_err(|_| ())?;
             let mut stack = stack.clone();
             stack.set_damage(0);
-            Ok(Some((
-                id,
-                Repair {
-                    player,
-                    slot,
-                    stack,
-                },
-            )))
+            Ok((
+                approved,
+                Some((
+                    id,
+                    Repair {
+                        player,
+                        slot,
+                        stack,
+                    },
+                )),
+            ))
         }) else {
             return;
         };
         if let Some((id, repair)) = pending {
             self.0.lock().unwrap().insert(id, repair);
         }
-        let actionbar = talismans.0.lock().unwrap().actionbar;
-        notify(host, player, &TALISMAN, actionbar);
+        if approved {
+            let actionbar = talismans.0.lock().unwrap().actionbar;
+            notify(host, player, &TALISMAN, actionbar);
+        }
     }
 
     pub(crate) fn due(&self, host: &mut dyn ServerHost, owner: &str, id: TaskId) {
@@ -197,12 +198,14 @@ mod tests {
         BackendMutRef, BackendRef, Compound, Identifier, PlayerDataRefusal, ScheduleError, Text,
         TextFormError, TransactionSeal,
         prelude::{
-            ConfigHost, ItemsHost, ModStateServerHost, PlayersBackend, PlayersBackendMut,
-            PlayersClientBackend, PlayersHost,
+            ConfigHost, ItemsHost, KeysBackend, ModStateServerHost, PlayersBackend,
+            PlayersBackendMut, PlayersClientBackend, PlayersHost,
         },
         testing::{FakeHost, FakeJournal},
         wire::{Reader, Writer},
     };
+
+    use serde_json::{Value, json};
 
     const PLAYER: u128 = 23;
     const TASK: TaskId = TaskId(67);
@@ -220,6 +223,8 @@ mod tests {
         selected: usize,
         scheduled: Vec<u32>,
         messages: usize,
+        activation_edit: Option<Option<String>>,
+        activations: Vec<(Value, Value)>,
     }
 
     impl Host for AnvilHost {
@@ -234,7 +239,7 @@ mod tests {
     }
     mod_api::impl_host_areas!(AnvilHost, except(config, items, players));
     mod_api::impl_server_host_areas!(AnvilHost, except(mod_state));
-    mod_api::impl_backend_areas!(AnvilHost, except(players));
+    mod_api::impl_backend_areas!(AnvilHost, except(keys, players));
     mod_api::impl_backend_mut_areas!(AnvilHost, except(players));
     impl mod_api::Backend for AnvilHost {}
     impl mod_api::BackendMut for AnvilHost {}
@@ -249,6 +254,12 @@ mod tests {
     impl ItemsHost for AnvilHost {
         fn item_key(&self, id: &Identifier) -> Option<mod_api::ItemKey> {
             self.identity.item_key(id)
+        }
+    }
+
+    impl KeysBackend for AnvilHost {
+        fn item_key_id(&self, key: mod_api::ItemKey) -> String {
+            self.identity.item_key_id(key)
         }
     }
 
@@ -311,6 +322,22 @@ mod tests {
     }
 
     impl ModStateServerHost for AnvilHost {
+        fn edit_mod_action(
+            &mut self,
+            topic: &str,
+            context: &str,
+            proposal: &str,
+        ) -> Option<String> {
+            assert_eq!(topic, "slimefun:talisman_activate");
+            self.activations.push((
+                serde_json::from_str(context).unwrap(),
+                serde_json::from_str(proposal).unwrap(),
+            ));
+            self.activation_edit
+                .clone()
+                .unwrap_or_else(|| Some(proposal.to_owned()))
+        }
+
         fn transaction_open(&mut self) -> TransactionSeal {
             self.journal.open((self.slots.clone(), self.ender.clone()))
         }
@@ -375,6 +402,7 @@ mod tests {
 
     #[test]
     fn repair_uses_the_captured_slot_one_tick_later_and_preserves_the_snapshot() {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let (mut host, snapshot) = fixture();
         let ordinary = ANVIL_TALISMAN.stack(&host, 2).unwrap();
         let ender = ENDER_ANVIL_TALISMAN.stack(&host, 2).unwrap();
@@ -408,6 +436,7 @@ mod tests {
 
     #[test]
     fn ender_payment_respects_research_and_rolls_back_if_scheduling_fails() {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let (mut host, snapshot) = fixture();
         let talismans = Talismans::default();
         let repairs = Repairs::default();
@@ -462,5 +491,36 @@ mod tests {
         assert_eq!(normal.inputs[3..6], [ANVIL, Some(COMMON_TALISMAN), ANVIL]);
         assert_eq!(ender.research.id, "ender_talismans");
         assert_eq!(ender.inputs[4], Some(ANVIL_TALISMAN));
+    }
+
+    #[test]
+    fn anvil_talisman_can_preserve_its_charges_or_cancel_activation_without_losing_the_repair() {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (response, notices) in [
+            (None, 0),
+            (Some(json!({"prevent_consumption":true}).to_string()), 1),
+        ] {
+            let (mut host, snapshot) = fixture();
+            let talismans = Talismans::default();
+            let repairs = Repairs::default();
+            host.ender
+                .insert(1, ENDER_ANVIL_TALISMAN.stack(&host, 2).unwrap());
+            host.activation_edit = Some(response);
+            repairs.broke(&mut host, &talismans, PLAYER, 4, &snapshot);
+            assert_eq!(host.ender[&1].count(), 2);
+            assert_eq!(host.messages, notices);
+            assert_eq!(host.scheduled, [1]);
+            let [(context, proposal)] = host.activations.as_slice() else {
+                panic!("expected one activation");
+            };
+            assert_eq!(context["player"], crate::pm_profile::uuid_string(PLAYER));
+            assert_eq!(context["talisman"], ENDER_ANVIL_TALISMAN.id());
+            assert_eq!(context["item"]["count"], 1);
+            assert_eq!(context["storage"], "ender_chest");
+            assert_eq!(context["consumable"], true);
+            assert_eq!(*proposal, json!({"prevent_consumption":false}));
+            repairs.due(&mut host, "slimefun", TASK);
+            assert_eq!(host.slots[&4].damage(), 0);
+        }
     }
 }
