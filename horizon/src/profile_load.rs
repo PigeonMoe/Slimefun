@@ -9,6 +9,7 @@ use mod_api::{Compound, HostTransaction, PlayerRef, ServerHost, Tag};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    backpacks::profile_edit::{Bags, Snapshot},
     gps_waypoints::{self, Waypoint},
     pm_profile, research,
 };
@@ -19,6 +20,8 @@ struct Profile {
     player: String,
     researches: BTreeSet<String>,
     waypoints: BTreeMap<String, Waypoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backpacks: Option<Bags>,
 }
 
 fn registered() -> BTreeSet<String> {
@@ -65,7 +68,8 @@ pub(crate) fn loaded(host: &mut dyn ServerHost, player: PlayerRef) {
         return;
     };
     let known = registered();
-    let before = Profile {
+    let (snapshot, backpacks) = Snapshot::capture(host, uuid).unzip();
+    let mut before = Profile {
         player: pm_profile::uuid_string(uuid),
         researches: known
             .iter()
@@ -73,7 +77,14 @@ pub(crate) fn loaded(host: &mut dyn ServerHost, player: PlayerRef) {
             .cloned()
             .collect(),
         waypoints: std::mem::take(&mut points.entries),
+        backpacks,
     };
+    // A large or unavailable bag collection must never suppress research and GPS edits.
+    if before.backpacks.is_some()
+        && serde_json::to_string(&before).is_ok_and(|s| s.len() > 64 * 1024)
+    {
+        before.backpacks = None;
+    }
     let Ok(proposed) = serde_json::to_string(&before) else {
         return;
     };
@@ -94,6 +105,16 @@ pub(crate) fn loaded(host: &mut dyn ServerHost, player: PlayerRef) {
     if before == after || stage_researches(&mut data, &known, &before, &after).is_none() {
         return;
     }
+    let changes = match (&before.backpacks, &after.backpacks) {
+        (Some(old), Some(new)) if old != new => {
+            let Some(changes) = snapshot.and_then(|snapshot| snapshot.stage(host, old, new)) else {
+                return;
+            };
+            Some(changes)
+        }
+        (None, Some(_)) => return,
+        _ => None,
+    };
     let research_changed = before.researches != after.researches;
     let points_changed = before.waypoints != after.waypoints;
     if points_changed && !points.replace_entries(after.waypoints) {
@@ -101,7 +122,10 @@ pub(crate) fn loaded(host: &mut dyn ServerHost, player: PlayerRef) {
     }
     // Player data is journalled. The external waypoint write is the last step:
     // an I/O refusal must also roll back changes to research.
-    let _ = host.transaction(|host, _| {
+    let _ = host.transaction(|host, tx| {
+        if let Some(changes) = changes {
+            changes.apply(host, tx)?;
+        }
         if research_changed {
             player.set_persistent_data(host, data).map_err(|_| ())?;
         }
@@ -121,6 +145,7 @@ mod tests {
             player: pm_profile::uuid_string(id),
             researches: BTreeSet::from([key.to_owned()]),
             waypoints: BTreeMap::new(),
+            backpacks: None,
         }
     }
 
@@ -211,8 +236,25 @@ mod dispatch_tests {
             self.game.backend_mut()
         }
     }
-    mod_api::impl_host_areas!(Listener);
-    mod_api::impl_server_host_areas!(Listener, except(config, mod_state));
+    mod_api::impl_host_areas!(Listener, except(mod_state));
+    impl mod_api::prelude::ModStateHost for Listener {
+        fn attachments(&mut self) -> &mut dyn mod_api::AttachmentStore {
+            &mut self.game.attachments
+        }
+    }
+    mod_api::impl_server_host_areas!(Listener, except(config, mod_state, players));
+    impl mod_api::prelude::PlayersServerHost for Listener {
+        fn player_frozen_handover(&self, _: u128) -> Option<u128> {
+            None
+        }
+        fn player_transfer_profile_generation(
+            &self,
+            _: u128,
+            _: &mod_api::Identifier,
+        ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
+            Ok(None)
+        }
+    }
 
     impl ConfigServerHost for Listener {
         fn world_data_files(&self) -> &dyn ConfigFiles {
@@ -221,7 +263,10 @@ mod dispatch_tests {
     }
 
     impl ConfigFiles for Listener {
-        fn read(&self, _: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
+        fn read(&self, path: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
+            if !path.as_str().starts_with("waypoints/") {
+                return Err(ConfigFileError::NotFound);
+            }
             self.waypoints
                 .lock()
                 .unwrap()
@@ -251,6 +296,14 @@ mod dispatch_tests {
     }
 
     impl ModStateServerHost for Listener {
+        fn server_attachment_entries(
+            &self,
+            id: &mod_api::Identifier,
+            prefix: &str,
+            max: u32,
+        ) -> Result<Compound, mod_api::AttachmentError> {
+            self.game.server_attachment_entries(id, prefix, max)
+        }
         fn transaction_open(&mut self) -> TransactionSeal {
             self.game.transaction_open()
         }
@@ -273,6 +326,12 @@ mod dispatch_tests {
                 edited.player
             );
             self.snapshots.push(serde_json::from_str(proposal).unwrap());
+            edited
+                .backpacks
+                .as_mut()
+                .unwrap()
+                .entry(0)
+                .or_insert_with(|| vec![serde_json::Value::Null; 9]);
             edited.researches.insert("slimefun:walking_sticks".into());
             edited.waypoints.insert(
                 "HOME".to_owned(),
@@ -292,6 +351,7 @@ mod dispatch_tests {
     #[test]
     fn failed_waypoint_io_rolls_back_research_and_the_next_load_sees_only_committed_changes() {
         mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let mut game = FakeHost::new();
         game.players.join(42, 100, game.level.level());
         let player = game.player(42).unwrap();
@@ -322,6 +382,8 @@ mod dispatch_tests {
         assert_eq!(host.snapshots.len(), 3);
         assert!(host.snapshots[1].researches.is_empty());
         assert!(host.snapshots[1].waypoints.is_empty());
+        assert!(host.snapshots[1].backpacks.as_ref().unwrap().is_empty());
+        assert_eq!(host.snapshots[2].backpacks.as_ref().unwrap()[&0].len(), 9);
         assert!(host.snapshots[2].researches.contains(key));
         assert_eq!(host.snapshots[2].waypoints["HOME"].name, "Home");
     }

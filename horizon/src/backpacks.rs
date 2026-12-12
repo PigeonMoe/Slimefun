@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod cooler;
+pub(crate) mod profile_edit;
 use cooler::COOLER;
 pub(crate) use cooler::CoolerFeed;
 
