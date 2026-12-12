@@ -598,8 +598,12 @@ impl Machine {
                         .kind
                         .stack(host, recipe.output.count)
                         .ok_or(Refusal::Unavailable)?;
-                    backpacks::prepare_craft(host, tx, player, &slots, &mut output)
-                        .map_err(Refusal::Backpack)?;
+                    if !matches!(self, Self::ArmorCrafting) {
+                        backpacks::check_workbench(host, player, &slots)
+                            .map_err(Refusal::Backpack)?;
+                        backpacks::prepare_craft(host, tx, player, &slots, &mut output)
+                            .map_err(Refusal::Backpack)?;
+                    }
                     pay_crafting_inputs(
                         host,
                         tx,

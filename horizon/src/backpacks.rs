@@ -2,7 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{LazyLock, Mutex},
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use mod_api::{
@@ -489,7 +492,7 @@ fn restored_id(host: &dyn Host, stack: &ItemStack) -> Result<BackpackId, &'stati
     }
 }
 
-fn assign_item_id(stack: &mut ItemStack, id: BackpackId) -> Result<(), &'static str> {
+pub(crate) fn assign_item_id(stack: &mut ItemStack, id: BackpackId) -> Result<(), &'static str> {
     if binding(stack)? != Binding::Blank {
         return Err("The backpack already has a different ID.");
     }
@@ -780,6 +783,87 @@ static RECORDS_ID: LazyLock<Identifier> = LazyLock::new(|| {
 
 pub(crate) struct GlobalBackpacks;
 
+pub(crate) const DEFAULT_CONFIG: &str = "\n[player-sync]\nenabled = false\n";
+static PLAYER_SYNC: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn configure(options: Option<&toml::Value>) {
+    PLAYER_SYNC.store(
+        options
+            .and_then(|config| config.get("enabled"))
+            .and_then(toml::Value::as_bool)
+            == Some(true),
+        Ordering::Relaxed,
+    );
+}
+
+fn available_generation(host: &dyn ServerHost, player: u128) -> Result<Option<u128>, String> {
+    require_unfrozen_owner(host, player)?;
+    crate::pm_profile::committed_generation(host, player)
+}
+
+fn check_owner(
+    host: &dyn ServerHost,
+    actor: u128,
+    actor_generation: Option<u128>,
+    owner: u128,
+    strict: bool,
+) -> Result<Option<u128>, String> {
+    if actor == owner {
+        return Ok(actor_generation);
+    }
+    if strict || actor_generation.is_some() || available_generation(host, owner)?.is_some() {
+        return Err("网络模式下只能使用或升级本人的背包。".into());
+    }
+    Ok(None)
+}
+
+fn accessible_generation(
+    host: &dyn ServerHost,
+    actor: u128,
+    owner: u128,
+) -> Result<Option<u128>, String> {
+    let actor_generation = available_generation(host, actor)?;
+    check_owner(
+        host,
+        actor,
+        actor_generation,
+        owner,
+        PLAYER_SYNC.load(Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn check_workbench(
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    slots: &[Option<ItemStack>; 9],
+) -> Result<(), String> {
+    check_workbench_access(host, player, slots, PLAYER_SYNC.load(Ordering::Relaxed))
+}
+
+fn check_workbench_access(
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    slots: &[Option<ItemStack>; 9],
+    strict: bool,
+) -> Result<(), String> {
+    let actor = player.uuid();
+    let generation = available_generation(host, actor)?;
+    for stack in slots.iter().flatten().filter(|stack| {
+        item_id(stack)
+            .as_deref()
+            .is_some_and(|id| id == RESTORED_BACKPACK.id() || tier(id).is_some())
+    }) {
+        match binding(stack) {
+            Ok(Binding::Named(id)) => {
+                check_owner(host, actor, generation, id.owner, strict)?;
+            }
+            Err(error) if strict || generation.is_some() => return Err(error.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn require_unfrozen_owner(host: &dyn ServerHost, owner: u128) -> Result<(), String> {
     if host.player_frozen_handover(owner).is_some() {
         return Err("背包所有者正在换服，暂时无法操作这个背包。".into());
@@ -1037,6 +1121,7 @@ fn upgrade_bound(
     if !valid_size(size) || size < old_size {
         return Err("A backpack upgrade cannot shrink its capacity.".into());
     }
+    require_unfrozen_owner(host, id.owner)?;
     let mut record =
         live_bag(host, id, old_size)?.ok_or("Restore this Paper backpack before upgrading it.")?;
     if size == old_size {
@@ -1322,8 +1407,11 @@ pub(crate) fn register(registrar: &mut dyn Registrar) {
             return None;
         }
         let stack = at.stack(host)?;
+        let ItemPlace::PlayerHand { player, .. } = *at else {
+            return None;
+        };
         let (id, bag) = held_record(host, &stack)?;
-        let generation = crate::pm_profile::committed_generation(host, id.owner).ok()?;
+        let generation = accessible_generation(host, player, id.owner).ok()?;
         Some(Box::new(BackpackInventory {
             at: at.clone(),
             id,
@@ -1372,14 +1460,14 @@ impl BackpackInventory {
     }
 
     fn current_generation(&self, host: &dyn ServerHost) -> bool {
-        if !crate::pm_profile::committed_generation(host, self.id.owner)
+        let ItemPlace::PlayerHand { player, .. } = self.at else {
+            return false;
+        };
+        if !accessible_generation(host, player, self.id.owner)
             .is_ok_and(|active| active == self.generation)
         {
             return false;
         }
-        let ItemPlace::PlayerHand { player, .. } = self.at else {
-            return false;
-        };
         let open = VIEWERS.lock().unwrap().get(&player).copied();
         !open.is_some_and(|open| {
             open.id == self.id
@@ -1529,7 +1617,7 @@ impl BackpackMenus {
             .find_map(|(&viewer, &open)| (open.id == id).then_some((viewer, open)));
         if let Some((viewer, open)) = viewer
             && host.menu(viewer, open.window).is_some()
-            && crate::pm_profile::committed_generation(host, id.owner)
+            && accessible_generation(host, viewer, id.owner)
                 .is_ok_and(|active| active == open.generation)
             && let Ok(Some(mut bag)) = live_bag(host, id, cooler::SIZE)
         {
@@ -1562,7 +1650,7 @@ impl BackpackMenus {
             restored_id(host, &stack)
                 .map_err(str::to_owned)
                 .and_then(|id| {
-                    require_unfrozen_owner(host, id.owner)?;
+                    accessible_generation(host, player.uuid(), id.owner)?;
                     let bag = load_bag(host, id)?.ok_or(missing)?;
                     Ok((id, bag.size))
                 })
@@ -1580,7 +1668,7 @@ impl BackpackMenus {
                         Binding::Named(id) => id.owner,
                         Binding::Blank => player.uuid(),
                     };
-                    require_unfrozen_owner(host, owner)?;
+                    accessible_generation(host, player.uuid(), owner)?;
                     let id = match binding {
                         Binding::Named(id) => id,
                         Binding::Blank => {
@@ -1595,7 +1683,7 @@ impl BackpackMenus {
             return false;
         };
         let result = target.and_then(|(id, size)| {
-            let generation = crate::pm_profile::committed_generation(host, id.owner)?;
+            let generation = accessible_generation(host, player.uuid(), id.owner)?;
             {
                 let mut viewers = VIEWERS.lock().unwrap();
                 viewers.retain(|uuid, open| host.menu(*uuid, open.window).is_some());
@@ -1874,7 +1962,8 @@ mod tests {
             .unwrap()
         };
 
-        // The owner need not be online for a borrower to see the exact committed view.
+        // A committed generation is authoritative, even when its owner is offline.
+        // A local borrower cannot acquire a fresh handle for that generation.
         host.transfer_profiles
             .insert((OWNER, section.clone()), (41, snapshot(&[ID.number, 14])));
         assert_eq!(old_handle.size(&mut host), 0);
@@ -1888,8 +1977,32 @@ mod tests {
                 .contains("当前的同步档案")
         );
 
+        let denied = BackpackInventory {
+            at: held.clone(),
+            id: ID,
+            generation: Some(41),
+            size: 9,
+            cooler: false,
+        };
+        assert_eq!(denied.amount(&mut host, 8), 0);
+        assert_eq!(
+            host.transaction(|host, tx| Ok::<_, ()>(denied.insert(
+                host,
+                tx,
+                8,
+                &ItemResource::of(&diamond),
+                2
+            ))),
+            Ok(0)
+        );
+        let head = held.stack(&mut host).unwrap();
+        host.join(OWNER, 8);
+        host.players.get_mut(OWNER).unwrap().slots.insert(0, head);
         let active = BackpackInventory {
-            at: held,
+            at: ItemPlace::PlayerHand {
+                player: OWNER,
+                hand: Hand::Main,
+            },
             id: ID,
             generation: Some(41),
             size: 9,
@@ -2543,5 +2656,49 @@ mod tests {
             Ok(Restored::AlreadyInstalled)
         );
         assert_eq!(transferred.amount(&mut host, 8), 0);
+    }
+
+    #[test]
+    fn synchronized_workbenches_check_every_backpack_and_local_tables_keep_borrowing() {
+        let mut host = fixture();
+        host.join(RECIPIENT, 7);
+        let player = (&host as &dyn Host).player(RECIPIENT).unwrap();
+        let mut slots = [const { None }; 9];
+        let mut own = SMALL_BACKPACK.stack(&host, 1).unwrap();
+        assign_item_id(
+            &mut own,
+            BackpackId {
+                owner: RECIPIENT,
+                number: 1,
+            },
+        )
+        .unwrap();
+        slots[0] = Some(own);
+        slots[4] = Some(SMALL_BACKPACK.stack(&host, 1).unwrap());
+        slots[8] = Some(bag(&host, "SMALL_BACKPACK", tagged_lines()));
+
+        assert!(check_workbench_access(&host, player, &slots, false).is_ok());
+        assert!(check_workbench_access(&host, player, &slots, true).is_err());
+        let section = Identifier::parse("slimefun:profile").unwrap();
+        host.transfer_profiles
+            .insert((OWNER, section.clone()), (11, Vec::new()));
+        assert!(check_workbench_access(&host, player, &slots, false).is_err());
+        host.transfer_profiles.remove(&(OWNER, section.clone()));
+        host.transfer_profiles
+            .insert((RECIPIENT, section), (12, Vec::new()));
+        assert!(check_workbench_access(&host, player, &slots, false).is_err());
+        slots[8] = None;
+        assert!(check_workbench_access(&host, player, &slots, true).is_ok());
+        assert_eq!(
+            accessible_generation(&host, RECIPIENT, RECIPIENT),
+            Ok(Some(12))
+        );
+
+        host.frozen_player_handovers.insert(RECIPIENT, 13);
+        assert!(check_workbench_access(&host, player, &[const { None }; 9], false).is_err());
+        host.frozen_player_handovers.remove(&RECIPIENT);
+        host.transfer_profile_refusals
+            .insert(RECIPIENT, mod_api::TransferProfileReadError::Away);
+        assert!(check_workbench_access(&host, player, &slots, true).is_err());
     }
 }

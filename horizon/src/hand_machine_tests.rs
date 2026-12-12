@@ -19,7 +19,7 @@ use mod_api::{
         BlockEntitiesBackend, BlockEntitiesHost, ConfigHost, EntitiesHost, ItemsBackend,
         ItemsBackendMut, ItemsHost, ItemsServerHost, KeysBackend, KeysHost, LevelsBackend,
         LevelsBackendMut, LevelsHost, ModStateHost, ModStateServerHost, PlayersBackend,
-        PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut, PlayersHost,
+        PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut, PlayersHost, PlayersServerHost,
     },
     testing::FakeHost,
 };
@@ -81,7 +81,7 @@ mod_api::impl_host_areas!(
         players
     )
 );
-mod_api::impl_server_host_areas!(CraftHost, except(items, mod_state));
+mod_api::impl_server_host_areas!(CraftHost, except(items, mod_state, players));
 mod_api::impl_backend_areas!(
     CraftHost,
     except(block_entities, items, keys, levels, players)
@@ -165,6 +165,20 @@ impl PlayersHost for CraftHost {
         self.game.player(uuid)
     }
 }
+impl PlayersServerHost for CraftHost {
+    fn player_frozen_handover(&self, owner: u128) -> Option<u128> {
+        self.game.player_frozen_handover(owner)
+    }
+
+    fn player_transfer_profile_generation(
+        &self,
+        owner: u128,
+        id: &Identifier,
+    ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
+        self.game.player_transfer_profile_generation(owner, id)
+    }
+}
+
 impl PlayersBackend for CraftHost {
     fn player_game_mode(&self, _: PlayerRef) -> Option<GameMode> {
         Some(self.game_mode)
@@ -412,6 +426,24 @@ impl CraftHost {
                     .flat_map(|recipe| {
                         [recipe.input.kind.material(), recipe.output.kind.material()]
                     }),
+                )
+                .chain(
+                    crate::recipes::crafting()
+                        .chain(crate::recipes::magic_crafting())
+                        .filter(|recipe| {
+                            matches!(
+                                recipe.output.kind.id(),
+                                "MEDIUM_BACKPACK" | "BOUND_BACKPACK"
+                            )
+                        })
+                        .flat_map(|recipe| {
+                            recipe
+                                .inputs
+                                .into_iter()
+                                .flatten()
+                                .chain([recipe.output.kind])
+                        })
+                        .map(crate::items::Kind::material),
                 )
                 .map(|id| Identifier::parse(id).unwrap()),
             )
@@ -1081,4 +1113,86 @@ fn rejected_edited_spawn_does_not_draw_randomness_and_cargo_is_exact() {
     );
     assert_eq!(host.drops, [(AT.map(f64::from), item, 10)]);
     assert_eq!(host.random.next_double(), expected_rng);
+}
+
+#[test]
+fn workbenches_preserve_inputs_of_borrowed_packs_when_either_player_is_synchronized() {
+    use crate::backpacks::{
+        BackpackId, BackpackStore, GlobalBackpacks, assign_item_id, stage_snapshot_bag,
+    };
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for (machine, result, size) in [
+        (Machine::Crafting, "MEDIUM_BACKPACK", 9),
+        (Machine::MagicCrafting { table: AT }, "BOUND_BACKPACK", 36),
+    ] {
+        for (actor_sync, owner_sync, handover, allowed) in [
+            (false, false, false, true),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+        ] {
+            let mut host = CraftHost::new("minecraft:oak_log", None);
+            let recipe = crate::recipes::crafting()
+                .chain(crate::recipes::magic_crafting())
+                .find(|recipe| recipe.output.kind.id() == result)
+                .unwrap();
+            let player = host.game.players.get_mut(1).unwrap();
+            let Tag::Compound(researches) = player
+                .persistent_data
+                .get_mut(&"PlayerPersisted".into())
+                .unwrap()
+            else {
+                panic!("missing research data");
+            };
+            researches.insert(
+                format!("slimefun:{}", recipe.research.id).as_str().into(),
+                Tag::Byte(1),
+            );
+            let id = BackpackId {
+                owner: 42,
+                number: 1,
+            };
+            let record = stage_snapshot_bag(
+                &host, id.number, std::iter::repeat_n(&[][..], size), |_| None,
+            ).unwrap();
+            (&mut host as &mut dyn ServerHost)
+                .transaction(|host, tx| GlobalBackpacks.save(host, tx, id, record))
+                .unwrap();
+            let section = Identifier::parse("slimefun:profile").unwrap();
+            if actor_sync {
+                host.game
+                    .transfer_profiles
+                    .insert((1, section.clone()), (20, Vec::new()));
+            }
+            if owner_sync {
+                host.game
+                    .transfer_profiles
+                    .insert((42, section), (21, Vec::new()));
+            }
+            if handover {
+                host.game.frozen_player_handovers.insert(1, 22);
+            }
+            let mut slots = recipe
+                .inputs
+                .map(|kind| kind.map(|kind| kind.stack(&host, 1).unwrap()));
+            assign_item_id(slots[4].as_mut().unwrap(), id).unwrap();
+            let output = recipe
+                .output
+                .kind
+                .stack(&host, recipe.output.count)
+                .unwrap();
+            host.response = crate::item_action::stack_value(&host, &output);
+            host.dispenser(CAULDRON, slots.to_vec());
+            host.chest(SECOND, vec![None; 9]);
+            host.activate_dispenser(machine);
+            if allowed {
+                assert!(host.slots(CAULDRON).iter().all(Option::is_none));
+            } else {
+                assert_eq!(host.slots(CAULDRON), slots);
+                assert!(host.slots(SECOND).iter().all(Option::is_none));
+                assert!(host.tasks.is_empty());
+            }
+        }
+    }
 }

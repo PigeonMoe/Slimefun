@@ -8,7 +8,9 @@ use mod_api::{
 };
 
 use super::BackpackStore;
-use super::{BackpackId, BackpackMenus, Binding, GlobalBackpacks, binding, live_bag};
+use super::{
+    BackpackId, BackpackMenus, Binding, GlobalBackpacks, accessible_generation, binding, live_bag,
+};
 use crate::{
     item_action::{edit_output, stack_value},
     items::{HeadTexture, item},
@@ -33,6 +35,7 @@ pub(super) const SIZE: u32 = 27;
 struct PendingDrink {
     player: PlayerRef,
     id: BackpackId,
+    generation: Option<u128>,
     cooler: ItemStack,
 }
 
@@ -69,13 +72,19 @@ impl CoolerFeed {
             })
             .collect();
         for (id, cooler) in ids {
-            if live_bag(host, id, SIZE).ok().flatten().is_some()
+            if let Ok(generation) = accessible_generation(host, player.uuid(), id.owner)
+                && live_bag(host, id, SIZE).ok().flatten().is_some()
                 && let Ok(task) = host.schedule_task(1, 0)
             {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .insert(task, PendingDrink { player, id, cooler });
+                self.0.lock().unwrap().insert(
+                    task,
+                    PendingDrink {
+                        player,
+                        id,
+                        generation,
+                        cooler,
+                    },
+                );
             }
         }
     }
@@ -204,6 +213,9 @@ fn selected_drink(
 
 fn drink(host: &mut dyn ServerHost, pending: &PendingDrink) -> Result<bool, String> {
     let player = pending.player;
+    if accessible_generation(host, player.uuid(), pending.id.owner)? != pending.generation {
+        return Ok(false);
+    }
     let living = LivingRef::new(player.entity());
     if living.health(host).is_none_or(|health| health <= 0.0) {
         return Ok(false);
@@ -387,6 +399,7 @@ mod tests {
                 owner: 1,
                 number: 2,
             },
+            generation: None,
             cooler: COOLER.stack(&host, 1).unwrap(),
         };
         let original = host.stock("minecraft:potion", 1);
@@ -412,5 +425,40 @@ mod tests {
             selected_drink(&mut host, &pending, 4, &original),
             Some(host.stock("minecraft:splash_potion", 1)),
         );
+    }
+
+    #[test]
+    fn a_pending_drink_revalidates_its_owner_and_generation_before_touching_the_slot() {
+        use mod_api::prelude::PlayersHost;
+
+        let mut host = fixture();
+        host.join(1, 17);
+        let owner = host.player(1).unwrap();
+        let id = BackpackId {
+            owner: owner.uuid(),
+            number: 2,
+        };
+        let pending = PendingDrink {
+            player: owner,
+            id,
+            generation: None,
+            cooler: COOLER.stack(&host, 1).unwrap(),
+        };
+        host.frozen_player_handovers.insert(owner.uuid(), 8);
+        assert!(drink(&mut host, &pending).is_err());
+        host.frozen_player_handovers.remove(&owner.uuid());
+        host.transfer_profiles.insert(
+            (owner.uuid(), Identifier::parse("slimefun:profile").unwrap()),
+            (9, Vec::new()),
+        );
+        assert_eq!(drink(&mut host, &pending), Ok(false));
+
+        host.join(2, 18);
+        let borrowed = PendingDrink {
+            player: host.player(2).unwrap(),
+            generation: Some(9),
+            ..pending
+        };
+        assert!(drink(&mut host, &borrowed).is_err());
     }
 }

@@ -328,6 +328,7 @@ impl Slimefun {
             availability::configure(&toml::Table::new());
             research::policy::configure(None);
             geo_deposits::load_config(true, None);
+            backpacks::configure(None);
             *settings = Settings::default();
             self.guide.configure_machine_display(*settings);
             enchantment_machines::configure(&toml::Table::new());
@@ -351,6 +352,7 @@ impl Slimefun {
             availability::configure(&table);
         }
         geo_deposits::load_config(fresh, Some(&table));
+        backpacks::configure(table.get("player-sync"));
         output_chest::configure(&table);
         research::policy::configure(table.get("researches"));
         self.guide.configure(table.get("guide"), table.get("researches"));
@@ -611,8 +613,9 @@ impl Hooks for Slimefun {
         event.configs.push(Config::new(
             "slimefun",
             ConfigKind::Server,
-            &format!("{}{}{}{}{}{}{}{}{}{}",
+            &format!("{}{}{}{}{}{}{}{}{}{}{}",
             "double-ores = true\ncrucible-allow-water-in-nether = false\nlegacy-ore-washer = false\nlegacy-dust-washer = false\nlegacy-ore-grinder = true\nelectric-gold-pan-override-output-limit = [false, false, false]\nfreezer-use-vanilla-ratios = [false, false, false]\nfire-breaking-chance = 34\noutput-chest-enabled = true\ndrop-from-golems = true\ngolem-drop-chance = 75\n\n[options]\nenable-armor-effects = true\narmor-update-interval = 10\nrainbow-armor-update-interval = 3\nenable-radiation = true\nradiation-update-interval = 1\nradiation-grace-period = 15\nlanguage = \"en\"\nchat-prefix = \"&a&lSlimefun 5&7> \"\nenable-translations = true\nauto-detect-language = true\ndrop-excess-sf-give-items = false\ndrop-block-creative = true\n\n[guide]\nshow-vanilla-recipes = true\nreceive-on-first-join = true\nshow-hidden-item-groups-in-search = false\n\n[researches]\nenable-researching = true\nfree-in-creative-mode = true\nenable-fireworks = true\ndisable-learning-animation = false\n\n[URID]\nenable-tickers = true\ncustom-ticker-delay = 10\n\n[networks]\nmax-size = 200\nenable-visualizer = true\ncargo-ticker-delay = 0\ndelete-excess-items = false\n\n[wind-staff]\npower = 4\n\n[book-binder]\nbypass-vanilla-max-level = false\nhas-custom-max-level = false\ncustom-max-level = 15\n\n[solar-generator-4]\nother-dimensions-use-night-energy = false\n\n[portable-teleporter]\nteleportation-cost = 10\n\n[produce-collector]\nrange = 2\n\n[pickaxe-of-vein-mining]\nmax-blocks = 16\n\n[pickaxe-of-the-seeker]\nmax-range = 5\n\n[blade-of-vampires]\nchance = 45\n\n[reinforced-spawner]\nallow-spawn-eggs = true\n\n[ancient-altar]\nstep-delay = 8\n\n[miner-android]\nreduced-block-updates = true\n\n[industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n\n[advanced-industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n",
+                backpacks::DEFAULT_CONFIG,
                 enchantment_machines::default_config(),
                 beheading::DEFAULT_CONFIG,
                 explosive_tools::DEFAULT_CONFIG,
