@@ -21,13 +21,6 @@ pub(crate) struct Production {
 }
 
 impl Production {
-    pub fn for_recipe(machine: Machine, player: PlayerRef, recipe: &str, count: u32) -> Option<Self> {
-        if !ENABLED.load(Ordering::Relaxed) {
-            return None;
-        }
-        Self::new(machine, EntityUuid(player.uuid()), recipe, count)
-    }
-
     pub fn for_stack(machine: Machine, player: PlayerRef, stack: &ItemStack) -> Option<Self> {
         if !ENABLED.load(Ordering::Relaxed) {
             return None;

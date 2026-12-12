@@ -39,6 +39,10 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 
 该事件覆盖 `GOLD_PAN_USE`、`CHRISTMAS_PRESENT_OPENED`、`EASTER_EGG_OPENED`、`BROKEN_SPAWNER_DROP`、`MULTIBLOCK_MACHINE_OVERFLOW`、`CARGO_OVERFLOW` 和 `ANCIENT_PEDESTAL_PLACE_ITEM`。取消溢出掉落会保留机器或货运已入库的部分，并结束本次掉落。祭坛基座按 Paper 顺序先从生存玩家手中扣除一件物品，取消时基座保持为空。获准的祭坛物品通过 Horizon 的投影实体显示，跨维度投影随目标区块加载。
 
+洗矿机在处理粉碎矿石时发送合成事件，淘洗筛矿石和砂的路径沿用 Paper 的不派发行为。冶炼炉和简易冶炼炉在检查原产物的使用资格与库存空间之前发送事件。其 `input` 是原配方数组，未指定的槽用 `null` 表示。成功冶炼后按各自规则处理炉火。
+
+高级工作台、魔法工作台和盔甲锻造台的合成事件提供九格配方模板，空格用 `null` 表示。事件通过后检查原配方产物的研究解锁，再按替换产物检查输出箱或模拟扣料后的发射器容量。高级工作台立即入库，魔法工作台和盔甲锻造台在 60 刻后按实际结果重新选择输出箱或掉落放不下的余量。
+
 `[options]` 的 `drop-block-creative` 默认为 `true`。设为 `false` 时，创造模式破坏远古工艺机器不掉落机器本身，机器菜单中原本会直接掉落的物品照常掉落。
 
 ## 覆盖范围
