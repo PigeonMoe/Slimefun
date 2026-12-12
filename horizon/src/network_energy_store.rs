@@ -1248,6 +1248,7 @@ mod tests {
         let poll = |host: &mut FakeHost| {
             (host as &mut dyn ServerHost).transaction(|host, _| {
                 crate::factory::generate(host, cold_level, remote, ordinary, 0, &tagged)
+                    .map(|(energy, _)| energy)
             })
         };
         assert_eq!(poll(&mut cold_fresh), Ok(0));
@@ -1271,7 +1272,8 @@ mod tests {
 
         let abort = (&mut host as &mut dyn ServerHost).transaction(|host, _| {
             assert_eq!(
-                crate::factory::generate(host, level, remote, ordinary, 512, &tagged),
+                crate::factory::generate(host, level, remote, ordinary, 512, &tagged)
+                    .map(|(energy, _)| energy),
                 Ok(0)
             );
             Err::<(), _>(())
@@ -1308,7 +1310,8 @@ mod tests {
             (host as &mut dyn ServerHost)
                 .transaction(|host, _| {
                     let production =
-                        crate::factory::generate(host, level, remote, ordinary, previous, &tagged)?;
+                        crate::factory::generate(host, level, remote, ordinary, previous, &tagged)
+                            .map(|(energy, _)| energy)?;
                     let supply = previous + production + sink_charge.unwrap_or(0);
                     distribute_charge(host, level, OVERWORLD, &connected, &loaded, supply, members)
                 })
@@ -1358,6 +1361,7 @@ mod tests {
         assert_eq!(
             (&mut cold_running as &mut dyn ServerHost).transaction(|host, _| {
                 crate::factory::generate(host, cold_level, remote, ordinary, 0, &tagged)
+                    .map(|(energy, _)| energy)
             }),
             Ok(0),
         );

@@ -40,6 +40,7 @@ pub(crate) struct CraftHost {
     spawn_response: Option<String>,
     pub(crate) auxiliary_response: Option<Option<String>>,
     pub(crate) auxiliary_actions: Vec<(String, Value, Value)>,
+    pub(crate) notifications: Vec<(String, Value)>,
     pub(crate) reject_entity: bool,
     pub(crate) active_level: LevelRef,
     level_loaded: bool,
@@ -309,6 +310,12 @@ impl ModStateHost for CraftHost {
     }
 }
 impl ModStateServerHost for CraftHost {
+    fn publish_mod_event(&mut self, topic: &str, payload: &str) -> bool {
+        self.notifications
+            .push((topic.to_owned(), serde_json::from_str(payload).unwrap()));
+        false
+    }
+
     fn edit_mod_action(&mut self, topic: &str, context: &str, proposed: &str) -> Option<String> {
         if topic == "slimefun:item_spawn" {
             self.spawn_calls.push((
@@ -431,6 +438,7 @@ impl CraftHost {
             spawn_response: None,
             auxiliary_response: None,
             auxiliary_actions: Vec::new(),
+            notifications: Vec::new(),
             reject_entity: false,
             active_level,
             level_loaded: true,

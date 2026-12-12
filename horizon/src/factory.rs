@@ -34,6 +34,7 @@ use crate::{
     },
     machine::{Settings, makeshift_recipe},
     network_runtime,
+    operation_events::FinishedOperation,
     random::Rolls,
     research,
 };
@@ -66,15 +67,19 @@ const OUTPUT: [usize; 2] = [2, 3];
 const PENDING: &str = "pending";
 const REMAINING: &str = "remaining";
 const TOTAL: &str = "total";
+const OPERATION_INGREDIENTS: &str = "ingredients";
+const OPERATION_MACHINE: &str = "machine_id";
 const RETURNS_BUCKET: &str = "returns_bucket";
 const FUEL_DISPLAY_REMAINING: &str = "fuel_display_remaining";
 const IMPORT: &str = "paper_inventory_import";
 const RUNNING: &str = "has_machine_operation";
 const OPERATION_GENERATION: &str = "generation";
-const OPERATION_FIELDS: [&str; 7] = [
+const OPERATION_FIELDS: [&str; 9] = [
     PENDING,
     REMAINING,
     TOTAL,
+    OPERATION_INGREDIENTS,
+    OPERATION_MACHINE,
     RETURNS_BUCKET,
     FUEL_DISPLAY_REMAINING,
     reactors::OPERATION,
@@ -1372,6 +1377,74 @@ pub(crate) fn discard_removed_operations(host: &mut dyn ServerHost) {
     }
 }
 
+pub(crate) fn player_removed_operation(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    carrier: &str,
+) {
+    let Some(dimension) = level.dimension().id(host) else {
+        return;
+    };
+    let name = operation_name(&dimension, pos);
+    let Ok(Some(operation)) = host
+        .attachments()
+        .decoded(Holder::Server, "slimefun", &name)
+    else {
+        return;
+    };
+    let Some(data) = operation.downcast_ref::<Compound>() else {
+        return;
+    };
+    let Some(Tag::String(id)) = data.get(&OPERATION_MACHINE.into()) else {
+        return;
+    };
+    let Some(machine) = id
+        .to_string()
+        .ok()
+        .and_then(|id| ElectricMachine::for_item(&id))
+    else {
+        return;
+    };
+    if machine.carrier != carrier
+        && !(machine.carrier == "minecraft:player_head" && carrier == "minecraft:player_wall_head")
+    {
+        return;
+    }
+    let completed = removed_completion(host, machine, data);
+    if host
+        .attachments()
+        .discard(Holder::Server, "slimefun", &name, false)
+        .is_ok()
+        && let Some(completed) = completed
+    {
+        completed.publish(host, level, pos, machine.id);
+    }
+}
+
+fn removed_completion(
+    host: &dyn Host,
+    machine: ElectricMachine,
+    data: &Compound,
+) -> Option<FinishedOperation> {
+    if let RecipeFamily::Reactor(spec) = machine.family {
+        return reactors::removed_completion(host, spec, data);
+    }
+    if remaining(data) != Some(0) {
+        return None;
+    }
+    if matches!(machine.family, RecipeFamily::Fuel(_)) {
+        return Some(generator_finished(host, data));
+    }
+    let results = decode_pending(host, data.get(&PENDING.into())?)?;
+    Some(machine_finished(
+        host,
+        data,
+        matches!(machine.family, RecipeFamily::GeoMiner),
+        results,
+    ))
+}
+
 fn take_operation(data: &mut Compound) -> Compound {
     OPERATION_FIELDS
         .iter()
@@ -1475,6 +1548,16 @@ fn save(host: &mut dyn ServerHost, storage: Storage, mut data: Compound) -> bool
         return false;
     };
     let mut operation = take_operation(&mut data);
+    let machine = operation.remove(&OPERATION_MACHINE.into());
+    if !operation.is_empty() {
+        let id = storage
+            .fuel_generator
+            .map(|id| Tag::String(id.into()))
+            .or(machine);
+        if let Some(id) = id {
+            operation.insert(OPERATION_MACHINE.into(), id);
+        }
+    }
     if !operation.is_empty()
         && let Some(id) = storage
             .fuel_generator
@@ -2154,6 +2237,56 @@ fn decode_pending(host: &dyn Host, saved: &Tag) -> Option<Vec<ItemStack>> {
     }
 }
 
+pub(crate) struct MachineTick {
+    pub(crate) charge: u32,
+    pub(crate) completed: Option<FinishedOperation>,
+}
+
+impl MachineTick {
+    fn running(charge: u32) -> Self {
+        Self {
+            charge,
+            completed: None,
+        }
+    }
+}
+
+fn machine_finished(
+    host: &dyn Host,
+    data: &Compound,
+    mining: bool,
+    results: Vec<ItemStack>,
+) -> FinishedOperation {
+    FinishedOperation {
+        kind: if mining { "geo_mining" } else { "crafting" },
+        total_ticks: nonnegative_tick(data, TOTAL),
+        ingredients: operation_ingredients(host, data),
+        results,
+        returns_bucket: false,
+    }
+}
+
+fn generator_finished(host: &dyn Host, data: &Compound) -> FinishedOperation {
+    let returns_bucket = matches!(data.get(&RETURNS_BUCKET.into()), Some(Tag::Byte(1)));
+    FinishedOperation {
+        kind: "fuel",
+        total_ticks: nonnegative_tick(data, TOTAL),
+        ingredients: operation_ingredients(host, data),
+        results: returns_bucket
+            .then(|| Kind::Vanilla("minecraft:bucket").stack(host, 1))
+            .flatten()
+            .into_iter()
+            .collect(),
+        returns_bucket,
+    }
+}
+
+fn operation_ingredients(host: &dyn Host, data: &Compound) -> Vec<ItemStack> {
+    data.get(&OPERATION_INGREDIENTS.into())
+        .and_then(|saved| decode_pending(host, saved))
+        .unwrap_or_default()
+}
+
 /// Runs one Paper machine tick, after power allocation. Caller journals the
 /// returned charge with these state writes so a refused debit cannot cook for free.
 pub(crate) fn tick(
@@ -2165,7 +2298,7 @@ pub(crate) fn tick(
     id: &str,
     charge: u32,
     furnace_recipes: &FurnaceRecipes,
-) -> Option<u32> {
+) -> Option<MachineTick> {
     let furnace = ElectricMachine::for_item(id)?;
     if matches!(furnace.family, RecipeFamily::OilPump) && !Resource::Oil.enabled() {
         return None;
@@ -2174,7 +2307,7 @@ pub(crate) fn tick(
     let data = data_at(host, storage)?;
     if matches!(furnace.family, RecipeFamily::Advanced(spec) if spec.family == advanced_processing::Family::ChargingBench)
     {
-        return charge_items(host, storage, data, charge);
+        return charge_items(host, storage, data, charge).map(MachineTick::running);
     }
     if let Some(saved) = data.get(&PENDING.into()) {
         let remaining = remaining(&data)?;
@@ -2183,7 +2316,7 @@ pub(crate) fn tick(
         if remaining > 0 {
             let mut next = data;
             next.insert(REMAINING.into(), Tag::Int(remaining as i32 - 1));
-            return save(host, storage, next).then_some(next_charge);
+            return save(host, storage, next).then_some(MachineTick::running(next_charge));
         }
         let indices = if mining {
             0..geology::MINER_OUTPUT.len()
@@ -2191,10 +2324,11 @@ pub(crate) fn tick(
             OUTPUT[0]..OUTPUT[1] + 1
         };
         let outputs = decode_pending(host, saved)?;
+        let completed = machine_finished(host, &data, mining, outputs);
         return host
             .transaction(|host, tx| {
-                for output in outputs {
-                    let resource = ItemResource::of(&output);
+                for output in &completed.results {
+                    let resource = ItemResource::of(output);
                     let mut left = output.count();
                     for index in indices.clone() {
                         left -= place(level, pos, index).insert(host, tx, &resource, left);
@@ -2210,7 +2344,14 @@ pub(crate) fn tick(
                 next.remove(&PENDING.into());
                 next.remove(&REMAINING.into());
                 next.remove(&TOTAL.into());
-                save(host, storage, next).then_some(next_charge).ok_or(())
+                next.remove(&OPERATION_INGREDIENTS.into());
+                next.remove(&OPERATION_MACHINE.into());
+                save(host, storage, next)
+                    .then_some(MachineTick {
+                        charge: next_charge,
+                        completed: Some(completed),
+                    })
+                    .ok_or(())
             })
             .ok();
     }
@@ -2229,8 +2370,10 @@ pub(crate) fn tick(
             .transaction(|host, _| {
                 geo_deposits::reserve_one(host, level, pos, resource)?;
                 let mut next = data;
-                set_pending(&mut next, pending, ticks);
-                save(host, storage, next).then_some(charge).ok_or(())
+                set_pending(&mut next, furnace.id, pending, ticks);
+                save(host, storage, next)
+                    .then_some(MachineTick::running(charge))
+                    .ok_or(())
             })
             .ok();
     }
@@ -2268,9 +2411,19 @@ pub(crate) fn tick(
             .find_map(|(index, input)| input.as_ref().map(|input| (index, input)))?;
         // Paper clears the entire input even when some of these empty buckets will not fit.
         return move_input_to_output(host, level, pos, index, bucket, OutputOverflow::Discard)
-            .then_some(charge);
+            .then_some(MachineTick::running(charge));
     }
     let saved_result = encode_pending(host, &outputs)?;
+    let consumed = inputs
+        .iter()
+        .flatten()
+        .filter_map(|(item, amount)| {
+            let mut snapshot = item.clone();
+            snapshot.set_count(*amount).ok()?;
+            Some(snapshot)
+        })
+        .collect::<Vec<_>>();
+    let saved_ingredients = encode_pending(host, &consumed);
     let work_ticks = i32::try_from(work_override.unwrap_or(furnace.work_ticks)).ok()?;
     host.transaction(|host, tx| {
         if pumping_oil {
@@ -2285,8 +2438,13 @@ pub(crate) fn tick(
             }
         }
         let mut next = data_at(host, storage).ok_or(())?;
-        set_pending(&mut next, saved_result, work_ticks);
-        save(host, storage, next).then_some(charge).ok_or(())
+        set_pending(&mut next, furnace.id, saved_result, work_ticks);
+        if let Some(ingredients) = saved_ingredients {
+            next.insert(OPERATION_INGREDIENTS.into(), ingredients);
+        }
+        save(host, storage, next)
+            .then_some(MachineTick::running(charge))
+            .ok_or(())
     })
     .ok()
 }
@@ -2299,8 +2457,9 @@ fn pending_charge(machine: ElectricMachine, remaining: u32, charge: u32) -> Opti
     }
 }
 
-fn set_pending(data: &mut Compound, pending: Tag, ticks: i32) {
+fn set_pending(data: &mut Compound, machine: &str, pending: Tag, ticks: i32) {
     data.insert(PENDING.into(), pending);
+    data.insert(OPERATION_MACHINE.into(), Tag::String(machine.into()));
     data.insert(REMAINING.into(), Tag::Int(ticks));
     data.insert(TOTAL.into(), Tag::Int(ticks));
 }
@@ -2473,7 +2632,7 @@ pub(crate) fn generate(
     id: &str,
     charge: u32,
     tagged: &TagFuels,
-) -> Result<u32, ()> {
+) -> Result<(u32, Option<FinishedOperation>), ()> {
     let machine = ElectricMachine::for_item(id).ok_or(())?;
     let RecipeFamily::Fuel(generator) = machine.family else {
         return Err(());
@@ -2481,9 +2640,11 @@ pub(crate) fn generate(
     let storage = machine.storage(level, pos);
     let mut data = data_at(host, storage).ok_or(())?;
     let mut produced = 0;
+    let mut completed = None;
     match remaining(&data) {
         Some(0) => {
-            if matches!(data.get(&RETURNS_BUCKET.into()), Some(Tag::Byte(1))) {
+            let returns_bucket = matches!(data.get(&RETURNS_BUCKET.into()), Some(Tag::Byte(1)));
+            if returns_bucket {
                 let bucket = Kind::Vanilla("minecraft:bucket").stack(host, 1).ok_or(())?;
                 let resource = ItemResource::of(&bucket);
                 // Paper's generator advances even if the output inventory is full.
@@ -2499,6 +2660,9 @@ pub(crate) fn generate(
                     }
                 }
             }
+            completed = Some(generator_finished(host, &data));
+            data.remove(&OPERATION_MACHINE.into());
+            data.remove(&OPERATION_INGREDIENTS.into());
             data.remove(&RETURNS_BUCKET.into());
             data.remove(&REMAINING.into());
             data.remove(&TOTAL.into());
@@ -2507,7 +2671,7 @@ pub(crate) fn generate(
         Some(remaining) => {
             let viewed = VIEWERS.has_viewer(host, storage, machine);
             let Some(energy) = advance_fuel(&mut data, generator, remaining, charge, viewed) else {
-                return Ok(0);
+                return Ok((0, None));
             };
             produced = energy;
         }
@@ -2521,8 +2685,14 @@ pub(crate) fn generate(
                 })
                 .min_by_key(|(_, _, fuel)| fuel.order)
             else {
-                return Ok(0);
+                return Ok((0, None));
             };
+            let mut ingredient = stack.clone();
+            if ingredient.set_count(1).is_ok()
+                && let Some(ingredients) = encode_pending(host, &[ingredient])
+            {
+                data.insert(OPERATION_INGREDIENTS.into(), ingredients);
+            }
             write_stack(host, &mut data, index, stack.shrink(1))
                 .then_some(())
                 .ok_or(())?;
@@ -2535,7 +2705,9 @@ pub(crate) fn generate(
             );
         }
     }
-    save(host, storage, data).then_some(produced).ok_or(())
+    save(host, storage, data)
+        .then_some((produced, completed))
+        .ok_or(())
 }
 
 fn advance_fuel(
@@ -3149,7 +3321,7 @@ mod tests {
         let mut data = Compound::new();
         let resource = Resource::Salt.item().stack(&host, 1).unwrap();
         let salt = encode_pending(&host, &[resource]).unwrap();
-        set_pending(&mut data, salt, 14);
+        set_pending(&mut data, geology::GEO_MINER.id(), salt, 14);
         assert!(save(&mut host, storage, data));
         assert_eq!(
             geo_mining_resource(&mut host, level, pos),
@@ -3160,7 +3332,7 @@ mod tests {
         let sugar = Kind::Vanilla("minecraft:sugar").stack(&host, 1).unwrap();
         let mut data = data_at(&mut host, storage).unwrap();
         let sugar = encode_pending(&host, &[sugar]).unwrap();
-        set_pending(&mut data, sugar, 14);
+        set_pending(&mut data, geology::GEO_MINER.id(), sugar, 14);
         assert!(save(&mut host, storage, data));
         assert!(geo_mining_resource(&mut host, level, pos).is_none());
     }
@@ -3314,6 +3486,7 @@ mod tests {
             true,
         );
         let burn = Compound::from([
+            (OPERATION_MACHINE.into(), Tag::String(id.into())),
             (REMAINING.into(), Tag::Int(2)),
             (TOTAL.into(), Tag::Int(80)),
             (RETURNS_BUCKET.into(), Tag::Byte(1)),
@@ -3321,12 +3494,16 @@ mod tests {
         assert!(save(&mut host, storage, burn.clone()));
         let tagged = TagFuels::default();
         let produced = host
-            .transaction(|host, _| generate(host, level, pos, id, 503, &tagged))
+            .transaction(|host, _| {
+                generate(host, level, pos, id, 503, &tagged).map(|(energy, _)| energy)
+            })
             .unwrap();
         assert_eq!(produced, 0);
         assert_eq!(data_at(&mut host, storage), Some(burn));
         let produced = host
-            .transaction(|host, _| generate(host, level, pos, id, 502, &tagged))
+            .transaction(|host, _| {
+                generate(host, level, pos, id, 502, &tagged).map(|(energy, _)| energy)
+            })
             .unwrap();
         assert_eq!(produced, 10);
         assert_eq!(remaining(&data_at(&mut host, storage).unwrap()), Some(1));
@@ -3364,7 +3541,9 @@ mod tests {
             }
             assert!(save(&mut host, storage, data));
             assert_eq!(
-                host.transaction(|host, _| generate(host, level, pos, id, 0, &tagged)),
+                host.transaction(
+                    |host, _| generate(host, level, pos, id, 0, &tagged).map(|(energy, _)| energy)
+                ),
                 Ok(0)
             );
             let data = data_at(&mut host, storage).unwrap();
@@ -3417,7 +3596,9 @@ mod tests {
         assert!(save(&mut host, storage, data));
         let tagged = TagFuels::default();
         assert_eq!(
-            host.transaction(|host, _| generate(host, level, pos, id, 0, &tagged)),
+            host.transaction(
+                |host, _| generate(host, level, pos, id, 0, &tagged).map(|(energy, _)| energy)
+            ),
             Ok(0)
         );
 
@@ -3447,10 +3628,23 @@ mod tests {
         );
         data.insert(REMAINING.into(), Tag::Int(0));
         assert!(save(&mut host, storage, data));
+        let (energy, finished) = host
+            .transaction(|host, _| generate(host, level, pos, id, 0, &tagged))
+            .unwrap();
+        assert_eq!(energy, 0);
+        let finished = finished.expect("expected the delivery round to finish the fuel operation");
+        assert_eq!(finished.kind, "fuel");
+        assert_eq!(finished.total_ticks, Some(80));
+        assert!(finished.returns_bucket);
         assert_eq!(
-            host.transaction(|host, _| generate(host, level, pos, id, 0, &tagged)),
-            Ok(0)
+            finished.ingredients[0].item().id(&host),
+            "minecraft:lava_bucket"
         );
+        assert_eq!(finished.results[0].item().id(&host), "minecraft:bucket");
+        let (_, next) = host
+            .transaction(|host, _| generate(host, level, pos, id, 0, &tagged))
+            .unwrap();
+        assert!(next.is_none());
         let data = data_at(&mut host, storage).unwrap();
         assert_eq!(displayed_operation(&data, machine), None);
         assert!(
@@ -4857,6 +5051,7 @@ mod tests {
                 joules,
                 &FurnaceRecipes::default(),
             )
+            .map(|outcome| outcome.charge)
         };
         assert_eq!(run(&mut host, 9), None);
         assert_eq!(data_at(&mut host, storage), Some(initial));
@@ -4889,5 +5084,61 @@ mod tests {
         let inventory = host.level.block_entity(pos).items.as_ref().unwrap();
         assert!(inventory.slots[INPUT[0]].is_none());
         assert_eq!(inventory.slots[OUTPUT[1]], Some(charged));
+    }
+
+    #[test]
+    fn breaking_a_machine_reports_only_a_finished_operation_and_consumes_its_receipt_once() {
+        use crate::hand_machine::craft_tests::CraftHost;
+        use mod_api::prelude::ModStateHost;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let level = host.active_level;
+        let pos = [4, 60, -8];
+        let machine = ElectricMachine::for_item("ELECTRIC_FURNACE").unwrap();
+        let id = operation_name("minecraft:overworld", pos);
+        let stage = |host: &mut CraftHost, remaining| {
+            let mut data = Compound::new();
+            let result = host.stock("minecraft:diamond", 2);
+            set_pending(
+                &mut data,
+                machine.id,
+                encode_pending(host, &[result]).unwrap(),
+                8,
+            );
+            data.insert(REMAINING.into(), Tag::Int(remaining));
+            let form = AttachmentForm {
+                encoded: None,
+                policy: AttachmentPolicy {
+                    copy_on_death: false,
+                    sync: false,
+                },
+                write: AttachmentWrite::Set,
+            };
+            host.attachments()
+                .store(Holder::Server, "slimefun", &id, Arc::new(data), form)
+                .unwrap();
+        };
+        stage(&mut host, 1);
+        player_removed_operation(&mut host, level, pos, machine.carrier);
+        assert!(host.notifications.is_empty());
+        stage(&mut host, 0);
+        player_removed_operation(&mut host, level, pos, "minecraft:stone");
+        assert!(host.notifications.is_empty());
+        player_removed_operation(&mut host, level, pos, machine.carrier);
+        player_removed_operation(&mut host, level, pos, machine.carrier);
+        let [(topic, payload)] = host.notifications.as_slice() else {
+            panic!("expected a single finished operation");
+        };
+        assert_eq!(topic, "slimefun:async_machine_operation_finish");
+        assert_eq!(payload["machine"], machine.id);
+        assert_eq!(payload["position"], serde_json::json!(pos));
+        assert_eq!(payload["operation"], "crafting");
+        assert_eq!(payload["total_ticks"], 8);
+        assert_eq!(
+            payload["results"],
+            serde_json::json!([{"id":"minecraft:diamond","count":2}])
+        );
+        assert!(host.drops.is_empty());
     }
 }
