@@ -98,7 +98,7 @@ impl HandMachine {
                     return;
                 };
                 let Some(Some(output)) =
-                    edit_multiblock_output(host, player, level, id, pos, &input, Some(&output))
+                    edit_multiblock_output(host, player, level, id, pos, [Some(&input)], Some(&output))
                 else {
                     return;
                 };
@@ -127,7 +127,7 @@ impl HandMachine {
                     return;
                 };
                 let Some(result) =
-                    edit_multiblock_output(host, player, level, id, pos, &input, output.as_ref())
+                    edit_multiblock_output(host, player, level, id, pos, [Some(&input)], output.as_ref())
                 else {
                     return;
                 };

@@ -3,7 +3,8 @@
 use super::*;
 use crate::machine::{Dispenser, Machine, Settings};
 use crate::recipes::{
-    COMPRESSING, CRUSHING, GRINDING, JUICER, JUICING, PRESSING, PRESSURE_CHAMBER, SingleRecipe,
+    COMPRESSING, CRUSHING, GRINDING, JUICER, JUICING, MAKESHIFT_SMELTERY, ORE_WASHER, PRESSING,
+    PRESSURE_CHAMBER, SMELTERY, SingleRecipe, WASHER_DUSTS, WASHING,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mod_api::{
@@ -12,14 +13,14 @@ use mod_api::{
         parts_installation::block_key,
     },
     AttachmentStore, BackendMutRef, BackendRef, BlockEntityRef, BlockKey, BlockSide, BlockState,
-    BlockStateRecord, Compound, DimensionKey, EntityRef, ItemKey, LegacyRandom, RegistryEntry,
-    ScheduleError, ScheduledTaskEvent, StackWriteError, Tag, TaskId, TextFormError, Transaction,
-    TransactionSeal,
+    BlockStateRecord, BlockUpdateFlags, Compound, DimensionKey, EntityRef, ItemKey, LegacyRandom,
+    LevelWriteError, RegistryEntry, ScheduleError, ScheduledTaskEvent, StackWriteError, Tag,
+    TaskId, TextFormError, Transaction, TransactionSeal,
     prelude::{
-        BlockEntitiesBackend, BlockEntitiesHost, ConfigHost, ItemsBackend, ItemsBackendMut,
-        ItemsHost, ItemsServerHost, KeysBackend, KeysHost, LevelsBackend, LevelsBackendMut,
-        ModStateHost, ModStateServerHost, PlayersBackend, PlayersBackendMut, PlayersClientBackend,
-        PlayersClientBackendMut, PlayersHost,
+        BlockEntitiesBackend, BlockEntitiesHost, BlockStatesHost, ConfigHost, ItemsBackend,
+        ItemsBackendMut, ItemsHost, ItemsServerHost, KeysBackend, KeysHost, LevelsBackend,
+        LevelsBackendMut, ModStateHost, ModStateServerHost, PlayersBackend, PlayersBackendMut,
+        PlayersClientBackend, PlayersClientBackendMut, PlayersHost,
     },
     testing::FakeHost,
 };
@@ -39,6 +40,7 @@ struct CraftHost {
     dispenser: Option<[i32; 3]>,
     dispenser_at_event: Option<Vec<Option<ItemStack>>>,
     locked: bool,
+    fire: Option<[i32; 3]>,
     drops: Vec<([f64; 3], ItemStack, u32)>,
     tasks: Vec<(u32, TaskId)>,
     sounds: Vec<String>,
@@ -61,7 +63,15 @@ impl mod_api::Backend for CraftHost {}
 impl mod_api::BackendMut for CraftHost {}
 mod_api::impl_host_areas!(
     CraftHost,
-    except(block_entities, config, items, keys, mod_state, players)
+    except(
+        block_entities,
+        block_states,
+        config,
+        items,
+        keys,
+        mod_state,
+        players
+    )
 );
 mod_api::impl_server_host_areas!(CraftHost, except(items, mod_state));
 mod_api::impl_backend_areas!(
@@ -91,6 +101,11 @@ impl BlockEntitiesHost for CraftHost {
 impl BlockEntitiesBackend for CraftHost {
     fn block_entity_lock(&self, _: BlockEntityRef) -> Option<Compound> {
         self.locked.then(Compound::new)
+    }
+}
+impl BlockStatesHost for CraftHost {
+    fn block_state_id(&self, id: &str) -> Option<BlockState> {
+        (id == "minecraft:air").then(|| BlockStateRecord::new(block_key(2), 0).into())
     }
 }
 impl ItemsHost for CraftHost {
@@ -141,6 +156,15 @@ impl KeysBackend for CraftHost {
     fn item_key_id(&self, key: ItemKey) -> String {
         self.game.item_key_id(key)
     }
+
+    fn block_key_id(&self, block: BlockKey) -> String {
+        if block == block_key(0) {
+            "minecraft:chest".into()
+        } else {
+            assert_eq!(block, block_key(1));
+            "minecraft:fire".into()
+        }
+    }
 }
 impl PlayersHost for CraftHost {
     fn player(&self, uuid: u128) -> Option<PlayerRef> {
@@ -166,8 +190,16 @@ impl LevelsBackend for CraftHost {
     }
 
     fn level_block_state(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockState> {
-        (self.level_in_place(level) && self.chests.contains(&pos))
-            .then(|| BlockStateRecord::new(block_key(0), 0).into())
+        if !self.level_in_place(level) {
+            return None;
+        }
+        if self.fire == Some(pos) {
+            Some(BlockStateRecord::new(block_key(1), 0).into())
+        } else {
+            self.chests
+                .contains(&pos)
+                .then(|| BlockStateRecord::new(block_key(0), 0).into())
+        }
     }
 
     fn level_game_time(&self, _: LevelRef) -> Option<i64> {
@@ -179,6 +211,19 @@ impl LevelsBackend for CraftHost {
     }
 }
 impl LevelsBackendMut for CraftHost {
+    fn level_set_block(
+        &mut self,
+        _: LevelRef,
+        pos: [i32; 3],
+        state: BlockState,
+        _: BlockUpdateFlags,
+    ) -> Result<bool, LevelWriteError> {
+        assert_eq!(self.fire, Some(pos));
+        assert_eq!(state.block(), block_key(2));
+        self.fire = None;
+        Ok(true)
+    }
+
     fn level_set_random(&mut self, _: LevelRef, rng: LegacyRandom) -> bool {
         self.random = rng;
         true
@@ -309,6 +354,12 @@ impl CraftHost {
                     "minecraft:gravel",
                     "minecraft:flint",
                     "minecraft:magma_block",
+                    "minecraft:iron_ingot",
+                    "minecraft:sugar",
+                    crate::items::IRON_DUST.material(),
+                    crate::items::SIFTED_ORE.material(),
+                    crate::items::STONE_CHUNK.material(),
+                    crate::items::CHRISTMAS_CARAMEL.material(),
                     crate::items::SULFATE.material(),
                 ]
                 .into_iter()
@@ -325,6 +376,10 @@ impl CraftHost {
                         [recipe.input.kind.material(), recipe.output.kind.material()]
                     }),
                 )
+                .chain(WASHING.iter().flat_map(|recipe| {
+                    [recipe.input.kind.material(), recipe.output.kind.material()]
+                }))
+                .chain(WASHER_DUSTS.iter().map(|kind| kind.material()))
                 .map(|id| Identifier::parse(id).unwrap()),
             )
             .unwrap();
@@ -344,6 +399,9 @@ impl CraftHost {
                     AUTOMATED_PANNING_MACHINE.id,
                     JUICER.id,
                     PRESSURE_CHAMBER.id,
+                    ORE_WASHER.id,
+                    SMELTERY.id,
+                    MAKESHIFT_SMELTERY.id,
                 ]
                 .map(|id| (format!("slimefun:{id}").as_str().into(), Tag::Byte(1)))
                 .into(),
@@ -357,6 +415,7 @@ impl CraftHost {
             dispenser: None,
             dispenser_at_event: None,
             locked: false,
+            fire: None,
             drops: Vec::new(),
             tasks: Vec::new(),
             sounds: Vec::new(),
@@ -404,6 +463,10 @@ impl CraftHost {
     }
 
     fn activate_dispenser(&mut self, machine: Machine) -> DelayedCrafts {
+        self.activate_dispenser_with(machine, Settings::default())
+    }
+
+    fn activate_dispenser_with(&mut self, machine: Machine, settings: Settings) -> DelayedCrafts {
         let player = self.game.player(1).unwrap();
         let dispenser = Dispenser {
             level: self.game.level.level(),
@@ -416,7 +479,7 @@ impl CraftHost {
             dispenser,
             AT,
             &delayed,
-            Settings::default(),
+            settings,
             &Rolls::default(),
         );
         delayed
@@ -858,4 +921,138 @@ fn multiblock_craft_delayed_dispensers_reselect_with_the_replacement_and_drop_ov
             }
         }
     }
+}
+
+#[test]
+fn multiblock_craft_washer_dispatches_only_the_pulverized_path_used_by_paper() {
+    use crate::items::{PULVERIZED_ORE, SIFTED_ORE};
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (edited, components) = replacement(3);
+    for (input, count, dispatched) in [
+        (PULVERIZED_ORE, 1, true),
+        (SIFTED_ORE, 1, false),
+        (crate::items::Kind::Vanilla("minecraft:sand"), 2, false),
+    ] {
+        for cancelled in [false, true] {
+            let reply = (!cancelled).then_some(edited.clone());
+            let mut host = CraftHost::new("minecraft:oak_log", reply);
+            let mut slots = vec![None; 9];
+            slots[0] = input.stack(&host, count + 1);
+            host.dispenser(CAULDRON, slots.clone());
+            host.chest(FIRST, vec![None; 2]);
+            host.activate_dispenser(Machine::Washing);
+            assert_eq!(host.calls.len(), usize::from(dispatched));
+            if dispatched {
+                assert_eq!(host.calls[0].0["multiblock"], "ORE_WASHER");
+                assert_eq!(host.calls[0].0["input"][0]["count"], count + 1);
+                assert_eq!(host.dispenser_at_event, Some(slots.clone()));
+            }
+            if dispatched && cancelled {
+                assert_eq!(host.slots(CAULDRON), slots);
+                assert_eq!(host.slots(FIRST), [None, None]);
+                assert!(host.sounds.is_empty());
+            } else {
+                assert_eq!(host.slots(CAULDRON)[0], input.stack(&host, 1));
+                let output = host.slots(FIRST)[0].as_ref().unwrap();
+                if dispatched {
+                    assert_eq!(*output, decorated(&host, 3, &components));
+                } else {
+                    assert_ne!(output.item().id(&host), "minecraft:diamond");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multiblock_craft_smelteries_keep_original_output_admission_and_fire_rules() {
+    use crate::items::IRON_DUST;
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (edited, components) = replacement(3);
+    let heat = [4, 62, 9];
+    for (makeshift, cancelled) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut host = CraftHost::new("minecraft:oak_log", (!cancelled).then_some(edited.clone()));
+        let mut slots = vec![None; 9];
+        slots[4] = IRON_DUST.stack(&host, 2);
+        host.dispenser(CAULDRON, slots.clone());
+        host.fire = Some(heat);
+        let original = host.stock("minecraft:iron_ingot", 63);
+        host.chest(
+            FIRST,
+            vec![
+                Some(original.clone()),
+                Some(decorated(&host, 63, &components)),
+            ],
+        );
+        host.chest(SECOND, vec![None]);
+        let machine = Machine::Smelting { heat, makeshift };
+        host.activate_dispenser_with(
+            machine,
+            Settings {
+                fire_breaking_chance: 0,
+                ..Settings::default()
+            },
+        );
+        assert_eq!(host.calls.len(), 1);
+        assert_eq!(host.calls[0].0["multiblock"], machine.paper_id());
+        assert_eq!(
+            host.calls[0].0["input"],
+            json!([
+                crate::item_action::stack_value(&host, &IRON_DUST.stack(&host, 1).unwrap())
+                    .unwrap()
+            ])
+        );
+        assert_eq!(
+            host.calls[0].1,
+            json!({"id": "minecraft:iron_ingot", "count": 1})
+        );
+        assert_eq!(host.dispenser_at_event, Some(slots.clone()));
+        assert_eq!(host.fire, (cancelled || !makeshift).then_some(heat));
+        assert_eq!(host.slots(SECOND), [None]);
+        if cancelled {
+            assert_eq!(host.slots(CAULDRON), slots);
+            assert_eq!(
+                host.slots(FIRST),
+                [Some(original), Some(decorated(&host, 63, &components))]
+            );
+            assert!(host.sounds.is_empty());
+        } else {
+            assert_eq!(host.slots(CAULDRON)[4], IRON_DUST.stack(&host, 1));
+            assert_eq!(
+                host.slots(FIRST),
+                [Some(original), Some(decorated(&host, 64, &components))]
+            );
+            assert_eq!(host.sounds, ["minecraft:block.lava.pop"]);
+        }
+    }
+}
+
+#[test]
+fn multiblock_craft_smeltery_preserves_duplicate_and_empty_recipe_template_entries() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let mut host = CraftHost::new("minecraft:oak_log", Some(replacement(2).0));
+    let mut slots = vec![None; 9];
+    slots[0] = Some(host.stock("minecraft:sugar", 1));
+    host.dispenser(CAULDRON, slots);
+    host.chest(FIRST, vec![None]);
+    host.activate_dispenser_with(
+        Machine::Smelting {
+            heat: [4, 62, 9],
+            makeshift: false,
+        },
+        Settings {
+            fire_breaking_chance: 0,
+            ..Settings::default()
+        },
+    );
+    let input = host.calls[0].0["input"].as_array().unwrap();
+    assert_eq!(input.len(), 9);
+    let sugar = json!({"id": "minecraft:sugar", "count": 1});
+    assert_eq!(&input[..2], &[sugar.clone(), sugar]);
+    assert!(input[2..].iter().all(Value::is_null));
+    assert!(host.slots(CAULDRON)[0].is_none());
+    let (_, components) = replacement(2);
+    assert_eq!(host.slots(FIRST), [Some(decorated(&host, 2, &components))]);
 }

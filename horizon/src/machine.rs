@@ -438,7 +438,7 @@ impl Machine {
                             dispenser.level,
                             self.paper_id(),
                             clicked,
-                            input,
+                            [Some(input)],
                             Some(&original),
                         ) else {
                             return Err(Refusal::Cancelled);
@@ -520,6 +520,29 @@ impl Machine {
                             item.count() >= recipe.input.count
                                 && recipe.input.kind.matches(host, item)
                         }) {
+                            // Paper constructs an event for sifted ore and sand without
+                            // dispatching it. Only pulverized ore enters the editable path.
+                            if recipe.input.kind == crate::items::PULVERIZED_ORE {
+                                let original = recipe.output.kind.stack(host, recipe.output.count)
+                                    .ok_or(Refusal::Unavailable)?;
+                                let inventory = dispenser.paper_output_inventory(host, &original, true);
+                                let Some(Some(stack)) = edit_multiblock_output(
+                                    host, player, dispenser.level, self.paper_id(), clicked,
+                                    [Some(item)], Some(&original),
+                                ) else {
+                                    return Err(Refusal::Cancelled);
+                                };
+                                let (destination, destination_slots) =
+                                    inventory.ok_or(Refusal::NoOutputSpace)?;
+                                consume_recipe_input(
+                                    host, tx, dispenser, &slots, item, recipe.input.count,
+                                )?;
+                                let _ = deposit_into(
+                                    host, tx, dispenser.level, destination, 0..destination_slots,
+                                    &stack, stack.count(),
+                                );
+                                return Ok(());
+                            }
                             deposit(host, tx, dispenser, recipe.output)?;
                             return consume(
                                 host,
@@ -541,18 +564,43 @@ impl Machine {
                             smelting_inputs(host, &slots, recipe).map(|slots| (recipe, slots))
                         })
                         .ok_or(Refusal::MissingRecipe)?;
+                    let original = recipe.output.kind.stack(host, recipe.output.count)
+                        .ok_or(Refusal::Unavailable)?;
+                    let mut input = recipe.inputs.iter().map(|ingredient| {
+                        ingredient.kind.stack(host, ingredient.count).map(Some)
+                    }).collect::<Option<Vec<_>>>().ok_or(Refusal::Unavailable)?;
+                    // The default iron conversion and the makeshift recipes are
+                    // registered as one-element arrays. Registered full recipes use nine.
+                    if !makeshift && recipe.output.kind != Kind::Vanilla("minecraft:iron_ingot") {
+                        input.resize(9, None);
+                    }
+                    let Some(Some(stack)) = edit_multiblock_output(
+                        host, player, dispenser.level, self.paper_id(), clicked,
+                        input.iter().map(Option::as_ref), Some(&original),
+                    ) else {
+                        return Err(Refusal::Cancelled);
+                    };
+                    if let Some(denied) = crate::availability::output_denial(host.dimension(), recipe.output.kind) {
+                        return Err(Refusal::DeniedItem(denied));
+                    }
                     if let Some(research) = output_research(recipe.output.kind)
                         && !research::can_use(host, player, research)
                     {
                         return Err(Refusal::MissingResearch(research.id));
                     }
-                    deposit(host, tx, dispenser, recipe.output)?;
+                    let (destination, destination_slots) = dispenser
+                        .paper_output_inventory(host, &original, true)
+                        .ok_or(Refusal::NoOutputSpace)?;
                     for (slot, count) in consumption.into_iter().enumerate() {
                         if count != 0 {
                             let item = slots[slot].as_ref().ok_or(Refusal::Unavailable)?;
                             consume(host, tx, &dispenser.place(slot), item, count)?;
                         }
                     }
+                    let _ = deposit_into(
+                        host, tx, dispenser.level, destination, 0..destination_slots,
+                        &stack, stack.count(),
+                    );
                     Ok(())
                 }
                 Self::Crafting | Self::MagicCrafting { .. } | Self::ArmorCrafting => {
@@ -637,21 +685,25 @@ impl Machine {
     }
 }
 
-pub(crate) fn edit_multiblock_output(
+pub(crate) fn edit_multiblock_output<'a>(
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
     machine: &str,
     position: [i32; 3],
-    input: &ItemStack,
+    input: impl IntoIterator<Item = Option<&'a ItemStack>>,
     proposed: Option<&ItemStack>,
 ) -> Option<Option<ItemStack>> {
+    let input = input.into_iter().map(|item| match item {
+        Some(stack) => stack_value(host, stack),
+        None => Some(serde_json::Value::Null),
+    }).collect::<Option<Vec<_>>>()?;
     let context = serde_json::json!({
         "player": crate::pm_profile::uuid_string(player.uuid()),
         "dimension": level.dimension().id(host)?,
         "multiblock": machine,
         "position": position,
-        "input": [stack_value(host, input)?],
+        "input": input,
     });
     edit_output(host, "slimefun:multiblock_craft", context, proposed)
 }
