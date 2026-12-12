@@ -25,6 +25,8 @@
 
 磨石与增强工作台优先使用已标记的输出箱，其次使用发射器。受保护的发射器会检查领地权限，产物空间不足时回滚库存变更。支持的自定义物品使用原来的 `slimefun:slimefun_item` 持久键和原始 ID。
 
+筛选输出箱时，已占用的槽位按 Dough 比较材质、损伤、皮革色、数字模型、附魔、名称和物品说明。实际入库仍要求物品组件完全相同。候选箱中的隐藏数据不同、空余容量又不足以完整收下用来探测的产物时，机器会继续检查下一只箱。
+
 Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact`。找到匹配的多方块机器后，事件会提供玩家 UUID `player`、维度 ID `dimension`、机器 ID `multiblock`、点击坐标 `position` 与点击面偏移 `face`。返回 `Flow::Cancel` 会阻止机器处理本次点击，并消耗该次交互。
 
 附属插件可通过 `mod_action_pre` 监听 `slimefun:block_place` 和 `slimefun:block_break`。玩家放置支持的 Slimefun 方块时，事件在领地保护和物品使用许可通过后派发，取消会保留手中物品。玩家破坏已有 Slimefun 标记的方块时，事件先于 Slimefun 工具处理、拆除和掉落派发，取消会保留方块。两者提供 `player`、`dimension`、`position`、方块材料 `block`、Slimefun 方块 ID `slimefun_block` 和物品 `item`。放置的 `item` 是当时准备放置的物品堆叠，破坏的 `item` 是玩家主手（空手时为 `null`）。自然移除、自动放置和普通原版方块不会触发这两项事件。

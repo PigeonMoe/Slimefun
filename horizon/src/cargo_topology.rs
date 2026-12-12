@@ -533,7 +533,7 @@ fn translate_contents(
     Some(rendered)
 }
 
-fn same_text(host: &dyn ServerHost, a: &Tag, b: &Tag) -> bool {
+pub(crate) fn same_text(host: &dyn ServerHost, a: &Tag, b: &Tag) -> bool {
     a == b
         || matches!(
             (render_paper_text(a, Some(host)), render_paper_text(b, Some(host))),
@@ -557,7 +557,7 @@ fn same_lore(host: &dyn ServerHost, a: &ItemStack, b: &ItemStack) -> bool {
     }
 }
 
-fn paper_model_data(stack: &ItemStack) -> Option<i32> {
+pub(crate) fn paper_model_data(stack: &ItemStack) -> Option<i32> {
     match component(stack, "minecraft:custom_model_data")? {
         Tag::Int(value) => Some(*value),
         component => {
