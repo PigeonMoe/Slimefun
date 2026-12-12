@@ -83,6 +83,8 @@ mod lumber_axe;
 mod machine;
 mod magic_eye;
 mod magic_weapons;
+#[cfg(test)]
+mod material_events_tests;
 mod medical;
 mod multi_tool;
 mod nether_goo;

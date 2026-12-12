@@ -97,17 +97,11 @@ impl Tool {
         }
     }
 
-    fn includes(
-        self,
-        host: &dyn ServerHost,
-        level: LevelRef,
-        pos: Position,
-        state: mod_api::BlockState,
-    ) -> bool {
+    fn includes(self, host: &dyn ServerHost, state: mod_api::BlockState) -> bool {
         let block = state.block();
         let name = block.id(host);
         match self {
-            Tool::Pickaxe => pickaxe_material(&name) && inside_border(host, level, pos),
+            Tool::Pickaxe => pickaxe_material(&name),
             Tool::Shovel => {
                 shovel_material(&name) || host.block_in_tag(block, "minecraft:sand") == Some(true)
             }
@@ -238,19 +232,45 @@ impl ExplosiveTools {
         } else {
             positions
         };
+        let positions: Vec<_> = positions
+            .into_iter()
+            .filter(|&pos| {
+                level
+                    .block_state(host, pos)
+                    .is_some_and(|state| tool.includes(host, state))
+                    && inside_border(host, level, pos)
+                    && level.allow_device_breaking(host, player.uuid(), pos)
+            })
+            .collect();
+        let Some(approved) =
+            edit_additional_blocks(host, level, player, event.pos, tool, &stack, &positions)
+        else {
+            // The primary break and the earlier blast announcement still apply.
+            return Flow::Continue;
+        };
         let _creative_sweep = if player.game_mode(host) == Some(GameMode::Creative) {
             Mining::enter(&self.creative_sweeps, player.uuid())
         } else {
             None
         };
         let mut held = Some(stack);
-        for pos in positions {
+        for pos in approved {
+            if pos == event.pos {
+                continue;
+            }
             let Some(state) = level.block_state(host, pos) else {
                 continue;
             };
-            if tool.includes(host, level, pos, state)
-                && level.allow_device_breaking(host, player.uuid(), pos)
-                && player.break_block_naturally(host, pos, state, held.as_ref())
+            // Edited lists can add blocks outside the original material filter.
+            // Any added positions still require ordinary device authorization.
+            if !positions.contains(&pos)
+                && (!pickaxe_material(&state.block().id(host))
+                    || !inside_border(host, level, pos)
+                    || !level.allow_device_breaking(host, player.uuid(), pos))
+            {
+                continue;
+            }
+            if player.break_block_naturally(host, pos, state, held.as_ref())
                 && rules.damage_on_use
                 && let Some(stack) = held.take()
             {
@@ -259,6 +279,33 @@ impl ExplosiveTools {
         }
         Flow::Continue
     }
+}
+
+fn edit_additional_blocks(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    player: PlayerRef,
+    primary: Position,
+    tool: Tool,
+    stack: &mod_api::ItemStack,
+    positions: &[Position],
+) -> Option<Vec<Position>> {
+    let context = serde_json::json!({
+        "player": crate::pm_profile::uuid_string(player.uuid()),
+        "dimension": level.dimension().id(host)?,
+        "primary": primary,
+        "tool": match tool {
+            Tool::Pickaxe => EXPLOSIVE_PICKAXE.id(),
+            Tool::Shovel => EXPLOSIVE_SHOVEL.id(),
+        },
+        "item_in_hand": crate::item_action::stack_value(host, stack)?,
+    });
+    let result = host.edit_mod_action(
+        "slimefun:explosive_tool_break_blocks",
+        &context.to_string(),
+        &serde_json::to_string(positions).ok()?,
+    )?;
+    serde_json::from_str(&result).ok()
 }
 
 fn neighbors([x, y, z]: Position) -> Vec<Position> {
