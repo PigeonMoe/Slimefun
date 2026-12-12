@@ -1412,10 +1412,20 @@ pub(crate) fn player_removed_operation(
         return;
     }
     let completed = removed_completion(host, machine, data);
-    if host
-        .attachments()
-        .discard(Holder::Server, "slimefun", &name, false)
-        .is_ok()
+    let refund = (matches!(machine.family, RecipeFamily::GeoMiner)
+        && remaining(data).is_some_and(|ticks| ticks > 0))
+    .then(|| geo_operation_resource(host, data))
+    .flatten();
+    let removed = host.transaction(|host, _| {
+        host.attachments()
+            .discard(Holder::Server, "slimefun", &name, false)
+            .map_err(|_| ())?;
+        if let Some(resource) = refund {
+            geo_deposits::refund_one(host, level, pos, resource)?;
+        }
+        Ok::<_, ()>(())
+    });
+    if removed.is_ok()
         && let Some(completed) = completed
     {
         completed.publish(host, level, pos, machine.id);
@@ -2478,6 +2488,10 @@ pub(crate) fn geo_mining_resource(
             fuel_generator: None,
         },
     )?;
+    geo_operation_resource(host, &data)
+}
+
+fn geo_operation_resource(host: &dyn Host, data: &Compound) -> Option<Resource> {
     let results = decode_pending(host, data.get(&PENDING.into())?)?;
     let [result] = results.as_slice() else {
         return None;
@@ -5140,5 +5154,90 @@ mod tests {
             serde_json::json!([{"id":"minecraft:diamond","count":2}])
         );
         assert!(host.drops.is_empty());
+    }
+
+    #[test]
+    fn geo_teardown_refunds_only_live_unfinished_debits_once_and_never_above_the_scan_cap() {
+        use crate::hand_machine::craft_tests::CraftHost;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let level = host.active_level;
+        let machine = ElectricMachine::for_item(geology::GEO_MINER.id()).unwrap();
+        let resource = Resource::Salt;
+        let first = [4, 60, 5];
+        let other = [8, 60, 5];
+        geo_deposits::restore(&mut host, level, first, &[(resource, 3)]).unwrap();
+
+        let stage = |host: &mut CraftHost, pos, remaining, debit| {
+            let result = resource.item().stack(host, 1).unwrap();
+            let name = operation_name("minecraft:overworld", pos);
+            let mut operation = Compound::new();
+            set_pending(
+                &mut operation,
+                machine.id,
+                encode_pending(host, &[result]).unwrap(),
+                14,
+            );
+            operation.insert(REMAINING.into(), Tag::Int(remaining));
+            let form = AttachmentForm {
+                encoded: None,
+                policy: AttachmentPolicy {
+                    copy_on_death: false,
+                    sync: false,
+                },
+                write: AttachmentWrite::Set,
+            };
+            (host as &mut dyn ServerHost)
+                .transaction(|host, _| {
+                    if debit {
+                        geo_deposits::reserve_one(host, level, pos, resource)?;
+                    }
+                    host.attachments()
+                        .store(Holder::Server, "slimefun", &name, Arc::new(operation), form)
+                        .map_err(|_| ())
+                })
+                .unwrap();
+        };
+        let supply = |host: &mut CraftHost| {
+            geo_deposits::supply(host, level, first, resource)
+                .unwrap()
+                .unwrap()
+        };
+        let remove =
+            |host: &mut CraftHost, pos| player_removed_operation(host, level, pos, machine.carrier);
+
+        stage(&mut host, first, 8, true);
+        stage(&mut host, other, 1, true);
+        assert_eq!(supply(&mut host), 1);
+        host.level_loaded = false;
+        remove(&mut host, first);
+        host.level_loaded = true;
+        assert_eq!(supply(&mut host), 1);
+
+        // The first operation reserved against a greater total than the
+        // second. Both refunds should still work in this removal order.
+        remove(&mut host, first);
+        remove(&mut host, first);
+        assert_eq!(supply(&mut host), 2);
+        remove(&mut host, other);
+        remove(&mut host, other);
+        assert_eq!(supply(&mut host), 3);
+        assert!(host.notifications.is_empty());
+
+        stage(&mut host, first, 3, false);
+        remove(&mut host, first);
+        assert_eq!(supply(&mut host), 3);
+        assert!(host.notifications.is_empty());
+
+        stage(&mut host, first, 0, true);
+        remove(&mut host, first);
+        remove(&mut host, first);
+        assert_eq!(supply(&mut host), 2);
+        let [(topic, event)] = host.notifications.as_slice() else {
+            panic!("only completed extraction should publish an event");
+        };
+        assert_eq!(topic, "slimefun:async_machine_operation_finish");
+        assert_eq!(event["operation"], "geo_mining");
     }
 }
