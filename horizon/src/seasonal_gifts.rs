@@ -6,9 +6,10 @@ use crate::{
     guide::launch_random_fireworks,
     hologram_projector::colored_lore,
     item_clicks::consume_one,
+    item_spawn::{self, Reason},
     items::{self, HeadTexture, Kind, item},
     rainbow::CHRISTMAS_COOKIE,
-    random::{Rolls, natural_drop_position},
+    random::Rolls,
     recipes::Stack,
 };
 
@@ -99,14 +100,28 @@ pub(crate) fn open(
     clicked: Option<([i32; 3], [i32; 3])>,
     rolls: &Rolls,
 ) -> bool {
-    let (gifts, fireworks, position) = if CHRISTMAS_PRESENT.matches(host, held) {
+    let (gifts, fireworks, position, reason, responsible) = if CHRISTMAS_PRESENT.matches(host, held)
+    {
         let Some((block, face)) = clicked else {
             return true;
         };
         let adjacent = std::array::from_fn(|axis| f64::from(block[axis] + face[axis]));
-        (CHRISTMAS, 3, Some(adjacent))
+        (
+            CHRISTMAS,
+            3,
+            Some(adjacent),
+            Reason::ChristmasPresent,
+            Some(player),
+        )
     } else if EASTER_EGG.matches(host, held) {
-        (EASTER, 2, player.entity().position(host))
+        // Paper uses the overload with no responsible player for the Easter egg.
+        (
+            EASTER,
+            2,
+            player.entity().position(host),
+            Reason::EasterEgg,
+            None,
+        )
     } else {
         return false;
     };
@@ -128,8 +143,7 @@ pub(crate) fn open(
             .kind
             .stack(host, gifts[index as usize].count)
     {
-        let [x, y, z] = natural_drop_position(host, level, position);
-        let _ = level.spawn_item(host, x, y, z, gift, 10);
+        let _ = item_spawn::drop_item(host, level, position, gift, reason, responsible);
     }
     true
 }

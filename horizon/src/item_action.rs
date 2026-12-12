@@ -22,20 +22,22 @@ pub(crate) fn edit_output(
     }
     match result {
         Value::Null => Some(None),
-        value => {
-            let stack = stack_from_value(host, &value)?;
-            // Use the engine's normal stack-write admission before taking any input.
-            host.transaction(|host, tx| {
-                host.scratch_stack(tx, stack.clone())
-                    .ok()
-                    .flatten()
-                    .map(|_| ())
-                    .ok_or(())
-            })
-            .ok()?;
-            Some(Some(stack))
-        }
+        value => Some(Some(validated_stack(host, &value)?)),
     }
+}
+
+pub(crate) fn validated_stack(host: &mut dyn ServerHost, value: &Value) -> Option<ItemStack> {
+    let stack = stack_from_value(host, value)?;
+    // Use the engine's normal stack-write admission for edited items.
+    host.transaction(|host, tx| {
+        host.scratch_stack(tx, stack.clone())
+            .ok()
+            .flatten()
+            .map(|_| ())
+            .ok_or(())
+    })
+    .ok()?;
+    Some(stack)
 }
 
 pub(crate) fn stack_value(host: &dyn Host, stack: &ItemStack) -> Option<Value> {

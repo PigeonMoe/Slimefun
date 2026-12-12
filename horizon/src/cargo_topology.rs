@@ -1000,15 +1000,15 @@ pub(super) fn submit(
                 delete_excess_items,
                 |host, from, to, stack| level.allow_inventory_transfer(host, from, to, stack),
                 |host, remainder| {
-                    let [x, y, z] = input
-                        .inventory
-                        .map(|coordinate| f64::from(coordinate) + 0.5);
-                    level
-                        .spawn_item(host, x, y + 0.5, z, remainder, 10)
-                        .ok()
-                        .flatten()
-                        .map(|_| ())
-                        .ok_or(())
+                    let [x, y, z] = input.inventory.map(f64::from);
+                    crate::item_spawn::drop_item(
+                        host,
+                        level,
+                        [x, y + 1.0, z],
+                        remainder,
+                        crate::item_spawn::Reason::CargoOverflow,
+                        None,
+                    )
                 },
             );
             if let Some(next) = next

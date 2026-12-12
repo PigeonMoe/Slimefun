@@ -20,7 +20,8 @@ use crate::{
     armor_forge::ANCIENT_RUNE_ENDER,
     backpacks::ESSENCE_OF_AFTERLIFE,
     factory::experience_collector::FILLED_FLASK_OF_KNOWLEDGE,
-    items::{FERROSILICON, GILDED_IRON, item, item_id, text},
+    item_spawn::{self, Reason},
+    items::{FERROSILICON, GILDED_IRON, Kind, item, item_id, text},
     recipes::{CraftingRecipe, Research, Stack},
     research,
 };
@@ -484,19 +485,14 @@ impl Spawners {
             );
             return Flow::Cancel;
         }
-        if Some(&event.state.block()) == self.block.get()
-            && let Some(entity) = host.block_entity(level, event.pos)
-            && entity
-                .data(host)
-                .and_then(|data| type_from_block_tag(&data))
-                .and_then(|id| known_species(host, id))
-                .is_some()
-        {
-            let repaired = marker_is_repaired(host.block_entity_saved_attachment(
-                entity,
-                REPAIRED.namespace,
-                REPAIRED.name,
-            ));
+        if Some(&event.state.block()) == self.block.get() {
+            let repaired = host.block_entity(level, event.pos).is_some_and(|entity| {
+                marker_is_repaired(host.block_entity_saved_attachment(
+                    entity,
+                    REPAIRED.namespace,
+                    REPAIRED.name,
+                ))
+            });
             self.pending.lock().unwrap().insert(
                 player.uuid(),
                 RemovedCandidate {
@@ -525,20 +521,25 @@ impl Spawners {
         {
             return;
         }
-        let Some(species) = event
+        let species = event
             .block_entity
             .as_ref()
             .and_then(type_from_block_tag)
-            .and_then(|id| known_species(host, id))
-        else {
-            return;
+            .and_then(|id| known_species(host, id));
+        let stack = match species {
+            Some(species) => spawner_item(host, &species, candidate.repaired),
+            None => Kind::Vanilla(CARRIER).stack(host, 1),
         };
-        let Some(stack) = spawner_item(host, &species, candidate.repaired) else {
-            return;
-        };
-        let level = candidate.level;
-        let [x, y, z] = crate::random::natural_drop_position(host, level, event.pos);
-        let _ = level.spawn_item(host, x, y, z, stack, 10);
+        if let Some(stack) = stack {
+            let _ = item_spawn::drop_item(
+                host,
+                candidate.level,
+                event.pos,
+                stack,
+                Reason::BrokenSpawner,
+                Some(player),
+            );
+        }
     }
 
     pub(crate) fn suppress_base_drops(

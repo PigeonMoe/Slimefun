@@ -9,18 +9,18 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mod_api::{
     __private::{
         game::{BackendMutRefOf, BackendRefOf},
-        parts_installation::block_key,
+        parts_installation::{block_key, dimension_key},
     },
     AttachmentStore, BackendMutRef, BackendRef, BlockEntityRef, BlockKey, BlockSide, BlockState,
     BlockStateRecord, Compound, DimensionKey, EntityRef, ItemKey, LegacyRandom, PermissionContexts,
-    PermissionKey, PermissionQueryError, PermissionTarget, PermissionValue, RegistryEntry,
+    PermissionKey, PermissionQueryError, PermissionTarget, PermissionValue, RandomSource, RegistryEntry,
     ScheduleError, ScheduledTaskEvent, StackWriteError, Tag, TaskId, TextFormError, Transaction,
     TransactionSeal,
     prelude::{
-        BlockEntitiesBackend, BlockEntitiesHost, ConfigHost, ItemsBackend, ItemsBackendMut,
-        ItemsHost, ItemsServerHost, KeysBackend, KeysHost, LevelsBackend, LevelsBackendMut,
-        ModStateHost, ModStateServerHost, PlayersBackend, PlayersBackendMut, PlayersClientBackend,
-        PlayersClientBackendMut, PlayersHost, PlayersServerHost,
+        BlockEntitiesBackend, BlockEntitiesHost, ConfigHost, EntitiesHost, ItemsBackend,
+        ItemsBackendMut, ItemsHost, ItemsServerHost, KeysBackend, KeysHost, LevelsBackend,
+        LevelsBackendMut, ModStateHost, ModStateServerHost, PlayersBackend, PlayersBackendMut,
+        PlayersClientBackend, PlayersClientBackendMut, PlayersHost, PlayersServerHost,
     },
     testing::FakeHost,
 };
@@ -36,6 +36,11 @@ struct CraftHost {
     game: FakeHost,
     response: Option<Value>,
     calls: Vec<(Value, Value, u32)>,
+    spawn_calls: Vec<(Value, Value)>,
+    cancel_spawn: bool,
+    spawn_response: Option<String>,
+    active_level: LevelRef,
+    level_loaded: bool,
     chests: Vec<[i32; 3]>,
     dispenser: Option<[i32; 3]>,
     dispenser_at_event: Option<Vec<Option<ItemStack>>>,
@@ -63,7 +68,15 @@ impl mod_api::Backend for CraftHost {}
 impl mod_api::BackendMut for CraftHost {}
 mod_api::impl_host_areas!(
     CraftHost,
-    except(block_entities, config, items, keys, mod_state, players)
+    except(
+        block_entities,
+        config,
+        entities,
+        items,
+        keys,
+        mod_state,
+        players
+    )
 );
 mod_api::impl_server_host_areas!(CraftHost, except(items, mod_state, players));
 impl PlayersServerHost for CraftHost {
@@ -180,13 +193,37 @@ impl PlayersBackend for CraftHost {
         None
     }
 }
+impl EntitiesHost for CraftHost {
+    fn level(&self, dimension: &str) -> Option<LevelRef> {
+        match dimension {
+            "minecraft:overworld" => Some(self.game.level.level()),
+            "minecraft:the_nether" => Some(self.nether()),
+            _ => None,
+        }
+    }
+}
 impl LevelsBackend for CraftHost {
-    fn dimension_key_id(&self, _: DimensionKey) -> Option<String> {
-        Some("minecraft:overworld".into())
+    fn dimension_key_id(&self, key: DimensionKey) -> Option<String> {
+        Some(
+            if key == self.nether().dimension() {
+                "minecraft:the_nether"
+            } else {
+                "minecraft:overworld"
+            }
+            .into(),
+        )
     }
 
     fn level_in_place(&self, level: LevelRef) -> bool {
-        level == self.game.level.level()
+        level == self.active_level
+    }
+
+    fn level_height(&self, _: LevelRef) -> Option<(i32, i32)> {
+        Some((-64, 384))
+    }
+
+    fn level_is_loaded(&self, level: LevelRef, _: [i32; 3]) -> bool {
+        self.level_in_place(level) && self.level_loaded
     }
 
     fn level_block_state(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockState> {
@@ -217,6 +254,7 @@ impl LevelsBackendMut for CraftHost {
         stack: ItemStack,
         delay: u32,
     ) -> Result<Option<EntityRef>, StackWriteError> {
+        assert_eq!(level, self.active_level);
         self.drops.push(([x, y, z], stack, delay));
         Ok(Some(EntityRef::new(level.epoch(), 2)))
     }
@@ -290,6 +328,17 @@ impl ModStateHost for CraftHost {
 }
 impl ModStateServerHost for CraftHost {
     fn edit_mod_action(&mut self, topic: &str, context: &str, proposed: &str) -> Option<String> {
+        if topic == "slimefun:item_spawn" {
+            self.spawn_calls.push((
+                serde_json::from_str(context).unwrap(),
+                serde_json::from_str(proposed).unwrap(),
+            ));
+            return (!self.cancel_spawn).then(|| {
+                self.spawn_response
+                    .clone()
+                    .unwrap_or_else(|| proposed.to_owned())
+            });
+        }
         assert_eq!(topic, "slimefun:multiblock_craft");
         assert!(self.tasks.is_empty() && self.drops.is_empty() && self.sounds.is_empty());
         self.calls.push((
@@ -376,10 +425,16 @@ impl CraftHost {
                 .into(),
             ),
         );
+        let active_level = game.level.level();
         Self {
             game,
             response,
             calls: Vec::new(),
+            spawn_calls: Vec::new(),
+            cancel_spawn: false,
+            spawn_response: None,
+            active_level,
+            level_loaded: true,
             chests: Vec::new(),
             dispenser: None,
             dispenser_at_event: None,
@@ -392,6 +447,16 @@ impl CraftHost {
             permission_queries: Default::default(),
             random: LegacyRandom::new(7264),
         }
+    }
+
+    fn nether(&self) -> LevelRef {
+        let overworld = self.game.level.level();
+        let key = if overworld.dimension() == dimension_key(0) {
+            1
+        } else {
+            0
+        };
+        LevelRef::new(overworld.epoch(), dimension_key(key))
     }
 
     fn held(&self) -> &ItemStack {
@@ -867,9 +932,15 @@ fn multiblock_craft_delayed_dispensers_reselect_with_the_replacement_and_drop_ov
         (Machine::Compressing, COMPRESSING[1], CAULDRON),
         (Machine::Pressing, PRESSING[0], [4, 66, 9]),
     ] {
-        for (cancelled, output_chest_accepts) in [(true, false), (false, true), (false, false)] {
+        for (cancelled, output_chest_accepts, cancel_spawn) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+            (false, false, true),
+        ] {
             let mut host =
                 CraftHost::new("minecraft:oak_log", (!cancelled).then_some(edited.clone()));
+            host.cancel_spawn = cancel_spawn;
             let mut slots = loaded_dispenser(&host, recipe);
             slots[1] = Some(decorated(&host, 63, &components));
             host.dispenser(dispenser, slots.clone());
@@ -890,7 +961,9 @@ fn multiblock_craft_delayed_dispensers_reselect_with_the_replacement_and_drop_ov
             let delayed = host.activate_dispenser(machine);
             assert_eq!(host.calls.len(), 1);
             assert_eq!(host.dispenser_at_event, Some(slots.clone()));
-            assert!(host.drops.is_empty() && host.messages.is_empty());
+            assert!(
+                host.drops.is_empty() && host.messages.is_empty() && host.spawn_calls.is_empty()
+            );
             assert_eq!(host.slots(before), [Some(original.clone())]);
             if cancelled {
                 assert!(host.tasks.is_empty());
@@ -904,6 +977,7 @@ fn multiblock_craft_delayed_dispensers_reselect_with_the_replacement_and_drop_ov
             );
             let &(delay, id) = host.tasks.last().unwrap();
             assert_eq!(delay, 60);
+            let task_count = host.tasks.len();
             delayed.scheduled_task(
                 &mut host,
                 &ScheduledTaskEvent {
@@ -914,8 +988,9 @@ fn multiblock_craft_delayed_dispensers_reselect_with_the_replacement_and_drop_ov
             );
             assert_eq!(host.slots(before), [Some(original)]);
             assert_eq!(host.slots(after), [Some(decorated(&host, 64, &components))]);
+            assert_eq!(host.tasks.len(), task_count);
             if output_chest_accepts {
-                assert!(host.drops.is_empty());
+                assert!(host.drops.is_empty() && host.spawn_calls.is_empty());
                 assert_eq!(
                     host.slots(dispenser)[1],
                     Some(decorated(&host, 63, &components))
@@ -925,9 +1000,114 @@ fn multiblock_craft_delayed_dispensers_reselect_with_the_replacement_and_drop_ov
                     host.slots(dispenser)[1],
                     Some(decorated(&host, 64, &components))
                 );
-                assert_eq!(host.drops.len(), 1);
-                assert_eq!(host.drops[0].1, decorated(&host, 2, &components));
+                let [(context, proposed)] = host.spawn_calls.as_slice() else {
+                    panic!("expected one overflow action");
+                };
+                assert_eq!(
+                    *context,
+                    json!({"reason":"MULTIBLOCK_MACHINE_OVERFLOW","player":null})
+                );
+                assert_eq!(proposed["position"], json!(dispenser.map(f64::from)));
+                assert_eq!(proposed["item"]["count"], 2);
+                if cancel_spawn {
+                    assert!(host.drops.is_empty());
+                } else {
+                    assert_eq!(host.drops.len(), 1);
+                    assert_eq!(host.drops[0].1, decorated(&host, 2, &components));
+                }
             }
         }
     }
+}
+
+#[test]
+fn item_spawn_edits_dimension_position_and_stack_then_drops_once_at_destination() {
+    use crate::item_spawn::{Reason, drop_item, tick};
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let mut host = CraftHost::new("minecraft:oak_log", None);
+    let source = host.active_level;
+    let destination = host.nether();
+    let item = host.stock("minecraft:oak_log", 1);
+    let destination_position = [10.75, 70.5, -3.125];
+    host.spawn_response = Some(
+        json!({
+            "dimension":"minecraft:the_nether","position":destination_position,
+            "item":{"id":"minecraft:diamond","count":2}
+        })
+        .to_string(),
+    );
+    let mut expected_rng = host.random.clone();
+    assert_eq!(
+        drop_item(&mut host, source, AT, item, Reason::EasterEgg, None),
+        Ok(())
+    );
+    assert_eq!(
+        host.spawn_calls[0].0,
+        json!({"reason":"EASTER_EGG_OPENED","player":null})
+    );
+    tick(&mut host, source);
+    host.active_level = destination;
+    host.level_loaded = false;
+    tick(&mut host, destination);
+    assert!(host.drops.is_empty());
+    assert_eq!(
+        host.random.clone().next_double(),
+        expected_rng.clone().next_double()
+    );
+    host.level_loaded = true;
+    tick(&mut host, destination);
+    tick(&mut host, destination);
+    let mut expected =
+        destination_position.map(|axis| axis + expected_rng.next_double() * 0.5 - 0.25);
+    expected[1] -= 0.125;
+    assert_eq!(
+        host.drops,
+        [(expected, host.stock("minecraft:diamond", 2), 10)]
+    );
+    assert_eq!(host.spawn_calls.len(), 1);
+}
+
+#[test]
+fn rejected_edited_spawn_does_not_draw_randomness_and_cargo_is_exact() {
+    use crate::item_spawn::{Reason, drop_item};
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let mut host = CraftHost::new("minecraft:oak_log", None);
+    let level = host.active_level;
+    let player = host.game.player(1).unwrap();
+    let item = host.stock("minecraft:oak_log", 1);
+    let expected_rng = host.random.clone().next_double();
+    for response in [
+        "bad JSON".into(),
+        json!({"dimension":"missing:world","position":AT,"item":{"id":"minecraft:diamond","count":2}}).to_string(),
+        json!({"dimension":"minecraft:overworld","position":AT,"item":{"id":"minecraft:air","count":2}}).to_string(),
+    ] {
+        host.spawn_response = Some(response);
+        assert_eq!(drop_item(&mut host, level, AT, item.clone(), Reason::ChristmasPresent, Some(player)), Ok(()));
+    }
+    assert!(host.drops.is_empty());
+    assert_eq!(host.random.clone().next_double(), expected_rng);
+    assert_eq!(
+        host.spawn_calls[0].0,
+        json!({"reason":"CHRISTMAS_PRESENT_OPENED","player":crate::pm_profile::uuid_string(player.uuid())})
+    );
+    host.spawn_response = None;
+    assert_eq!(
+        drop_item(
+            &mut host,
+            level,
+            AT,
+            item.clone(),
+            Reason::CargoOverflow,
+            None
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        host.spawn_calls.last().unwrap().0,
+        json!({"reason":"CARGO_OVERFLOW","player":null})
+    );
+    assert_eq!(host.drops, [(AT.map(f64::from), item, 10)]);
+    assert_eq!(host.random.next_double(), expected_rng);
 }
