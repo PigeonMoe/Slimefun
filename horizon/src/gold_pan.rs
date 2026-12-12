@@ -2,6 +2,7 @@
 
 use mod_api::{Host, ItemStack, LevelRef, PlayerRef, ServerHost, SoundSource, Text};
 
+use crate::item_spawn::{self, Reason};
 use crate::items::{GOLD_PAN, Kind, NETHER_GOLD_PAN};
 use crate::random::Rolls;
 use crate::recipes::{
@@ -146,11 +147,10 @@ impl Pan {
             return;
         }
 
-        if let Ok(Some(stack)) =
-            self.roll_stack(host, weights, |bound| rolls.next_from(bound, || seed.take()))
-        {
-            let [x, y, z] = crate::random::natural_drop_position(host, level, pos);
-            let _ = level.spawn_item(host, x, y, z, stack, 10);
+        if let Ok(Some(stack)) = self.roll_stack(host, weights, |bound| {
+            rolls.next_from(bound, || seed.take())
+        }) {
+            let _ = item_spawn::drop_item(host, level, pos, stack, Reason::GoldPan, Some(player));
         }
         let center = pos.map(|axis| f64::from(axis) + 0.5);
         let _ = level.play_sound(host, sound, center, SoundSource::Blocks, 1.0, 1.0);

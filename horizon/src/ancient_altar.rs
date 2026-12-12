@@ -25,6 +25,7 @@ use mod_api::{
 
 use crate::{
     backpacks::{ESSENCE_OF_AFTERLIFE, NECROMANCY, NECROTIC_SKULL},
+    item_spawn::{Reason, approved_drop, position_tag, read_position},
     items::{
         ENDER_LUMP_3, GOLD_8K, Kind, MAGIC_LUMP_1, MAGIC_LUMP_2, MAGIC_LUMP_3,
         REINFORCED_ALLOY_INGOT, item, text,
@@ -394,6 +395,7 @@ const PEDESTAL_OFFSETS: [[i32; 2]; 8] = [
 const DEVICE: AttachmentType<Compound> = attachment("ancient_altar_device");
 const RITUALS: AttachmentType<Compound> = attachment("ancient_altar_rituals");
 const DISPLAYS: AttachmentType<Compound> = attachment("ancient_pedestal_displays");
+const REDIRECTS: AttachmentType<Compound> = attachment("ancient_pedestal_redirects");
 
 const fn attachment(name: &'static str) -> AttachmentType<Compound> {
     AttachmentType {
@@ -561,7 +563,7 @@ fn ingredient(host: &dyn Host, pedestal: &Compound) -> Option<ItemStack> {
     let Tag::Compound(nbt) = pedestal.get(&"item".into())? else {
         return None;
     };
-    ItemStack::from_nbt(host, nbt).filter(|stack| stack.count() == 1)
+    ItemStack::from_nbt(host, nbt)
 }
 
 pub(crate) fn marked(host: &dyn Host, entity: mod_api::BlockEntityRef) -> bool {
@@ -780,19 +782,30 @@ fn use_pedestal(
         let item = ingredient(host, &marker).ok_or("The saved pedestal item is damaged.")?;
         let resource = ItemResource::of(&item);
         host.transaction(|host, tx| {
-            let inserted = [true, false].into_iter().any(|occupied| {
-                (0..36).any(|slot| {
+            let mut remaining = item.count();
+            for occupied in [true, false] {
+                for slot in 0..36 {
+                    if remaining == 0 {
+                        break;
+                    }
                     let at = ItemPlace::PlayerSlot {
                         player: player.uuid(),
                         slot,
                     };
-                    at.stack(host).is_some() == occupied && at.insert(host, tx, &resource, 1) == 1
-                })
-            });
-            if !inserted && !drop_item(host, level, pos, item) {
+                    if at.stack(host).is_some() == occupied {
+                        remaining -= at.insert(host, tx, &resource, remaining);
+                    }
+                }
+            }
+            if remaining != 0
+                && !resource
+                    .to_stack(remaining)
+                    .is_some_and(|item| drop_item(host, level, pos, item))
+            {
                 return Err("The pedestal could not return its item.");
             }
             marker.remove(&slot);
+            marker.remove(&"projection_id".into());
             DEVICE
                 .set(host, Holder::BlockEntity(pos), marker)
                 .map_err(|_| "The pedestal inventory is unavailable.")?;
@@ -821,21 +834,50 @@ fn use_pedestal(
     stack
         .set_count(1)
         .map_err(|_| "The pedestal item could not be read.")?;
-    let saved = stack
-        .to_nbt(host)
-        .ok_or("The pedestal item could not be saved.")?;
     let creative = player.game_mode(host) == Some(GameMode::Creative);
-    host.transaction(|host, tx| {
+    let placed = host.transaction(|host, tx| {
         if !creative && held.extract(host, tx, &ItemResource::of(&stack), 1) != 1 {
             return Err("The item in the player's hand changed.");
+        }
+        let origin = pedestal_display_position(pos);
+        let Some((destination, position, stack)) = approved_drop(
+            host,
+            level,
+            origin,
+            stack,
+            Reason::AncientPedestal,
+            Some(player),
+        ) else {
+            // Paper has already consumed the item before dispatching the event.
+            return Ok(false);
+        };
+        let saved = stack
+            .to_nbt(host)
+            .ok_or("The pedestal item could not be saved.")?;
+        marker.remove(&"projection_id".into());
+        if level == destination && position == origin {
+            watch_display(host, pos)?;
+        } else {
+            let source = level
+                .dimension()
+                .id(host)
+                .ok_or("The pedestal world is unavailable.")?;
+            let target = destination
+                .dimension()
+                .id(host)
+                .ok_or("The display world is unavailable.")?;
+            let id = track_redirect(host, &source, pos, &target, position, &saved)?;
+            marker.insert("projection_id".into(), Tag::String(id.as_str().into()));
         }
         marker.insert(slot, Tag::Compound(saved));
         DEVICE
             .set(host, Holder::BlockEntity(pos), marker)
             .map_err(|_| "The pedestal inventory is unavailable.")?;
-        watch_display(host, pos)
+        Ok(true)
     })?;
-    sound(host, level, pos, "minecraft:entity.item.pickup", 0.5, 0.5);
+    if placed {
+        sound(host, level, pos, "minecraft:entity.item.pickup", 0.5, 0.5);
+    }
     Ok(())
 }
 
@@ -1072,6 +1114,10 @@ fn checked_pedestal(stage: i32) -> Option<usize> {
     (stage % 4 == 0 && (4..=32).contains(&stage)).then(|| (stage / 4 - 1) as usize)
 }
 
+fn pedestal_display_position([x, y, z]: Pos) -> [f64; 3] {
+    [f64::from(x) + 0.5, f64::from(y) + 1.2, f64::from(z) + 0.5]
+}
+
 fn display_uuid(dimension: &str, position: Pos) -> (EntityUuid, [i32; 4]) {
     let bytes = dimension
         .bytes()
@@ -1110,6 +1156,132 @@ fn watch_display(host: &mut dyn ServerHost, pos: Pos) -> Result<(), &'static str
         .map_err(|_| "The pedestal display could not be saved.")
 }
 
+fn spawn_display(
+    host: &mut dyn ServerHost,
+    dimension: &str,
+    position: [f64; 3],
+    uuid: [i32; 4],
+    item: Compound,
+) {
+    let nbt = Compound::from([
+        ("UUID".into(), Tag::IntArray(uuid.to_vec().into())),
+        ("item".into(), Tag::Compound(item)),
+        ("item_display".into(), Tag::String("ground".into())),
+        ("billboard".into(), Tag::String("vertical".into())),
+        ("Invulnerable".into(), Tag::Byte(1)),
+    ]);
+    let _ = host.summon(dimension, "minecraft:item_display", position, nbt);
+}
+
+fn track_redirect(
+    host: &mut dyn ServerHost,
+    source: &str,
+    pos: Pos,
+    target: &str,
+    position: [f64; 3],
+    item: &Compound,
+) -> Result<String, &'static str> {
+    let error = "The redirected pedestal display could not be saved.";
+    let [x, y, z] = position.map(f64::to_bits);
+    let identity = format!("{source}/{target}/{x:x}/{y:x}/{z:x}");
+    let (uuid, words) = display_uuid(&identity, pos);
+    let id = crate::pm_profile::uuid_string(uuid.0);
+    let record = Tag::compound([
+        ("source", Tag::String(source.into())),
+        ("block", Tag::IntArray(pos.to_vec().into())),
+        ("dimension", Tag::String(target.into())),
+        ("position", position_tag(position)),
+        ("uuid", Tag::IntArray(words.to_vec().into())),
+        ("item", Tag::Compound(item.clone())),
+    ]);
+    let mut redirects = REDIRECTS
+        .get_existing(host, Holder::Server)
+        .map_err(|_| error)?
+        .unwrap_or_default();
+    redirects.insert(id.as_str().into(), record);
+    REDIRECTS
+        .set(host, Holder::Server, redirects)
+        .map_err(|_| error)?;
+    Ok(id)
+}
+
+fn update_redirects(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
+    let Ok(Some(mut redirects)) = REDIRECTS.get_existing(host, Holder::Server) else {
+        return;
+    };
+    let mut changed = false;
+    redirects.retain(|id, record| {
+        let Tag::Compound(record) = record else {
+            return true;
+        };
+        let Some(Tag::String(source)) = record.get(&"source".into()) else {
+            return true;
+        };
+        let Some(Tag::IntArray(block)) = record.get(&"block".into()) else {
+            return true;
+        };
+        let Ok(block) = Pos::try_from(block.as_slice()) else {
+            return true;
+        };
+        // Only the source level can read the pedestal. The destination level
+        // consumes this record after discarding the no-longer-wanted display.
+        if source.to_string().is_ok_and(|source| source == dimension)
+            && level.is_loaded(host, block)
+        {
+            let wanted = device(host, level, block).is_some_and(|(kind, marker)| {
+                kind == ANCIENT_PEDESTAL
+                    && marker.contains_key(&"item".into())
+                    && marker.get(&"projection_id".into()) == Some(&Tag::String(id.clone()))
+            });
+            if !wanted {
+                changed |= record.remove(&"item".into()).is_some();
+            }
+        }
+        let (Some(Tag::String(destination)), Some(position), Some(Tag::IntArray(words))) = (
+            record.get(&"dimension".into()),
+            record.get(&"position".into()).and_then(read_position),
+            record.get(&"uuid".into()),
+        ) else {
+            return true;
+        };
+        let Ok(words) = <[i32; 4]>::try_from(words.as_slice()) else {
+            return true;
+        };
+        if !destination
+            .to_string()
+            .is_ok_and(|destination| destination == dimension)
+            || !level.is_loaded(host, position.map(|axis| axis.floor() as i32))
+        {
+            return true;
+        }
+        let uuid = EntityUuid(
+            words
+                .into_iter()
+                .fold(0u128, |bits, word| (bits << 32) | u128::from(word as u32)),
+        );
+        let live = host
+            .entity_by_uuid(uuid)
+            .and_then(|entity| host.display(entity).map(|display| (entity, display)));
+        if let Some(Tag::Compound(item)) = record.get(&"item".into()) {
+            if let Some((_, display)) = live {
+                let item = ItemStack::from_nbt(host, item);
+                if item.is_some() && display.item(host) != item {
+                    let _ = display.set_item(host, item);
+                }
+            } else {
+                spawn_display(host, dimension, position, words, item.clone());
+            }
+            return true;
+        }
+        let removed = live.is_none_or(|(entity, _)| entity.discard(host));
+        changed |= removed;
+        !removed
+    });
+    if changed {
+        let _ = REDIRECTS.set(host, Holder::Server, redirects);
+    }
+}
+
 fn update_displays(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) {
     let Ok(Some(mut records)) = DISPLAYS.get_existing(host, Holder::Server) else {
         return;
@@ -1134,22 +1306,21 @@ fn update_displays(host: &mut dyn ServerHost, level: LevelRef, dimension: &str) 
             .entity_by_uuid(uuid)
             .and_then(|entity| host.display(entity).map(|display| (entity, display)));
         let desired = device(host, level, pos)
-            .filter(|(kind, _)| *kind == ANCIENT_PEDESTAL)
+            .filter(|(kind, marker)| {
+                *kind == ANCIENT_PEDESTAL && !marker.contains_key(&"projection_id".into())
+            })
             .and_then(|(_, marker)| ingredient(host, &marker));
         match (live, desired) {
             (None, Some(item)) => {
-                let Some(saved) = item.to_nbt(host) else {
-                    continue;
-                };
-                let [x, y, z] = pos.map(|value| f64::from(value) + 0.5);
-                let nbt = Compound::from([
-                    ("UUID".into(), Tag::IntArray(words.to_vec().into())),
-                    ("item".into(), Tag::Compound(saved)),
-                    ("item_display".into(), Tag::String("ground".into())),
-                    ("billboard".into(), Tag::String("vertical".into())),
-                    ("Invulnerable".into(), Tag::Byte(1)),
-                ]);
-                let _ = host.summon(dimension, "minecraft:item_display", [x, y + 0.7, z], nbt);
+                if let Some(saved) = item.to_nbt(host) {
+                    spawn_display(
+                        host,
+                        dimension,
+                        pedestal_display_position(pos),
+                        words,
+                        saved,
+                    );
+                }
             }
             (Some((_, display)), Some(item)) => {
                 if display.item(host).as_ref() != Some(&item) {
@@ -1184,6 +1355,7 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef) {
     };
     if now.rem_euclid(5) == 0 {
         update_displays(host, level, &dimension);
+        update_redirects(host, level, &dimension);
     }
     let Ok(all) = rituals(host) else { return };
     let Ok(active) = dimension_rituals(&all, &dimension) else {
@@ -1341,6 +1513,7 @@ fn advance(
             return Ok((None, Effect::Abort(altar)));
         };
         let current = marker.remove(&"item".into());
+        marker.remove(&"projection_id".into());
         if current != Some(Tag::Compound(ritual.ring[index].clone())) {
             return Ok((None, Effect::Abort(altar)));
         }
@@ -1647,5 +1820,46 @@ mod tests {
             display_uuid("minecraft:overworld", altar).0,
             display_uuid("minecraft:the_nether", altar).0
         );
+    }
+
+    #[test]
+    fn relocated_pedestal_displays_keep_exact_coordinates_and_distinct_persistent_ids() {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = mod_api::testing::FakeHost::new();
+        let block = [1, 65, -4];
+        assert_eq!(pedestal_display_position(block), [1.5, 66.2, -3.5]);
+        let item = Compound::from([
+            ("id".into(), Tag::String("minecraft:diamond".into())),
+            ("count".into(), Tag::Int(3)),
+        ]);
+        let position = [44.25, 82.5, -40.75];
+        let save = |host: &mut mod_api::testing::FakeHost, world| {
+            track_redirect(host, "minecraft:overworld", block, world, position, &item).unwrap()
+        };
+        let nether = save(&mut host, "minecraft:the_nether");
+        let overworld = save(&mut host, "minecraft:overworld");
+        assert_ne!(overworld, nether);
+        assert_eq!(save(&mut host, "minecraft:the_nether"), nether);
+        let saved = REDIRECTS
+            .get_existing(&mut host as &mut dyn ServerHost, Holder::Server)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.len(), 2);
+        let Tag::Compound(projection) = &saved[&nether.as_str().into()] else {
+            panic!("expected a saved projection");
+        };
+        assert_eq!(
+            projection.get(&"source".into()),
+            Some(&Tag::String("minecraft:overworld".into()))
+        );
+        assert_eq!(
+            projection.get(&"dimension".into()),
+            Some(&Tag::String("minecraft:the_nether".into()))
+        );
+        assert_eq!(
+            projection.get(&"position".into()).and_then(read_position),
+            Some(position)
+        );
+        assert_eq!(projection.get(&"item".into()), Some(&Tag::Compound(item)));
     }
 }

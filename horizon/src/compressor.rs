@@ -9,6 +9,7 @@ use mod_api::{
 };
 
 use crate::guide::strip_colors;
+use crate::item_spawn::{self, Reason};
 use crate::lifeskills::Production;
 use crate::machine::{Dispenser, Machine, Refusal, deposit_into, deposit_stack};
 use crate::network_runtime::paper_text;
@@ -498,17 +499,14 @@ impl Output {
             }
             let mut stack = self.stack.clone();
             stack.set_count(remaining).map_err(|_| ())?;
-            let [x, y, z] = crate::random::natural_drop_position(
+            item_spawn::drop_item(
                 host,
                 self.dispenser.level,
                 self.dispenser.position,
-            );
-            self.dispenser
-                .level
-                .spawn_item(host, x, y, z, stack, 10)
-                .map_err(|_| ())?
-                .ok_or(())?;
-            Ok(())
+                stack,
+                Reason::MultiblockOverflow,
+                None,
+            )
         });
         match result {
             Ok(()) => {

@@ -3,14 +3,16 @@
 use super::*;
 use mod_api::{
     __private::game::{BackendMutRefOf, BackendRefOf},
-    BackendMutRef, BackendRef, BlockKey, BlockState, BlockStateRecord, EntityRef, GameMode,
-    Identifier, ItemKey, LegacyRandom, ModEntry, RandomSource, Registrar, RegistrationContext,
+    BackendMutRef, BackendRef, BlockKey, BlockState, BlockStateRecord, DimensionKey, EntityRef,
+    GameMode, Identifier, ItemKey, LegacyRandom, ModEntry, RandomSource, Registrar,
+    RegistrationContext,
     prelude::{
-        ItemsHost, KeysBackend, LevelsBackend, LevelsBackendMut, PlayersBackend, PlayersBackendMut,
-        PlayersHost,
+        ItemsHost, KeysBackend, LevelsBackend, LevelsBackendMut, ModStateServerHost,
+        PlayersBackend, PlayersBackendMut, PlayersHost,
     },
     testing::FakeHost,
 };
+use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 
 const TARGET: [i32; 3] = [21, 66, -8];
@@ -37,6 +39,7 @@ struct PanHost {
     allowed: bool,
     present: bool,
     drops: Vec<([f64; 3], ItemStack, u32)>,
+    events: Vec<(Value, Value)>,
 }
 
 impl Host for PanHost {
@@ -50,7 +53,7 @@ impl ServerHost for PanHost {
     }
 }
 mod_api::impl_host_areas!(PanHost, except(items));
-mod_api::impl_server_host_areas!(PanHost);
+mod_api::impl_server_host_areas!(PanHost, except(mod_state));
 mod_api::impl_backend_areas!(PanHost, except(keys, levels, players));
 mod_api::impl_backend_mut_areas!(PanHost, except(levels, players));
 impl mod_api::Backend for PanHost {}
@@ -70,7 +73,27 @@ impl KeysBackend for PanHost {
         self.game.item_key_id(key)
     }
 }
+impl ModStateServerHost for PanHost {
+    fn edit_mod_action(&mut self, topic: &str, context: &str, proposed: &str) -> Option<String> {
+        assert_eq!(topic, "slimefun:item_spawn");
+        assert!(!self.present);
+        self.events.push((
+            serde_json::from_str(context).unwrap(),
+            serde_json::from_str(proposed).unwrap(),
+        ));
+        Some(proposed.to_owned())
+    }
+}
+
 impl LevelsBackend for PanHost {
+    fn dimension_key_id(&self, _: DimensionKey) -> Option<String> {
+        Some("minecraft:overworld".into())
+    }
+
+    fn level_in_place(&self, level: LevelRef) -> bool {
+        level == self.game.level.level()
+    }
+
     fn level_block_state(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockState> {
         assert_eq!((level, pos), (self.game.level.level(), TARGET));
         self.present
@@ -170,7 +193,10 @@ fn protected_panning_preserves_block_and_random_stream_while_allowed_drops_use_p
         game.join(1, 1);
         game.players.get_mut(1).unwrap().persistent_data.insert(
             "PlayerPersisted".into(),
-            mod_api::Tag::compound([(format!("slimefun:{}", pan.research.id).as_str(), mod_api::Tag::Byte(1))]),
+            mod_api::Tag::compound([(
+                format!("slimefun:{}", pan.research.id).as_str(),
+                mod_api::Tag::Byte(1),
+            )]),
         );
         let player = game.player(1).unwrap();
         let level = game.level.level();
@@ -182,6 +208,7 @@ fn protected_panning_preserves_block_and_random_stream_while_allowed_drops_use_p
             allowed: false,
             present: true,
             drops: Vec::new(),
+            events: Vec::new(),
         };
         let bowl = Kind::Vanilla("minecraft:bowl").stack(&host, 1).unwrap();
         assert!(held(&host, &bowl).is_none());
@@ -200,7 +227,7 @@ fn protected_panning_preserves_block_and_random_stream_while_allowed_drops_use_p
         };
 
         pan.use_on(&mut host, player, level, TARGET, &rolls, &weights);
-        assert!(host.present && host.drops.is_empty());
+        assert!(host.present && host.drops.is_empty() && host.events.is_empty());
         assert_eq!(
             rolls.next(&host, level, SAMPLE_COUNT),
             expected_rolls.next(&host, level, SAMPLE_COUNT),
@@ -214,6 +241,14 @@ fn protected_panning_preserves_block_and_random_stream_while_allowed_drops_use_p
         host.allowed = true;
         pan.use_on(&mut host, player, level, TARGET, &rolls, &weights);
         assert!(!host.present);
+        assert_eq!(
+            host.events,
+            [(
+                json!({"reason": "GOLD_PAN_USE", "player": crate::pm_profile::uuid_string(player.uuid())}),
+                json!({"dimension": "minecraft:overworld", "position": TARGET.map(f64::from),
+                    "item": {"id": reward, "count": 1}})
+            )]
+        );
         let [(at, stack, delay)] = host.drops.as_slice() else {
             panic!("expected one drop")
         };

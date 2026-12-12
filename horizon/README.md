@@ -35,6 +35,10 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 
 磨石、榨汁机、矿石粉碎机、压缩机及压力舱也会发送 `slimefun:multiblock_craft`。它们会先用原配方产物选择输出容器，再发布事件。磨石、榨汁机及矿石粉碎机将替换产物直接交给预选容器，容器保留放得下的部分。压缩机及压力舱在 60 刻后用实际产物重新查找输出箱，并在发射器无法完全接收时掉落余量。取消或无有效结果会保留原料。
 
+附属插件可以通过 `mod_action_edit` 监听 `slimefun:item_spawn`，然后取消或编辑物品与落点。上下文包括 Paper 的 `reason` 和玩家 UUID `player`。复活节彩蛋、货运和延迟机器溢出的 `player` 为 `null`。提案包含 `dimension`、以 XYZ 排列的 `position` 和沿用上述格式的 `item`。自然掉落会在提案获准后使用目标世界的随机偏移。跨维度的普通掉落等目标区块加载后生成。
+
+该事件覆盖 `GOLD_PAN_USE`、`CHRISTMAS_PRESENT_OPENED`、`EASTER_EGG_OPENED`、`BROKEN_SPAWNER_DROP`、`MULTIBLOCK_MACHINE_OVERFLOW`、`CARGO_OVERFLOW` 和 `ANCIENT_PEDESTAL_PLACE_ITEM`。取消溢出掉落会保留机器或货运已入库的部分，并结束本次掉落。祭坛基座按 Paper 顺序先从生存玩家手中扣除一件物品，取消时基座保持为空。获准的祭坛物品通过 Horizon 的投影实体显示，跨维度投影随目标区块加载。
+
 `[options]` 的 `drop-block-creative` 默认为 `true`。设为 `false` 时，创造模式破坏远古工艺机器不掉落机器本身，机器菜单中原本会直接掉落的物品照常掉落。
 
 ## 覆盖范围

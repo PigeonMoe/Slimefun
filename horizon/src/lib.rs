@@ -69,6 +69,7 @@ mod ignition_chamber;
 mod inventory_destruction;
 mod industrial_miner;
 mod item_action;
+mod item_spawn;
 mod item_clicks;
 mod infernal_bonemeal;
 mod infused;
@@ -2354,6 +2355,7 @@ impl Hooks for Slimefun {
 
     fn level_tick_post(&self, host: HostSide<'_>, event: &mut LevelTickPostEvent) {
         if let HostSide::Server(host) = host {
+            item_spawn::tick(host, event.level);
             self.delayed_crafts.tick(host, event.level);
             let settings = *self.settings.lock().unwrap();
             let mut cycle =
