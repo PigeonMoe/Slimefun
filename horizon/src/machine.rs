@@ -625,7 +625,34 @@ impl Machine {
                         _ => crafting().find(matches_inputs),
                     }
                     .ok_or(Refusal::MissingRecipe)?;
-                    if let Some(denied) = crate::availability::output_denial(host.dimension(), recipe.output.kind) {
+                    let original = recipe
+                        .output
+                        .kind
+                        .stack(host, recipe.output.count)
+                        .ok_or(Refusal::Unavailable)?;
+                    let input = recipe
+                        .inputs
+                        .iter()
+                        .map(|kind| match kind {
+                            Some(kind) => kind.stack(host, 1).map(Some),
+                            None => Some(None),
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or(Refusal::Unavailable)?;
+                    let Some(Some(mut output)) = edit_multiblock_output(
+                        host,
+                        player,
+                        dispenser.level,
+                        self.paper_id(),
+                        clicked,
+                        input.iter().map(Option::as_ref),
+                        Some(&original),
+                    ) else {
+                        return Err(Refusal::Cancelled);
+                    };
+                    if let Some(denied) =
+                        crate::availability::output_denial(host.dimension(), recipe.output.kind)
+                    {
                         return Err(Refusal::DeniedItem(denied));
                     }
                     if recipe.output.kind == OUTPUT_CHEST
@@ -641,37 +668,51 @@ impl Machine {
                     {
                         return Err(Refusal::MissingResearch(recipe.research.id));
                     }
-                    let mut output = recipe
-                        .output
-                        .kind
-                        .stack(host, recipe.output.count)
-                        .ok_or(Refusal::Unavailable)?;
-                    backpacks::prepare_craft(host, tx, player, &slots, &mut output)
-                        .map_err(Refusal::Backpack)?;
+                    let (destination, destination_slots) = match output_chest::paper_output_chest(
+                        host,
+                        dispenser.level,
+                        dispenser.position,
+                        Some(&output),
+                    ) {
+                        Some(destination) => destination,
+                        None if shaped_dispenser_fits(host, &slots, &output)? => {
+                            (dispenser.position, slots.len())
+                        }
+                        None => return Err(Refusal::NoOutputSpace),
+                    };
+                    if !matches!(self, Self::ArmorCrafting) {
+                        backpacks::prepare_craft(host, tx, player, &slots, &mut output)
+                            .map_err(Refusal::Backpack)?;
+                    }
                     pay_crafting_inputs(
                         host,
                         tx,
                         dispenser,
                         &slots,
-                        matches!(self, Self::Crafting),
+                        !matches!(self, Self::MagicCrafting { .. }),
                     )?;
                     if matches!(self, Self::MagicCrafting { .. } | Self::ArmorCrafting) {
-                        host.transaction(|host, tx| {
-                            Err::<(), _>(deposit_output(host, tx, dispenser, &output))
-                        })
-                        .expect_err("the capacity check always rolls back")?;
                         return match self {
-                            Self::MagicCrafting { table } => delayed_crafts
-                                .queue_magic_crafting(host, player, holder, dispenser, table, output),
-                            Self::ArmorCrafting => {
-                                delayed_crafts.queue_armor_forge(host, player, holder, dispenser, output)
-                            }
+                            Self::MagicCrafting { table } => delayed_crafts.queue_magic_crafting(
+                                host, player, holder, dispenser, table, output,
+                            ),
+                            Self::ArmorCrafting => delayed_crafts
+                                .queue_armor_forge(host, player, holder, dispenser, output),
                             _ => unreachable!(),
                         };
                     }
-                    deposit_output(host, tx, dispenser, &output)?;
-                    production =
-                        Production::for_recipe(self, player, recipe.output.kind.id(), output.count());
+                    let left = deposit_into(
+                        host,
+                        tx,
+                        dispenser.level,
+                        destination,
+                        0..destination_slots,
+                        &output,
+                        output.count(),
+                    );
+                    production = output
+                        .shrink(left)
+                        .and_then(|result| Production::for_stack(self, player, &result));
                     Ok(())
                 }
             }
@@ -880,6 +921,32 @@ fn opposite_on_axis(
     })
 }
 
+fn shaped_dispenser_fits(
+    host: &dyn Host,
+    slots: &[Option<ItemStack>; 9],
+    output: &ItemStack,
+) -> Result<bool, Refusal> {
+    let resource = ItemResource::of(output);
+    let limit = crate::factory::max_stack(host, &resource);
+    for item in slots {
+        // Paper's virtual dispenser simulates container returns for all three
+        // workbenches. The Magic Workbench does not return them when it pays.
+        let remainder = match item {
+            Some(item) => match crate::recipes::crafting_container(&item.item().id(host)) {
+                Some(container) => Some(container.stack(host, 1).ok_or(Refusal::Unavailable)?),
+                None => item.clone().shrink(1),
+            },
+            None => None,
+        };
+        if remainder.as_ref().is_none_or(|stack| {
+            resource.matches(stack) && limit.saturating_sub(stack.count()) >= output.count()
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn pay_crafting_inputs(
     host: &mut dyn ServerHost,
     tx: &Transaction,
@@ -888,26 +955,22 @@ fn pay_crafting_inputs(
     return_containers: bool,
 ) -> Result<(), Refusal> {
     for (slot, item) in slots.iter().enumerate() {
-        if let Some(item) = item {
-            consume(host, tx, &dispenser.place(slot), item, 1)?;
-        }
-    }
-    if !return_containers {
-        return Ok(());
-    }
-    for (slot, item) in slots.iter().enumerate() {
-        let Some(container) = item
-            .as_ref()
-            .and_then(|item| crate::recipes::crafting_container(&item.item().id(host)))
-        else {
+        let Some(item) = item else {
             continue;
         };
-        let stack = container.stack(host, 1).ok_or(Refusal::Unavailable)?;
-        let original_slot = ItemPlace::Strict(Box::new(dispenser.place(slot)));
-        if original_slot.insert(host, tx, &ItemResource::of(&stack), 1) == 0
-            && deposit_stack(host, tx, dispenser, &stack, 1) != 0
+        let place = dispenser.place(slot);
+        if return_containers
+            && let Some(container) = crate::recipes::crafting_container(&item.item().id(host))
         {
-            return Err(Refusal::NoOutputSpace);
+            let stack = container.stack(host, 1).ok_or(Refusal::Unavailable)?;
+            consume(host, tx, &place, item, item.count())?;
+            if ItemPlace::Strict(Box::new(place)).insert(host, tx, &ItemResource::of(&stack), 1)
+                != 1
+            {
+                return Err(Refusal::NoOutputSpace);
+            }
+        } else {
+            consume(host, tx, &place, item, 1)?;
         }
     }
     Ok(())
@@ -1311,25 +1374,47 @@ delete-excess-items = true
     }
 
     #[test]
+    fn shaped_output_preview_requires_one_slot_after_returning_containers() {
+        let (host, _) = dispenser();
+        let rod = BLAZE_ROD.stack(&host, 64).unwrap();
+        let powder = BLAZE_POWDER.stack(&host, 63).unwrap();
+        let milk = Kind::Vanilla("minecraft:milk_bucket")
+            .stack(&host, 1)
+            .unwrap();
+        let mut slots = std::array::from_fn(|_| Some(rod.clone()));
+        slots[0] = Some(milk);
+        slots[1] = Some(powder.clone());
+        slots[2] = Some(powder);
+        let output = BLAZE_POWDER.stack(&host, 3).unwrap();
+        assert!(matches!(shaped_dispenser_fits(&host, &slots, &output), Ok(false)));
+        let output = BLAZE_POWDER.stack(&host, 2).unwrap();
+        assert!(matches!(shaped_dispenser_fits(&host, &slots, &output), Ok(true)));
+    }
+
+    #[test]
     fn enhanced_workbench_returns_the_milk_bucket_without_losing_it_to_a_failed_output() {
         let (mut host, dispenser) = dispenser();
         let milk = Kind::Vanilla("minecraft:milk_bucket");
         let bucket = Kind::Vanilla("minecraft:bucket");
-        let milk_stack = milk.stack(&host, 1).unwrap();
-        set_slot(&mut host, 0, milk_stack);
+        let milk_stack = milk.stack(&host, 3).unwrap();
+        set_slot(&mut host, 0, milk_stack.clone());
         let recipe = crafting()
             .find(|recipe| recipe.output.kind == crate::medical::HEAVY_CREAM)
             .unwrap();
         let input = dispenser.slots(&mut host);
         assert_eq!(recipe.inputs[0], Some(milk));
-        let cream = recipe.output.kind.stack(&host, recipe.output.count).unwrap();
+        let cream = recipe
+            .output
+            .kind
+            .stack(&host, recipe.output.count)
+            .unwrap();
         let result = (&mut host as &mut dyn ServerHost).transaction(|host, tx| {
             pay_crafting_inputs(host, tx, dispenser, &input, true)?;
             Err::<(), _>(Refusal::NoOutputSpace)
         });
         assert!(matches!(result, Err(Refusal::NoOutputSpace)));
         let restored = dispenser.slots(&mut host);
-        assert!(milk.matches(&host, restored[0].as_ref().unwrap()));
+        assert_eq!(restored[0], Some(milk_stack));
         let result = (&mut host as &mut dyn ServerHost).transaction(|host, tx| {
             pay_crafting_inputs(host, tx, dispenser, &input, true)?;
             (deposit_stack(host, tx, dispenser, &cream, cream.count()) == 0)
@@ -1339,6 +1424,7 @@ delete-excess-items = true
         assert!(result.is_ok());
         let slots = dispenser.slots(&mut host);
         assert!(bucket.matches(&host, slots[0].as_ref().unwrap()));
+        assert_eq!(slots[0].as_ref().unwrap().count(), 1);
         assert_eq!(slots[1], Some(cream));
     }
 

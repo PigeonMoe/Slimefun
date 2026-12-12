@@ -3,8 +3,8 @@
 use super::*;
 use crate::machine::{Dispenser, Machine, Settings};
 use crate::recipes::{
-    COMPRESSING, CRUSHING, GRINDING, JUICER, JUICING, MAKESHIFT_SMELTERY, ORE_WASHER, PRESSING,
-    PRESSURE_CHAMBER, SMELTERY, SingleRecipe, WASHER_DUSTS, WASHING,
+    COMPRESSING, CRUSHING, CraftingRecipe, GRINDING, JUICER, JUICING, MAKESHIFT_SMELTERY,
+    ORE_WASHER, PRESSING, PRESSURE_CHAMBER, SMELTERY, SingleRecipe, WASHER_DUSTS, WASHING,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mod_api::{
@@ -111,6 +111,10 @@ impl BlockStatesHost for CraftHost {
 impl ItemsHost for CraftHost {
     fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
         self.game.item_key(id)
+    }
+
+    fn max_stack_size(&self, item: ItemKey) -> Option<u32> {
+        self.game.max_stack_size(item)
     }
 
     fn item_default_component(&self, item: ItemKey, component: &str) -> Option<Tag> {
@@ -356,6 +360,7 @@ impl CraftHost {
                     "minecraft:magma_block",
                     "minecraft:iron_ingot",
                     "minecraft:sugar",
+                    "minecraft:bucket",
                     crate::items::IRON_DUST.material(),
                     crate::items::SIFTED_ORE.material(),
                     crate::items::STONE_CHUNK.material(),
@@ -380,6 +385,14 @@ impl CraftHost {
                     [recipe.input.kind.material(), recipe.output.kind.material()]
                 }))
                 .chain(WASHER_DUSTS.iter().map(|kind| kind.material()))
+                .chain(shaped_recipes().into_iter().flat_map(|(_, recipe)| {
+                    recipe
+                        .inputs
+                        .into_iter()
+                        .flatten()
+                        .chain([recipe.output.kind])
+                        .map(|kind| kind.material())
+                }))
                 .map(|id| Identifier::parse(id).unwrap()),
             )
             .unwrap();
@@ -402,9 +415,12 @@ impl CraftHost {
                     ORE_WASHER.id,
                     SMELTERY.id,
                     MAKESHIFT_SMELTERY.id,
+                    crate::armor_forge::FORGE_RESEARCH.id,
                 ]
+                .into_iter()
+                .chain(shaped_recipes().map(|(_, recipe)| recipe.research.id))
                 .map(|id| (format!("slimefun:{id}").as_str().into(), Tag::Byte(1)))
-                .into(),
+                .collect(),
             ),
         );
         Self {
@@ -427,6 +443,18 @@ impl CraftHost {
 
     fn held(&self) -> &ItemStack {
         self.game.players.get(1).unwrap().main_hand().unwrap()
+    }
+
+    fn remove_research(&mut self, id: &str) {
+        let pdc = &mut self.game.players.get_mut(1).unwrap().persistent_data;
+        let Some(Tag::Compound(research)) = pdc.get_mut(&"PlayerPersisted".into()) else {
+            unreachable!("fixture always provisions research storage");
+        };
+        assert!(
+            research
+                .remove(&format!("slimefun:{id}").as_str().into())
+                .is_some()
+        );
     }
 
     fn stock(&self, id: &str, count: u32) -> ItemStack {
@@ -727,6 +755,150 @@ fn loaded_dispenser(host: &CraftHost, recipe: SingleRecipe) -> Vec<Option<ItemSt
 
 fn original_output(host: &CraftHost, recipe: SingleRecipe) -> ItemStack {
     recipe.output.kind.stack(host, recipe.output.count).unwrap()
+}
+
+fn shaped_recipes() -> [(Machine, CraftingRecipe); 3] {
+    let heavy_cream = crate::recipes::crafting()
+        .find(|recipe| recipe.output.kind == crate::medical::HEAVY_CREAM)
+        .unwrap();
+    [
+        (Machine::Crafting, *heavy_cream),
+        (
+            Machine::MagicCrafting { table: AT },
+            crate::snacks::DIET_RECIPE,
+        ),
+        (Machine::ArmorCrafting, crate::armor_forge::RECIPES[0]),
+    ]
+}
+
+#[test]
+fn multiblock_craft_workbenches_edit_the_template_then_gate_original_and_route_replacement() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (edited, components) = replacement(3);
+    for (machine, recipe) in shaped_recipes() {
+        for (reply, research) in [
+            (None, true),
+            (Some(edited.clone()), false),
+            (Some(edited.clone()), true),
+        ] {
+            let cancelled = reply.is_none();
+            let mut host = CraftHost::new("minecraft:oak_log", reply);
+            if !research {
+                host.remove_research(recipe.research.id);
+            }
+            let is_enhanced = matches!(machine, Machine::Crafting);
+            let count = if is_enhanced { 1 } else { 3 };
+            let slots = recipe
+                .inputs
+                .map(|kind| kind.and_then(|kind| kind.stack(&host, count)));
+            host.dispenser(CAULDRON, slots.to_vec());
+            let mut proposed = recipe
+                .output
+                .kind
+                .stack(&host, recipe.output.count)
+                .unwrap();
+            proposed.set_count(64 - proposed.count()).unwrap();
+            let edited_slot = Some(decorated(&host, 61, &components));
+            host.chest(FIRST, vec![Some(proposed.clone())]);
+            host.chest(SECOND, vec![edited_slot.clone()]);
+            let delayed = host.activate_dispenser(machine);
+            assert_eq!(host.calls.len(), 1);
+            assert_eq!(host.calls[0].0["multiblock"], machine.paper_id());
+            assert_eq!(host.calls[0].0["position"], json!(AT));
+            assert_eq!(
+                host.calls[0].0["input"],
+                json!(recipe.inputs.map(|kind| kind.map(|kind| {
+                    crate::item_action::stack_value(&host, &kind.stack(&host, 1).unwrap()).unwrap()
+                }))),
+            );
+            assert_eq!(
+                host.calls[0].1,
+                crate::item_action::stack_value(
+                    &host,
+                    &recipe
+                        .output
+                        .kind
+                        .stack(&host, recipe.output.count)
+                        .unwrap(),
+                )
+                .unwrap(),
+            );
+            assert_eq!(host.dispenser_at_event.as_deref(), Some(slots.as_slice()));
+            assert_eq!(host.slots(FIRST), [Some(proposed)]);
+            assert!(host.drops.is_empty());
+            if cancelled || !research {
+                assert_eq!(host.slots(CAULDRON), slots);
+                assert_eq!(host.slots(SECOND), [edited_slot]);
+                assert_eq!(host.messages.len(), usize::from(!research));
+                assert!(host.tasks.is_empty() && host.sounds.is_empty());
+                continue;
+            }
+            if is_enhanced {
+                assert_eq!(
+                    host.slots(CAULDRON)[0],
+                    Some(host.stock("minecraft:bucket", 1))
+                );
+                assert!(host.tasks.is_empty());
+            } else {
+                assert_eq!(
+                    host.slots(CAULDRON),
+                    slots.map(|stack| stack.and_then(|stack| stack.shrink(1)))
+                );
+                assert_eq!(host.slots(SECOND), [edited_slot]);
+                let &(delay, id) = host.tasks.last().unwrap();
+                assert_eq!(delay, 60);
+                delayed.scheduled_task(
+                    &mut host,
+                    &ScheduledTaskEvent {
+                        id,
+                        owner: "slimefun",
+                        token: 0,
+                    },
+                );
+            }
+            assert_eq!(
+                host.slots(SECOND),
+                [Some(decorated(&host, 64, &components))]
+            );
+            assert!(host.messages.is_empty() && host.drops.is_empty());
+        }
+    }
+}
+
+#[test]
+fn multiblock_craft_delayed_workbenches_drop_only_the_edited_overflow_after_inventory_changes() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (edited, components) = replacement(3);
+    for (machine, recipe) in shaped_recipes().into_iter().skip(1) {
+        let mut host = CraftHost::new("minecraft:oak_log", Some(edited.clone()));
+        let slots = recipe
+            .inputs
+            .map(|kind| kind.and_then(|kind| kind.stack(&host, 1)));
+        host.dispenser(CAULDRON, slots.to_vec());
+        let delayed = host.activate_dispenser(machine);
+        assert_eq!(host.calls.len(), 1);
+        assert_eq!(host.slots(CAULDRON), vec![None; 9]);
+        assert!(host.drops.is_empty());
+        let mut filled = vec![Some(host.stock("minecraft:flint", 64)); 9];
+        filled[0] = Some(decorated(&host, 63, &components));
+        host.inventory(CAULDRON, filled);
+        let &(delay, id) = host.tasks.last().unwrap();
+        assert_eq!(delay, 60);
+        delayed.scheduled_task(
+            &mut host,
+            &ScheduledTaskEvent {
+                id,
+                owner: "slimefun",
+                token: 0,
+            },
+        );
+        assert_eq!(
+            host.slots(CAULDRON)[0],
+            Some(decorated(&host, 64, &components))
+        );
+        assert_eq!(host.drops.len(), 1);
+        assert_eq!(host.drops[0].1, decorated(&host, 2, &components));
+    }
 }
 
 #[test]
