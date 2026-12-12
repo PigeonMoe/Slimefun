@@ -20,7 +20,7 @@ use mod_api::{
     prelude::{
         BlockEntitiesBackend, BlockEntitiesHost, BlockStatesHost, ConfigHost, EntitiesHost,
         ItemsBackend, ItemsBackendMut, ItemsHost, ItemsServerHost, KeysBackend, KeysHost,
-        LevelsBackend, LevelsBackendMut, ModStateHost, ModStateServerHost, PlayersBackend,
+        LevelsBackend, LevelsBackendMut, LevelsHost, ModStateHost, ModStateServerHost, PlayersBackend,
         PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut, PlayersHost,
         PlayersServerHost,
     },
@@ -46,7 +46,7 @@ pub(crate) struct CraftHost {
     pub(crate) notifications: Vec<(String, Value)>,
     pub(crate) reject_entity: bool,
     pub(crate) active_level: LevelRef,
-    level_loaded: bool,
+    pub(crate) level_loaded: bool,
     chests: Vec<[i32; 3]>,
     dispenser: Option<[i32; 3]>,
     dispenser_at_event: Option<Vec<Option<ItemStack>>>,
@@ -82,6 +82,7 @@ mod_api::impl_host_areas!(
         entities,
         items,
         keys,
+        levels,
         mod_state,
         players
     )
@@ -228,6 +229,13 @@ impl EntitiesHost for CraftHost {
         }
     }
 }
+impl LevelsHost for CraftHost {
+    fn chunk(&self, level: LevelRef, pos: [i32; 2]) -> Option<mod_api::ChunkRef> {
+        (self.level_in_place(level) && self.level_loaded)
+            .then(|| mod_api::ChunkRef::new(level, pos))
+    }
+}
+
 impl LevelsBackend for CraftHost {
     fn dimension_key_id(&self, key: DimensionKey) -> Option<String> {
         Some(
@@ -462,6 +470,7 @@ impl CraftHost {
                     "minecraft:player_head",
                     "minecraft:potion",
                     "minecraft:splash_potion",
+                    "minecraft:sugar",
                     crate::items::SULFATE.material(),
                 ]
                 .into_iter()

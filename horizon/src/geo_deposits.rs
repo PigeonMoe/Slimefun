@@ -227,14 +227,20 @@ pub(crate) fn registered_miner_resources() -> impl Iterator<Item = Resource> {
 }
 
 const PAPER_IMPORT: &str = "paper_import";
+const GENERATED_CAPACITY: &str = "generated_capacity";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Reserve {
     remaining: u32,
     paper_import: Option<u32>,
+    generated_capacity: Option<u32>,
 }
 
 impl Reserve {
+    fn ceiling(self) -> Option<u32> {
+        self.paper_import.or(self.generated_capacity)
+    }
+
     fn encode(self, resource: Resource) -> Result<Compound, AttachmentError> {
         let number = |n| {
             i32::try_from(n)
@@ -244,6 +250,9 @@ impl Reserve {
         let mut saved = Compound::from([(resource.paper_key().into(), number(self.remaining)?)]);
         if let Some(imported) = self.paper_import {
             saved.insert(PAPER_IMPORT.into(), number(imported)?);
+        }
+        if let Some(capacity) = self.generated_capacity {
+            saved.insert(GENERATED_CAPACITY.into(), number(capacity)?);
         }
         Ok(saved)
     }
@@ -258,13 +267,23 @@ impl Reserve {
             .contains_key(&PAPER_IMPORT.into())
             .then(|| number(PAPER_IMPORT))
             .transpose()?;
-        if paper_import.is_some_and(|original| remaining > original) {
-            return Err(AttachmentError::Decode);
-        }
-        Ok(Self {
+        let generated_capacity = saved
+            .contains_key(&GENERATED_CAPACITY.into())
+            .then(|| number(GENERATED_CAPACITY))
+            .transpose()?;
+        let reserve = Self {
             remaining,
             paper_import,
-        })
+            generated_capacity,
+        };
+        if (paper_import.is_some() && generated_capacity.is_some())
+            || reserve
+                .ceiling()
+                .is_some_and(|original| remaining > original)
+        {
+            return Err(AttachmentError::Decode);
+        }
+        Ok(reserve)
     }
 }
 
@@ -276,6 +295,7 @@ macro_rules! deposit {
             default: || Reserve {
                 remaining: 0,
                 paper_import: None,
+                generated_capacity: None,
             },
             codec: Some(AttachmentCodec {
                 encode: |reserve| reserve.encode(Resource::$resource),
@@ -338,8 +358,41 @@ pub(crate) fn reserve_one(
 
 fn consume(host: &mut dyn ServerHost, holder: Holder, resource: Resource) -> Result<(), ()> {
     let mut saved = read(host, holder, resource).map_err(|_| ())?.ok_or(())?;
+    if saved.ceiling().is_none() && MINER_RESOURCES.contains(&resource) {
+        // Older scans only stored remaining supply. A running operation is
+        // transient across restarts, so the first new debit can set its cap.
+        saved.generated_capacity = Some(saved.remaining);
+    }
     saved.remaining = saved.remaining.checked_sub(1).ok_or(())?;
     resource.deposit().set(host, holder, saved).map_err(|_| ())
+}
+
+/// Return a mining debit in the same transaction that discards its operation.
+pub(crate) fn refund_one(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    resource: Resource,
+) -> Result<(), ()> {
+    let holder = holder(host, level, chunk(pos)).map_err(|_| ())?;
+    refund(host, holder, resource)
+}
+
+fn refund(host: &mut dyn ServerHost, holder: Holder, resource: Resource) -> Result<(), ()> {
+    let Some(mut saved) = read(host, holder, resource).map_err(|_| ())? else {
+        return Ok(());
+    };
+    if saved
+        .ceiling()
+        .is_some_and(|ceiling| saved.remaining < ceiling)
+    {
+        saved.remaining += 1;
+        resource
+            .deposit()
+            .set(host, holder, saved)
+            .map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn restore(
@@ -371,6 +424,7 @@ fn restore_entries(
                         Reserve {
                             remaining: imported,
                             paper_import: Some(imported),
+                            generated_capacity: None,
                         },
                     )
                     .map_err(|_| "The Paper GEO reserve could not be saved.")?;
@@ -473,6 +527,9 @@ fn scan_reserves(
                         Reserve {
                             remaining,
                             paper_import: None,
+                            generated_capacity: MINER_RESOURCES
+                                .contains(&resource)
+                                .then_some(remaining),
                         },
                     )
                     .map_err(|_| "Could not save the GEO reserve.")?;
@@ -736,6 +793,7 @@ mod tests {
             let exhausted = Reserve {
                 remaining: 0,
                 paper_import: Some(8),
+                generated_capacity: None,
             };
             let serialized = exhausted.encode(resource).unwrap();
             assert_eq!(
@@ -748,6 +806,7 @@ mod tests {
             let generated = Reserve {
                 remaining: 8,
                 paper_import: None,
+                generated_capacity: None,
             };
             assert!(imported_remaining(generated, 8).is_err());
         }
@@ -773,6 +832,43 @@ mod tests {
                 _ => unreachable!(),
             }),
             Ok(Mining::Available(Resource::NetherIce)),
+        );
+    }
+
+    #[test]
+    fn the_first_debit_adopts_a_legacy_reserve_cap_and_refunds_do_not_exceed_it() {
+        let mut host = mod_api::testing::FakeHost::new();
+        let holder = Holder::Chunk([3, -4]);
+        let resource = Resource::Salt;
+        resource
+            .deposit()
+            .set(
+                &mut host as &mut dyn ServerHost,
+                holder,
+                Reserve {
+                    remaining: 4,
+                    paper_import: None,
+                    generated_capacity: None,
+                },
+            )
+            .unwrap();
+        consume(&mut host, holder, resource).unwrap();
+        consume(&mut host, holder, resource).unwrap();
+        assert_eq!(
+            read(&mut host, holder, resource)
+                .unwrap()
+                .unwrap()
+                .ceiling(),
+            Some(4)
+        );
+        for _ in 0..3 {
+            refund(&mut host, holder, resource).unwrap();
+        }
+        let saved = read(&mut host, holder, resource).unwrap().unwrap();
+        assert_eq!((saved.remaining, saved.generated_capacity), (4, Some(4)));
+        assert_eq!(
+            Reserve::decode(&saved.encode(resource).unwrap(), resource),
+            Ok(saved)
         );
     }
 }
