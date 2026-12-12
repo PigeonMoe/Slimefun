@@ -118,3 +118,26 @@ fn stack_from_value(host: &dyn Host, value: &Value) -> Option<ItemStack> {
     }
     ItemStack::from_nbt(host, &stack)
 }
+
+#[cfg(test)]
+pub(crate) fn with_large_components(host: &dyn Host, mut stack: ItemStack) -> ItemStack {
+    let mut patch = stack
+        .components()
+        .map(|patch| patch.as_nbt().clone())
+        .unwrap_or_default();
+    let key = "minecraft:custom_data".into();
+    let mut custom = match patch.remove(&key) {
+        Some(Tag::Compound(custom)) => custom,
+        None => Compound::new(),
+        _ => unreachable!("the fixture uses a valid item"),
+    };
+    custom.insert(
+        "long_note".into(),
+        Tag::String("a".repeat(50 * 1024).as_str().into()),
+    );
+    patch.insert(key, Tag::Compound(custom));
+    stack.set_components(patch).unwrap();
+    let value = crate::item_action::stack_value(host, &stack).unwrap();
+    assert!(value.to_string().len() > 64 * 1024);
+    stack
+}

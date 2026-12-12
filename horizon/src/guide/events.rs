@@ -11,7 +11,7 @@ pub(super) fn open_layout(
 ) -> Option<&'static str> {
     let context = json!({
         "player": crate::pm_profile::uuid_string(player.uuid()),
-        "guide": crate::item_action::stack_value(host, guide)?,
+        "guide": crate::item_action::described_stack_value(host, guide),
     });
     let reply = host.edit_mod_action(
         "slimefun:guide_open",
@@ -145,6 +145,20 @@ mod tests {
                 "guide": crate::item_action::stack_value(&host.game, &guide).unwrap(),
             })
         );
+    }
+
+    #[test]
+    fn a_guide_with_large_custom_data_can_still_be_opened_or_vetoed() {
+        let (mut host, player) = fixture();
+        let guide =
+            crate::item_action::with_large_components(&host.game, book(&host.game).unwrap());
+        host.layout = Some(json!(SURVIVAL).to_string());
+        assert_eq!(open_layout(&mut host, player, &guide), Some(SURVIVAL));
+        let proposal = &host.events[0].1;
+        assert!(proposal.to_string().len() < 64 * 1024);
+        assert_eq!(proposal["guide"]["components_omitted"], true);
+        host.layout = None;
+        assert!(open_layout(&mut host, player, &guide).is_none());
     }
 
     #[test]

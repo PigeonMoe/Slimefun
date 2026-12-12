@@ -12,7 +12,7 @@ use super::{
     BackpackId, BackpackMenus, Binding, GlobalBackpacks, accessible_generation, binding, live_bag,
 };
 use crate::{
-    item_action::{edit_output, stack_value},
+    item_action::{described_stack_value, edit_bounded_stack},
     items::{HeadTexture, item},
     research,
     thermal_machines::COOLING,
@@ -199,10 +199,10 @@ fn selected_drink(
 ) -> Option<ItemStack> {
     let context = serde_json::json!({
         "player": crate::pm_profile::uuid_string(pending.player.uuid()),
-        "cooler": stack_value(host, &pending.cooler)?,
+        "cooler": described_stack_value(host, &pending.cooler),
         "slot": slot,
     });
-    let drink = edit_output(host, "slimefun:cooler_feed_player", context, Some(stack))??;
+    let drink = edit_bounded_stack(host, "slimefun:cooler_feed_player", context, stack)?;
     // These are the three PotionMeta materials Paper accepts for replacement.
     matches!(
         drink.item().id(host).as_str(),
@@ -425,6 +425,34 @@ mod tests {
             selected_drink(&mut host, &pending, 4, &original),
             Some(host.stock("minecraft:splash_potion", 1)),
         );
+    }
+
+    #[test]
+    fn a_cooler_with_large_data_preserves_the_full_drink_on_echo_and_still_honors_vetoes() {
+        use crate::{hand_machine::craft_tests::CraftHost, item_action::with_large_components};
+        use mod_api::prelude::PlayersHost;
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let pending = PendingDrink {
+            player: host.player(1).unwrap(),
+            id: BackpackId {
+                owner: 1,
+                number: 2,
+            },
+            generation: None,
+            cooler: with_large_components(&host, COOLER.stack(&host, 1).unwrap()),
+        };
+        let drink = with_large_components(&host, host.stock("minecraft:potion", 1));
+        assert_eq!(
+            selected_drink(&mut host, &pending, 4, &drink).as_ref(),
+            Some(&drink)
+        );
+        let (_, context, proposal) = &host.auxiliary_actions[0];
+        assert!(context.to_string().len() < 64 * 1024 && proposal.to_string().len() < 64 * 1024);
+        assert_eq!(context["cooler"]["components_omitted"], true);
+        assert_eq!(proposal["components_omitted"], true);
+        host.auxiliary_response = Some(None);
+        assert!(selected_drink(&mut host, &pending, 4, &drink).is_none());
     }
 
     #[test]

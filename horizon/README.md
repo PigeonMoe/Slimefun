@@ -65,6 +65,8 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 
 冷藏器发送 `slimefun:cooler_feed_player`，上下文包含 `player`、冷藏器物品 `cooler` 和饮料所在的 `slot`。附属插件可取消饮用，或替换用于计算药效的药水。获准时只清空原饮料所在的槽，取消时不清空。
 
+指南、冷藏器和饮料的组件超过事件容量时，物品条目会附上 `components_omitted: true`。监听器仍可取消操作。饮料提案原样返回时保留完整组件，替换饮料时须移除标记并提交完整的药水物品。
+
 护符发送 `slimefun:talisman_activate`，上下文含 `player`、实际触发的护符 `talisman`、护符模板 `item`、所在的 `storage` 和 `consumable`。提案的 `prevent_consumption` 默认为 `false`。设为 `true` 可以保留消耗型护符。取消会阻止护符本身的消耗、消息和直接效果。Paper 在外层监听器中执行的触发后处理仍会继续，包括铁砧修复与追加经验。
 
 附属插件可通过 `mod_event` 观察 `slimefun:async_machine_operation_finish`。它覆盖实际使用 Paper `MachineProcessor` 的电动加工、燃料发电机、两种反应堆及 GEO 采矿。消息包括 `dimension`、`position`、设备 ID `machine`、`operation`（`crafting`、`fuel` 或 `geo_mining`）、`progress`、`total_ticks`、已记录的 `ingredients`、配方 `results` 和 `returns_bucket`。拆除或熔毁时已达到总刻数的运行也会报告完结。进行中的运行提前终止时没有完结消息。玩家提前拆除 GEO 采矿机时，未完成作业归还一单位已扣除的储量，最多恢复至扫描或导入时记录的上限。充电台和太阳能发电各自即时处理，无需等待此事件。
