@@ -50,6 +50,15 @@ enum Environment {
 }
 
 impl Environment {
+    fn paper_name(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Nether => "NETHER",
+            Self::End => "THE_END",
+            Self::Custom => "CUSTOM",
+        }
+    }
+
     fn by_dimension(environments: &BTreeMap<String, Self>, dimension: &str) -> Self {
         environments
             .get(dimension)
@@ -496,14 +505,38 @@ pub(crate) fn scan(
                     .ok_or("The GEO dimension is unknown.")?;
                 let environment =
                     Environment::by_dimension(&ENVIRONMENTS.read().unwrap(), &dimension);
-                sample = Some((environment, biome));
+                sample = Some((dimension, environment, biome));
             }
-            let (environment, biome) = sample.as_ref().unwrap();
-            resource
+            let (dimension, environment, biome) = sample.as_ref().unwrap();
+            let generated = resource
                 .generate(*environment, biome, |bound| rolls.next(host, level, bound))
-                .ok_or("Could not sample a GEO reserve.")
+                .ok_or("Could not sample a GEO reserve.")?;
+            let context = serde_json::json!({
+                "dimension": dimension,
+                "environment": environment.paper_name(),
+                "chunk": [x, z],
+                "biome": biome,
+                "resource": format!("slimefun:{}", resource.locale_key()),
+            });
+            Ok(geo_supply_result(
+                generated,
+                host.edit_mod_action(
+                    "slimefun:geo_resource_generation",
+                    &context.to_string(),
+                    &generated.to_string(),
+                )
+                .as_deref(),
+            ))
         },
     )
+}
+
+fn geo_supply_result(original: u32, response: Option<&str>) -> u32 {
+    // Paper's GEO event has a nonnegative int setter and cannot cancel generation.
+    response
+        .and_then(|json| serde_json::from_str::<i32>(json).ok())
+        .and_then(|amount| u32::try_from(amount).ok())
+        .unwrap_or(original)
 }
 
 fn scan_reserves(

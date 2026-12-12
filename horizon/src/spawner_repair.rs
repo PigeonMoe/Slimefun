@@ -12,8 +12,7 @@ use mod_api::{
     AttachmentCodec, AttachmentError, AttachmentType, BlockDropsEvent, BlockKey, BreakBlockEvent,
     Compound, Flow, Hand, Holder, Host, HostSide, HostTransaction, InteractionResult, ItemKey,
     ItemPart, ItemPlace, ItemStack, LevelHost, LevelRef, OnBlockPlacedByEvent,
-    PlayerDestroyedBlockEvent, PlayerRef, Registrar, ServerHost, Tag, Text,
-    UseOnEvent,
+    PlayerDestroyedBlockEvent, PlayerRef, Registrar, ServerHost, Tag, Text, UseOnEvent,
 };
 
 use crate::{
@@ -306,10 +305,9 @@ pub(crate) fn place_repaired(
     pos: [i32; 3],
     stack: &ItemStack,
 ) -> bool {
-    if !REINFORCED_SPAWNER.matches(host, stack)
-        || !level
-            .block(host, pos)
-            .is_some_and(|block| block.id(host) == CARRIER)
+    if !level
+        .block(host, pos)
+        .is_some_and(|block| block.id(host) == CARRIER)
     {
         return false;
     }
@@ -394,7 +392,9 @@ impl ItemPart for Placement {
     }
 
     fn on_block_placed_by(&self, host: &mut dyn ServerHost, event: &mut OnBlockPlacedByEvent<'_>) {
-        if let Some(level) = event.placer.and_then(|player| player.entity().level(host)) {
+        if REINFORCED_SPAWNER.matches(host, event.stack)
+            && let Some(level) = event.placer.and_then(|player| player.entity().level(host))
+        {
             let _ = place_repaired(host, level, event.pos, event.stack);
         }
     }

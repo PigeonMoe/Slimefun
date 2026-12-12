@@ -15,14 +15,14 @@ use mod_api::{
     AttachmentStore, BackendMutRef, BackendRef, BlockEntityRef, BlockKey, BlockSide, BlockState,
     BlockStateRecord, BlockUpdateFlags, Compound, DimensionKey, EntityRef, ItemKey, LegacyRandom,
     LevelWriteError, PermissionContexts, PermissionKey, PermissionQueryError, PermissionTarget,
-    PermissionValue, RandomSource, RegistryEntry, ScheduleError, ScheduledTaskEvent, StackWriteError,
-    Tag, TaskId, TextFormError, Transaction, TransactionSeal,
+    PermissionValue, RandomSource, RegistryEntry, ScheduleError, ScheduledTaskEvent,
+    StackWriteError, Tag, TaskId, TextFormError, Transaction, TransactionSeal,
     prelude::{
         BlockEntitiesBackend, BlockEntitiesHost, BlockStatesHost, ConfigHost, EntitiesHost,
         ItemsBackend, ItemsBackendMut, ItemsHost, ItemsServerHost, KeysBackend, KeysHost,
-        LevelsBackend, LevelsBackendMut, LevelsHost, ModStateHost, ModStateServerHost, PlayersBackend,
-        PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut, PlayersHost,
-        PlayersServerHost,
+        LevelsBackend, LevelsBackendMut, LevelsHost, ModStateHost, ModStateServerHost,
+        PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut,
+        PlayersHost, PlayersServerHost,
     },
     testing::FakeHost,
 };
@@ -96,9 +96,17 @@ impl PlayersServerHost for CraftHost {
         _: &PermissionContexts,
     ) -> Result<PermissionValue, PermissionQueryError> {
         assert_eq!(key.name, "test.original_output");
-        assert_eq!(target, PermissionTarget::Online(self.game.player(1).unwrap()));
-        assert_eq!(self.calls.len(), 1, "the edit event must run before the query");
-        self.permission_queries.set(self.permission_queries.get() + 1);
+        assert_eq!(
+            target,
+            PermissionTarget::Online(self.game.player(1).unwrap())
+        );
+        assert_eq!(
+            self.calls.len(),
+            1,
+            "the edit event must run before the query"
+        );
+        self.permission_queries
+            .set(self.permission_queries.get() + 1);
         Ok(PermissionValue::Bool(false))
     }
 }

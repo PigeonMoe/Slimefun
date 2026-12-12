@@ -347,6 +347,7 @@ struct Attempt {
     placement: BlockState,
     custom: Option<CustomBlock>,
     name: Option<String>,
+    handler_item: Option<ItemStack>,
 }
 
 #[derive(Default)]
@@ -405,54 +406,68 @@ impl Placers {
         if material.starts_with("minecraft:") && material.ends_with("shulker_box") {
             return Flow::Continue;
         }
-        if !event.viewed
-            && empty(host, level, event.target).is_some()
-            && let Some(block) = host.item_block(event.stack.item())
-            && block.id(host) == material
-            && allowed_material(
-                host,
-                level,
-                event.target,
-                &material,
-                block,
-                self.banned.lock().unwrap().as_deref(),
-            )
-            && let Some(placement) = host.block_state_default(block)
-        {
-            let custom = match item_id(event.stack) {
-                Some(id) if crate::availability::use_denial(event.dimension, &id).is_some() => {
+        if event.viewed || empty(host, level, event.target).is_none() {
+            return Flow::Cancel;
+        }
+        let Some(block) = host.item_block(event.stack.item()) else {
+            return Flow::Cancel;
+        };
+        let allowed = {
+            let banned = self.banned.lock().unwrap();
+            block.id(host) == material
+                && allowed_material(
+                    host,
+                    level,
+                    event.target,
+                    &material,
+                    block,
+                    banned.as_deref(),
+                )
+        };
+        if !allowed {
+            return Flow::Cancel;
+        }
+        let Some(placement) = host.block_state_default(block) else {
+            return Flow::Cancel;
+        };
+        let custom = match item_id(event.stack) {
+            Some(id) if crate::availability::use_denial(event.dimension, &id).is_some() => {
+                return Flow::Cancel;
+            }
+            Some(id) => match placeable_custom(&id) {
+                Some(CustomBlock::OutputChest)
+                    if !crate::output_chest::enabled(event.dimension) =>
+                {
                     return Flow::Cancel;
                 }
-                Some(id) => match placeable_custom(&id) {
-                    Some(CustomBlock::OutputChest)
-                        if !crate::output_chest::enabled(event.dimension) =>
-                    {
-                        return Flow::Cancel;
-                    }
-                    Some(custom) => Some(custom),
-                    None => return Flow::Cancel,
-                },
-                None => None,
-            };
-            if let Ok(task) = host.schedule_task(DELAY, 0) {
-                self.queue.lock().unwrap().pending.insert(
-                    task,
-                    Attempt {
-                        level,
-                        source: event.pos,
-                        carrier,
-                        target: event.target,
-                        resource: ItemResource::of(event.stack),
-                        placement,
-                        name: if custom.is_none() {
-                            custom_name(event.stack)
-                        } else {
-                            None
-                        },
-                        custom,
+                Some(custom) => Some(custom),
+                None => return Flow::Cancel,
+            },
+            None => None,
+        };
+        let Some(edited) = edit_placement(host, event) else {
+            return Flow::Cancel;
+        };
+        if let Ok(task) = host.schedule_task(DELAY, 0) {
+            self.queue.lock().unwrap().pending.insert(
+                task,
+                Attempt {
+                    level,
+                    source: event.pos,
+                    carrier,
+                    target: event.target,
+                    resource: ItemResource::of(event.stack),
+                    placement,
+                    name: if custom.is_none() {
+                        custom_name(event.stack)
+                    } else {
+                        None
                     },
-                );
-            }
+                    handler_item: (custom == Some(CustomBlock::ReinforcedSpawner))
+                        .then_some(edited),
+                    custom,
+                },
+            );
         }
         Flow::Cancel
     }
@@ -494,6 +509,25 @@ impl Placers {
             attempt.place(host, networks);
         }
     }
+}
+
+fn edit_placement(
+    host: &mut dyn ServerHost,
+    event: &DispenserSelectedEvent<'_>,
+) -> Option<ItemStack> {
+    let mut original = event.stack.clone();
+    original.set_count(1).ok()?;
+    let context = serde_json::json!({
+        "dimension": event.dimension,
+        "block_placer": event.pos,
+        "target": event.target,
+    });
+    crate::item_action::edit_output(
+        host,
+        "slimefun:block_placer_place",
+        context,
+        Some(&original),
+    )?
 }
 
 impl Attempt {
@@ -547,7 +581,11 @@ impl Attempt {
                     host,
                     level,
                     target,
-                    self.resource.as_stack(),
+                    // Paper's placement holds the original item while the handler
+                    // reads the possibly replaced stack from BlockPlacerPlaceEvent.
+                    self.handler_item
+                        .as_ref()
+                        .unwrap_or(self.resource.as_stack()),
                 ),
                 Some(CustomBlock::Network(ref id)) => networks
                     .lock()
