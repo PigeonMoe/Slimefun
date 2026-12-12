@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::{cmp::Reverse, sync::LazyLock};
+
 use crate::items::{
     ADVANCED_CIRCUIT_BOARD, BASIC_CIRCUIT_BOARD, BATTERY, COPPER_WIRE, ELECTRIC_MOTOR,
     ELECTRO_MAGNET, ENERGY_CONNECTOR, ENERGY_REGULATOR, IGNITION_CHAMBER, MAGNET, REDSTONE_ALLOY,
@@ -262,6 +264,73 @@ pub(crate) fn smelting() -> impl Iterator<Item = &'static SmeltingRecipe> {
         &crate::advanced_processing::SYNTHETIC_EMERALD_SMELTING,
     ])
 }
+
+pub(crate) fn paper_smeltery_recipes() -> &'static [&'static SmeltingRecipe] {
+    static RECIPES: LazyLock<Vec<&'static SmeltingRecipe>> = LazyLock::new(|| {
+        let mut recipes: Vec<_> = SMELTERY_REGISTRATION
+            .iter()
+            .map(|&id| {
+                ALLOY_RECIPES
+                    .iter()
+                    .chain(smelting())
+                    .find(|recipe| recipe.output.kind.id() == id)
+                    .expect("Paper smeltery registration must point to a known recipe")
+            })
+            .collect();
+        // RecipeType.getRecipeInputList sorts by non-empty entries, leaving ties
+        // in registration order. PostSetup copies the single-dust rows in that order.
+        recipes.sort_by_key(|recipe| Reverse(recipe.inputs.len()));
+        recipes
+    });
+    &RECIPES
+}
+
+// Smeltery.registerDefaultRecipes, then SlimefunItemSetup's registration order.
+const SMELTERY_REGISTRATION: &[&str] = &[
+    "minecraft:iron_ingot",
+    "REINFORCED_ALLOY_INGOT",
+    "HARDENED_METAL_INGOT",
+    "DAMASCUS_STEEL_INGOT",
+    "STEEL_INGOT",
+    "BRONZE_INGOT",
+    "DURALUMIN_INGOT",
+    "BILLON_INGOT",
+    "BRASS_INGOT",
+    "ALUMINUM_BRASS_INGOT",
+    "ALUMINUM_BRONZE_INGOT",
+    "CORINTHIAN_BRONZE_INGOT",
+    "SOLDER_INGOT",
+    "SYNTHETIC_SAPPHIRE",
+    "RAW_CARBONADO",
+    "NICKEL_INGOT",
+    "COBALT_INGOT",
+    "FERROSILICON",
+    "COPPER_INGOT",
+    "TIN_INGOT",
+    "SILVER_INGOT",
+    "LEAD_INGOT",
+    "ALUMINUM_INGOT",
+    "ZINC_INGOT",
+    "MAGNESIUM_INGOT",
+    "GOLD_24K",
+    "GOLD_22K",
+    "GOLD_20K",
+    "GOLD_18K",
+    "GOLD_16K",
+    "GOLD_14K",
+    "GOLD_12K",
+    "GOLD_10K",
+    "GOLD_8K",
+    "GOLD_6K",
+    "GOLD_4K",
+    "SILICON",
+    "GILDED_IRON",
+    "SYNTHETIC_EMERALD",
+    "REDSTONE_ALLOY",
+    "MAGNET",
+    "CHRISTMAS_HOT_CHOCOLATE",
+    "CHRISTMAS_CARAMEL",
+];
 
 pub(crate) const LUMPS: Research = Research {
     id: "lumps",

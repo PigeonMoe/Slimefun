@@ -14,7 +14,7 @@ use crate::{
         item,
     },
     network_recipes::{HARDENED_GLASS, LARGE_CAPACITOR, POWER_CRYSTAL, SYNTHETIC_SAPPHIRE},
-    recipes::{self, ALLOY_RECIPES, CraftingRecipe, Research, SmeltingRecipe, Stack},
+    recipes::{self, CraftingRecipe, Research, SmeltingRecipe, Stack},
 };
 
 item!(
@@ -352,64 +352,20 @@ pub(crate) const SYNTHETIC_EMERALD_SMELTING: SmeltingRecipe = SmeltingRecipe {
     output: stack(SYNTHETIC_EMERALD, 1),
 };
 
-// PostSetup moves single dusts into the Ingot Factory and sorts the other
-// recipes by input arity, retaining SlimefunItemSetup's order on ties.
-static ELECTRIC_SMELTING: LazyLock<Vec<&'static SmeltingRecipe>> = LazyLock::new(|| {
-    let raw: Vec<_> = ALLOY_RECIPES
-        .iter()
-        .chain(recipes::smelting())
-        .filter(|recipe| !crate::machine::makeshift_recipe(recipe))
-        .collect();
-    let mut recipes: Vec<_> = SMELTERY_REGISTRATION
-        .iter()
-        .filter_map(|&id| {
-            raw.iter()
-                .copied()
-                .find(|recipe| recipe.output.kind.id() == id)
-        })
-        .collect();
-    recipes.sort_by_key(|recipe| std::cmp::Reverse(recipe.inputs.len()));
-    recipes
-});
-
-const SMELTERY_REGISTRATION: &[&str] = &[
-    "REINFORCED_ALLOY_INGOT",
-    "HARDENED_METAL_INGOT",
-    "DAMASCUS_STEEL_INGOT",
-    "STEEL_INGOT",
-    "BRONZE_INGOT",
-    "DURALUMIN_INGOT",
-    "BILLON_INGOT",
-    "BRASS_INGOT",
-    "ALUMINUM_BRASS_INGOT",
-    "ALUMINUM_BRONZE_INGOT",
-    "CORINTHIAN_BRONZE_INGOT",
-    "SOLDER_INGOT",
-    "SYNTHETIC_SAPPHIRE",
-    "RAW_CARBONADO",
-    "NICKEL_INGOT",
-    "COBALT_INGOT",
-    "FERROSILICON",
-    "GOLD_24K",
-    "GOLD_22K",
-    "GOLD_20K",
-    "GOLD_18K",
-    "GOLD_16K",
-    "GOLD_14K",
-    "GOLD_12K",
-    "GOLD_10K",
-    "GOLD_8K",
-    "GOLD_6K",
-    "SILICON",
-    "GILDED_IRON",
-    "SYNTHETIC_EMERALD",
-    "REDSTONE_ALLOY",
-    "MAGNET",
-    "CHRISTMAS_HOT_CHOCOLATE",
-];
-
 pub(crate) fn smeltery_recipes() -> &'static [&'static SmeltingRecipe] {
-    &ELECTRIC_SMELTING
+    // PostSetup moves the single-dust recipes to the Ingot Factory. The
+    // electric matcher's unique-slot check also makes the caramel unreachable.
+    static RECIPES: LazyLock<Vec<&'static SmeltingRecipe>> = LazyLock::new(|| {
+        recipes::paper_smeltery_recipes()
+            .iter()
+            .copied()
+            .filter(|recipe| {
+                !crate::machine::makeshift_recipe(recipe)
+                    && recipe.output.kind != crate::items::CHRISTMAS_CARAMEL
+            })
+            .collect()
+    });
+    &RECIPES
 }
 
 pub(crate) const EMPTY_BUCKET: Kind = vanilla("minecraft:bucket");
