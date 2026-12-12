@@ -50,6 +50,8 @@ pub(crate) struct CraftHost {
     chests: Vec<[i32; 3]>,
     dispenser: Option<[i32; 3]>,
     dispenser_at_event: Option<Vec<Option<ItemStack>>>,
+    dispenser_debits: Vec<(usize, u32)>,
+    refuse_debit_slot: Option<usize>,
     locked: bool,
     fire: Option<[i32; 3]>,
     pub(crate) drops: Vec<([f64; 3], ItemStack, u32)>,
@@ -383,6 +385,12 @@ impl ItemsBackendMut for CraftHost {
         max: u32,
         tx: &Transaction,
     ) -> Option<ItemStack> {
+        if self.dispenser == Some(at.pos) {
+            self.dispenser_debits.push((slot, max));
+            if self.refuse_debit_slot == Some(slot) {
+                return None;
+            }
+        }
         self.game.container_extract(at, slot, max, tx)
     }
 
@@ -484,6 +492,7 @@ impl CraftHost {
                     "minecraft:iron_ingot",
                     "minecraft:sugar",
                     "minecraft:bucket",
+                    "minecraft:glass_bottle",
                     crate::items::IRON_DUST.material(),
                     crate::items::SIFTED_ORE.material(),
                     crate::items::STONE_CHUNK.material(),
@@ -512,6 +521,17 @@ impl CraftHost {
                     [recipe.input.kind.material(), recipe.output.kind.material()]
                 }))
                 .chain(WASHER_DUSTS.iter().map(|kind| kind.material()))
+                .chain(
+                    crate::recipes::paper_smeltery_recipes()
+                        .iter()
+                        .flat_map(|recipe| {
+                            recipe
+                                .inputs
+                                .iter()
+                                .map(|input| input.kind.material())
+                                .chain([recipe.output.kind.material()])
+                        }),
+                )
                 .chain(shaped_recipes().into_iter().flat_map(|(_, recipe)| {
                     recipe
                         .inputs
@@ -589,6 +609,8 @@ impl CraftHost {
             chests: Vec::new(),
             dispenser: None,
             dispenser_at_event: None,
+            dispenser_debits: Vec::new(),
+            refuse_debit_slot: None,
             locked: false,
             fire: None,
             drops: Vec::new(),
@@ -615,13 +637,17 @@ impl CraftHost {
         self.game.players.get(1).unwrap().main_hand().unwrap()
     }
 
-    fn remove_research(&mut self, id: &str) {
+    fn saved_research(&mut self) -> &mut Compound {
         let pdc = &mut self.game.players.get_mut(1).unwrap().persistent_data;
         let Some(Tag::Compound(research)) = pdc.get_mut(&"PlayerPersisted".into()) else {
             unreachable!("fixture always provisions research storage");
         };
+        research
+    }
+
+    fn remove_research(&mut self, id: &str) {
         assert!(
-            research
+            self.saved_research()
                 .remove(&format!("slimefun:{id}").as_str().into())
                 .is_some()
         );
@@ -1639,6 +1665,187 @@ fn multiblock_craft_smeltery_preserves_duplicate_and_empty_recipe_template_entri
     assert_eq!(&input[..2], &[sugar.clone(), sugar]);
     assert!(input[2..].iter().all(Value::is_null));
     assert!(host.slots(CAULDRON)[0].is_none());
+    assert_eq!(host.dispenser_debits, [(0, 1)]);
     let (_, components) = replacement(2);
     assert_eq!(host.slots(FIRST), [Some(decorated(&host, 2, &components))]);
+}
+
+#[test]
+fn multiblock_craft_smeltery_uses_paper_priority_and_pays_in_recipe_order() {
+    use crate::items::{
+        COPPER_INGOT, DAMASCUS_STEEL_INGOT, Kind, NICKEL_INGOT, RAW_CARBONADO, TIN_INGOT,
+    };
+    use crate::network_recipes::SYNTHETIC_SAPPHIRE;
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let iron = Kind::Vanilla("minecraft:iron_ingot");
+    let recipe = |output| {
+        crate::recipes::paper_smeltery_recipes()
+            .iter()
+            .copied()
+            .find(|recipe| recipe.output.kind == output)
+            .unwrap()
+    };
+    let (edited, components) = replacement(2);
+    for (makeshift, winner, other) in [
+        (false, SYNTHETIC_SAPPHIRE, DAMASCUS_STEEL_INGOT),
+        (false, RAW_CARBONADO, NICKEL_INGOT),
+        (false, iron, COPPER_INGOT),
+        (true, iron, COPPER_INGOT),
+        (true, COPPER_INGOT, TIN_INGOT),
+    ] {
+        let selected = recipe(winner);
+        let alternative = recipe(other);
+        let input_count = selected.inputs.len() + alternative.inputs.len();
+        let failed_write = (selected.inputs.len() > 1).then(|| (Some(edited.clone()), true));
+        for (response, refuse_payment) in [(None, false), (Some(edited.clone()), false)]
+            .into_iter()
+            .chain(failed_write)
+        {
+            let cancelled = response.is_none();
+            let mut host = CraftHost::new("minecraft:oak_log", response);
+            for output in [winner, other] {
+                if let Some(research) = crate::recipes::output_research(output) {
+                    host.saved_research().insert(
+                        format!("slimefun:{}", research.id).as_str().into(),
+                        Tag::Byte(1),
+                    );
+                }
+            }
+            let mut slots = vec![None; 9];
+            for (index, input) in selected.inputs.iter().chain(alternative.inputs).enumerate() {
+                slots[input_count - 1 - index] = input.kind.stack(&host, 1);
+            }
+            host.dispenser(CAULDRON, slots.clone());
+            host.chest(FIRST, vec![None]);
+            if refuse_payment {
+                host.refuse_debit_slot = Some(input_count - 2);
+            }
+            let heat = [4, 62, 9];
+            host.fire = Some(heat);
+            host.activate_dispenser_with(
+                Machine::Smelting { heat, makeshift },
+                Settings {
+                    fire_breaking_chance: 0,
+                    ..Settings::default()
+                },
+            );
+            assert_eq!(host.calls.len(), 1);
+            assert_eq!(host.dispenser_at_event.as_deref(), Some(slots.as_slice()));
+            let mut expected_input: Vec<_> = selected
+                .inputs
+                .iter()
+                .map(|input| {
+                    crate::item_action::stack_value(&host, &input.kind.stack(&host, 1).unwrap())
+                        .unwrap()
+                })
+                .collect();
+            if !makeshift && winner != iron {
+                expected_input.resize(9, Value::Null);
+            }
+            assert_eq!(host.calls[0].0["input"], json!(expected_input));
+            assert_eq!(
+                host.calls[0].1,
+                crate::item_action::stack_value(&host, &winner.stack(&host, 1).unwrap()).unwrap()
+            );
+            if cancelled || refuse_payment {
+                assert_eq!(host.slots(CAULDRON), slots);
+                assert_eq!(host.slots(FIRST), [None]);
+                assert_eq!(host.fire, Some(heat));
+                assert!(host.sounds.is_empty());
+                if cancelled {
+                    assert!(host.dispenser_debits.is_empty());
+                    assert!(host.messages.is_empty());
+                } else {
+                    assert_eq!(
+                        host.dispenser_debits,
+                        [(input_count - 1, 1), (input_count - 2, 1)]
+                    );
+                    assert_eq!(host.messages.len(), 1);
+                }
+            } else {
+                let mut expected_debits = Vec::new();
+                for slot in (alternative.inputs.len()..input_count).rev() {
+                    expected_debits.push((slot, 1));
+                    slots[slot] = None;
+                }
+                assert_eq!(host.dispenser_debits, expected_debits);
+                assert_eq!(host.slots(CAULDRON), slots);
+                assert_eq!(host.slots(FIRST), [Some(decorated(&host, 2, &components))]);
+                assert_eq!(host.fire, (!makeshift).then_some(heat));
+            }
+        }
+    }
+}
+
+#[test]
+fn multiblock_craft_hot_chocolate_returns_the_original_milks_glass_bottle() {
+    use crate::items::{CHRISTMAS_CHOCOLATE_MILK, CHRISTMAS_HOT_CHOCOLATE};
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (edited, components) = replacement(2);
+    for response in [None, Some(edited.clone())] {
+        let cancelled = response.is_none();
+        let mut host = CraftHost::new("minecraft:oak_log", response);
+        let template = CHRISTMAS_CHOCOLATE_MILK.stack(&host, 1).unwrap();
+        let mut milk = template.clone();
+        milk.apply_components(&Compound::from([
+            ("minecraft:max_damage".into(), Tag::Int(10)),
+            ("minecraft:max_stack_size".into(), Tag::Int(1)),
+        ]))
+        .unwrap();
+        milk.set_damage(2);
+        let mut slots = vec![None; 9];
+        slots[7] = Some(milk.clone());
+        host.dispenser(CAULDRON, slots.clone());
+        host.chest(FIRST, vec![None]);
+        let heat = [4, 62, 9];
+        host.fire = Some(heat);
+        host.activate_dispenser_with(
+            Machine::Smelting {
+                heat,
+                makeshift: false,
+            },
+            Settings {
+                fire_breaking_chance: 0,
+                ..Settings::default()
+            },
+        );
+        assert_eq!(host.dispenser_at_event.as_deref(), Some(slots.as_slice()));
+        assert_eq!(
+            host.calls[0].0["input"][0],
+            crate::item_action::stack_value(&host, &template).unwrap()
+        );
+        assert_eq!(
+            host.calls[0].1,
+            crate::item_action::stack_value(
+                &host,
+                &CHRISTMAS_HOT_CHOCOLATE.stack(&host, 1).unwrap()
+            )
+            .unwrap()
+        );
+        if cancelled {
+            assert_eq!(host.slots(CAULDRON), slots);
+            assert_eq!(host.slots(FIRST), [None]);
+            assert!(host.dispenser_debits.is_empty());
+        } else {
+            let bottle = host.slots(CAULDRON)[7].as_ref().unwrap();
+            assert_eq!(bottle.item().id(&host), "minecraft:glass_bottle");
+            assert_eq!(bottle.count(), 1);
+            assert_eq!(bottle.damage_component(), Some(2));
+            let patch = bottle.components().unwrap().as_nbt();
+            let old = milk.components().unwrap().as_nbt();
+            assert!(patch.get(&"minecraft:potion_contents".into()).is_none());
+            for key in [
+                "minecraft:custom_name",
+                "minecraft:lore",
+                "minecraft:custom_data",
+            ] {
+                assert!(old.get(&key.into()).is_some());
+                assert_eq!(patch.get(&key.into()), old.get(&key.into()));
+            }
+            assert_eq!(host.slots(FIRST), [Some(decorated(&host, 2, &components))]);
+            assert_eq!(host.dispenser_debits, [(7, 1)]);
+        }
+    }
 }

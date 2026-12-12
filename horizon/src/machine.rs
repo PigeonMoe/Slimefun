@@ -15,9 +15,9 @@ use crate::lifeskills::Production;
 use crate::output_chest;
 use crate::random::Rolls;
 use crate::recipes::{
-    ALLOY_RECIPES, COMPRESSING, CRUSHING, DOUBLING, GRINDING, JUICER, JUICING, MAKESHIFT_SMELTERY,
+    COMPRESSING, CRUSHING, DOUBLING, GRINDING, JUICER, JUICING, MAKESHIFT_SMELTERY,
     ORE_WASHER, PRESSING, PRESSURE_CHAMBER, SMELTERY, SmeltingRecipe, Stack, WASHER_DUSTS, WASHING,
-    crafting, output_research, smelting,
+    crafting, output_research, paper_smeltery_recipes,
 };
 use crate::research;
 
@@ -584,27 +584,44 @@ impl Machine {
                     Err(Refusal::MissingRecipe)
                 }
                 Self::Smelting { makeshift, .. } => {
-                    let alloys = if makeshift { &[] } else { ALLOY_RECIPES };
-                    let (recipe, consumption) = alloys
+                    let tickers = crate::ticker_policy::Tickers::current();
+                    let recipe = paper_smeltery_recipes()
                         .iter()
-                        .chain(smelting().filter(|recipe| !makeshift || makeshift_recipe(recipe)))
-                        .find_map(|recipe| {
-                            smelting_inputs(host, &slots, recipe).map(|slots| (recipe, slots))
+                        .copied()
+                        .filter(|recipe| !makeshift || makeshift_recipe(recipe))
+                        .find(|recipe| {
+                            crate::availability::recipe_registered(tickers, recipe.output.kind)
+                                && (recipe.output.kind != Kind::Vanilla("minecraft:iron_ingot")
+                                    || crate::availability::globally_enabled(
+                                        crate::items::IRON_DUST.id(),
+                                    ))
+                                && matches_smelting_inputs(host, &slots, recipe)
                         })
                         .ok_or(Refusal::MissingRecipe)?;
-                    let original = recipe.output.kind.stack(host, recipe.output.count)
+                    let original = recipe
+                        .output
+                        .kind
+                        .stack(host, recipe.output.count)
                         .ok_or(Refusal::Unavailable)?;
-                    let mut input = recipe.inputs.iter().map(|ingredient| {
-                        ingredient.kind.stack(host, ingredient.count).map(Some)
-                    }).collect::<Option<Vec<_>>>().ok_or(Refusal::Unavailable)?;
+                    let mut input = recipe
+                        .inputs
+                        .iter()
+                        .map(|ingredient| ingredient.kind.stack(host, ingredient.count).map(Some))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or(Refusal::Unavailable)?;
                     // The default iron conversion and the makeshift recipes are
                     // registered as one-element arrays. Registered full recipes use nine.
                     if !makeshift && recipe.output.kind != Kind::Vanilla("minecraft:iron_ingot") {
                         input.resize(9, None);
                     }
                     let Some(Some(stack)) = edit_multiblock_output(
-                        host, player, dispenser.level, self.paper_id(), clicked,
-                        input.iter().map(Option::as_ref), Some(&original),
+                        host,
+                        player,
+                        dispenser.level,
+                        self.paper_id(),
+                        clicked,
+                        input.iter().map(Option::as_ref),
+                        Some(&original),
                     ) else {
                         return Err(Refusal::Cancelled);
                     };
@@ -617,15 +634,15 @@ impl Machine {
                     let (destination, destination_slots) = dispenser
                         .paper_output_inventory(host, &original, true)
                         .ok_or(Refusal::NoOutputSpace)?;
-                    for (slot, count) in consumption.into_iter().enumerate() {
-                        if count != 0 {
-                            let item = slots[slot].as_ref().ok_or(Refusal::Unavailable)?;
-                            consume(host, tx, &dispenser.place(slot), item, count)?;
-                        }
-                    }
+                    pay_smelting_inputs(host, tx, dispenser, slots, recipe)?;
                     let _ = deposit_into(
-                        host, tx, dispenser.level, destination, 0..destination_slots,
-                        &stack, stack.count(),
+                        host,
+                        tx,
+                        dispenser.level,
+                        destination,
+                        0..destination_slots,
+                        &stack,
+                        stack.count(),
                     );
                     Ok(())
                 }
@@ -858,38 +875,77 @@ pub(crate) fn makeshift_recipe(recipe: &SmeltingRecipe) -> bool {
     matches!(recipe.inputs, [input] if input.kind.id().ends_with("_DUST"))
 }
 
-fn smelting_inputs(
+fn matches_smelting_inputs(
     host: &dyn Host,
     slots: &[Option<ItemStack>; 9],
     recipe: &SmeltingRecipe,
-) -> Option<[u32; 9]> {
-    let mut consumed = [0; 9];
-    if recipe.output.kind == crate::items::CHRISTMAS_CARAMEL {
-        // Paper checks each of the two sugar entries against the unchanged
-        // inventory, then removes up to two sugar in dispenser slot order.
-        let sugar = Kind::Vanilla("minecraft:sugar");
-        let mut remaining = 2;
-        for (stack, cost) in slots.iter().zip(&mut consumed) {
-            if let Some(stack) = stack.as_ref().filter(|stack| sugar.matches(host, stack)) {
-                *cost = stack.count().min(remaining);
-                remaining -= *cost;
-                if remaining == 0 {
-                    break;
-                }
-            }
-        }
-        return (remaining < 2).then_some(consumed);
+) -> bool {
+    recipe
+        .inputs
+        .iter()
+        .copied()
+        .all(|ingredient| smelting_slot(host, slots, ingredient).is_some())
+}
+
+fn smelting_slot(
+    host: &dyn Host,
+    slots: &[Option<ItemStack>; 9],
+    ingredient: Stack,
+) -> Option<usize> {
+    slots.iter().position(|item| {
+        item.as_ref().is_some_and(|item| {
+            item.count() >= ingredient.count && ingredient.kind.matches(host, item)
+        })
+    })
+}
+
+fn pay_smelting_inputs(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    dispenser: Dispenser,
+    mut slots: [Option<ItemStack>; 9],
+    recipe: &SmeltingRecipe,
+) -> Result<(), Refusal> {
+    // Paper checks all entries against the original inventory, then attempts
+    // each payment against the updated first matching slot. A duplicate entry
+    // can already have been consumed. Actual host write failures still roll back.
+    for ingredient in recipe.inputs.iter().copied() {
+        let Some(slot) = smelting_slot(host, &slots, ingredient) else {
+            continue;
+        };
+        let item = slots[slot].take().ok_or(Refusal::Unavailable)?;
+        let place = dispenser.place(slot);
+        slots[slot] = if let Some(container) = smelting_container(host, &item)? {
+            replace_crafting_container(host, tx, place, &item, &container)?;
+            Some(container)
+        } else {
+            consume(host, tx, &place, &item, ingredient.count)?;
+            item.shrink(ingredient.count)
+        };
     }
-    for ingredient in recipe.inputs {
-        let index = slots.iter().enumerate().position(|(slot, item)| {
-            item.as_ref().is_some_and(|item| {
-                item.count().saturating_sub(consumed[slot]) >= ingredient.count
-                    && ingredient.kind.matches(host, item)
-            })
-        })?;
-        consumed[index] += ingredient.count;
+    Ok(())
+}
+
+fn smelting_container(host: &dyn Host, item: &ItemStack) -> Result<Option<ItemStack>, Refusal> {
+    let material = item.item().id(host);
+    let Some(kind) = crate::recipes::crafting_container(&material) else {
+        return Ok(None);
+    };
+    let mut container = kind.stack(host, 1).ok_or(Refusal::Unavailable)?;
+    if let Some(components) = item.components() {
+        // CraftItemStack.setType retains shared item metadata and removes the
+        // old potion-specific contents when turning the milk into a bottle.
+        let mut components = components.as_nbt().clone();
+        components.remove(&"minecraft:potion_contents".into());
+        components.remove(&"!minecraft:potion_contents".into());
+        container
+            .set_components(components)
+            .map_err(|_| Refusal::Unavailable)?;
     }
-    Some(consumed)
+    if let Some(damage) = item.damage_component() {
+        container.set_damage(damage);
+    }
+    Ok(Some(container))
 }
 
 fn store_washed(
@@ -989,17 +1045,27 @@ fn pay_crafting_inputs(
             && let Some(container) = crate::recipes::crafting_container(&item.item().id(host))
         {
             let stack = container.stack(host, 1).ok_or(Refusal::Unavailable)?;
-            consume(host, tx, &place, item, item.count())?;
-            if ItemPlace::Strict(Box::new(place)).insert(host, tx, &ItemResource::of(&stack), 1)
-                != 1
-            {
-                return Err(Refusal::NoOutputSpace);
-            }
+            replace_crafting_container(host, tx, place, item, &stack)?;
         } else {
             consume(host, tx, &place, item, 1)?;
         }
     }
     Ok(())
+}
+
+fn replace_crafting_container(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    place: ItemPlace,
+    original: &ItemStack,
+    container: &ItemStack,
+) -> Result<(), Refusal> {
+    consume(host, tx, &place, original, original.count())?;
+    if ItemPlace::Strict(Box::new(place)).insert(host, tx, &ItemResource::of(container), 1) == 1 {
+        Ok(())
+    } else {
+        Err(Refusal::NoOutputSpace)
+    }
 }
 
 fn consume(
@@ -1193,7 +1259,7 @@ delete-excess-items = true
             None
         );
     }
-    use crate::recipes::{CRAFTING, SMELTING};
+    use crate::recipes::{ALLOY_RECIPES, CRAFTING, SMELTING, smelting};
     use mod_api::Identifier;
     use mod_api::testing::FakeHost;
 
@@ -1229,7 +1295,11 @@ delete-excess-items = true
 
         let mut slots = [const { None }; 9];
         slots[2] = archived_flour;
-        assert_eq!(smelting_inputs(&host, &slots, recipe), None);
+        assert!(!matches_smelting_inputs(&host, &slots, recipe));
+        let dispenser = Dispenser {
+            level: host.level.level(),
+            position: POSITION,
+        };
         for (first, second, take_first, take_second) in [
             (1, 0, 1, 0),
             (2, 0, 2, 0),
@@ -1240,9 +1310,28 @@ delete-excess-items = true
         ] {
             slots[0] = (first > 0).then(|| sugar.stack(&host, first).unwrap());
             slots[1] = (second > 0).then(|| sugar.stack(&host, second).unwrap());
-            let mut consumed = [0; 9];
-            consumed[..2].copy_from_slice(&[take_first, take_second]);
-            assert_eq!(smelting_inputs(&host, &slots, recipe), Some(consumed));
+            assert!(matches_smelting_inputs(&host, &slots, recipe));
+            host.level
+                .block_entity(POSITION)
+                .with_items(9)
+                .items
+                .as_mut()
+                .unwrap()
+                .slots = slots.to_vec();
+            let paid = (&mut host as &mut dyn ServerHost).transaction(|host, tx| {
+                pay_smelting_inputs(host, tx, dispenser, slots.clone(), recipe)
+            });
+            assert!(paid.is_ok());
+            let remaining = dispenser.slots(&mut host);
+            for (slot, count) in [first - take_first, second - take_second]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    remaining[slot].as_ref().map(ItemStack::count),
+                    (count > 0).then_some(count)
+                );
+            }
         }
 
         // Paper's electric machine checks unique matched slots. Both identical
@@ -1297,12 +1386,9 @@ delete-excess-items = true
         slots[0] = Kind::Vanilla("minecraft:diamond").stack(&host, 1);
         slots[1] = CARBON_CHUNK.stack(&host, 1);
         slots[2] = Kind::Vanilla("minecraft:glass_pane").stack(&host, 1);
-        assert_eq!(smelting_inputs(&host, &slots, raw_recipe), None);
+        assert!(!matches_smelting_inputs(&host, &slots, raw_recipe));
         slots[0] = SYNTHETIC_DIAMOND.stack(&host, 1);
-        assert_eq!(
-            smelting_inputs(&host, &slots, raw_recipe),
-            Some([1, 1, 1, 0, 0, 0, 0, 0, 0])
-        );
+        assert!(matches_smelting_inputs(&host, &slots, raw_recipe));
     }
 
     #[test]
@@ -1347,14 +1433,39 @@ delete-excess-items = true
 
     #[test]
     fn makeshift_smeltery_copies_only_single_dust_inputs() {
+        let recipes = paper_smeltery_recipes();
+        assert_eq!(recipes.len(), ALLOY_RECIPES.len() + smelting().count());
         assert_eq!(
-            SMELTING
+            recipes
+                .iter()
+                .map(|recipe| recipe.output.kind.id())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            recipes.len()
+        );
+        assert!(
+            recipes
+                .windows(2)
+                .all(|pair| pair[0].inputs.len() >= pair[1].inputs.len())
+        );
+        assert_eq!(
+            recipes
                 .iter()
                 .filter(|recipe| makeshift_recipe(recipe))
-                .count(),
-            9
+                .map(|recipe| recipe.output.kind.id())
+                .collect::<Vec<_>>(),
+            [
+                "minecraft:iron_ingot",
+                "COPPER_INGOT",
+                "TIN_INGOT",
+                "SILVER_INGOT",
+                "LEAD_INGOT",
+                "ALUMINUM_INGOT",
+                "ZINC_INGOT",
+                "MAGNESIUM_INGOT",
+                "GOLD_4K"
+            ]
         );
-        assert!(!ALLOY_RECIPES.iter().any(makeshift_recipe));
     }
 
     #[test]
