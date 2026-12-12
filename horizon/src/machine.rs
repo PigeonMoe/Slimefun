@@ -9,6 +9,7 @@ use mod_api::{
 
 use crate::backpacks;
 use crate::compressor::DelayedCrafts;
+use crate::item_action::{edit_output, stack_value};
 use crate::items::{Kind, OUTPUT_CHEST, SIFTED_ORE, STONE_CHUNK};
 use crate::lifeskills::Production;
 use crate::output_chest;
@@ -133,9 +134,26 @@ impl Dispenser {
     fn slots(self, host: &mut dyn ServerHost) -> [Option<ItemStack>; 9] {
         std::array::from_fn(|slot| self.place(slot).stack(host))
     }
+
+    pub(crate) fn paper_output_inventory(
+        self,
+        host: &mut dyn ServerHost,
+        stack: &ItemStack,
+        dispenser_available: bool,
+    ) -> Option<([i32; 3], usize)> {
+        output_chest::paper_output_chest(host, self.level, self.position, Some(stack))
+            .or_else(|| {
+                if !dispenser_available {
+                    return None;
+                }
+                output_chest::paper_fitting_slots(host, self.level, self.position, Some(stack))
+                    .map(|slots| (self.position, slots))
+            })
+    }
 }
 
 pub(crate) enum Refusal {
+    Cancelled,
     Locked,
     Disabled,
     DeniedItem(crate::availability::Denied),
@@ -285,7 +303,9 @@ impl Machine {
         if guide.refuses_item_use(host, player, dimension, self.paper_id()) {
             return;
         }
-        let outcome = self.process(host, player, dispenser, delayed_crafts, settings, rolls, &guide.item_permissions);
+        let outcome = self.process(
+            host, player, dispenser, clicked, delayed_crafts, settings, rolls, &guide.item_permissions,
+        );
 
         let message = match outcome {
             Ok(())
@@ -335,6 +355,7 @@ impl Machine {
                 }
                 return;
             }
+            Err(Refusal::Cancelled) => return,
             Err(Refusal::Locked) => "The dispenser is locked.".to_owned(),
             Err(Refusal::Disabled) => "The machine output is disabled in this world.".to_owned(),
             Err(Refusal::DeniedItem(denied)) => {
@@ -363,6 +384,7 @@ impl Machine {
         host: &mut dyn ServerHost,
         player: PlayerRef,
         dispenser: Dispenser,
+        clicked: [i32; 3],
         delayed_crafts: &DelayedCrafts,
         settings: Settings,
         rolls: &Rolls,
@@ -411,8 +433,7 @@ impl Machine {
                         Self::Juicing => (JUICING, no_bonus),
                         _ => unreachable!(),
                     };
-                    for (slot, input) in slots.iter().enumerate() {
-                        let Some(input) = input else { continue };
+                    for input in slots.iter().flatten() {
                         let candidates = base.iter().map(|recipe| (recipe, 1)).chain(
                             bonus
                                 .iter()
@@ -430,29 +451,41 @@ impl Machine {
                             count: recipe.output.count * multiplier,
                             ..recipe.output
                         };
-                        if matches!(self, Self::Crushing)
-                            && let Some(research) = output_research(output.kind)
-                            && !research::can_use(host, player, research)
-                        {
-                            return Err(Refusal::MissingResearch(research.id));
+                        let original = output
+                            .kind
+                            .stack(host, output.count)
+                            .ok_or(Refusal::Unavailable)?;
+                        // These machines choose their destination before publishing the event,
+                        // including when no inventory can accept the original result.
+                        let inventory = dispenser.paper_output_inventory(host, &original, true);
+                        let Some(Some(stack)) = edit_multiblock_output(
+                            host,
+                            player,
+                            dispenser.level,
+                            self.paper_id(),
+                            clicked,
+                            input,
+                            Some(&original),
+                        ) else {
+                            return Err(Refusal::Cancelled);
+                        };
+                        if matches!(self, Self::Crushing) {
+                            authorize_output(permissions, host, player, output.kind)?;
+                            if let Some(research) = output_research(output.kind)
+                                && !research::can_use(host, player, research)
+                            {
+                                return Err(Refusal::MissingResearch(research.id));
+                            }
                         }
                         let consumption = if matches!(self, Self::Grinding) {
                             1
                         } else {
                             recipe.input.count
                         };
+                        let (destination, destination_slots) =
+                            inventory.ok_or(Refusal::NoOutputSpace)?;
+                        consume_recipe_input(host, tx, dispenser, &slots, input, consumption)?;
                         if matches!(self, Self::Compressing | Self::Pressing) {
-                            let stack = output
-                                .kind
-                                .stack(host, output.count)
-                                .ok_or(Refusal::Unavailable)?;
-                            // Check available space before consuming, as the Paper machine does.
-                            host.transaction(|host, tx| {
-                                let result = deposit(host, tx, dispenser, output);
-                                Err::<(), _>(result)
-                            })
-                            .expect_err("space check always rolls back")?;
-                            consume(host, tx, &dispenser.place(slot), input, consumption)?;
                             return if matches!(self, Self::Pressing) {
                                 let [x, y, z] = dispenser.position;
                                 delayed_crafts.queue_pressure_chamber(
@@ -469,10 +502,19 @@ impl Machine {
                             };
                         }
 
-                        deposit(host, tx, dispenser, output)?;
-                        consume(host, tx, &dispenser.place(slot), input, consumption)?;
-                        production =
-                            Production::for_recipe(self, player, output.kind.id(), output.count);
+                        // Like Bukkit's immediate addItem calls, keep what fits in the
+                        // preselected inventory and discard the remainder.
+                        let left = deposit_into(
+                            host,
+                            tx,
+                            dispenser.level,
+                            destination,
+                            0..destination_slots,
+                            &stack,
+                            stack.count(),
+                        );
+                        production = stack.shrink(left)
+                            .and_then(|result| Production::for_stack(self, player, &result));
                         return Ok(());
                     }
                     Err(Refusal::MissingRecipe)
@@ -620,6 +662,25 @@ impl Machine {
         }
         result
     }
+}
+
+pub(crate) fn edit_multiblock_output(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    level: LevelRef,
+    machine: &str,
+    position: [i32; 3],
+    input: &ItemStack,
+    proposed: Option<&ItemStack>,
+) -> Option<Option<ItemStack>> {
+    let context = serde_json::json!({
+        "player": crate::pm_profile::uuid_string(player.uuid()),
+        "dimension": level.dimension().id(host)?,
+        "multiblock": machine,
+        "position": position,
+        "input": [stack_value(host, input)?],
+    });
+    edit_output(host, "slimefun:multiblock_craft", context, proposed)
 }
 
 fn magic_dispenser(
@@ -837,6 +898,31 @@ fn consume(
     (place.extract(host, tx, &ItemResource::of(stack), count) == count)
         .then_some(())
         .ok_or(Refusal::Unavailable)
+}
+
+fn consume_recipe_input(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    dispenser: Dispenser,
+    slots: &[Option<ItemStack>; 9],
+    input: &ItemStack,
+    mut count: u32,
+) -> Result<(), Refusal> {
+    let resource = ItemResource::of(input);
+    // CraftInventory.removeItem starts at the first alike stack, even
+    // when a later slot was the first one large enough for the recipe.
+    for (index, item) in slots.iter().enumerate() {
+        let Some(item) = item.as_ref().filter(|item| resource.matches(item)) else {
+            continue;
+        };
+        let taken = count.min(item.count());
+        consume(host, tx, &dispenser.place(index), item, taken)?;
+        count -= taken;
+        if count == 0 {
+            return Ok(());
+        }
+    }
+    Err(Refusal::Unavailable)
 }
 
 fn deposit(

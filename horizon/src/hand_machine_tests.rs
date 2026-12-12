@@ -1,20 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+use crate::machine::{Dispenser, Machine, Settings};
+use crate::recipes::{
+    COMPRESSING, CRUSHING, GRINDING, JUICER, JUICING, PRESSING, PRESSURE_CHAMBER, SingleRecipe,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mod_api::{
     __private::{
         game::{BackendMutRefOf, BackendRefOf},
         parts_installation::block_key,
     },
-    AttachmentStore, BackendMutRef, BackendRef, BlockKey, BlockSide, BlockState, BlockStateRecord,
-    Compound, DimensionKey, EntityRef, ItemKey, LegacyRandom, RegistryEntry, ScheduleError,
-    ScheduledTaskEvent, StackWriteError, Tag, TaskId, Transaction, TransactionSeal,
+    AttachmentStore, BackendMutRef, BackendRef, BlockEntityRef, BlockKey, BlockSide, BlockState,
+    BlockStateRecord, Compound, DimensionKey, EntityRef, ItemKey, LegacyRandom, PermissionContexts,
+    PermissionKey, PermissionQueryError, PermissionTarget, PermissionValue, RegistryEntry,
+    ScheduleError, ScheduledTaskEvent, StackWriteError, Tag, TaskId, TextFormError, Transaction,
+    TransactionSeal,
     prelude::{
-        ConfigHost, ItemsBackend, ItemsBackendMut, ItemsHost, ItemsServerHost, KeysBackend,
-        KeysHost, LevelsBackend, LevelsBackendMut, ModStateHost, ModStateServerHost,
-        PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut,
-        PlayersHost,
+        BlockEntitiesBackend, BlockEntitiesHost, ConfigHost, ItemsBackend, ItemsBackendMut,
+        ItemsHost, ItemsServerHost, KeysBackend, KeysHost, LevelsBackend, LevelsBackendMut,
+        ModStateHost, ModStateServerHost, PlayersBackend, PlayersBackendMut, PlayersClientBackend,
+        PlayersClientBackendMut, PlayersHost, PlayersServerHost,
     },
     testing::FakeHost,
 };
@@ -31,10 +37,15 @@ struct CraftHost {
     response: Option<Value>,
     calls: Vec<(Value, Value, u32)>,
     chests: Vec<[i32; 3]>,
+    dispenser: Option<[i32; 3]>,
+    dispenser_at_event: Option<Vec<Option<ItemStack>>>,
+    locked: bool,
     drops: Vec<([f64; 3], ItemStack, u32)>,
     tasks: Vec<(u32, TaskId)>,
     sounds: Vec<String>,
+    messages: Vec<Text>,
     game_mode: GameMode,
+    permission_queries: std::cell::Cell<usize>,
     random: LegacyRandom,
 }
 
@@ -50,11 +61,36 @@ impl ServerHost for CraftHost {
 }
 impl mod_api::Backend for CraftHost {}
 impl mod_api::BackendMut for CraftHost {}
-mod_api::impl_host_areas!(CraftHost, except(config, items, keys, mod_state, players));
-mod_api::impl_server_host_areas!(CraftHost, except(items, mod_state));
-mod_api::impl_backend_areas!(CraftHost, except(items, keys, levels, players));
+mod_api::impl_host_areas!(
+    CraftHost,
+    except(block_entities, config, items, keys, mod_state, players)
+);
+mod_api::impl_server_host_areas!(CraftHost, except(items, mod_state, players));
+impl PlayersServerHost for CraftHost {
+    fn permission_value(
+        &self,
+        key: &PermissionKey,
+        target: PermissionTarget,
+        _: &PermissionContexts,
+    ) -> Result<PermissionValue, PermissionQueryError> {
+        assert_eq!(key.name, "test.original_output");
+        assert_eq!(target, PermissionTarget::Online(self.game.player(1).unwrap()));
+        assert_eq!(self.calls.len(), 1, "the edit event must run before the query");
+        self.permission_queries.set(self.permission_queries.get() + 1);
+        Ok(PermissionValue::Bool(false))
+    }
+}
+mod_api::impl_backend_areas!(
+    CraftHost,
+    except(block_entities, items, keys, levels, players)
+);
 mod_api::impl_backend_mut_areas!(CraftHost, except(items, levels, players));
-impl PlayersBackendMut for CraftHost {}
+impl PlayersBackendMut for CraftHost {
+    fn player_tell(&mut self, _: PlayerRef, message: Text) -> Result<bool, TextFormError> {
+        self.messages.push(message);
+        Ok(true)
+    }
+}
 impl PlayersClientBackendMut for CraftHost {}
 impl PlayersClientBackend for CraftHost {}
 
@@ -63,9 +99,23 @@ impl ConfigHost for CraftHost {
         "minecraft:overworld"
     }
 }
+impl BlockEntitiesHost for CraftHost {
+    fn block_entity(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockEntityRef> {
+        self.game.block_entity(level, pos)
+    }
+}
+impl BlockEntitiesBackend for CraftHost {
+    fn block_entity_lock(&self, _: BlockEntityRef) -> Option<Compound> {
+        self.locked.then(Compound::new)
+    }
+}
 impl ItemsHost for CraftHost {
     fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
         self.game.item_key(id)
+    }
+
+    fn item_default_component(&self, item: ItemKey, component: &str) -> Option<Tag> {
+        self.game.item_default_component(item, component)
     }
 }
 impl ItemsServerHost for CraftHost {
@@ -114,12 +164,20 @@ impl PlayersHost for CraftHost {
     }
 }
 impl PlayersBackend for CraftHost {
+    fn player_client_language(&self, _: PlayerRef) -> Option<String> {
+        Some("en_us".into())
+    }
+
     fn player_game_mode(&self, _: PlayerRef) -> Option<GameMode> {
         Some(self.game_mode)
     }
 
     fn player_persistent_data(&self, player: PlayerRef) -> Option<Compound> {
         player.persistent_data(&self.game)
+    }
+
+    fn player_paper_persistent_value(&self, _: PlayerRef, _: &Identifier) -> Option<Tag> {
+        None
     }
 }
 impl LevelsBackend for CraftHost {
@@ -201,6 +259,16 @@ impl ItemsBackendMut for CraftHost {
         self.game.container_insert(at, slot, resource, amount, tx)
     }
 
+    fn container_extract(
+        &mut self,
+        at: BlockSide,
+        slot: usize,
+        max: u32,
+        tx: &Transaction,
+    ) -> Option<ItemStack> {
+        self.game.container_extract(at, slot, max, tx)
+    }
+
     fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
         ItemsBackendMut::game_stack(&mut self.game, place)
     }
@@ -229,6 +297,7 @@ impl ModStateServerHost for CraftHost {
             serde_json::from_str(proposed).unwrap(),
             self.held().count(),
         ));
+        self.dispenser_at_event = self.dispenser.map(|pos| self.slots(pos).to_vec());
         self.response.as_ref().map(Value::to_string)
     }
 
@@ -263,7 +332,23 @@ impl CraftHost {
                     "minecraft:diamond",
                     "minecraft:gravel",
                     "minecraft:flint",
+                    "minecraft:magma_block",
+                    crate::items::SULFATE.material(),
                 ]
+                .into_iter()
+                .chain(
+                    [
+                        GRINDING[0],
+                        JUICING[0],
+                        CRUSHING[1],
+                        COMPRESSING[1],
+                        PRESSING[0],
+                    ]
+                    .into_iter()
+                    .flat_map(|recipe| {
+                        [recipe.input.kind.material(), recipe.output.kind.material()]
+                    }),
+                )
                 .map(|id| Identifier::parse(id).unwrap()),
             )
             .unwrap();
@@ -278,9 +363,17 @@ impl CraftHost {
         player.persistent_data.insert(
             "PlayerPersisted".into(),
             Tag::Compound(
-                [TABLE_SAW.id, AUTOMATED_PANNING_MACHINE.id]
-                    .map(|id| (format!("slimefun:{id}").as_str().into(), Tag::Byte(1)))
-                    .into(),
+                [
+                    TABLE_SAW.id,
+                    AUTOMATED_PANNING_MACHINE.id,
+                    JUICER.id,
+                    PRESSURE_CHAMBER.id,
+                    "grind_stone",
+                    "ore_crusher",
+                    "compressor_and_carbon",
+                ]
+                .map(|id| (format!("slimefun:{id}").as_str().into(), Tag::Byte(1)))
+                .into(),
             ),
         );
         Self {
@@ -288,10 +381,15 @@ impl CraftHost {
             response,
             calls: Vec::new(),
             chests: Vec::new(),
+            dispenser: None,
+            dispenser_at_event: None,
+            locked: false,
             drops: Vec::new(),
             tasks: Vec::new(),
             sounds: Vec::new(),
+            messages: Vec::new(),
             game_mode: GameMode::Survival,
+            permission_queries: Default::default(),
             random: LegacyRandom::new(7264),
         }
     }
@@ -308,9 +406,7 @@ impl CraftHost {
         .unwrap()
     }
 
-    fn chest(&mut self, pos: [i32; 3], slots: Vec<Option<ItemStack>>) {
-        let level = self.game.level.level();
-        self.chests.push(pos);
+    fn inventory(&mut self, pos: [i32; 3], slots: Vec<Option<ItemStack>>) {
         let capacity = slots.len();
         self.game
             .level
@@ -320,7 +416,47 @@ impl CraftHost {
             .as_mut()
             .unwrap()
             .slots = slots;
+    }
+
+    fn chest(&mut self, pos: [i32; 3], slots: Vec<Option<ItemStack>>) {
+        let level = self.game.level.level();
+        self.chests.push(pos);
+        self.inventory(pos, slots);
         assert!(output_chest::restore_paper_marker(self, level, pos));
+    }
+
+    fn dispenser(&mut self, pos: [i32; 3], slots: Vec<Option<ItemStack>>) {
+        assert_eq!(slots.len(), 9);
+        self.dispenser = Some(pos);
+        self.inventory(pos, slots);
+    }
+
+    fn activate_dispenser(&mut self, machine: Machine) -> DelayedCrafts {
+        self.activate_dispenser_with_guide(machine, &crate::guide::Guide::default())
+    }
+
+    fn activate_dispenser_with_guide(
+        &mut self,
+        machine: Machine,
+        guide: &crate::guide::Guide,
+    ) -> DelayedCrafts {
+        let player = self.game.player(1).unwrap();
+        let dispenser = Dispenser {
+            level: self.game.level.level(),
+            position: self.dispenser.unwrap(),
+        };
+        let delayed = DelayedCrafts::default();
+        machine.activate(
+            self,
+            player,
+            dispenser,
+            AT,
+            &delayed,
+            Settings::default(),
+            &Rolls::default(),
+            guide,
+        );
+        delayed
     }
 
     fn slots(&self, pos: [i32; 3]) -> &[Option<ItemStack>] {
@@ -555,4 +691,243 @@ fn multiblock_craft_panner_can_replace_air_and_probes_only_empty_slots() {
     assert_eq!(host.slots(FIRST), [Some(nearly_full)]);
     assert_eq!(host.slots(SECOND), [Some(decorated(&host, 3, &components))]);
     assert!(host.drops.is_empty());
+}
+
+fn loaded_dispenser(host: &CraftHost, recipe: SingleRecipe) -> Vec<Option<ItemStack>> {
+    let mut slots = vec![Some(host.stock("minecraft:diamond", 64)); 9];
+    slots[0] = recipe.input.kind.stack(host, recipe.input.count + 1);
+    slots
+}
+
+fn original_output(host: &CraftHost, recipe: SingleRecipe) -> ItemStack {
+    recipe.output.kind.stack(host, recipe.output.count).unwrap()
+}
+
+#[test]
+fn multiblock_craft_immediate_dispensers_keep_the_preselected_output_inventory() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (edited, components) = replacement(3);
+    for (machine, recipe) in [
+        (Machine::Grinding, GRINDING[0]),
+        (Machine::Juicing, JUICING[0]),
+        (Machine::Crushing, CRUSHING[1]),
+    ] {
+        let mut host = CraftHost::new("minecraft:oak_log", Some(edited.clone()));
+        let slots = loaded_dispenser(&host, recipe);
+        let proposal = original_output(&host, recipe);
+        host.dispenser(CAULDRON, slots.clone());
+        let expected = if matches!(machine, Machine::Juicing) {
+            host.chest(FIRST, vec![None]);
+            host.game
+                .level
+                .block_entity(FIRST)
+                .items
+                .as_mut()
+                .unwrap()
+                .limit = 2;
+            vec![Some(decorated(&host, 2, &components))]
+        } else {
+            let mut chest_probe = proposal.clone();
+            chest_probe.set_count(64 - proposal.count()).unwrap();
+            host.chest(
+                FIRST,
+                vec![
+                    Some(chest_probe.clone()),
+                    Some(decorated(&host, 63, &components)),
+                ],
+            );
+            vec![Some(chest_probe), Some(decorated(&host, 64, &components))]
+        };
+        host.chest(SECOND, vec![None]);
+        host.activate_dispenser(machine);
+        assert_eq!(host.calls.len(), 1);
+        assert_eq!(host.calls[0].0["multiblock"], machine.paper_id());
+        assert_eq!(host.calls[0].0["position"], json!(AT));
+        assert_eq!(
+            host.calls[0].0["input"],
+            json!([crate::item_action::stack_value(&host, slots[0].as_ref().unwrap()).unwrap()])
+        );
+        assert_eq!(
+            host.calls[0].1,
+            crate::item_action::stack_value(&host, &proposal).unwrap()
+        );
+        assert_eq!(host.dispenser_at_event, Some(slots));
+        assert_eq!(host.slots(CAULDRON)[0], recipe.input.kind.stack(&host, 1));
+        assert_eq!(host.slots(FIRST), expected);
+        assert_eq!(host.slots(SECOND), [None]);
+        assert!(host.drops.is_empty() && host.tasks.is_empty() && host.messages.is_empty());
+    }
+}
+
+#[test]
+fn multiblock_craft_ore_crusher_checks_the_original_results_research_after_the_event() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let recipe = *CRUSHING
+        .iter()
+        .find(|recipe| recipe.input.kind.id() == "minecraft:magma_block")
+        .unwrap();
+    let mut host = CraftHost::new("minecraft:oak_log", Some(replacement(2).0));
+    let slots = loaded_dispenser(&host, recipe);
+    host.dispenser(CAULDRON, slots.clone());
+    host.chest(FIRST, vec![None]);
+    host.activate_dispenser(Machine::Crushing);
+    assert_eq!(host.calls.len(), 1);
+    assert_eq!(host.dispenser_at_event, Some(slots.clone()));
+    assert_eq!(host.slots(CAULDRON), slots);
+    assert_eq!(host.slots(FIRST), [None]);
+    assert_eq!(host.messages.len(), 1);
+    assert!(host.sounds.is_empty() && host.tasks.is_empty() && host.drops.is_empty());
+}
+
+#[test]
+fn multiblock_craft_ore_crusher_checks_the_original_results_permission_after_the_event() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let recipe = *CRUSHING
+        .iter()
+        .find(|recipe| recipe.input.kind.id() == "minecraft:magma_block")
+        .unwrap();
+    let guide = crate::guide::Guide::default();
+    let rules = format!(
+        "[item-permissions.{}]\npermission = \"test.original_output\"",
+        recipe.output.kind.id(),
+    );
+    guide.item_permissions.configure(&rules.parse().unwrap());
+    for response in [None, Some(replacement(2).0)] {
+        let accepted = response.is_some();
+        let mut host = CraftHost::new("minecraft:oak_log", response);
+        let slots = loaded_dispenser(&host, recipe);
+        host.dispenser(CAULDRON, slots.clone());
+        host.chest(FIRST, vec![None]);
+        host.activate_dispenser_with_guide(Machine::Crushing, &guide);
+        assert_eq!(host.calls.len(), 1);
+        assert_eq!(host.permission_queries.get(), usize::from(accepted));
+        assert_eq!(host.slots(CAULDRON), slots);
+        assert_eq!(host.slots(FIRST), [None]);
+        if accepted {
+            assert_eq!(
+                host.messages,
+                [guide.prefixed_message("&4You do not have the required permission to do this")],
+            );
+        } else {
+            assert!(host.messages.is_empty());
+        }
+    }
+}
+
+#[test]
+fn multiblock_craft_removes_earlier_matching_stacks_before_the_matched_recipe_slot() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let recipe = CRUSHING[1];
+    let mut host = CraftHost::new("minecraft:oak_log", Some(replacement(2).0));
+    let mut slots = loaded_dispenser(&host, recipe);
+    slots[1] = slots[0].clone();
+    slots[0] = recipe.input.kind.stack(&host, 2);
+    host.dispenser(CAULDRON, slots.clone());
+    host.chest(FIRST, vec![None]);
+    host.activate_dispenser(Machine::Crushing);
+    assert_eq!(
+        host.calls[0].0["input"][0],
+        json!({"id": "minecraft:cobblestone", "count": 9}),
+    );
+    assert_eq!(host.dispenser_at_event, Some(slots));
+    assert_eq!(host.slots(CAULDRON)[0], None);
+    assert_eq!(host.slots(CAULDRON)[1], recipe.input.kind.stack(&host, 3));
+}
+
+#[test]
+fn multiblock_craft_dispensers_report_an_original_capacity_refusal_after_the_event() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (edited, components) = replacement(2);
+    for (locked, reply, events, messages) in [
+        (false, Some(edited.clone()), 1, 1),
+        (false, None, 1, 0),
+        (true, Some(edited.clone()), 0, 1),
+    ] {
+        let recipe = GRINDING[0];
+        let mut host = CraftHost::new("minecraft:oak_log", reply);
+        let slots = loaded_dispenser(&host, recipe);
+        host.dispenser(CAULDRON, slots.clone());
+        host.locked = locked;
+        let room_for_replacement = Some(decorated(&host, 60, &components));
+        host.chest(FIRST, vec![room_for_replacement.clone()]);
+        host.activate_dispenser(Machine::Grinding);
+        assert_eq!(host.calls.len(), events);
+        assert_eq!(host.messages.len(), messages);
+        assert_eq!(host.slots(CAULDRON), slots);
+        assert_eq!(host.slots(FIRST), [room_for_replacement]);
+        assert!(host.drops.is_empty() && host.tasks.is_empty() && host.sounds.is_empty());
+    }
+}
+
+#[test]
+fn multiblock_craft_delayed_dispensers_reselect_with_the_replacement_and_drop_overflow() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (edited, components) = replacement(3);
+    for (machine, recipe, dispenser) in [
+        (Machine::Compressing, COMPRESSING[1], CAULDRON),
+        (Machine::Pressing, PRESSING[0], [4, 66, 9]),
+    ] {
+        for (cancelled, output_chest_accepts) in [(true, false), (false, true), (false, false)] {
+            let mut host =
+                CraftHost::new("minecraft:oak_log", (!cancelled).then_some(edited.clone()));
+            let mut slots = loaded_dispenser(&host, recipe);
+            slots[1] = Some(decorated(&host, 63, &components));
+            host.dispenser(dispenser, slots.clone());
+            let [x, y, z] = dispenser;
+            let before = [x, y, z - 1];
+            let after = [x + 1, y, z];
+            let mut original = original_output(&host, recipe);
+            original.set_count(63).unwrap();
+            host.chest(before, vec![Some(original.clone())]);
+            host.chest(
+                after,
+                vec![Some(decorated(
+                    &host,
+                    if output_chest_accepts { 61 } else { 64 },
+                    &components,
+                ))],
+            );
+            let delayed = host.activate_dispenser(machine);
+            assert_eq!(host.calls.len(), 1);
+            assert_eq!(host.dispenser_at_event, Some(slots.clone()));
+            assert!(host.drops.is_empty() && host.messages.is_empty());
+            assert_eq!(host.slots(before), [Some(original.clone())]);
+            if cancelled {
+                assert!(host.tasks.is_empty());
+                assert_eq!(host.slots(dispenser), slots);
+                continue;
+            }
+            assert_eq!(host.slots(dispenser)[0], recipe.input.kind.stack(&host, 1));
+            assert_eq!(
+                host.slots(dispenser)[1],
+                Some(decorated(&host, 63, &components))
+            );
+            let &(delay, id) = host.tasks.last().unwrap();
+            assert_eq!(delay, 60);
+            delayed.scheduled_task(
+                &mut host,
+                &ScheduledTaskEvent {
+                    id,
+                    owner: "slimefun",
+                    token: 0,
+                },
+            );
+            assert_eq!(host.slots(before), [Some(original)]);
+            assert_eq!(host.slots(after), [Some(decorated(&host, 64, &components))]);
+            if output_chest_accepts {
+                assert!(host.drops.is_empty());
+                assert_eq!(
+                    host.slots(dispenser)[1],
+                    Some(decorated(&host, 63, &components))
+                );
+            } else {
+                assert_eq!(
+                    host.slots(dispenser)[1],
+                    Some(decorated(&host, 64, &components))
+                );
+                assert_eq!(host.drops.len(), 1);
+                assert_eq!(host.drops[0].1, decorated(&host, 2, &components));
+            }
+        }
+    }
 }

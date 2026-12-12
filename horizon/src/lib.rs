@@ -69,6 +69,7 @@ mod hologram_projector;
 mod ignition_chamber;
 mod inventory_destruction;
 mod industrial_miner;
+mod item_action;
 mod item_clicks;
 mod infernal_bonemeal;
 mod infused;
@@ -85,7 +86,6 @@ mod magic_eye;
 mod magic_weapons;
 mod medical;
 mod multi_tool;
-mod multiblock_craft;
 mod nether_goo;
 mod network_recipes;
 mod network_runtime;
@@ -1564,7 +1564,7 @@ impl Hooks for Slimefun {
                 *event.cancellation_result = InteractionResult::Consume;
                 return Flow::Cancel;
             }
-            self.climbing.use_on(host, player, event, &self.rolls);
+            self.climbing.use_on(host, player, event, &self.rolls, &self.guide);
             if self.guide.right_click(host, player, event.click.hand, held) {
                 *event.cancellation_result = InteractionResult::Consume;
                 return Flow::Cancel;

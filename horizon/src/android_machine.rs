@@ -17,6 +17,7 @@ use crate::{
     factory::reactors::NEPTUNIUM,
     fuel_generators::BUCKET_OF_FUEL,
     heated_pressure::{BOOSTED_URANIUM, BUCKET_OF_OIL, URANIUM},
+    item_action::edit_output,
     items::{Kind, item_id},
     random::Rolls,
 };
@@ -751,7 +752,19 @@ pub(crate) fn tick(
             } else {
                 facing.offset()
             };
-            harvest(host, level, pos, offset(pos, direction)?, owner, rolls);
+            let advanced = matches!(
+                instruction,
+                Instruction::FarmExoticForward | Instruction::FarmExoticDown
+            );
+            harvest(
+                host,
+                level,
+                pos,
+                offset(pos, direction)?,
+                (item, owner),
+                advanced,
+                rolls,
+            );
         }
         Instruction::GoForward | Instruction::GoUp | Instruction::GoDown => {
             let direction = match instruction {
@@ -840,8 +853,14 @@ pub(crate) fn inside_border(host: &dyn Host, level: LevelRef, [x, _, z]: Positio
         })
 }
 
-fn replanted(host: &dyn Host, old: BlockState) -> Option<(BlockState, &'static str, u32)> {
-    let (drop, count) = crop(&old.block().id(host))?;
+fn crop_drop(
+    host: &dyn Host,
+    level: LevelRef,
+    old: BlockState,
+    block: &str,
+    rolls: &Rolls,
+) -> Option<ItemStack> {
+    let (drop, kinds) = crop(block)?;
     let metadata = host.block_states();
     let age = old.property(&metadata, "age").ok()??.parse::<u32>().ok()?;
     if old
@@ -850,7 +869,8 @@ fn replanted(host: &dyn Host, old: BlockState) -> Option<(BlockState, &'static s
     {
         return None;
     }
-    Some((old.with(&metadata, "age", "0").ok()?, drop, count))
+    let count = rolls.next(host, level, kinds)? + 1;
+    Kind::Vanilla(drop).stack(host, count)
 }
 
 fn harvest(
@@ -858,7 +878,8 @@ fn harvest(
     level: LevelRef,
     from: Position,
     target: Position,
-    owner: u128,
+    (item, owner): (&str, u128),
+    advanced: bool,
     rolls: &Rolls,
 ) {
     if !inside_border(host, level, target) {
@@ -867,35 +888,47 @@ fn harvest(
     let Some(old) = level.block_state(host, target) else {
         return;
     };
-    let Some((planted, material, kinds)) = replanted(host, old) else {
-        return;
-    };
     if !level.allow_device_placement(host, owner, target) {
         return;
     }
-    let Some(count) = rolls.next(host, level, kinds).map(|random| random + 1) else {
+    let Some(dimension) = level.dimension().id(host) else {
         return;
     };
-    let Some(drop) = Kind::Vanilla(material).stack(host, count) else {
+    let block = old.block().id(host);
+    let proposed = crop_drop(host, level, old, &block, rolls);
+    let context = serde_json::json!({
+        "dimension": dimension,
+        "android": {
+            "item": item,
+            "position": from,
+            "owner": crate::pm_profile::uuid_string(owner),
+        },
+        "target": {"block": block, "position": target},
+        "advanced": advanced,
+    });
+    let Some(Some(drop)) = edit_output(host, "slimefun:android_farm", context, proposed.as_ref()) else {
         return;
     };
-    let resource = ItemResource::of(&drop);
-    let result = host.transaction(|host, tx| {
-        let store = Store {
-            level,
-            position: from,
-            accessible: true,
-        };
-        let mut left = count;
-        for index in 0..FUEL {
-            left -= store.insert(host, tx, index, &resource, left);
-            if left == 0 {
-                break;
-            }
+    let planted = old
+        .with(&host.block_states(), "age", "0")
+        .ok()
+        .filter(|&new| new != old);
+    let count = drop.count();
+    let result = host.transaction(|host, _| {
+        if level.block_state(host, target) != Some(old) {
+            return Err(());
         }
-        if left != 0
-            || level.block_state(host, target) != Some(old)
-            || !level
+        let mut state = data(host, level, from).ok_or(())?;
+        let inserted = push(host, &mut state, drop);
+        if inserted != 0 && !save(host, from, state) {
+            return Err(());
+        }
+        if inserted != count {
+            // Paper keeps the inserted portion and only leaves the crop untouched.
+            return Ok(false);
+        }
+        if let Some(planted) = planted
+            && !level
                 .set_block(
                     host,
                     target,
@@ -906,9 +939,9 @@ fn harvest(
         {
             return Err(());
         }
-        Ok(())
+        Ok(true)
     });
-    if result.is_ok() {
+    if result == Ok(true) {
         level.block_break_effect(host, target, old);
     }
 }
@@ -991,62 +1024,117 @@ fn interface_fuel(host: &mut dyn ServerHost, level: LevelRef, to: Position, sour
 mod tests {
     use super::*;
     use mod_api::{
-        AttachmentStore, Backend, BackendMut, BackendMutRef, BackendRef, BlockEntityRef,
-        BlockKey, BlockStateRecord, DimensionKey, EntityRef, ItemKey, LevelWriteError,
-        StackWriteError, TransactionSeal,
-        __private::{game::{BackendMutRefOf, BackendRefOf}, parts_installation::block_key},
+        __private::{
+            game::{BackendMutRefOf, BackendRefOf},
+            parts_installation::block_key,
+        },
+        AttachmentStore, Backend, BackendMut, BackendMutRef, BackendRef, BlockEntityRef, BlockKey,
+        BlockStateError, BlockStateRecord, DimensionKey, EntityRef, ItemKey, ItemPlace,
+        LegacyRandom, LevelWriteError, StackWriteError, TransactionSeal,
         prelude::{
-            BlockEntitiesHost, BlockStatesHost, ItemsHost, KeysBackend, LevelsBackend,
-            LevelsBackendMut, ModStateHost, ModStateServerHost,
+            BlockEntitiesHost, BlockStatesBackend, BlockStatesHost, ItemsHost, ItemsServerHost,
+            KeysBackend, LevelsBackend, LevelsBackendMut, ModStateHost, ModStateServerHost,
         },
         testing::FakeHost,
     };
+    use serde_json::{Value, json};
     use std::cell::RefCell;
 
     const MINER: &str = "PROGRAMMABLE_ANDROID_MINER";
     const MINER_POS: Position = [0, 64, 0];
     const MINING_TARGET: Position = [0, 64, -1];
 
-    struct MinerHost {
+    enum FarmReply {
+        Keep,
+        Cancel,
+        Replace(Value),
+    }
+
+    struct FarmFixture {
+        reply: FarmReply,
+        observed: Vec<(Value, Value)>,
+        in_border: bool,
+    }
+
+    struct AndroidHost {
         game: FakeHost,
-        target: BlockKey,
+        target_at: Position,
+        target: BlockState,
         allowed: bool,
         veto: bool,
+        farm: Option<FarmFixture>,
         trace: RefCell<Vec<&'static str>>,
     }
 
-    impl Host for MinerHost {
+    impl Host for AndroidHost {
         fn backend(&self) -> Option<BackendRef<'_>> {
             Some(BackendRef::of(self))
         }
     }
 
-    impl ServerHost for MinerHost {
+    impl ServerHost for AndroidHost {
         fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
             Some(BackendMutRef::of(self))
         }
     }
 
-    impl Backend for MinerHost {}
-    impl BackendMut for MinerHost {}
-    mod_api::impl_host_areas!(MinerHost, except(block_entities, block_states, items, mod_state));
-    mod_api::impl_server_host_areas!(MinerHost, except(mod_state));
-    mod_api::impl_backend_areas!(MinerHost, except(keys, levels));
-    mod_api::impl_backend_mut_areas!(MinerHost, except(levels));
+    impl Backend for AndroidHost {}
+    impl BackendMut for AndroidHost {}
+    mod_api::impl_host_areas!(
+        AndroidHost,
+        except(block_entities, block_states, items, mod_state)
+    );
+    mod_api::impl_server_host_areas!(AndroidHost, except(items, mod_state));
+    mod_api::impl_backend_areas!(AndroidHost, except(block_states, keys, levels));
+    mod_api::impl_backend_mut_areas!(AndroidHost, except(levels));
 
-    impl BlockEntitiesHost for MinerHost {
+    impl BlockEntitiesHost for AndroidHost {
         fn block_entity(&self, level: LevelRef, pos: Position) -> Option<BlockEntityRef> {
             self.game.block_entity(level, pos)
         }
     }
 
-    impl BlockStatesHost for MinerHost {
+    impl BlockStatesHost for AndroidHost {
         fn block_state_id(&self, id: &str) -> Option<BlockState> {
             (id == "minecraft:air").then(|| BlockStateRecord::new(block_key(0), 0).into())
         }
     }
 
-    impl ItemsHost for MinerHost {
+    impl BlockStatesBackend for AndroidHost {
+        fn block_metadata_property(
+            &self,
+            state: BlockStateRecord,
+            name: &str,
+        ) -> Result<Option<&str>, BlockStateError> {
+            let state = BlockState::from(state);
+            let ages = ["0", "1", "2", "3", "4", "5", "6", "7"];
+            Ok((name == "age"
+                && matches!(
+                    self.block_key_id(state.block()).as_str(),
+                    "minecraft:wheat" | "minecraft:pumpkin_stem"
+                ))
+            .then(|| ages[usize::from(state.ordinal())]))
+        }
+
+        fn block_metadata_with(
+            &self,
+            state: BlockStateRecord,
+            name: &str,
+            value: &str,
+        ) -> Result<BlockStateRecord, BlockStateError> {
+            if self.block_metadata_property(state, name)?.is_none() {
+                return Err(BlockStateError::UnknownProperty(0));
+            }
+            let age = value
+                .parse::<u16>()
+                .ok()
+                .filter(|age| *age <= 7)
+                .ok_or(BlockStateError::InvalidValue(0))?;
+            Ok(BlockStateRecord::new(BlockState::from(state).block(), age))
+        }
+    }
+
+    impl ItemsHost for AndroidHost {
         fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
             self.game.item_key(id)
         }
@@ -1060,13 +1148,29 @@ mod tests {
         }
     }
 
-    impl KeysBackend for MinerHost {
+    impl ItemsServerHost for AndroidHost {
+        fn scratch_stack(
+            &mut self,
+            tx: &Transaction,
+            stack: ItemStack,
+        ) -> Result<Option<ItemPlace>, StackWriteError> {
+            assert_eq!(self.game.transaction_current().as_ref(), Some(tx));
+            assert_eq!(stack.item().id(self), "minecraft:diamond");
+            Ok(Some(ItemPlace::Scratch(0)))
+        }
+    }
+
+    impl KeysBackend for AndroidHost {
         fn block_key_id(&self, block: BlockKey) -> String {
             if block == block_key(0) {
                 "minecraft:air".into()
-            } else {
-                assert_eq!(block, block_key(1));
+            } else if block == block_key(1) {
                 "minecraft:stone".into()
+            } else if block == block_key(2) {
+                "minecraft:wheat".into()
+            } else {
+                assert_eq!(block, block_key(3));
+                "minecraft:pumpkin_stem".into()
             }
         }
 
@@ -1075,7 +1179,7 @@ mod tests {
         }
     }
 
-    impl LevelsBackend for MinerHost {
+    impl LevelsBackend for AndroidHost {
         fn dimension_key_id(&self, _: DimensionKey) -> Option<String> {
             Some("minecraft:overworld".into())
         }
@@ -1085,25 +1189,39 @@ mod tests {
         }
 
         fn level_block(&self, level: LevelRef, pos: Position) -> Option<BlockKey> {
-            (self.level_in_place(level) && pos == MINING_TARGET).then_some(self.target)
+            self.level_block_state(level, pos).map(BlockState::block)
         }
 
         fn level_block_state(&self, level: LevelRef, pos: Position) -> Option<BlockState> {
-            Some(BlockStateRecord::new(self.level_block(level, pos)?, 0).into())
+            (self.level_in_place(level) && pos == self.target_at).then_some(self.target)
         }
 
         fn level_allow_device_breaking(&self, _: LevelRef, owner: u128, pos: Position) -> bool {
             self.trace.borrow_mut().push("protection");
-            assert_eq!((owner, pos), (1, MINING_TARGET));
+            assert_eq!((owner, pos), (1, self.target_at));
+            self.allowed
+        }
+
+        fn level_allow_device_placement(&self, _: LevelRef, owner: u128, pos: Position) -> bool {
+            self.trace.borrow_mut().push("protection");
+            assert_eq!((owner, pos), (1, self.target_at));
             self.allowed
         }
 
         fn level_world_border(&self, _: LevelRef) -> Option<[f64; 4]> {
-            Some([-10.0, -10.0, 10.0, 10.0])
+            if self.farm.as_ref().is_some_and(|farm| !farm.in_border) {
+                Some([10.0, 10.0, 20.0, 20.0])
+            } else {
+                Some([-10.0, -10.0, 10.0, 10.0])
+            }
+        }
+
+        fn level_random(&self, _: LevelRef) -> Option<LegacyRandom> {
+            Some(LegacyRandom::new(1))
         }
     }
 
-    impl LevelsBackendMut for MinerHost {
+    impl LevelsBackendMut for AndroidHost {
         fn level_block_drops(
             &mut self,
             _: LevelRef,
@@ -1112,10 +1230,14 @@ mod tests {
             _: Option<EntityRef>,
         ) -> Result<Option<Vec<ItemStack>>, StackWriteError> {
             self.trace.get_mut().push("drops");
-            assert_eq!(pos, MINING_TARGET);
+            assert_eq!(pos, self.target_at);
             assert!(Kind::Vanilla("minecraft:diamond_pickaxe").matches(self, tool.unwrap()));
-            let drops = (self.target == block_key(1))
-                .then(|| Kind::Vanilla("minecraft:cobblestone").stack(self, 1).unwrap())
+            let drops = (self.target.block() == block_key(1))
+                .then(|| {
+                    Kind::Vanilla("minecraft:cobblestone")
+                        .stack(self, 1)
+                        .unwrap()
+                })
                 .into_iter()
                 .collect();
             Ok(Some(drops))
@@ -1128,30 +1250,63 @@ mod tests {
             state: BlockState,
             _: BlockUpdateFlags,
         ) -> Result<bool, LevelWriteError> {
-            self.trace.get_mut().push("break");
-            assert_eq!((pos, state.block()), (MINING_TARGET, block_key(0)));
-            self.target = state.block();
+            assert_eq!(pos, self.target_at);
+            if self.farm.is_some() {
+                self.trace.get_mut().push("replant");
+                assert_eq!((state.block(), state.ordinal()), (self.target.block(), 0));
+            } else {
+                self.trace.get_mut().push("break");
+                assert_eq!(state.block(), block_key(0));
+            }
+            self.target = state;
             Ok(true)
         }
 
-        fn level_block_break_effect(&mut self, _: LevelRef, _: Position, _: BlockState) -> bool {
+        fn level_block_break_effect(&mut self, _: LevelRef, pos: Position, _: BlockState) -> bool {
+            if self.farm.is_some() {
+                assert_eq!(pos, self.target_at);
+                self.trace.get_mut().push("effect");
+            }
             true
         }
     }
 
-    impl ModStateHost for MinerHost {
+    impl ModStateHost for AndroidHost {
         fn attachments(&mut self) -> &mut dyn AttachmentStore {
             self.game.attachments()
         }
     }
 
-    impl ModStateServerHost for MinerHost {
+    impl ModStateServerHost for AndroidHost {
         fn transaction_open(&mut self) -> TransactionSeal {
             self.game.transaction_open()
         }
 
         fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
             self.game.transaction_close(seal, commit);
+        }
+
+        fn edit_mod_action(
+            &mut self,
+            topic: &str,
+            context: &str,
+            proposal: &str,
+        ) -> Option<String> {
+            assert_eq!(topic, "slimefun:android_farm");
+            self.trace.get_mut().push("event");
+            let level = self.game.level.level();
+            let state = data(self, level, MINER_POS).unwrap();
+            assert_eq!((state.index, state.fuel), (1, 2.0));
+            let farm = self.farm.as_mut().unwrap();
+            farm.observed.push((
+                serde_json::from_str(context).unwrap(),
+                serde_json::from_str(proposal).unwrap(),
+            ));
+            match &farm.reply {
+                FarmReply::Keep => Some(proposal.to_owned()),
+                FarmReply::Cancel => None,
+                FarmReply::Replace(value) => Some(value.to_string()),
+            }
         }
 
         fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
@@ -1182,25 +1337,71 @@ mod tests {
         mod_api::__private::initialize().unwrap();
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         for (instruction, stone, allowed, veto, expected_move, expected_trace) in [
-            ("DIG_FORWARD", true, true, true, false, &["drops", "protection", "event"][..]),
-            ("MOVE_AND_DIG_FORWARD", true, true, true, false, &["drops", "protection", "event"][..]),
-            ("DIG_FORWARD", true, true, false, false, &["drops", "protection", "event", "break"][..]),
-            ("MOVE_AND_DIG_FORWARD", true, true, false, true, &["drops", "protection", "event", "break"][..]),
-            ("MOVE_AND_DIG_FORWARD", true, false, false, true, &["drops", "protection"][..]),
-            ("MOVE_AND_DIG_FORWARD", false, true, false, true, &["drops"][..]),
+            (
+                "DIG_FORWARD",
+                true,
+                true,
+                true,
+                false,
+                &["drops", "protection", "event"][..],
+            ),
+            (
+                "MOVE_AND_DIG_FORWARD",
+                true,
+                true,
+                true,
+                false,
+                &["drops", "protection", "event"][..],
+            ),
+            (
+                "DIG_FORWARD",
+                true,
+                true,
+                false,
+                false,
+                &["drops", "protection", "event", "break"][..],
+            ),
+            (
+                "MOVE_AND_DIG_FORWARD",
+                true,
+                true,
+                false,
+                true,
+                &["drops", "protection", "event", "break"][..],
+            ),
+            (
+                "MOVE_AND_DIG_FORWARD",
+                true,
+                false,
+                false,
+                true,
+                &["drops", "protection"][..],
+            ),
+            (
+                "MOVE_AND_DIG_FORWARD",
+                false,
+                true,
+                false,
+                true,
+                &["drops"][..],
+            ),
         ] {
             let mut game = FakeHost::new();
             game.registries
-                .resolve_items(["minecraft:diamond_pickaxe", "minecraft:cobblestone"]
-                    .map(|id| Identifier::parse(id).unwrap()))
+                .resolve_items(
+                    ["minecraft:diamond_pickaxe", "minecraft:cobblestone"]
+                        .map(|id| Identifier::parse(id).unwrap()),
+                )
                 .unwrap();
             game.level.block_entity(MINER_POS);
             let level = game.level.level();
-            let mut host = MinerHost {
+            let mut host = AndroidHost {
                 game,
-                target: block_key(u32::from(stone)),
+                target_at: MINING_TARGET,
+                target: BlockStateRecord::new(block_key(u32::from(stone)), 0).into(),
                 allowed,
                 veto,
+                farm: None,
                 trace: RefCell::new(Vec::new()),
             };
             let mut state = Machine::new(1, Facing::North);
@@ -1210,15 +1411,27 @@ mod tests {
             assert!(save(&mut host, MINER_POS, state));
 
             let movement = tick(
-                &mut host, level, MINER_POS, MINER, &Rolls::default(), false, &Butchers::default(),
+                &mut host,
+                level,
+                MINER_POS,
+                MINER,
+                &Rolls::default(),
+                false,
+                &Butchers::default(),
             );
-            assert_eq!(movement.map(|step| step.to), expected_move.then_some(MINING_TARGET));
+            assert_eq!(
+                movement.map(|step| step.to),
+                expected_move.then_some(MINING_TARGET)
+            );
             assert_eq!(&*host.trace.borrow(), expected_trace);
             let state = data(&mut host, level, MINER_POS).unwrap();
             assert_eq!((state.index, state.fuel), (1, 2.0));
             let mined = stone && allowed && !veto;
-            assert_eq!(slot(&host, &state, 0).map(|stack| stack.count()), mined.then_some(1));
-            assert_eq!(host.target, block_key(u32::from(stone && !mined)));
+            assert_eq!(
+                slot(&host, &state, 0).map(|stack| stack.count()),
+                mined.then_some(1)
+            );
+            assert_eq!(host.target.block(), block_key(u32::from(stone && !mined)));
         }
     }
 
@@ -1231,6 +1444,216 @@ mod tests {
         );
         assert_eq!(crop("minecraft:pumpkin_stem"), None);
         assert_eq!(PAPER_SLOTS, [20, 21, 22, 29, 30, 31, 43]);
+    }
+
+    const FARMER: &str = "PROGRAMMABLE_ANDROID_FARMER";
+    const ADVANCED_FARMER: &str = "PROGRAMMABLE_ANDROID_2_FARMER";
+
+    fn farmer(instruction: &str, block: u32, age: u16, reply: FarmReply) -> AndroidHost {
+        let mut game = FakeHost::new();
+        game.registries
+            .resolve_items(
+                ["minecraft:wheat", "minecraft:diamond"].map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        game.level.block_entity(MINER_POS);
+        let mut host = AndroidHost {
+            game,
+            target_at: if instruction.ends_with("_DOWN") {
+                [0, 63, 0]
+            } else {
+                [0, 64, -1]
+            },
+            target: BlockStateRecord::new(block_key(block), age).into(),
+            allowed: true,
+            veto: false,
+            farm: Some(FarmFixture {
+                reply,
+                observed: Vec::new(),
+                in_border: true,
+            }),
+            trace: RefCell::new(Vec::new()),
+        };
+        let mut state = Machine::new(1, Facing::North);
+        state.paused = false;
+        state.fuel = 3.0;
+        state.script = Script::parse(&format!("START-{instruction}-REPEAT")).unwrap();
+        assert!(save(&mut host, MINER_POS, state));
+        host
+    }
+
+    fn tick_farmer(host: &mut AndroidHost, android: &str) -> Machine {
+        let level = host.game.level.level();
+        assert!(
+            tick(
+                host,
+                level,
+                MINER_POS,
+                android,
+                &Rolls::default(),
+                false,
+                &Butchers::default(),
+            )
+            .is_none()
+        );
+        let state = data(host, level, MINER_POS).unwrap();
+        assert_eq!((state.index, state.fuel), (1, 2.0));
+        state
+    }
+
+    fn replacement(host: &AndroidHost, count: u32) -> ItemStack {
+        let mut result = Kind::Vanilla("minecraft:diamond")
+            .stack(host, count)
+            .unwrap();
+        result
+            .set_components(Compound::from([(
+                "minecraft:custom_data".into(),
+                Tag::compound([
+                    ("origin", Tag::String("addon harvest".into())),
+                    ("bytes", Tag::ByteArray(vec![1, 255, 3].into())),
+                ]),
+            )]))
+            .unwrap();
+        result
+    }
+
+    #[test]
+    fn farmers_publish_paper_proposals_and_advanced_action_before_inventory_changes() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (android, instruction, block, age, response, stored, final_age) in [
+            (FARMER, "FARM_FORWARD", 2, 7, FarmReply::Keep, true, 0),
+            (FARMER, "FARM_DOWN", 2, 7, FarmReply::Cancel, false, 7),
+            (
+                FARMER,
+                "FARM_DOWN",
+                2,
+                7,
+                FarmReply::Replace(Value::Null),
+                false,
+                7,
+            ),
+            (
+                FARMER,
+                "FARM_FORWARD",
+                2,
+                3,
+                FarmReply::Keep,
+                false,
+                3,
+            ),
+            (
+                ADVANCED_FARMER,
+                "FARM_EXOTIC_DOWN",
+                1,
+                0,
+                FarmReply::Keep,
+                false,
+                0,
+            ),
+        ] {
+            let mut host = farmer(instruction, block, age, response);
+            let state = tick_farmer(&mut host, android);
+            let [(context, proposal)] = &host.farm.as_ref().unwrap().observed[..] else {
+                panic!("expected one harvest event");
+            };
+            assert_eq!(
+                *context,
+                json!({
+                    "dimension": "minecraft:overworld",
+                    "android": {
+                        "item": android,
+                        "position": MINER_POS,
+                        "owner": "00000000-0000-0000-0000-000000000001",
+                    },
+                    "target": {"block": host.target.block().id(&host), "position": host.target_at},
+                    "advanced": instruction.starts_with("FARM_EXOTIC_"),
+                })
+            );
+            if block == 2 && age == 7 {
+                assert_eq!(proposal["id"], "minecraft:wheat");
+                assert!((1..=2).contains(&proposal["count"].as_u64().unwrap()));
+            } else {
+                assert_eq!(*proposal, Value::Null);
+            }
+            let output = slot(&host, &state, 0);
+            assert_eq!(output.is_some(), stored);
+            if let Some(output) = output {
+                assert_eq!(
+                    crate::item_action::stack_value(&host, &output),
+                    Some(proposal.clone())
+                );
+                assert_eq!(
+                    host.trace.into_inner(),
+                    ["protection", "event", "replant", "effect"]
+                );
+            } else {
+                assert_eq!(host.trace.into_inner(), ["protection", "event"]);
+            }
+            assert_eq!(host.target.ordinal(), final_age);
+        }
+    }
+
+    #[test]
+    fn farmers_preserve_partial_replacements_and_replant_only_after_complete_insert() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (android, instruction, block, age, partial) in [
+            (FARMER, "FARM_FORWARD", 2, 7, true),
+            (ADVANCED_FARMER, "FARM_EXOTIC_DOWN", 2, 3, false),
+            (ADVANCED_FARMER, "FARM_EXOTIC_FORWARD", 3, 7, false),
+            (FARMER, "FARM_DOWN", 1, 0, false),
+        ] {
+            let mut host = farmer(instruction, block, age, FarmReply::Keep);
+            let drop = replacement(&host, 3);
+            host.farm.as_mut().unwrap().reply =
+                FarmReply::Replace(crate::item_action::stack_value(&host, &drop).unwrap());
+            if partial {
+                let level = host.game.level.level();
+                let mut state = data(&mut host, level, MINER_POS).unwrap();
+                replace_slot(&host, &mut state, 0, Some(replacement(&host, 63))).unwrap();
+                for index in 1..FUEL {
+                    let full = Kind::Vanilla("minecraft:wheat").stack(&host, 64);
+                    replace_slot(&host, &mut state, index, full).unwrap();
+                }
+                assert!(save(&mut host, MINER_POS, state));
+            }
+            let state = tick_farmer(&mut host, android);
+            assert_eq!(
+                slot(&host, &state, 0),
+                Some(if partial {
+                    replacement(&host, 64)
+                } else {
+                    drop
+                }),
+            );
+            assert_eq!(host.target.ordinal(), if partial { age } else { 0 });
+            let expected = match (partial, block) {
+                (true, _) => &["protection", "event"][..],
+                (false, 1) => &["protection", "event", "effect"][..],
+                (false, _) => &["protection", "event", "replant", "effect"][..],
+            };
+            assert_eq!(&*host.trace.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn farmers_do_not_dispatch_outside_the_border_or_bypass_owner_protection() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for in_border in [true, false] {
+            let mut host = farmer("FARM_FORWARD", 2, 7, FarmReply::Keep);
+            host.farm.as_mut().unwrap().in_border = in_border;
+            host.allowed = false;
+            let state = tick_farmer(&mut host, FARMER);
+            assert!(host.farm.as_ref().unwrap().observed.is_empty());
+            assert!(slot(&host, &state, 0).is_none());
+            assert_eq!(host.target.ordinal(), 7);
+            assert_eq!(
+                &*host.trace.borrow(),
+                if in_border { &["protection"][..] } else { &[] }
+            );
+        }
     }
 
     #[test]

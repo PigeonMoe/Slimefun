@@ -1,35 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mod_api::{
-    Compound, Host, HostTransaction, Identifier, ItemStack, LevelRef, PlayerRef, ServerHost, Tag,
-};
+use mod_api::{Compound, Host, HostTransaction, Identifier, ItemStack, ServerHost, Tag};
 use serde_json::{Value, json};
 
-const TOPIC: &str = "slimefun:multiblock_craft";
-
-/// None vetoes the craft. An approved empty output is the panner's AIR result.
-pub(crate) fn edit_hand_output(
+/// None vetoes the action. An approved empty output leaves the action without an item.
+pub(crate) fn edit_output(
     host: &mut dyn ServerHost,
-    player: PlayerRef,
-    level: LevelRef,
-    machine: &str,
-    position: [i32; 3],
-    input: &ItemStack,
+    topic: &str,
+    context: Value,
     proposed: Option<&ItemStack>,
 ) -> Option<Option<ItemStack>> {
-    let context = json!({
-        "player": crate::pm_profile::uuid_string(player.uuid()),
-        "dimension": level.dimension().id(host)?,
-        "multiblock": machine,
-        "position": position,
-        "input": [stack_value(host, input)?],
-    });
     let proposed_value = match proposed {
         Some(stack) => stack_value(host, stack)?,
         None => Value::Null,
     };
-    let result = host.edit_mod_action(TOPIC, &context.to_string(), &proposed_value.to_string())?;
+    let result = host.edit_mod_action(topic, &context.to_string(), &proposed_value.to_string())?;
     let result = serde_json::from_str(&result).ok()?;
     if result == proposed_value {
         return Some(proposed.cloned());
@@ -52,7 +38,7 @@ pub(crate) fn edit_hand_output(
     }
 }
 
-fn stack_value(host: &dyn Host, stack: &ItemStack) -> Option<Value> {
+pub(crate) fn stack_value(host: &dyn Host, stack: &ItemStack) -> Option<Value> {
     let mut value = json!({
         "id": stack.item().id(host),
         "count": stack.count(),

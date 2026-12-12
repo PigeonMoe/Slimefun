@@ -7,8 +7,7 @@ use mod_api::{
 
 use crate::compressor::DelayedCrafts;
 use crate::gold_pan::{PANS, Weights};
-use crate::machine::{has_block, opposite_blocks};
-use crate::multiblock_craft::edit_hand_output;
+use crate::machine::{edit_multiblock_output, has_block, opposite_blocks};
 use crate::output_chest;
 use crate::random::Rolls;
 use crate::recipes::{AUTOMATED_PANNING_MACHINE, TABLE_SAW};
@@ -99,7 +98,7 @@ impl HandMachine {
                     return;
                 };
                 let Some(Some(output)) =
-                    edit_hand_output(host, player, level, id, pos, &input, Some(&output))
+                    edit_multiblock_output(host, player, level, id, pos, &input, Some(&output))
                 else {
                     return;
                 };
@@ -128,7 +127,7 @@ impl HandMachine {
                     return;
                 };
                 let Some(result) =
-                    edit_hand_output(host, player, level, id, pos, &input, output.as_ref())
+                    edit_multiblock_output(host, player, level, id, pos, &input, output.as_ref())
                 else {
                     return;
                 };
