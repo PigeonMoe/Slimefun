@@ -2035,6 +2035,26 @@ fn free_output(host: &dyn Host, data: &Compound) -> bool {
         .any(|index| stack_in(host, data, index).is_none())
 }
 
+fn advanced_run(
+    host: &dyn Host,
+    data: &Compound,
+    layout: &[usize],
+    plan: advanced_processing::Plan,
+) -> Option<RecipeRun> {
+    if !fits_all(host, data, &plan.outputs) {
+        return None;
+    }
+    let mut inputs = std::array::from_fn(|_| None);
+    for (slot, stack, count) in plan.consumed {
+        inputs[layout[slot]] = Some((stack, count));
+    }
+    Some(RecipeRun {
+        inputs,
+        outputs: plan.outputs,
+        work_override: Some(plan.work_ticks),
+    })
+}
+
 fn find_recipe(
     host: &dyn Host,
     data: &Compound,
@@ -2065,18 +2085,7 @@ fn find_recipe(
             .map(|&index| stack_in(host, data, index))
             .collect();
         let plan = advanced_processing::next(host, spec, &stored, settings, enchantment_viewed)?;
-        if !fits_all(host, data, &plan.outputs) {
-            return None;
-        }
-        let mut inputs = std::array::from_fn(|_| None);
-        for (slot, stack, count) in plan.consumed {
-            inputs[layout[slot]] = Some((stack, count));
-        }
-        return Some(RecipeRun {
-            inputs,
-            outputs: plan.outputs,
-            work_override: Some(plan.work_ticks),
-        });
+        return advanced_run(host, data, layout, plan);
     }
     let inputs = INPUT.map(|index| stack_in(host, data, index));
     if inputs.iter().all(Option::is_none) {
@@ -2238,14 +2247,27 @@ pub(crate) fn tick(
         find_produce(host, &data, |recipe| {
             recipe.has_animal(host, level, pos, settings.produce_collector_range)
         })
+    } else if let Some(spec) = furnace.enchanting() {
+        let viewed = VIEWERS.has_viewer(host, storage, furnace);
+        let dimension = level.dimension().id(host)?;
+        let stored = INPUT.map(|index| stack_in(host, &data, index));
+        let plan = crate::enchantment_machines::live_plan(
+            host,
+            spec,
+            &dimension,
+            pos,
+            INPUT.map(|index| MENU_SLOTS[index]),
+            &stored,
+            viewed,
+        )?;
+        advanced_run(host, &data, &INPUT, plan)
     } else {
-        let viewed = furnace.enchanting().is_some() && VIEWERS.has_viewer(host, storage, furnace);
         find_recipe(
             host,
             &data,
             furnace,
             settings,
-            viewed,
+            false,
             furnace_recipes,
             |bound| rolls.next(host, level, bound),
         )

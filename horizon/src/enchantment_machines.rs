@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use mod_api::{ComponentId, Compound, Host, Identifier, ItemResource, ItemStack, Tag};
+use mod_api::{ComponentId, Compound, Host, Identifier, ItemResource, ItemStack, ServerHost, Tag};
+use serde_json::{Value, json};
 
 use crate::{
     advanced_processing::{Family, Machine, Plan},
@@ -491,6 +492,14 @@ fn clear_component(
     Some(())
 }
 
+fn recipe_kind(machine: &Machine) -> Option<(Kind, u32)> {
+    match machine.family {
+        Family::AutoEnchanter => Some((ENCHANTED_BOOK, 75)),
+        Family::AutoDisenchanter => Some((BOOK, 90)),
+        _ => None,
+    }
+}
+
 fn evaluate(
     host: &dyn Host,
     machine: &Machine,
@@ -499,11 +508,7 @@ fn evaluate(
     viewed: bool,
 ) -> Attempt<Plan> {
     let rules = config.machine(machine)?;
-    let (book_kind, seconds) = match machine.family {
-        Family::AutoEnchanter => (ENCHANTED_BOOK, 75u32),
-        Family::AutoDisenchanter => (BOOK, 90u32),
-        _ => return None,
-    };
+    let (book_kind, _) = recipe_kind(machine)?;
     let [Some(first), Some(second)] = inputs else {
         return None;
     };
@@ -513,8 +518,20 @@ fn evaluate(
     if !config.allows_item(target, machine.family) || !rules.accepts_lore(host, target) {
         return None;
     }
+    plan(host, machine, slots, (target, slots[book]), rules, viewed)
+}
+
+fn plan(
+    host: &dyn Host,
+    machine: &Machine,
+    slots: [&ItemStack; 2],
+    (target, book): (&ItemStack, &ItemStack),
+    rules: &MachineRules,
+    viewed: bool,
+) -> Attempt<Plan> {
+    let (_, seconds) = recipe_kind(machine)?;
     let attempt = match machine.family {
-        Family::AutoEnchanter => enchant(host, target, slots[book], rules, viewed),
+        Family::AutoEnchanter => enchant(host, target, book, rules, viewed),
         Family::AutoDisenchanter => disenchant(host, target, rules, viewed),
         _ => return None,
     }?;
@@ -534,6 +551,92 @@ fn evaluate(
         outputs,
         work_ticks,
     }))
+}
+
+/// Only the live recipe search fires events. Menu previews must stay side-effect free.
+pub(crate) fn live_plan(
+    host: &mut dyn ServerHost,
+    machine: &Machine,
+    dimension: &str,
+    position: [i32; 3],
+    menu_slots: [usize; 2],
+    inputs: &[Option<ItemStack>; 2],
+    viewed: bool,
+) -> Option<Plan> {
+    use crate::item_action::{edit_output, stack_value, validated_stack};
+
+    let (kind, _) = recipe_kind(machine)?;
+    let book_key = host.item_key(&Identifier::parse(kind.material()).ok()?)?;
+    // Paper inspects the opposite slot first for enchanting, the current one
+    // for disenchanting. It asks listeners before checking for a matching book.
+    let (order, topic) = match machine.family {
+        Family::AutoEnchanter => ([1, 0], "slimefun:auto_enchant"),
+        Family::AutoDisenchanter => ([0, 1], "slimefun:auto_disenchant"),
+        _ => return None,
+    };
+    for index in order {
+        let Some(original) = inputs[index].as_ref() else {
+            continue;
+        };
+        if original.item() == book_key
+            || !settings::with_rules(|config| {
+                config.allows_item(original, machine.family)
+                    && config
+                        .machine(machine)
+                        .is_some_and(|rules| rules.accepts_lore(host, original))
+            })
+        {
+            continue;
+        }
+        let context = json!({
+            "dimension": dimension, "position": position, "machine": machine.item.id(),
+            "target_slot": menu_slots[index], "book_slot": menu_slots[1 - index],
+        });
+        let mut target = edit_output(host, topic, context.clone(), Some(original))??;
+        let Some(book) = inputs[1 - index]
+            .as_ref()
+            .filter(|item| item.item() == book_key)
+        else {
+            continue;
+        };
+        let mut material = book.clone();
+        if machine.family == Family::AutoEnchanter {
+            let proposed = json!({
+                "item": stack_value(host, &target)?,
+                "enchanted_book": stack_value(host, book)?,
+            });
+            let reply = host.edit_mod_action(
+                "slimefun:async_auto_enchanter_process",
+                &context.to_string(),
+                &proposed.to_string(),
+            )?;
+            let edited: Value = serde_json::from_str(&reply).ok()?;
+            if edited.get("item")? != &proposed["item"] {
+                target = validated_stack(host, &edited["item"])?;
+            }
+            if edited.get("enchanted_book")? != &proposed["enchanted_book"] {
+                material = validated_stack(host, &edited["enchanted_book"])?;
+                if material.item() != book_key {
+                    return None;
+                }
+            }
+        }
+        // Extract the real inputs in the factory transaction. Listener edits
+        // affect the recipe only and cannot replace unrelated stacked items.
+        let slots = [inputs[0].as_ref()?, inputs[1].as_ref()?];
+        return settings::with_rules(|config| {
+            plan(
+                host,
+                machine,
+                slots,
+                (&target, &material),
+                config.machine(machine)?,
+                viewed,
+            )?
+            .ok()
+        });
+    }
+    None
 }
 
 pub(crate) fn next(
@@ -582,6 +685,10 @@ mod tests {
     use mod_api::testing::FakeHost;
 
     use super::*;
+
+    mod events {
+        include!("enchantment_event_tests.rs");
+    }
 
     const SWORD: &str = "minecraft:diamond_sword";
 
