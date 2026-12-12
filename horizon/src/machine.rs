@@ -690,6 +690,10 @@ impl Machine {
                     {
                         return Err(Refusal::MissingResearch(recipe.research.id));
                     }
+                    if !matches!(self, Self::ArmorCrafting) {
+                        backpacks::check_workbench(host, player, &slots)
+                            .map_err(Refusal::Backpack)?;
+                    }
                     let (destination, destination_slots) = match output_chest::paper_output_chest(
                         host,
                         dispenser.level,

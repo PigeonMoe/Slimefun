@@ -65,6 +65,8 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 
 反应堆熔毁提交后发送 `slimefun:reactor_explode`，消息包含 `dimension`、`position` 和反应堆 ID `reactor`。已加载方块使用改写成功的结果，未加载方块以保存写入回执为准。两种通知均通过 Horizon 服务端队列投递。队列拒绝时照常结算，亦不重试通知。
 
+`slimefun-server.toml` 的 `[player-sync]` 中，`enabled` 默认为 `false`。开启后，玩家只能打开或升级自己的已绑定背包。冷藏器自动饮用也遵守同一归属规则。已有跨服同步档案的玩家及其背包自动应用此规则，无需修改配置。换服锁定期间，增强工作台和魔法工作台拒绝加工，已经排队的冷藏器动作也会重新核对。普通单服玩家之间仍可借用或升级未同步的背包，原有背包编号、所有者和内容会保留。
+
 `[options]` 的 `drop-block-creative` 默认为 `true`。设为 `false` 时，创造模式破坏远古工艺机器不掉落机器本身，机器菜单中原本会直接掉落的物品照常掉落。
 
 ## 覆盖范围
