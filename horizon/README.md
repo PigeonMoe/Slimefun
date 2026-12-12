@@ -49,6 +49,16 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 
 高级工作台、魔法工作台和盔甲锻造台的合成事件提供九格配方模板，空格用 `null` 表示。事件通过后检查原配方产物的研究解锁，再按替换产物检查输出箱或模拟扣料后的发射器容量。高级工作台立即入库，魔法工作台和盔甲锻造台在 60 刻后按实际结果重新选择输出箱或掉落放不下的余量。
 
+古代祭坛完成仪式时发送 `slimefun:ancient_altar_craft`。上下文提供发起人 UUID `player`、`dimension` 和祭坛坐标 `position`，提案为产物堆叠。旧版存档中未记录发起人的仪式使用 `null`。取消会解除祭坛和基座的锁定，已经消耗的材料仍视为已使用。
+
+冷藏器发送 `slimefun:cooler_feed_player`，上下文包含 `player`、冷藏器物品 `cooler` 和饮料所在的 `slot`。附属插件可取消饮用，或替换用于计算药效的药水。获准时只清空原饮料所在的槽，取消时不清空。
+
+护符发送 `slimefun:talisman_activate`，上下文含 `player`、实际触发的护符 `talisman`、护符模板 `item`、所在的 `storage` 和 `consumable`。提案的 `prevent_consumption` 默认为 `false`。设为 `true` 可以保留消耗型护符。取消会阻止护符本身的消耗、消息和直接效果。Paper 在外层监听器中执行的触发后处理仍会继续，包括铁砧修复与追加经验。
+
+附属插件可通过 `mod_event` 观察 `slimefun:async_machine_operation_finish`。它覆盖实际使用 Paper `MachineProcessor` 的电动加工、燃料发电机、两种反应堆及 GEO 采矿。消息包括 `dimension`、`position`、设备 ID `machine`、`operation`（`crafting`、`fuel` 或 `geo_mining`）、`progress`、`total_ticks`、已记录的 `ingredients`、配方 `results` 和 `returns_bucket`。拆除或熔毁时已达到总刻数的运行也会报告完结。进行中的运行提前终止时没有完结消息。充电台和太阳能发电各自即时处理，无需等待此事件。
+
+反应堆熔毁提交后发送 `slimefun:reactor_explode`，消息包含 `dimension`、`position` 和反应堆 ID `reactor`。已加载方块使用改写成功的结果，未加载方块以保存写入回执为准。两种通知均通过 Horizon 服务端队列投递。队列拒绝时照常结算，亦不重试通知。
+
 `[options]` 的 `drop-block-creative` 默认为 `true`。设为 `false` 时，创造模式破坏远古工艺机器不掉落机器本身，机器菜单中原本会直接掉落的物品照常掉落。
 
 ## 覆盖范围

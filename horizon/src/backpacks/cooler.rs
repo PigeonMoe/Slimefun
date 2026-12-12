@@ -10,6 +10,7 @@ use mod_api::{
 use super::BackpackStore;
 use super::{BackpackId, BackpackMenus, Binding, GlobalBackpacks, binding, live_bag};
 use crate::{
+    item_action::{edit_output, stack_value},
     items::{HeadTexture, item},
     research,
     thermal_machines::COOLING,
@@ -29,8 +30,14 @@ item!(
 
 pub(super) const SIZE: u32 = 27;
 
+struct PendingDrink {
+    player: PlayerRef,
+    id: BackpackId,
+    cooler: ItemStack,
+}
+
 #[derive(Default)]
-pub(crate) struct CoolerFeed(Mutex<BTreeMap<TaskId, (PlayerRef, BackpackId)>>);
+pub(crate) struct CoolerFeed(Mutex<BTreeMap<TaskId, PendingDrink>>);
 
 impl CoolerFeed {
     pub(crate) fn check(&self, host: &mut dyn ServerHost, player: PlayerRef) {
@@ -57,15 +64,18 @@ impl CoolerFeed {
         // for each Cooler, including a borrowed one in standalone mode.
         let ids: Vec<_> = coolers
             .filter_map(|stack| match binding(&stack) {
-                Ok(Binding::Named(id)) => Some(id),
+                Ok(Binding::Named(id)) => Some((id, stack)),
                 _ => None,
             })
             .collect();
-        for id in ids {
+        for (id, cooler) in ids {
             if live_bag(host, id, SIZE).ok().flatten().is_some()
                 && let Ok(task) = host.schedule_task(1, 0)
             {
-                self.0.lock().unwrap().insert(task, (player, id));
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(task, PendingDrink { player, id, cooler });
             }
         }
     }
@@ -80,11 +90,11 @@ impl CoolerFeed {
             return;
         }
         let pending = self.0.lock().unwrap().remove(&event.id);
-        if let Some((player, id)) = pending
-            && host.player(player.uuid()) == Some(player)
-            && drink(host, player, id).unwrap_or_default()
+        if let Some(pending) = pending
+            && host.player(pending.player.uuid()) == Some(pending.player)
+            && drink(host, &pending).unwrap_or_default()
         {
-            menus.refresh_cooler(host, id);
+            menus.refresh_cooler(host, pending.id);
         }
     }
 
@@ -150,6 +160,7 @@ fn custom_effects(host: &dyn Host, stack: &ItemStack) -> Vec<ActiveEffect> {
 fn take_drink(
     host: &mut dyn ServerHost,
     id: BackpackId,
+    select: impl FnOnce(&mut dyn ServerHost, u32, &ItemStack) -> Option<ItemStack>,
 ) -> Result<Option<Vec<ActiveEffect>>, String> {
     host.transaction(|host, tx| {
         let Some(mut bag) = live_bag(host, id, SIZE)? else {
@@ -158,7 +169,10 @@ fn take_drink(
         let Some((slot, stack)) = first_named_potion(host, &bag.slots) else {
             return Ok(None);
         };
-        let effects = custom_effects(host, stack);
+        let Some(drink) = select(host, slot, stack) else {
+            return Ok(None);
+        };
+        let effects = custom_effects(host, &drink);
         // This is an inventory slot removal in Paper, including stacks saved
         // before the item restrictions were added. No bottle is returned.
         bag.slots.remove(&slot);
@@ -168,12 +182,36 @@ fn take_drink(
     })
 }
 
-fn drink(host: &mut dyn ServerHost, player: PlayerRef, id: BackpackId) -> Result<bool, String> {
+fn selected_drink(
+    host: &mut dyn ServerHost,
+    pending: &PendingDrink,
+    slot: u32,
+    stack: &ItemStack,
+) -> Option<ItemStack> {
+    let context = serde_json::json!({
+        "player": crate::pm_profile::uuid_string(pending.player.uuid()),
+        "cooler": stack_value(host, &pending.cooler)?,
+        "slot": slot,
+    });
+    let drink = edit_output(host, "slimefun:cooler_feed_player", context, Some(stack))??;
+    // These are the three PotionMeta materials Paper accepts for replacement.
+    matches!(
+        drink.item().id(host).as_str(),
+        "minecraft:potion" | "minecraft:splash_potion" | "minecraft:lingering_potion"
+    )
+    .then_some(drink)
+}
+
+fn drink(host: &mut dyn ServerHost, pending: &PendingDrink) -> Result<bool, String> {
+    let player = pending.player;
     let living = LivingRef::new(player.entity());
     if living.health(host).is_none_or(|health| health <= 0.0) {
         return Ok(false);
     }
-    if let Some(effects) = take_drink(host, id)? {
+    let effects = take_drink(host, pending.id, |host, slot, stack| {
+        selected_drink(host, pending, slot, stack)
+    })?;
+    if let Some(effects) = effects {
         for effect in effects {
             let _ = living.add_effect(host, &effect);
         }
@@ -307,11 +345,72 @@ mod tests {
             GlobalBackpacks.save(host, tx, id, record)
         })
         .unwrap();
-        assert_eq!(take_drink(&mut host, id).unwrap(), Some(Vec::new()));
+        assert_eq!(
+            take_drink(&mut host, id, |_, slot, stack| {
+                assert_eq!((slot, stack.count()), (2, 3));
+                None
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            live_bag(&mut host, id, SIZE).unwrap().unwrap().slots[&2].count(),
+            3
+        );
+        assert_eq!(
+            take_drink(&mut host, id, |_, slot, _| {
+                assert_eq!(slot, 2);
+                Some(splash.clone())
+            })
+            .unwrap(),
+            Some(Vec::new())
+        );
         let saved = live_bag(&mut host, id, SIZE).unwrap().unwrap();
         assert_eq!(
             saved.slots,
             BTreeMap::from([(0, unnamed), (1, splash), (8, golden)])
+        );
+    }
+
+    #[test]
+    fn cooler_event_reads_the_source_slot_and_accepts_only_a_replacement_potion() {
+        use crate::hand_machine::craft_tests::CraftHost;
+        use mod_api::prelude::PlayersHost;
+        use serde_json::json;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let player = host.player(1).unwrap();
+        let pending = PendingDrink {
+            player,
+            id: BackpackId {
+                owner: 1,
+                number: 2,
+            },
+            cooler: COOLER.stack(&host, 1).unwrap(),
+        };
+        let original = host.stock("minecraft:potion", 1);
+        host.auxiliary_response = Some(None);
+        assert!(selected_drink(&mut host, &pending, 4, &original).is_none());
+        let (topic, context, proposed) = &host.auxiliary_actions[0];
+        assert_eq!(topic, "slimefun:cooler_feed_player");
+        assert_eq!(
+            context["player"],
+            crate::pm_profile::uuid_string(player.uuid())
+        );
+        assert_eq!(context["slot"], 4);
+        assert_eq!(context["cooler"]["id"], "minecraft:player_head");
+        assert_eq!(*proposed, json!({"id":"minecraft:potion","count":1}));
+        host.auxiliary_response = Some(Some(
+            json!({"id":"minecraft:diamond","count":1}).to_string(),
+        ));
+        assert!(selected_drink(&mut host, &pending, 4, &original).is_none());
+        host.auxiliary_response = Some(Some(
+            json!({"id":"minecraft:splash_potion","count":1}).to_string(),
+        ));
+        assert_eq!(
+            selected_drink(&mut host, &pending, 4, &original),
+            Some(host.stock("minecraft:splash_potion", 1)),
         );
     }
 }

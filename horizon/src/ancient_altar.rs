@@ -25,6 +25,7 @@ use mod_api::{
 
 use crate::{
     backpacks::{ESSENCE_OF_AFTERLIFE, NECROMANCY, NECROTIC_SKULL},
+    item_action::edit_output,
     item_spawn::{Reason, approved_drop, position_tag, read_position},
     items::{
         ENDER_LUMP_3, GOLD_8K, Kind, MAGIC_LUMP_1, MAGIC_LUMP_2, MAGIC_LUMP_3,
@@ -883,6 +884,8 @@ fn use_pedestal(
 
 struct Ritual {
     altar: Pos,
+    creator: Option<u128>,
+    finish_approved: bool,
     due: i64,
     stage: i32,
     step_delay: i32,
@@ -923,8 +926,17 @@ impl Ritual {
                 _ => None,
             })
             .collect::<Option<_>>()?;
+        let creator = match data.get(&"creator".into()) {
+            Some(Tag::String(id)) => {
+                Some(crate::network_runtime::parse_uuid(&id.to_string().ok()?)?)
+            }
+            None => None,
+            _ => return None,
+        };
         Some(Self {
             altar: altar.as_slice().try_into().ok()?,
+            creator,
+            finish_approved: data.get(&"finish_approved".into()) == Some(&Tag::Byte(1)),
             due: *due,
             stage: *stage,
             step_delay,
@@ -934,7 +946,7 @@ impl Ritual {
     }
 
     fn into_nbt(self) -> Compound {
-        Compound::from([
+        let mut data = Compound::from([
             ("altar".into(), Tag::IntArray(self.altar.to_vec().into())),
             ("due".into(), Tag::Long(self.due)),
             ("stage".into(), Tag::Int(self.stage)),
@@ -944,7 +956,15 @@ impl Ritual {
                 Tag::List(self.ring.into_iter().map(Tag::Compound).collect()),
             ),
             ("output".into(), Tag::Compound(self.output)),
-        ])
+        ]);
+        if let Some(creator) = self.creator {
+            let id = crate::pm_profile::uuid_string(creator);
+            data.insert("creator".into(), Tag::String(id.as_str().into()));
+        }
+        if self.finish_approved {
+            data.insert("finish_approved".into(), Tag::Byte(1));
+        }
+        data
     }
 }
 
@@ -1049,6 +1069,8 @@ fn start_ritual(
         .ok_or("The Ancient Altar is not loaded.")?;
     let ritual = Ritual {
         altar,
+        creator: Some(player.uuid()),
+        finish_approved: false,
         due: now.saturating_add(START_DELAY),
         stage: 0,
         step_delay: STEP_DELAY.load(Ordering::Relaxed),
@@ -1403,6 +1425,7 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef) {
 }
 
 enum Effect {
+    Quiet,
     Stage(Pos, i32),
     Consume(Pos, Pos, i32),
     Abort(Pos),
@@ -1412,6 +1435,7 @@ enum Effect {
 impl Effect {
     fn play(self, host: &mut dyn ServerHost, level: LevelRef) {
         match self {
+            Self::Quiet => {}
             Self::Stage(pos, stage) => ritual_particles(host, level, pos, stage),
             Self::Consume(altar, pedestal, stage) => {
                 ritual_particles(host, level, altar, stage);
@@ -1502,10 +1526,36 @@ fn advance(
 ) -> Result<(Option<Ritual>, Effect), ()> {
     let altar = ritual.altar;
     if ritual.stage == FINISH_STAGE {
-        let stack = ItemStack::from_nbt(host, &ritual.output).ok_or(())?;
-        return drop_item(host, level, altar, stack)
-            .then_some((None, Effect::Finish(altar)))
-            .ok_or(());
+        let mut stack = ItemStack::from_nbt(host, &ritual.output).ok_or(())?;
+        if !ritual.finish_approved {
+            let context = serde_json::json!({
+                "player": ritual.creator.map(crate::pm_profile::uuid_string),
+                "dimension": level.dimension().id(host).ok_or(())?,
+                "position": altar,
+            });
+            let Some(Some(edited)) =
+                edit_output(host, "slimefun:ancient_altar_craft", context, Some(&stack))
+            else {
+                // The ritual has consumed its ingredients. Release every lock
+                // without producing an item or playing the completion effects.
+                return Ok((None, Effect::Quiet));
+            };
+            stack = edited;
+        }
+        let [x, y, z] = altar.map(f64::from);
+        let [x, y, z] =
+            crate::random::natural_drop_position(host, level, [x + 0.5, y + 0.8, z + 0.5]);
+        if level
+            .spawn_item(host, x, y, z, stack.clone(), 10)
+            .is_ok_and(|entity| entity.is_some())
+        {
+            return Ok((None, Effect::Finish(altar)));
+        }
+        // Preserve an approved result if delivery cannot happen this tick.
+        ritual.finish_approved = true;
+        ritual.output = stack.to_nbt(host).ok_or(())?;
+        ritual.due = now.saturating_add(1);
+        return Ok((Some(ritual), Effect::Quiet));
     }
     let effect = if let Some(index) = checked_pedestal(ritual.stage) {
         let pedestal = pedestals(altar).ok_or(())?[index];
@@ -1797,6 +1847,8 @@ mod tests {
         let output = Compound::from([("id".into(), Tag::String("minecraft:gunpowder".into()))]);
         let first = Ritual {
             altar,
+            creator: Some(32),
+            finish_approved: false,
             due: 600,
             stage: 20,
             step_delay: 3,
@@ -1807,7 +1859,12 @@ mod tests {
         let recovered = Ritual::from_nbt(&saved).unwrap();
         assert_eq!(recovered.due, 600);
         assert_eq!(recovered.step_delay, 3);
+        assert_eq!(recovered.creator, Some(32));
+        assert!(!recovered.finish_approved);
         assert_eq!(recovered.output, output);
+        let mut legacy = saved.clone();
+        legacy.remove(&"creator".into());
+        assert!(Ritual::from_nbt(&legacy).unwrap().creator.is_none());
         assert_eq!(checked_pedestal(recovered.stage), Some(4));
         assert_eq!(
             (0..=FINISH_STAGE)
@@ -1866,5 +1923,60 @@ mod tests {
             Some(position)
         );
         assert_eq!(projection.get(&"item".into()), Some(&Tag::Compound(item)));
+    }
+
+    #[test]
+    fn altar_completion_cancels_quietly_or_retries_an_approved_output_without_dispatching_again() {
+        use crate::hand_machine::craft_tests::CraftHost;
+        use serde_json::json;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let altar = [22, 71, -18];
+        let level = host.active_level;
+        let output = host.stock("minecraft:oak_log", 1).to_nbt(&host).unwrap();
+        let ritual = || Ritual {
+            altar,
+            creator: Some(42),
+            finish_approved: false,
+            due: 600,
+            stage: FINISH_STAGE,
+            step_delay: STEP_DELAY.load(Ordering::Relaxed),
+            ring: std::array::from_fn(|_| Compound::new()),
+            output: output.clone(),
+        };
+        host.auxiliary_response = Some(None);
+        assert!(matches!(
+            advance(&mut host, level, ritual(), 600),
+            Ok((None, Effect::Quiet))
+        ));
+        assert!(host.drops.is_empty());
+        assert_eq!(
+            host.auxiliary_actions[0],
+            (
+                "slimefun:ancient_altar_craft".into(),
+                json!({"player":crate::pm_profile::uuid_string(42),"dimension":"minecraft:overworld","position":altar}),
+                json!({"id":"minecraft:oak_log","count":1}),
+            )
+        );
+        host.auxiliary_response = Some(Some(
+            json!({"id":"minecraft:diamond","count":2}).to_string(),
+        ));
+        host.reject_entity = true;
+        let Ok((Some(pending), Effect::Quiet)) = advance(&mut host, level, ritual(), 600) else {
+            panic!("expected a persisted approved result");
+        };
+        assert_eq!(pending.due, 601);
+        let pending = Ritual::from_nbt(&pending.into_nbt()).unwrap();
+        assert!(pending.finish_approved);
+        host.reject_entity = false;
+        host.auxiliary_response = Some(None);
+        assert!(matches!(
+            advance(&mut host, level, pending, 601),
+            Ok((None, Effect::Finish([22, 71, -18])))
+        ));
+        assert_eq!(host.auxiliary_actions.len(), 2);
+        assert_eq!(host.drops.len(), 1);
+        assert_eq!(host.drops[0].1, host.stock("minecraft:diamond", 2));
     }
 }

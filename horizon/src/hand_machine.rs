@@ -15,7 +15,7 @@ use crate::research;
 
 #[cfg(test)]
 #[path = "hand_machine_tests.rs"]
-mod craft_tests;
+pub(crate) mod craft_tests;
 
 pub(crate) enum HandMachine {
     TableSaw,

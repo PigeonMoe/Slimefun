@@ -92,6 +92,7 @@ mod nether_goo;
 mod network_recipes;
 mod network_runtime;
 mod networks;
+mod operation_events;
 mod ore_tools;
 mod output_chest;
 mod portable_crafter;
@@ -689,6 +690,14 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerDestroyedBlockEvent,
     ) {
+        if let Some(level) = host
+            .players()
+            .acting_player()
+            .and_then(|player| player.level(host))
+        {
+            let carrier = event.state.block().id(host);
+            factory::player_removed_operation(host, level, event.pos, &carrier);
+        }
         network_runtime::flush_energy_before_drops(host);
         self.spawners.destroyed(host, event);
         let drop_block_creative = self.settings.lock().unwrap().drop_block_creative;

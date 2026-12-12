@@ -22,6 +22,7 @@ use crate::{
         item,
     },
     network_recipes::{BLISTERING_INGOT_3, CARBONADO_EDGED_CAPACITOR, CARGO_MOTOR},
+    operation_events::{FinishedOperation, reactor_exploded},
     random::Rolls,
     recipes::{CraftingRecipe, Research, Stack},
     thermal_machines::{COOLING_UNIT, REACTOR_COLLANT_CELL},
@@ -614,12 +615,15 @@ pub(crate) struct Poll {
     pub(crate) wither: bool,
     pub(crate) melt: bool,
     pub(crate) deferred: Option<Deferred>,
+    pub(crate) finished: Option<FinishedOperation>,
+    melt_finished_fuel: Option<usize>,
 }
 
 pub(crate) fn apply_effects(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
+    spec: &'static Reactor,
     rolls: &Rolls,
     poll: Poll,
 ) {
@@ -631,6 +635,9 @@ pub(crate) fn apply_effects(
     }
     if poll.wither {
         apply_wither(host, level, pos);
+    }
+    if let Some(finished) = poll.finished {
+        finished.publish(host, level, pos, spec.item.id());
     }
     if let Some(mut effect) = poll.deferred {
         if let Some(dimension) = level.dimension().id(host) {
@@ -663,7 +670,7 @@ pub(crate) fn apply_effects(
             queue.insert(pos, effect);
         }
     } else if poll.melt {
-        apply_melt(host, level, pos);
+        apply_melt(host, level, pos, spec, poll.melt_finished_fuel);
     }
 }
 
@@ -699,7 +706,26 @@ fn apply_wither(host: &mut dyn ServerHost, level: LevelRef, pos: Position) {
     }
 }
 
-fn apply_melt(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {
+fn publish_melt(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    spec: &Reactor,
+    finished_fuel: Option<usize>,
+) {
+    if let Some(fuel) = finished_fuel {
+        fuel_finished(host, spec, fuel).publish(host, level, pos, spec.item.id());
+    }
+    reactor_exploded(host, level, pos, spec.item.id());
+}
+
+fn apply_melt(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    spec: &Reactor,
+    finished_fuel: Option<usize>,
+) -> bool {
     if let Some(lava) = host.block_state_id("minecraft:lava")
         && matches!(
             level.set_block(
@@ -712,6 +738,7 @@ fn apply_melt(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool
         )
     {
         VIEWERS.close_at(host, level, pos);
+        publish_melt(host, level, pos, spec, finished_fuel);
         let _ = level.explode(
             host,
             None,
@@ -802,6 +829,7 @@ pub(crate) struct Deferred {
     wither: bool,
     action: DeferredAction,
     saved_melt: Option<SavedMelt>,
+    finished_fuel: Option<usize>,
 }
 
 struct SavedMelt {
@@ -975,7 +1003,13 @@ fn retry_deferred(
         // A successful CAS can already have retired the old account. Read its
         // receipt before attempting to inspect the old inventory or marker.
         let observed = request_saved_melt(host, level, pos, request);
-        return complete_saved_melt(host, level, pos, effect, observed);
+        let applied = matches!(&observed, Ok(SavedBlockReplacement::Applied));
+        let retain = complete_saved_melt(host, level, pos, effect, observed);
+        if applied {
+            effect.saved_melt = None;
+            publish_melt(host, level, pos, spec, effect.finished_fuel.take());
+        }
+        return retain;
     }
     let Some((generation, _)) = crate::network_runtime::reactor_authority(host, level, pos, id)
     else {
@@ -1036,7 +1070,7 @@ fn retry_deferred(
                 {
                     return false;
                 }
-                return !apply_melt(host, level, pos);
+                return !apply_melt(host, level, pos, spec, effect.finished_fuel);
             }
             // A save may only become readable after the first scheduling round.
             prepare_saved_melt(host, level, pos, effect);
@@ -1228,10 +1262,12 @@ fn advance_cold(
         wither: spec.withers,
         action: DeferredAction::WitherOnly,
         saved_melt: None,
+        finished_fuel: None,
     };
     if operation.missing_water {
         result.melt = true;
         deferred.action = DeferredAction::Melt;
+        deferred.finished_fuel = finished_fuel(spec, operation);
         result.deferred = Some(deferred);
         return Ok(Some(result));
     }
@@ -1254,6 +1290,7 @@ fn advance_cold(
         }
         data.remove(&OPERATION.into());
         save_cold(host, storage, data, linked.as_deref())?;
+        result.finished = Some(fuel_finished(host, spec, operation.fuel_index));
         result.deferred = spec.withers.then_some(deferred);
         return Ok(Some(result));
     }
@@ -1285,6 +1322,7 @@ fn advance_cold(
             save_cold(host, storage, data, linked.as_deref())?;
             result.melt = true;
             deferred.action = DeferredAction::Melt;
+            deferred.finished_fuel = finished_fuel(spec, operation);
             result.deferred = Some(deferred);
             return Ok(Some(result));
         };
@@ -1319,14 +1357,44 @@ fn save_cold(
     save(host, storage, data).then_some(()).ok_or(())
 }
 
+pub(crate) fn removed_completion(
+    host: &dyn Host,
+    spec: &Reactor,
+    data: &Compound,
+) -> Option<FinishedOperation> {
+    let operation = Operation::load(data, spec).ok()??;
+    Some(fuel_finished(host, spec, finished_fuel(spec, operation)?))
+}
+
+fn finished_fuel(spec: &Reactor, operation: Operation) -> Option<usize> {
+    (operation.progress == spec.fuels[operation.fuel_index].ticks).then_some(operation.fuel_index)
+}
+
+fn fuel_finished(host: &dyn Host, spec: &Reactor, index: usize) -> FinishedOperation {
+    let fuel = spec.fuels[index];
+    FinishedOperation {
+        kind: "fuel",
+        total_ticks: Some(fuel.ticks),
+        ingredients: fuel.kind.stack(host, 1).into_iter().collect(),
+        results: fuel
+            .byproduct
+            .and_then(|kind| kind.stack(host, 1))
+            .into_iter()
+            .collect(),
+        returns_bucket: false,
+    }
+}
+
 fn warm_melt(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
     spec: &'static Reactor,
     mut outcome: Poll,
+    operation: Operation,
 ) -> Result<Poll, ()> {
     outcome.melt = true;
+    outcome.melt_finished_fuel = finished_fuel(spec, operation);
     if needs_saved_melt(pos, |at| level.is_loaded(host, at)) {
         let (generation, _) =
             crate::network_runtime::reactor_authority(host, level, pos, spec.item.id()).ok_or(())?;
@@ -1338,6 +1406,7 @@ fn warm_melt(
             wither: std::mem::take(&mut outcome.wither),
             action: DeferredAction::Melt,
             saved_melt: None,
+            finished_fuel: outcome.melt_finished_fuel,
         });
     }
     Ok(outcome)
@@ -1389,7 +1458,7 @@ pub(crate) fn poll(
         ..Poll::default()
     };
     if operation.missing_water {
-        return warm_melt(host, level, pos, spec, outcome);
+        return warm_melt(host, level, pos, spec, outcome, operation);
     }
     if operation.pending_water {
         return Ok(Poll::default());
@@ -1410,6 +1479,7 @@ pub(crate) fn poll(
         let mut next = data_at(host, storage).ok_or(())?;
         next.remove(&OPERATION.into());
         save(host, storage, next).then_some(()).ok_or(())?;
+        outcome.finished = Some(fuel_finished(host, spec, operation.fuel_index));
         return Ok(outcome);
     }
 
@@ -1439,16 +1509,13 @@ pub(crate) fn poll(
             place(level, pos, slot).extract(host, tx, &ItemResource::of(&stack), 1) == 1
         });
         if !cooled {
-            let outcome = warm_melt(host, level, pos, spec, outcome)?;
-            if outcome.deferred.is_some() {
-                // A coolant failure can melt even with water. Record the
-                // terminal operation for a later guarded retry, as when cold.
-                operation.missing_water = true;
-                let mut next = data_at(host, storage).ok_or(())?;
-                operation.store(&mut next);
-                save(host, storage, next).then_some(()).ok_or(())?;
-            }
-            return Ok(outcome);
+            // A coolant failure can melt even with water. Keep the failed
+            // operation while the actual replacement is still retryable.
+            operation.missing_water = true;
+            let mut next = data_at(host, storage).ok_or(())?;
+            operation.store(&mut next);
+            save(host, storage, next).then_some(()).ok_or(())?;
+            return warm_melt(host, level, pos, spec, outcome, operation);
         }
     }
     let mut next = data_at(host, storage).ok_or(())?;
@@ -1610,6 +1677,7 @@ mod tests {
             wither: true,
             action: DeferredAction::Melt,
             saved_melt: None,
+            finished_fuel: None,
         };
         // The engine can already have retired the energy account when the
         // plugin receives a successful result.
@@ -2065,6 +2133,7 @@ mod tests {
         assert!(pulse.wither && matches!(pulse.action, DeferredAction::WitherOnly));
         let mut stale_pulse = Deferred {
             saved_melt: None,
+            finished_fuel: None,
             ..pulse
         };
         assert!(poll(&mut host, 639, NETHER.capacity).deferred.is_none());
@@ -2617,6 +2686,12 @@ mod tests {
                 .unwrap();
             assert_eq!(result.energy, 0);
             assert!(!result.melt);
+            assert_eq!(
+                result
+                    .finished
+                    .map(|finished| (finished.kind, finished.total_ticks)),
+                (!still_burning).then_some(("fuel", Some(3_000)))
+            );
             let saved = data_at(&mut host, storage).unwrap();
             assert_eq!(
                 Operation::load(&saved, &NUCLEAR),
@@ -2686,5 +2761,56 @@ mod tests {
             &NETHER_ICE_COOLANT_CELL.stack(&host, 1).unwrap()
         ));
         assert!(!coolant(&host, &NEPTUNIUM.stack(&host, 1).unwrap()));
+    }
+
+    #[test]
+    fn meltdown_observers_receive_only_an_explosion_for_partial_fuel_and_both_for_finished_fuel() {
+        use crate::hand_machine::craft_tests::CraftHost;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let level = host.active_level;
+        let pos = [31, 60, 17];
+        let mut operation = Operation {
+            fuel_index: 0,
+            progress: NETHER.fuels[0].ticks - 1,
+            missing_water: true,
+            pending_water: false,
+            last_cold_round: None,
+        };
+        publish_melt(
+            &mut host,
+            level,
+            pos,
+            &NETHER,
+            finished_fuel(&NETHER, operation),
+        );
+        assert_eq!(host.notifications.len(), 1);
+        assert_eq!(host.notifications[0].0, "slimefun:reactor_explode");
+        assert_eq!(
+            host.notifications[0].1,
+            serde_json::json!({
+                "dimension": "minecraft:overworld", "position": pos, "reactor": NETHER.item.id(),
+            })
+        );
+        operation.progress += 1;
+        publish_melt(
+            &mut host,
+            level,
+            pos,
+            &NETHER,
+            finished_fuel(&NETHER, operation),
+        );
+        assert_eq!(host.notifications.len(), 3);
+        assert_eq!(
+            host.notifications[1].0,
+            "slimefun:async_machine_operation_finish"
+        );
+        assert_eq!(host.notifications[1].1["machine"], NETHER.item.id());
+        assert_eq!(
+            host.notifications[1].1["total_ticks"],
+            NETHER.fuels[0].ticks
+        );
+        assert_eq!(host.notifications[2], host.notifications[0]);
     }
 }

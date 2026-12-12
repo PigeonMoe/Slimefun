@@ -2676,13 +2676,15 @@ pub(crate) fn tick(
                 } else {
                     None
                 };
-                let _ = host.transaction(|host, tx| {
+                let completion = host.transaction(|host, tx| {
                     let mut data = block_data(host, level, pos).ok_or(())?;
                     if node.id == fluid_pump::FLUID_PUMP.id() {
                         data.charge = data.charge.checked_sub(fluid_pump::COST).ok_or(())?;
                         let drain = fluid_pump::stage(host, tx, level, pos, rolls)?;
                         write_data(host, level, pos, data).map_err(|_| ())?;
-                        return drain.map_or(Ok(()), |drain| drain.apply(host, level));
+                        return drain
+                            .map_or(Ok(()), |drain| drain.apply(host, level))
+                            .map(|()| None);
                     }
                     if node.id == experience_collector::XP_COLLECTOR.id() {
                         (data.stored_experience, data.charge) = experience_collector::collect(
@@ -2693,9 +2695,11 @@ pub(crate) fn tick(
                             data.stored_experience,
                             data.charge,
                         )?;
-                        return write_data(host, level, pos, data).map_err(|_| ());
+                        return write_data(host, level, pos, data)
+                            .map(|()| None)
+                            .map_err(|_| ());
                     }
-                    if let Some(charge) = crate::factory::tick(
+                    if let Some(outcome) = crate::factory::tick(
                         host,
                         level,
                         settings,
@@ -2705,11 +2709,15 @@ pub(crate) fn tick(
                         data.charge,
                         &machine_recipes.furnaces,
                     ) {
-                        data.charge = charge;
+                        data.charge = outcome.charge;
                         write_data(host, level, pos, data).map_err(|_| ())?;
+                        return Ok(outcome.completed);
                     }
-                    Ok::<_, ()>(())
+                    Ok::<_, ()>(None)
                 });
+                if let Ok(Some(completion)) = completion {
+                    completion.publish(host, level, pos, &node.id);
+                }
                 if geo {
                     // Paper keeps the Mining label through the completion tick.
                     // Read a newly started operation only after the outer transaction.
@@ -2827,11 +2835,12 @@ fn tick_energy(
         && level.is_raining(host) == Some(false)
         && level.is_thundering(host) == Some(false);
     let normal_environment = OnceCell::new();
-    let (status, reactors) = host
+    let (status, reactors, completions) = host
         .transaction(|host, tx| {
             let mut available = 0;
             let mut demand = 0;
             let mut effects = Vec::new();
+            let mut completions = Vec::new();
             let mut surviving = Vec::with_capacity(group.len());
             for &pos in group {
                 let (node, charge) = active[&pos];
@@ -2859,8 +2868,12 @@ fn tick_energy(
                                     )?
                                 };
                                 let (energy, melt) = (outcome.energy, outcome.melt);
-                                if outcome.wither || melt || outcome.deferred.is_some() {
-                                    effects.push((pos, outcome));
+                                if outcome.wither
+                                    || melt
+                                    || outcome.deferred.is_some()
+                                    || outcome.finished.is_some()
+                                {
+                                    effects.push((pos, spec, outcome));
                                 }
                                 return Ok((!melt).then_some(energy));
                             }
@@ -2872,7 +2885,12 @@ fn tick_energy(
                                 charge,
                                 tagged_fuels,
                             )
-                            .map(Some)
+                            .map(|(energy, completed)| {
+                                if let Some(completed) = completed {
+                                    completions.push((pos, node.id.as_str(), completed));
+                                }
+                                Some(energy)
+                            })
                         });
                         *generator_elapsed = generator_elapsed.saturating_add(elapsed);
                         let Some(production) = production? else {
@@ -2912,11 +2930,15 @@ fn tick_energy(
                     demand: u64::from(demand),
                 },
                 effects,
+                completions,
             ))
         })
         .ok()?;
-    for (pos, poll) in reactors {
-        reactors::apply_effects(host, level, pos, rolls, poll);
+    for (pos, reactor, poll) in reactors {
+        reactors::apply_effects(host, level, pos, reactor, rolls, poll);
+    }
+    for (pos, machine, completion) in completions {
+        completion.publish(host, level, pos, machine);
     }
     Some(status)
 }
