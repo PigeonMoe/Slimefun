@@ -374,7 +374,11 @@ GPS 标记工具会记录右击方块对应的相邻位置，随后使用玩家�
 
 Auto Enchanter 和 Auto Disenchanter 各有 I、II 两档。分别消耗附魔书或普通书，保留工具的耐久和其他组件。附魔机应用该物品支持的更高等级附魔，去附魔机将直接附魔和铁砧惩罚转移到新书。两个档位的每个处理刻分别消耗 9 J 和 24 J，使用 Paper 原始的输入槽 19、20 和输出槽 24、25，支持货运和库存恢复。前置材料 Wither-Proof Obsidian 可在增强工作台制作，放置后抵抗爆炸和凋灵拆除。默认沿用 Paper 的附魔转移规则。
 
-在 `slimefun-server.toml` 的 `[enchantment-machines.AUTO_ENCHANTER]`、`[enchantment-machines.AUTO_ENCHANTER_2]`、`[enchantment-machines.AUTO_DISENCHANTER]` 或 `[enchantment-machines.AUTO_DISENCHANTER_2]` 中可分别配置等级上限、词条数量和忽略 Lore。用 `use-enchant-level-limit`、`use-max-enchants` 及 `use-ignored-lores` 启用对应规则，再设置 `enchant-level-limit`、`max-enchants` 或 `ignored-lores`。Lore 逐行对比字面文本及 Paper 格式码。有人打开机器且遇到适用的超限词条时，第 22 槽显示提示，机器等待。无人查看时，机器跳过该词条，去附魔会保留原物品上的超限等级。附魔两档另可用 `override-existing-enchants-lvl` 允许同等级重附或覆盖成更低等级。物品专用的 `allow-enchanting` 和 `allow-disenchanting` 位于 `[item-settings.<Slimefun ID>]`。依赖 Bukkit 附魔事件的附加插件仍需兼容层。
+在 `slimefun-server.toml` 的 `[enchantment-machines.AUTO_ENCHANTER]`、`[enchantment-machines.AUTO_ENCHANTER_2]`、`[enchantment-machines.AUTO_DISENCHANTER]` 或 `[enchantment-machines.AUTO_DISENCHANTER_2]` 中可分别配置等级上限、词条数量和忽略 Lore。用 `use-enchant-level-limit`、`use-max-enchants` 及 `use-ignored-lores` 启用对应规则，再设置 `enchant-level-limit`、`max-enchants` 或 `ignored-lores`。Lore 逐行对比字面文本及 Paper 格式码。有人打开机器且遇到适用的超限词条时，第 22 槽显示提示，机器等待。无人查看时，机器跳过该词条，去附魔会保留原物品上的超限等级。附魔两档另可用 `override-existing-enchants-lvl` 允许同等级重附或覆盖成更低等级。物品专用的 `allow-enchanting` 和 `allow-disenchanting` 位于 `[item-settings.<Slimefun ID>]`。
+
+自动附魔机和祛魔机会在扣料前通过 `mod_action_edit` 分别发送 `slimefun:auto_enchant` 和 `slimefun:auto_disenchant`，提案是待处理物品。两台机器按 Paper 的槽位顺序检查候选物品，即使还未放入书也可能触发。上下文包含机器 ID `machine`、维度 `dimension`、方块坐标 `position` 和菜单槽位 `target_slot`、`book_slot`。
+
+找到附魔书后，自动附魔机还会同步发送 `slimefun:async_auto_enchanter_process`，提案含已编辑的目标 `item` 和附魔书 `enchanted_book`。附属插件可调整物品组件，机器按调整后的附魔计算产物和耗时，仍从原始两槽各扣一件。取消或提交无效物品会阻止本次处理。查看菜单预览不会触发事件。
 
 Auto Anvil 和 Auto Anvil Mk.II 用一份 Duct Tape 修理一件有损耗的物品，分别恢复该物品原型最大耐久的 10% 和 25%，向下取整。修理保留附魔、铁砧惩罚和其他物品组件，两档均用 60 个处理刻，沿用 Paper 四个输入输出槽。增强工作台每次生产两份 Duct Tape，机器通过 Slimefun ID 识别胶带。
 
