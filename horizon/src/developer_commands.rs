@@ -8,7 +8,7 @@ use mod_api::{
 };
 
 use crate::{
-    admin_commands,
+    command_permissions as permissions,
     guide::{Guide, Language},
     hologram_projector::colored_label,
 };
@@ -106,7 +106,9 @@ pub(crate) fn diagnostic(
 ) -> Text {
     let language = guide.command_language(host, event.source);
     let allowed = match *event.source {
-        CommandSource::Player { player, .. } => admin_commands::operator(host, player),
+        CommandSource::Player { player, .. } => {
+            permissions::allowed(host, player, permissions::DEBUG)
+        }
         _ => event.source.permission().level() > 0,
     };
     let argument = match event.command.argument("test") {

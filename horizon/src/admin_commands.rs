@@ -3,15 +3,14 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
-    CommandArgumentValue, CommandInvocation, CommandSource, Host, HostTransaction, ItemStack,
-    PlayerRef, Players, ServerHost, Text,
+    CommandArgumentValue, CommandInvocation, CommandSource, HostTransaction, ItemStack, PlayerRef,
+    Players, ServerHost, Text,
 };
 
-use crate::{factory::charging_bench, guide, items, recipes, research, ticker_policy::Tickers};
-
-pub(crate) fn operator(host: &dyn Host, player: PlayerRef) -> bool {
-    player.permission_level(host).is_some_and(|level| level > 0)
-}
+use crate::{
+    command_permissions as permissions, factory::charging_bench, guide, items, recipes, research,
+    ticker_policy::Tickers,
+};
 
 pub(crate) fn teleporter(
     host: &mut dyn ServerHost,
@@ -22,7 +21,7 @@ pub(crate) fn teleporter(
     let CommandSource::Player { player, .. } = *source else {
         return Err("这个指令只能在游戏内使用。".into());
     };
-    if !operator(host, player) {
+    if !permissions::allowed(host, player, permissions::TELEPORTER) {
         return Err("你没有权限使用此命令。".into());
     }
     let owner = waypoint_owner(host.players(), player.uuid(), command.argument("target"))?;
@@ -48,7 +47,7 @@ pub(crate) fn charge(host: &mut dyn ServerHost, source: &CommandSource) -> &'sta
     let CommandSource::Player { player, .. } = *source else {
         return "只有玩家可以为手中的物品充电。";
     };
-    if !operator(host, player) {
+    if !permissions::allowed(host, player, permissions::CHARGE) {
         return "你没有权限使用此命令。";
     }
     let Some(slot) = player.selected_slot(host).filter(|slot| *slot < 9) else {
@@ -74,7 +73,9 @@ pub(crate) fn give(
     drop_excess: bool,
 ) -> String {
     let authorized = match *source {
-        CommandSource::Player { player, .. } => operator(host, player),
+        CommandSource::Player { player, .. } => {
+            permissions::allowed(host, player, permissions::CHEAT_ITEMS)
+        }
         _ => source.permission().level() >= 2,
     };
     if !authorized {
@@ -269,7 +270,9 @@ impl ResearchRanks {
         let player = match command.argument("target") {
             Some(CommandArgumentValue::String(target)) => {
                 let authorized = match *source {
-                    CommandSource::Player { player, .. } => operator(host, player),
+                    CommandSource::Player { player, .. } => {
+                        permissions::allowed(host, player, permissions::STATS_OTHERS)
+                    }
                     CommandSource::Console { .. } => true,
                     _ => false,
                 };
@@ -386,18 +389,23 @@ mod tests {
         let dimension = host.level.level().dimension();
 
         for alias in ["sf", "slimefun"] {
-            assert!(commands.contains(&Command::op(&format!("{alias} charge"), 1)));
-            assert!(commands.contains(&Command::op(
-                &format!("{alias} give <target:word> <item:word> [amount:integer]"),
-                1,
-            )));
-            assert!(commands.contains(&Command::new(&format!("{alias} stats"))));
-            assert!(commands.contains(&Command::op(&format!("{alias} stats <target:word>"), 1)));
-            assert!(commands.contains(&Command::op(&format!("{alias} versions"), 1)));
-            assert!(commands.contains(&Command::op(
-                &format!("{alias} teleporter [target:word]"),
-                1,
-            )));
+            // A named grant for a non-op must reach the callback; execution checks its node.
+            for syntax in [
+                "guide",
+                "open_guide",
+                "search [query:text]",
+                "cheat",
+                "charge",
+                "give <target:word> <item:word> [amount:integer]",
+                "stats",
+                "stats <target:word>",
+                "versions",
+                "teleporter [target:word]",
+                "timings [flags:text]",
+                "backpack <owner:word> <id:word>",
+            ] {
+                assert!(commands.contains(&Command::new(&format!("{alias} {syntax}"))));
+            }
 
             for (subcommand, arguments, source, feedback) in [
                 ("charge", vec![], &console, "只有玩家可以为手中的物品充电。"),

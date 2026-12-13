@@ -306,8 +306,9 @@ fn give_cheat_item(host: &mut dyn ServerHost, player: PlayerRef, stack: &ItemSta
     .is_ok()
 }
 
-fn can_cheat(host: &dyn Host, player: PlayerRef) -> bool {
-    crate::admin_commands::operator(host, player)
+fn can_cheat(host: &dyn ServerHost, player: PlayerRef) -> bool {
+    use crate::command_permissions::{CHEAT_ITEMS, allowed};
+    allowed(host, player, CHEAT_ITEMS)
 }
 
 #[derive(Clone)]

@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use crate::command_permissions;
 use mod_api::{
     PermissionContexts, PermissionNode, PermissionNodeRegistration, PermissionTarget, PlayerRef,
     ServerHost,
@@ -71,6 +72,7 @@ impl ItemPermissions {
         let nodes = rules
             .values()
             .map(|rule| rule.node.as_ref())
+            .chain(command_permissions::NODES.iter().copied())
             .collect::<BTreeSet<_>>();
         for node in nodes {
             if !valid_name(node) {
@@ -78,7 +80,10 @@ impl ItemPermissions {
             }
             // In Paper, registered public Slimefun permissions are public;
             // any other unregistered name gets Bukkit's OP default.
-            let public = matches!(node, "slimefun.command.guide" | "slimefun.command.search");
+            let public = matches!(
+                node,
+                command_permissions::GUIDE | command_permissions::SEARCH
+            );
             out.push(PermissionNodeRegistration::new(
                 &PermissionNode::<bool>::owned(node.to_owned()),
                 [],
@@ -141,7 +146,7 @@ fn valid_name(node: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::guide::Guide;
     use mod_api::{
@@ -163,6 +168,8 @@ mod tests {
         service: PermissionService,
         permission_level: u8,
         messages: Vec<Text>,
+        commands: mod_api::testing::FakeCommands,
+        queries: std::cell::RefCell<Vec<String>>,
     }
     impl Host for World {
         fn backend(&self) -> Option<BackendRef<'_>> {
@@ -178,6 +185,10 @@ mod tests {
 
     impl Backend for World {}
     impl PlayersBackend for World {
+        fn player_name(&self, _: PlayerRef) -> Option<String> {
+            Some("TestPlayer".into())
+        }
+
         fn player_permission_level(&self, _: PlayerRef) -> Option<u8> {
             Some(self.permission_level)
         }
@@ -207,10 +218,17 @@ mod tests {
             player: PermissionTarget,
             contexts: &PermissionContexts,
         ) -> Result<PermissionValue, PermissionQueryError> {
+            assert!(matches!(player, PermissionTarget::Online(_)));
+            self.queries.borrow_mut().push(key.name.clone());
             self.service.query_wire(self, key, player, contexts)
         }
     }
-    mod_api::impl_server_host_areas!(World, except(players));
+    impl mod_api::prelude::ServicesServerHost for World {
+        fn commands(&mut self) -> &mut dyn mod_api::Commands {
+            &mut self.commands
+        }
+    }
+    mod_api::impl_server_host_areas!(World, except(players, services));
 
     impl BackendMut for World {}
     impl PlayersBackendMut for World {
@@ -220,6 +238,19 @@ mod tests {
         }
     }
     mod_api::impl_backend_mut_areas!(World, except(players));
+
+    struct GiveOnly;
+    impl PermissionHandler for GiveOnly {
+        fn resolve(
+            &self,
+            node: &PermissionDefinition,
+            query: &PermissionQuery<'_>,
+        ) -> Result<PermissionValue, String> {
+            Ok(PermissionValue::Bool(
+                query.player.is_some() && node.key().name == "slimefun.cheat.items",
+            ))
+        }
+    }
 
     struct RefusingPolicy;
     impl PermissionHandler for RefusingPolicy {
@@ -232,12 +263,15 @@ mod tests {
         }
     }
 
-    fn registered(rules: &ItemPermissions, policy: Option<&str>) -> PermissionService {
+    pub(crate) fn registered(rules: &ItemPermissions, policy: Option<&str>) -> PermissionService {
         let mut service = PermissionService::default();
         service
             .open(
                 policy,
                 |factories| {
+                    factories
+                        .register("policy", "fixture.give", |_| Ok(Box::new(GiveOnly)))
+                        .map_err(|error| format!("{error:?}"))?;
                     factories
                         .register("policy", "fixture.policy", |_| Ok(Box::new(RefusingPolicy)))
                         .map_err(|error| format!("{error:?}"))
@@ -262,6 +296,183 @@ mod tests {
             )
             .unwrap();
         service
+    }
+
+    #[test]
+    fn command_nodes_share_item_registration_and_follow_the_selected_policy() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let rules = ItemPermissions::default();
+        rules.configure(
+            &r#"
+            [item-permissions.GUIDE_TEST]
+            permission = "SLIMEFUN.command.guide"
+            [item-permissions.A]
+            permission = "slimefun.cheat.items"
+            [item-permissions.B]
+            permission = "slimefun.cheat.items"
+        "#
+            .parse()
+            .unwrap(),
+        );
+        let mut declarations = Vec::new();
+        rules.register(&mut declarations);
+        assert_eq!(declarations.len(), 13);
+        let mut world = World {
+            service: registered(&rules, None),
+            ..Default::default()
+        };
+        let player = world.player(11).unwrap();
+        for &node in command_permissions::NODES {
+            assert_eq!(
+                command_permissions::allowed(&world, player, node),
+                matches!(node, "slimefun.command.guide" | "slimefun.command.search"),
+                "{node}",
+            );
+        }
+        world.permission_level = 4;
+        for &node in command_permissions::NODES {
+            assert!(command_permissions::allowed(&world, player, node), "{node}");
+        }
+        world.service = registered(&rules, Some("fixture.give"));
+        assert!(!command_permissions::allowed(
+            &world,
+            player,
+            command_permissions::OPEN_GUIDE
+        ));
+        assert!(rules.denial(&world, player, "GUIDE_TEST").is_some());
+        world.permission_level = 0;
+        assert!(command_permissions::allowed(
+            &world,
+            player,
+            command_permissions::CHEAT_ITEMS
+        ));
+        assert!(rules.denial(&world, player, "A").is_none());
+        assert!(!command_permissions::allowed(
+            &world,
+            player,
+            command_permissions::CHEAT_RESEARCHES
+        ));
+        world.permission_level = 4;
+        world.service = registered(&rules, Some("fixture.policy"));
+        for &node in command_permissions::NODES {
+            assert!(
+                !command_permissions::allowed(&world, player, node),
+                "{node}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_paper_aliases_query_the_exact_live_node_before_performing_each_action() {
+        use mod_api::{
+            CommandArgument, CommandArgumentValue, CommandInvocation, CommandSource, DimensionKey,
+            Flow, Hooks, PermissionLevel, RunModCommandEvent,
+        };
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = crate::Slimefun::default();
+        let mut world = World {
+            service: registered(&plugin.guide.item_permissions, Some("fixture.policy")),
+            permission_level: 4,
+            ..Default::default()
+        };
+        let player = world.player(11).unwrap();
+        let run = |world: &mut World, alias: &str, action: &str, args: &[(&str, &str)]| {
+            let command = CommandInvocation::new(
+                vec![alias.into(), action.into()],
+                args.iter()
+                    .map(|&(key, value)| {
+                        CommandArgument::new(key.into(), CommandArgumentValue::String(value.into()))
+                    })
+                    .collect(),
+                DimensionKey::OVERWORLD,
+                [0.; 3],
+            );
+            let source = CommandSource::Player {
+                player,
+                permission: PermissionLevel::Owners,
+            };
+            world.messages.clear();
+            world.commands.feedback.clear();
+            world.queries.borrow_mut().clear();
+            assert_eq!(
+                plugin.run_mod_command(
+                    world,
+                    &mut RunModCommandEvent {
+                        source: &source,
+                        command: &command,
+                        cancelled: false,
+                    }
+                ),
+                Flow::Cancel
+            );
+        };
+        let denied = plugin
+            .guide
+            .prefixed_message(crate::guide::Language::CHINESE.command_message("no-permission"));
+        for alias in ["sf", "slimefun"] {
+            let cases: &[(&str, &[(&str, &str)], &str)] = &[
+                ("guide", &[], "slimefun.command.guide"),
+                ("open_guide", &[], "slimefun.command.open_guide"),
+                ("search", &[("query", "stone")], "slimefun.command.search"),
+                ("give", &[], "slimefun.cheat.items"),
+                ("cheat", &[], "slimefun.cheat.items"),
+                (
+                    "research",
+                    &[("key", "Steve"), ("operation", "all")],
+                    "slimefun.cheat.researches",
+                ),
+                (
+                    "research",
+                    &[("key", "clear"), ("operation", "Steve")],
+                    "slimefun.cheat.researches",
+                ),
+                ("stats", &[("target", "Steve")], "slimefun.stats.others"),
+                (
+                    "backpack",
+                    &[("owner", "Steve"), ("id", "1")],
+                    "slimefun.command.backpack",
+                ),
+                ("charge", &[], "slimefun.command.charge"),
+                ("versions", &[], "slimefun.command.versions"),
+                ("timings", &[], "slimefun.command.timings"),
+                ("teleporter", &[], "slimefun.command.teleporter"),
+                ("debug", &[], "slimefun.command.debug"),
+                ("debug_fish", &[], "slimefun.debugging"),
+            ];
+            for &(action, args, node) in cases {
+                run(&mut world, alias, action, args);
+                assert_eq!(
+                    world.queries.borrow().as_slice(),
+                    [node],
+                    "{alias} {action}"
+                );
+                if matches!(
+                    action,
+                    "guide" | "search" | "open_guide" | "research" | "stats"
+                ) {
+                    assert_eq!(world.commands.feedback, [denied.clone()]);
+                }
+            }
+            run(&mut world, alias, "stats", &[]);
+            assert!(world.queries.borrow().is_empty());
+            assert!(world.commands.feedback.len() > 1);
+        }
+        run(&mut world, "sf", "dashboard_guide", &[]);
+        assert_eq!(world.commands.feedback, [denied.clone()]);
+
+        world.permission_level = 0;
+        world.service = registered(&plugin.guide.item_permissions, None);
+        run(&mut world, "sf", "open_guide", &[]);
+        assert_eq!(world.commands.feedback, [denied]);
+        world.service = registered(&plugin.guide.item_permissions, Some("fixture.give"));
+        run(&mut world, "slimefun", "give", &[]);
+        assert_eq!(
+            world.commands.feedback,
+            [Text::literal("用法：/sf give <玩家名> <物品 ID> [数量]")]
+        );
     }
 
     #[test]
