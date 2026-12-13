@@ -414,7 +414,19 @@ mod tests {
     }
 
     mod_api::impl_host_areas!(StudyHost);
-    mod_api::impl_server_host_areas!(StudyHost, except(mod_state, menus));
+    mod_api::impl_server_host_areas!(StudyHost, except(mod_state, menus, players));
+    impl mod_api::prelude::PlayersServerHost for StudyHost {
+        fn permission_value(
+            &self,
+            key: &mod_api::PermissionKey,
+            target: mod_api::PermissionTarget,
+            _: &mod_api::PermissionContexts,
+        ) -> Result<mod_api::PermissionValue, mod_api::PermissionQueryError> {
+            assert_eq!(key.name, "slimefun.cheat.items");
+            assert!(matches!(target, mod_api::PermissionTarget::Online(_)));
+            Ok(mod_api::PermissionValue::Bool(self.permission > 0))
+        }
+    }
     mod_api::impl_backend_areas!(StudyHost, except(players));
     mod_api::impl_backend_mut_areas!(StudyHost, except(players));
     impl mod_api::Backend for StudyHost {}

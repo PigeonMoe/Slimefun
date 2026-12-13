@@ -12,7 +12,7 @@ use mod_api::{
 };
 
 use crate::{
-    admin_commands, factory,
+    admin_commands, command_permissions as permissions, factory,
     guide::Guide,
     hologram_projector::{self, colored_label},
     items::{HeadTexture, item},
@@ -58,7 +58,7 @@ fn no_permission(host: &dyn Host, guide: &Guide, source: &CommandSource) -> mod_
 
 pub(crate) fn give(host: &mut dyn ServerHost, source: &CommandSource, guide: &Guide) {
     if let CommandSource::Player { player, .. } = *source
-        && admin_commands::operator(host, player)
+        && permissions::allowed(host, player, permissions::DEBUGGING)
     {
         let language = guide.player_language(host, player);
         if let Some(stack) = DEBUG_FISH.guide_stack(host, 1, language) {
@@ -85,7 +85,7 @@ pub(crate) fn held(host: &dyn Host, hand: Hand, stack: Option<&ItemStack>) -> bo
 }
 
 pub(crate) fn in_air(host: &mut dyn ServerHost, player: PlayerRef, guide: &Guide) {
-    if !admin_commands::operator(host, player) {
+    if !permissions::allowed(host, player, permissions::DEBUGGING) {
         tell_no_permission(host, player, guide);
     }
 }
@@ -109,7 +109,7 @@ impl Placement {
         let Some(head) = host.block_state_id("minecraft:player_head") else {
             return;
         };
-        if !admin_commands::operator(host, player)
+        if !permissions::allowed(host, player, permissions::DEBUGGING)
             || !level.allow_device_placement(host, player.uuid(), target)
             || level.block_state(host, target) != Some(expected)
         {
@@ -165,7 +165,7 @@ impl Fish {
         guide: &Guide,
         profiler: &Profiler,
     ) {
-        if !admin_commands::operator(host, player) {
+        if !permissions::allowed(host, player, permissions::DEBUGGING) {
             tell_no_permission(host, player, guide);
             return;
         }
@@ -263,7 +263,7 @@ pub(crate) fn left_click(
     if !held(host, Hand::Main, stack.as_ref()) {
         return false;
     }
-    if !admin_commands::operator(host, player) {
+    if !permissions::allowed(host, player, permissions::DEBUGGING) {
         tell_no_permission(host, player, guide);
         return true;
     }

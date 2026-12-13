@@ -10,7 +10,7 @@
 
 ## 游戏内
 
-- `/sf guide` 发放生存指南，`/sf open_guide` 打开指南，`/sf recipe <物品>` 显示配方，`/sf status` 显示覆盖范围。
+- `/sf guide` 发放生存指南，右键实体指南书即可打开。操作员默认可用 `/sf open_guide` 无书打开指南。`/sf recipe <物品>` 显示配方，`/sf status` 显示覆盖范围。
 - `/sf help` 和 `/help slimefun` 显示原版命令帮助，并跟随玩家语言。
 - 操作员可用 `/sf cheat` 打开创造指南，可通过搜索领取带原始物品组件的多方块机器模板。
 - 操作员可用 `/sf debug` 查看当前诊断项目，选择项目后在服务端日志中查看信息。`/sf debug_fish` 发放原版调试鱼，可查看或清除方块的远古工艺数据。
@@ -22,6 +22,30 @@
 - 操作员可用 `/sf versions` 查看当前 Horizon、Minecraft、远古工艺和已加载附属插件的版本。附属插件通过其声明的必需或可选依赖识别，反馈链接来自各自的清单。
 - 在线操作员可用 `/sf teleporter [玩家名]` 打开自己或指定账号的航点菜单，从当前位置传送。指定账号可以在线，也可以是专用服务端用户缓存中仍有有效记录的离线玩家。命令沿用 Paper 的管理传送速度，无需便携传送器或 GPS 矩阵。
 - 操作员可用 `/sf timings [--avg|--low]` 查看最近一轮完成的网络设备、强化熔炉和彩虹方块换色耗时，按物品、区块和插件查看。默认按总耗时降序，`--avg` 将物品分组按每台设备的平均耗时降序排列，`--low` 按总耗时升序。控制台可加 `--verbose` 显示所有条目。报告分别采样发电机与货运输入节点，管理器耗时扣除这些子操作。已加载的强化熔炉按 `[URID]` 的 `custom-ticker-delay` 在原版熔炉更新前采样，空闲的强化熔炉也计入。
+
+### 玩家命令权限
+
+`/sf` 和 `/slimefun` 共用 Paper 的权限节点。下表列出内置策略的默认授权。可在 `server.toml` 的 `[permissions]` 中选择自定义策略，单独向非操作员授权或撤销操作员的权限。玩家执行命令时查询当前在线身份，权限查询失败会拒绝操作。控制台和函数等命令源沿用原有权限检查。
+
+| 玩家操作 | 权限节点 | 默认授权 |
+| --- | --- | --- |
+| `guide` 领取指南书 | `slimefun.command.guide` | 全部玩家 |
+| `search` 搜索 | `slimefun.command.search` | 全部玩家 |
+| `open_guide` 和 `sf dashboard_guide` 无书打开 | `slimefun.command.open_guide` | OP |
+| `cheat`、创造指南领取物品和 `give` | `slimefun.cheat.items` | OP |
+| `research` 管理研究 | `slimefun.cheat.researches` | OP |
+| `stats <玩家名>` | `slimefun.stats.others` | OP |
+| `backpack <玩家名> <编号>` 补发背包 | `slimefun.command.backpack` | OP |
+| `charge` | `slimefun.command.charge` | OP |
+| `teleporter` | `slimefun.command.teleporter` | OP |
+| `timings` | `slimefun.command.timings` | OP |
+| `versions` | `slimefun.command.versions` | OP |
+| `debug` | `slimefun.command.debug` | OP |
+| `debug_fish` 领取与使用调试鱼 | `slimefun.debugging` | OP |
+
+右键已有的生存指南书、查看自己的 `/sf stats`、通过 `/sf research <研究编号>` 付费学习均无需对应的管理权限。创造指南领取物品和调试鱼延迟放置会重新检查授权。物品权限配置引用上表同名节点时，命令和物品共享一次注册。
+
+### 机器与附属插件
 
 磨石与增强工作台优先使用已标记的输出箱，其次使用发射器。受保护的发射器会检查领地权限，产物空间不足时回滚库存变更。支持的自定义物品使用原来的 `slimefun:slimefun_item` 持久键和原始 ID。
 
@@ -126,7 +150,7 @@ Horizon 会读取 Paper 玩家档案保存的学习动画选项。开启时，�
 
 在 `slimefun-server.toml` 的 `[researches]` 中设置 `enable-researching = false`，所有研究物品即开放使用，服主以后可重新开启研究并沿用玩家原来学过的项目。要单独开放某一项，可在 `[researches.slimefun.energy_connectors]` 设置 `enabled = false`。要保留解锁流程并更改费用，可在该表设置 `enabled = true` 和 `cost = 0` 或其他非负经验等级。指南与研究统计采用当前费用。迁移时给 `horizon/tools/import-block-storage.py` 加上 `--research-config <Researches.yml>`，将生成的 `settings-researches.toml` 按同名键合并后重启。
 
-管理员和控制台可用 Paper 命令 `/sf research <在线玩家> <all|reset|slimefun:研究编号>` 免费授予全部研究、清空研究或授予单项研究。例如 `/sf research Alex slimefun:grind_stone`。单项授予和重置会通知目标玩家，全部授予还会向发送者逐项报告新增的研究。Horizon 原有的 `/sf research <研究编号>` 仍供玩家付费学习，二级及以上管理员仍可使用 `/sf research all <玩家名>` 和 `/sf research clear <玩家名>`。
+管理员和控制台可用 Paper 命令 `/sf research <在线玩家> <all|reset|slimefun:研究编号>` 免费授予全部研究、清空研究或授予单项研究。例如 `/sf research Alex slimefun:grind_stone`。单项授予和重置会通知目标玩家，全部授予还会向发送者逐项报告新增的研究。Horizon 原有的 `/sf research <研究编号>` 仍供玩家付费学习，持有 `slimefun.cheat.researches` 的玩家也可使用 `/sf research all <玩家名>` 和 `/sf research clear <玩家名>`。
 
 Horizon 附属插件可以监听服务端 `mod_action_pre` 事件，返回 `Flow::Cancel` 拦截研究。玩家在指南中点击锁定物品时，`slimefun:player_pre_research` 先于经验检查触发，JSON 包含玩家 UUID（`player`）、研究键（如 `slimefun:grind_stone`）和所点击的物品编号（如 `GRIND_STONE`，字段为 `item`）。`slimefun:research_unlock` 在实际授予前触发，包含 `player` 和 `research`。取消前一个事件时经验保留。取消后一个事件时，指南已扣除的等级按 Paper 行为结算，研究保持锁定。管理员逐项授予和知识共享之书也会触发授予前事件。
 

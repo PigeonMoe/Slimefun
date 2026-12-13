@@ -38,6 +38,7 @@ mod block_events;
 mod book_binder;
 mod circuits;
 mod climbing_pick;
+mod command_permissions;
 mod composter;
 mod compressor;
 mod creative_pick;
@@ -1182,28 +1183,28 @@ impl Hooks for Slimefun {
             Command::new("sf search [query:text]"),
             Command::new("slimefun status"),
             Command::new("sf status"),
-            Command::op("slimefun charge", 1),
-            Command::op("sf charge", 1),
-            Command::op("slimefun give <target:word> <item:word> [amount:integer]", 1),
-            Command::op("sf give <target:word> <item:word> [amount:integer]", 1),
+            Command::new("slimefun charge"),
+            Command::new("sf charge"),
+            Command::new("slimefun give <target:word> <item:word> [amount:integer]"),
+            Command::new("sf give <target:word> <item:word> [amount:integer]"),
             Command::new("slimefun stats"),
             Command::new("sf stats"),
-            Command::op("slimefun stats <target:word>", 1),
-            Command::op("sf stats <target:word>", 1),
-            Command::op("slimefun versions", 1),
-            Command::op("sf versions", 1),
-            Command::op("slimefun teleporter [target:word]", 1),
-            Command::op("sf teleporter [target:word]", 1),
-            Command::op("slimefun timings [flags:text]", 1),
-            Command::op("sf timings [flags:text]", 1),
+            Command::new("slimefun stats <target:word>"),
+            Command::new("sf stats <target:word>"),
+            Command::new("slimefun versions"),
+            Command::new("sf versions"),
+            Command::new("slimefun teleporter [target:word]"),
+            Command::new("sf teleporter [target:word]"),
+            Command::new("slimefun timings [flags:text]"),
+            Command::new("sf timings [flags:text]"),
             Command::new("slimefun recipe <item:text>"),
             Command::new("sf recipe <item:text>"),
             Command::new("slimefun research [key:word] [operation:text]"),
             Command::new("sf research [key:word] [operation:text]"),
             Command::new("slimefun restore-backpack"),
             Command::new("sf restore-backpack"),
-            Command::op("slimefun backpack <owner:word> <id:word>", 2),
-            Command::op("sf backpack <owner:word> <id:word>", 2),
+            Command::new("slimefun backpack <owner:word> <id:word>"),
+            Command::new("sf backpack <owner:word> <id:word>"),
             Command::op("slimefun storage", 2),
             Command::op("sf storage", 2),
             Command::op("slimefun storage restore-universal <preset:text>", 2),
@@ -1279,7 +1280,22 @@ impl Hooks for Slimefun {
         if !matches!(path.next(), Some("slimefun" | "sf")) {
             return Flow::Continue;
         }
-        let lines = match path.next() {
+        let action = path.next();
+        // Only the command requires open_guide. Using a physical guide has its own rules.
+        let permission = match action {
+            Some("guide") => Some(command_permissions::GUIDE),
+            Some("open_guide" | "dashboard_guide") => Some(command_permissions::OPEN_GUIDE),
+            Some("search") => Some(command_permissions::SEARCH),
+            _ => None,
+        };
+        if let (CommandSource::Player { player, .. }, Some(node)) = (event.source, permission)
+            && !command_permissions::allowed(host, *player, node)
+        {
+            let language = self.guide.command_language(host, event.source);
+            self.guide.command_feedback(host, event.source, language.command_message("no-permission"));
+            return Flow::Cancel;
+        }
+        let lines = match action {
             Some("charge") => vec![admin_commands::charge(host, event.source).into()],
             Some("give") => {
                 let drop_excess = self.settings.lock().unwrap().drop_excess_command_items;
@@ -1313,7 +1329,7 @@ impl Hooks for Slimefun {
             }
             Some("versions") => {
                 let allowed = match *event.source {
-                    CommandSource::Player { player, .. } => admin_commands::operator(host, player),
+                    CommandSource::Player { player, .. } => command_permissions::allowed(host, player, command_permissions::VERSIONS),
                     _ => event.source.permission().level() > 0,
                 };
                 if !allowed {
@@ -1386,10 +1402,13 @@ impl Hooks for Slimefun {
                         CommandSource::Player { player, .. },
                         Some(CommandArgumentValue::String(owner)),
                         Some(CommandArgumentValue::String(id)),
-                    ) => match backpacks::recover_lost(host, *player, event.source.permission(), owner, id) {
-                        Ok(()) => "Restored backpack added to your inventory.".into(),
-                        Err(error) => error,
-                    },
+                    ) => {
+                        let allowed = command_permissions::allowed(host, *player, command_permissions::BACKPACK);
+                        match backpacks::recover_lost(host, *player, allowed, owner, id) {
+                            Ok(()) => "Restored backpack added to your inventory.".into(),
+                            Err(error) => error,
+                        }
+                    }
                     _ => "Run /sf backpack <player name or UUID> <id> as a player.".into(),
                 };
                 vec![message]

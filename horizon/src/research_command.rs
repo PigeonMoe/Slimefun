@@ -3,7 +3,7 @@
 use mod_api::{CommandSource, ServerHost, Text};
 
 use super::{BulkChange, UPDATE_ERROR, bulk_change, grant_live, learned_key, policy};
-use crate::{admin_commands, guide::Guide, pm_profile};
+use crate::{command_permissions as permissions, guide::Guide, pm_profile};
 
 pub(crate) fn usage(guide: &Guide, host: &mut dyn ServerHost, source: &CommandSource) {
     let language = guide.command_language(host, source);
@@ -29,18 +29,26 @@ pub(crate) fn manage(
     }
     let all = action.eq_ignore_ascii_case("all");
     let reset = action.eq_ignore_ascii_case("reset");
-    if matches!(first, "all" | "clear") && !all && !reset && !action.contains(':') {
-        legacy_bulk(guide, host, source, first, action);
-        return;
-    }
+    let legacy = matches!(first, "all" | "clear") && !all && !reset && !action.contains(':');
     let language = guide.command_language(host, source);
     let authorized = match *source {
-        CommandSource::Player { player, .. } => admin_commands::operator(host, player),
+        CommandSource::Player { player, .. } => {
+            permissions::allowed(host, player, permissions::CHEAT_RESEARCHES)
+        }
+        _ if legacy && source.permission().level() < 2 => {
+            let _ = host
+                .commands()
+                .feedback(Text::literal("批量管理研究需要二级管理员权限。"));
+            return;
+        }
         CommandSource::Console { .. } => true,
         _ => source.permission().level() > 0,
     };
     if !authorized {
         return guide.command_feedback(host, source, language.command_message("no-permission"));
+    }
+    if legacy {
+        return legacy_bulk(guide, host, first, action);
     }
     let Some(target) = host.players().player_by_name(first) else {
         let message = language
@@ -114,16 +122,8 @@ pub(crate) fn manage(
     }
 }
 
-fn legacy_bulk(
-    guide: &Guide,
-    host: &mut dyn ServerHost,
-    source: &CommandSource,
-    action: &str,
-    name: &str,
-) {
-    let message = if source.permission().level() < 2 {
-        "批量管理研究需要二级管理员权限。".to_owned()
-    } else if let Some(player) = host.players().player_by_name(name) {
+fn legacy_bulk(guide: &Guide, host: &mut dyn ServerHost, action: &str, name: &str) {
+    let message = if let Some(player) = host.players().player_by_name(name) {
         let change = if action == "all" {
             BulkChange::UnlockAll
         } else {
@@ -168,6 +168,7 @@ mod tests {
 
     struct CommandHost {
         game: FakeHost,
+        permissions: mod_api::__private::permission_service::PermissionService,
         admin: PlayerRef,
         target: PlayerRef,
         messages: Vec<(PlayerRef, Text)>,
@@ -184,8 +185,23 @@ mod tests {
             Some(BackendMutRef::of(self))
         }
     }
-    mod_api::impl_host_areas!(CommandHost);
-    mod_api::impl_server_host_areas!(CommandHost, except(services, mod_state));
+    impl PlayersHost for CommandHost {
+        fn player(&self, uuid: u128) -> Option<PlayerRef> {
+            self.game.player(uuid)
+        }
+    }
+    impl mod_api::prelude::PlayersServerHost for CommandHost {
+        fn permission_value(
+            &self,
+            key: &mod_api::PermissionKey,
+            target: mod_api::PermissionTarget,
+            contexts: &mod_api::PermissionContexts,
+        ) -> Result<mod_api::PermissionValue, mod_api::PermissionQueryError> {
+            self.permissions.query_wire(self, key, target, contexts)
+        }
+    }
+    mod_api::impl_host_areas!(CommandHost, except(players));
+    mod_api::impl_server_host_areas!(CommandHost, except(players, services, mod_state));
     impl mod_api::prelude::ModStateServerHost for CommandHost {
         fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
             assert_eq!(topic, "slimefun:research_unlock");
@@ -261,6 +277,10 @@ mod tests {
         let admin = game.player(1).unwrap();
         let target = game.player(2).unwrap();
         let mut host = CommandHost {
+            permissions: crate::item_permissions::tests::registered(
+                &slimefun.guide.item_permissions,
+                None,
+            ),
             game,
             admin,
             target,
@@ -320,6 +340,13 @@ mod tests {
         };
         let prefix = |message: &str| slimefun.guide.prefixed_message(message);
         run(&mut host, &guest, "Learner", "all");
+        assert_eq!(
+            host.game.commands.feedback.pop(),
+            Some(prefix(
+                crate::guide::Language::CHINESE.command_message("no-permission")
+            ))
+        );
+        run(&mut host, &guest, "all", "Learner");
         assert_eq!(
             host.game.commands.feedback.pop(),
             Some(prefix(

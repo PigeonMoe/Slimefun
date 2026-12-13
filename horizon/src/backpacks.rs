@@ -1310,12 +1310,12 @@ pub(crate) fn restore_held(
 pub(crate) fn recover_lost(
     host: &mut dyn ServerHost,
     player: PlayerRef,
-    permission: PermissionLevel,
+    authorized: bool,
     owner: &str,
     number: &str,
 ) -> Result<(), String> {
-    if permission.level() < PermissionLevel::Gamemasters.level() {
-        return Err("Recovering a lost backpack requires level-2 operator permission.".into());
+    if !authorized {
+        return Err("Recovering a lost backpack requires slimefun.command.backpack.".into());
     }
     let number = (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| number.parse::<i32>().ok())
@@ -1810,14 +1810,7 @@ mod tests {
         let saved = record.to_nbt(&host).unwrap();
         host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, saved.clone()))
             .unwrap();
-        recover_lost(
-            &mut host,
-            borrower,
-            PermissionLevel::Gamemasters,
-            OWNER_UUID,
-            "3",
-        )
-        .unwrap();
+        recover_lost(&mut host, borrower, true, OWNER_UUID, "3").unwrap();
         let bag = BackpackInventory {
             at: ItemPlace::PlayerHand {
                 player: RECIPIENT,
@@ -1852,13 +1845,7 @@ mod tests {
             Err(refusal.clone())
         );
         assert_eq!(
-            recover_lost(
-                &mut host,
-                borrower,
-                PermissionLevel::Gamemasters,
-                OWNER_UUID,
-                "3"
-            ),
+            recover_lost(&mut host, borrower, true, OWNER_UUID, "3"),
             Err(refusal.clone())
         );
         assert_eq!(
@@ -1929,14 +1916,7 @@ mod tests {
             GlobalBackpacks.save(host, tx, unrelated, record.clone())
         })
         .unwrap();
-        recover_lost(
-            &mut host,
-            borrower,
-            PermissionLevel::Gamemasters,
-            OWNER_UUID,
-            "3",
-        )
-        .unwrap();
+        recover_lost(&mut host, borrower, true, OWNER_UUID, "3").unwrap();
 
         let held = ItemPlace::PlayerHand {
             player: RECIPIENT,
@@ -2055,27 +2035,11 @@ mod tests {
         host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, saved))
             .unwrap();
 
-        assert!(recover_lost(&mut host, operator, PermissionLevel::All, OWNER_UUID, "3").is_err());
-        assert!(
-            recover_lost(
-                &mut host,
-                operator,
-                PermissionLevel::Gamemasters,
-                OWNER_UUID,
-                "-3"
-            )
-            .is_err()
-        );
+        assert!(recover_lost(&mut host, operator, false, OWNER_UUID, "3").is_err());
+        assert!(recover_lost(&mut host, operator, true, OWNER_UUID, "-3").is_err());
         assert!(host.players.get(RECIPIENT).unwrap().slots.is_empty());
 
-        recover_lost(
-            &mut host,
-            operator,
-            PermissionLevel::Gamemasters,
-            OWNER_UUID,
-            "03",
-        )
-        .unwrap();
+        recover_lost(&mut host, operator, true, OWNER_UUID, "03").unwrap();
         let head = host.players.get(RECIPIENT).unwrap().slots[&0].clone();
         assert_eq!(item_id(&head).as_deref(), Some("RESTORED_BACKPACK"));
         assert_eq!(restored_id(&host, &head), Ok(ID));
@@ -2085,14 +2049,7 @@ mod tests {
         let slots = &mut host.players.get_mut(RECIPIENT).unwrap().slots;
         slots.remove(&0);
         slots.insert(12, head.clone());
-        recover_lost(
-            &mut host,
-            operator,
-            PermissionLevel::Gamemasters,
-            OWNER_UUID,
-            "3",
-        )
-        .unwrap();
+        recover_lost(&mut host, operator, true, OWNER_UUID, "3").unwrap();
         let slots = &host.players.get(RECIPIENT).unwrap().slots;
         assert!(!slots.contains_key(&0));
         assert_eq!(slots[&12].count(), 2);

@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{CommandArgumentValue, CommandInvocation, CommandSource, LevelRef, ServerHost};
 
-use crate::{admin_commands, guide};
+use crate::{command_permissions as permissions, guide};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Order {
@@ -206,7 +206,9 @@ impl Profiler {
         interval: u32,
     ) -> Vec<String> {
         let authorized = match *source {
-            CommandSource::Player { player, .. } => admin_commands::operator(host, player),
+            CommandSource::Player { player, .. } => {
+                permissions::allowed(host, player, permissions::TIMINGS)
+            }
             _ => source.permission().level() > 0,
         };
         if !authorized {
