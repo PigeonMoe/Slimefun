@@ -224,6 +224,7 @@ mod dispatch_tests {
         waypoints: Mutex<Option<Vec<u8>>>,
         refuse: bool,
         snapshots: Vec<Profile>,
+        closed: Vec<u128>,
     }
 
     impl Host for Listener {
@@ -236,23 +237,58 @@ mod dispatch_tests {
             self.game.backend_mut()
         }
     }
-    mod_api::impl_host_areas!(Listener, except(mod_state));
+    mod_api::impl_host_areas!(Listener, except(mod_state, players));
+    impl PlayersHost for Listener {
+        fn player(&self, owner: u128) -> Option<PlayerRef> {
+            self.game.player(owner)
+        }
+    }
     impl mod_api::prelude::ModStateHost for Listener {
         fn attachments(&mut self) -> &mut dyn mod_api::AttachmentStore {
             &mut self.game.attachments
         }
     }
-    mod_api::impl_server_host_areas!(Listener, except(config, mod_state, players));
+    mod_api::impl_server_host_areas!(
+        Listener,
+        except(config, menus, mod_state, players, services)
+    );
+    impl mod_api::prelude::MenusServerHost for Listener {
+        fn close_menu(&mut self, owner: u128) {
+            self.closed.push(owner);
+        }
+    }
+    impl mod_api::prelude::ServicesServerHost for Listener {
+        fn players(&self) -> &dyn mod_api::Players {
+            &self.game.players
+        }
+    }
     impl mod_api::prelude::PlayersServerHost for Listener {
-        fn player_frozen_handover(&self, _: u128) -> Option<u128> {
-            None
+        fn player_frozen_handover(&self, owner: u128) -> Option<u128> {
+            self.game.player_frozen_handover(owner)
+        }
+        fn player_expects_transfer_profile(
+            &self,
+            owner: u128,
+            id: &mod_api::Identifier,
+            schema: u32,
+        ) -> bool {
+            self.game.player_expects_transfer_profile(owner, id, schema)
         }
         fn player_transfer_profile_generation(
             &self,
-            _: u128,
-            _: &mod_api::Identifier,
+            owner: u128,
+            id: &mod_api::Identifier,
         ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
-            Ok(None)
+            self.game.player_transfer_profile_generation(owner, id)
+        }
+        fn player_transfer_profile_payload(
+            &self,
+            owner: u128,
+            id: &mod_api::Identifier,
+            generation: u128,
+        ) -> Result<Vec<u8>, mod_api::TransferProfileReadError> {
+            self.game
+                .player_transfer_profile_payload(owner, id, generation)
         }
     }
 
@@ -360,6 +396,7 @@ mod dispatch_tests {
             waypoints: Mutex::new(None),
             refuse: true,
             snapshots: Vec::new(),
+            closed: Vec::new(),
         };
         let key = "slimefun:walking_sticks";
         loaded(&mut host, player);
@@ -386,5 +423,177 @@ mod dispatch_tests {
         assert_eq!(host.snapshots[2].backpacks.as_ref().unwrap()[&0].len(), 9);
         assert!(host.snapshots[2].researches.contains(key));
         assert_eq!(host.snapshots[2].waypoints["HOME"].name, "Home");
+    }
+
+    #[test]
+    fn strict_profile_requires_current_proxy_admission_and_a_live_committed_session() {
+        use crate::{Slimefun, player_sync};
+        use mod_api::{
+            Flow, Hooks, PlayerCommandEvent, PlayerLoggedInEvent, PlayerLoginEvent,
+            PlayerTransferProfileStageEvent, Text, TransferProfileReadError,
+        };
+
+        if !player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = Slimefun::default();
+        let mut host = Listener {
+            game: FakeHost::new(),
+            waypoints: Mutex::new(None),
+            snapshots: Vec::new(),
+            closed: Vec::new(),
+            refuse: false,
+        };
+        let owner = 42;
+        let id = (*pm_profile::SECTION).clone();
+        let key = (owner, id.clone());
+        let login = |host: &mut Listener, allowed: bool| {
+            let mut reason = None;
+            let flow = plugin.player_login(
+                host,
+                &mut PlayerLoginEvent {
+                    player: owner,
+                    name: "Learner",
+                    reason: &mut reason,
+                    cancelled: false,
+                },
+            );
+            assert_eq!(flow == Flow::Continue, allowed);
+            assert_eq!(
+                reason,
+                (!allowed).then(|| Text::literal(player_sync::NOT_READY))
+            );
+        };
+        let command = |host: &mut Listener, line: &str| {
+            let mut replies = Vec::new();
+            plugin.player_command(
+                host,
+                &mut PlayerCommandEvent {
+                    player: owner,
+                    name: "Learner",
+                    command: line,
+                    replies: &mut replies,
+                    cancelled: false,
+                },
+            )
+        };
+        let config = toml::Value::Table("enabled = true".parse::<toml::Table>().unwrap());
+        login(&mut host, true);
+        assert_eq!(command(&mut host, "sf help"), Flow::Continue);
+        player_sync::configure(Some(&config));
+        login(&mut host, false);
+        let profile = pm_profile::Profile {
+            guide_issued: true,
+            ..Default::default()
+        };
+        let bytes = profile.encode(owner).unwrap();
+        host.game
+            .transfer_profiles
+            .insert(key.clone(), (10, bytes.clone()));
+        login(&mut host, false); // An old destination save cannot admit this connection.
+        host.game.expected_transfer_profiles.insert(key.clone(), 2);
+        login(&mut host, false);
+        host.game.expected_transfer_profiles.insert(key.clone(), 1);
+        login(&mut host, true);
+        for line in [
+            "SF help",
+            "slimefun",
+            "/slimefun:sf",
+            "/slimefun:slimefun guide",
+        ] {
+            assert_eq!(command(&mut host, line), Flow::Cancel);
+        }
+        assert_eq!(command(&mut host, "sfx help"), Flow::Continue);
+        assert_eq!(command(&mut host, "say hello"), Flow::Continue);
+
+        let mut reply = None;
+        plugin.player_transfer_profile_stage(
+            &host,
+            &mut PlayerTransferProfileStageEvent {
+                mod_id: "slimefun",
+                owner,
+                id: &id,
+                schema: 1,
+                payload: &bytes,
+                candidate: &Compound::new(),
+                reply: &mut reply,
+            },
+        );
+        let projected = reply.unwrap().unwrap();
+        host.game
+            .join(owner, 100)
+            .persistent_data
+            .insert("PlayerPersisted".into(), Tag::Compound(projected));
+        let player = host.player(owner).unwrap();
+        host.game.transfer_profiles.remove(&key);
+        assert!(player_sync::placed(&host, player).is_err());
+        host.game
+            .transfer_profiles
+            .insert(key.clone(), (11, vec![1]));
+        assert!(player_sync::placed(&host, player).is_err());
+        host.game
+            .transfer_profiles
+            .insert(key.clone(), (11, bytes.clone()));
+        host.game
+            .transfer_profile_refusals
+            .insert(owner, TransferProfileReadError::Transferring);
+        assert!(player_sync::placed(&host, player).is_err());
+        host.game.transfer_profile_refusals.clear();
+        assert_eq!(command(&mut host, "sf"), Flow::Cancel);
+        assert!(research::bulk_change(&mut host, player, research::BulkChange::Clear).is_err());
+        for mode in [0, 1, 5] {
+            plugin.menu_clicked(
+                &mut host,
+                &mut mod_api::MenuClickedEvent {
+                    uuid: owner,
+                    slot: 0,
+                    button: 0,
+                    mode,
+                    window: 1,
+                },
+            );
+        }
+        assert_eq!(host.closed, [owner; 3]);
+        assert!(player_sync::physical_blocked(owner));
+        plugin.player_logged_in(
+            &mut host,
+            &mut PlayerLoggedInEvent {
+                player: owner,
+                name: "Learner",
+            },
+        );
+        assert_eq!(host.snapshots.len(), 1);
+        assert!(!player_sync::physical_blocked(owner));
+        assert!(crate::backpacks::check_workbench(&host, player, &[const { None }; 9]).is_ok());
+        assert!(research::learned_key(
+            &player.persistent_data(&host).unwrap(),
+            "slimefun:walking_sticks"
+        ));
+        assert_eq!(command(&mut host, "sf"), Flow::Continue);
+        player_sync::configure(None);
+        player_sync::configure(Some(&config));
+        player_sync::recheck_online(&mut host);
+        assert_eq!(command(&mut host, "sf"), Flow::Continue);
+        host.game.frozen_player_handovers.insert(owner, 12);
+        assert_eq!(command(&mut host, "sf"), Flow::Cancel);
+        host.game.frozen_player_handovers.clear();
+        assert_eq!(command(&mut host, "sf"), Flow::Continue);
+        host.game
+            .transfer_profiles
+            .insert(key.clone(), (12, bytes.clone()));
+        assert_eq!(command(&mut host, "sf"), Flow::Cancel);
+        host.game.transfer_profiles.insert(key, (11, bytes));
+        plugin.player_logged_out(
+            &mut host,
+            &mut mod_api::PlayerLoggedOutEvent {
+                player: owner,
+                name: "Learner",
+            },
+        );
+        assert_eq!(command(&mut host, "sf"), Flow::Cancel);
+        player_sync::configure(None);
+        assert_eq!(command(&mut host, "sf"), Flow::Continue);
     }
 }

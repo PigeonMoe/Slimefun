@@ -92,6 +92,21 @@ impl ItemPermissions {
         }
     }
 
+    // Paper's armor tasks call canUse(player, false) again on every update.
+    // A denied passive effect must not send messages on each tick.
+    pub(crate) fn allows_worn(
+        &self,
+        host: &dyn ServerHost,
+        player: PlayerRef,
+        dimension: &str,
+        id: &str,
+        unlock: &crate::recipes::Research,
+    ) -> bool {
+        crate::availability::use_paper_item_denial(dimension, id).is_none()
+            && self.denial(host, player, id).is_none()
+            && crate::research::can_use(host, player, unlock)
+    }
+
     pub(crate) fn configured(&self) -> bool {
         !self.0.read().unwrap().is_empty()
     }
@@ -170,7 +185,10 @@ mod tests {
         fn player_persistent_data(&self, _: PlayerRef) -> Option<Compound> {
             Some(Compound::from([(
                 "PlayerPersisted".into(),
-                Tag::compound([("slimefun:language", Tag::String("zh-CN".into()))]),
+                Tag::compound([
+                    ("slimefun:language", Tag::String("zh-CN".into())),
+                    ("slimefun:solar_panel_and_helmet", Tag::Byte(1)),
+                ]),
             )]))
         }
     }
@@ -244,6 +262,81 @@ mod tests {
             )
             .unwrap();
         service
+    }
+
+    #[test]
+    fn worn_items_recheck_world_settings_and_permissions_after_research() {
+        const CHILD: &str = "SLIMEFUN_TEST_WORN_ITEM_RESTRICTIONS";
+        if std::env::var_os(CHILD).is_none() {
+            // Item settings are shared across the server. Isolate their reload here.
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "item_permissions::tests::worn_items_recheck_world_settings_and_permissions_after_research"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&run.stdout);
+            assert!(
+                run.status.success() && log.contains("1 passed"),
+                "{log} {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let rules = ItemPermissions::default();
+        rules.configure(
+            &r#"
+            [item-permissions.SOLAR_HELMET]
+            permission = "example.solar"
+        "#
+            .parse()
+            .unwrap(),
+        );
+        let mut world = World {
+            service: registered(&rules, None),
+            permission_level: 2,
+            ..World::default()
+        };
+        let player = world.player(11).unwrap();
+        let solar = |world: &World, dimension: &str| {
+            rules.allows_worn(
+                world,
+                player,
+                dimension,
+                "SOLAR_HELMET",
+                &crate::recipes::SOLAR_PANEL_AND_HELMET_RESEARCH,
+            )
+        };
+        assert!(solar(&world, "minecraft:overworld"));
+        world.permission_level = 0;
+        assert!(!solar(&world, "minecraft:overworld"));
+        world.permission_level = 2;
+        assert!(solar(&world, "minecraft:overworld"));
+        crate::availability::configure(
+            &r#"
+            [worlds."example:sky".items]
+            SOLAR_HELMET = false
+        "#
+            .parse()
+            .unwrap(),
+        );
+        assert!(!solar(&world, "example:sky"));
+        assert!(solar(&world, "minecraft:overworld"));
+        assert!(!rules.allows_worn(
+            &world,
+            player,
+            "minecraft:overworld",
+            "SOLAR_HELMET",
+            &crate::armor_forge::FORGE_RESEARCH
+        ));
+        crate::availability::configure(
+            &"[item-settings.SOLAR_HELMET]\nenabled = false"
+                .parse()
+                .unwrap(),
+        );
+        assert!(!solar(&world, "minecraft:overworld"));
+        assert!(world.messages.is_empty());
     }
 
     #[test]

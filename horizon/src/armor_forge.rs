@@ -988,10 +988,18 @@ pub(crate) fn gliding_impact(event: &mut mod_api::PlayerGlidingImpactEvent<'_>) 
     mod_api::Flow::Cancel
 }
 
-pub(crate) fn tick_equipment(host: &mut dyn ServerHost, level: LevelRef, sample: EquipmentSample) {
+pub(crate) fn tick_equipment(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    sample: EquipmentSample,
+    permissions: &crate::item_permissions::ItemPermissions,
+) {
     if !sample.effects && sample.color.is_none() {
         return;
     }
+    let Some(dimension) = level.dimension().id(host) else {
+        return;
+    };
     for player in level.online_players(host).unwrap_or_default() {
         let living = LivingRef::new(player.entity());
         let Some(slots) = player.inventory_slots(host) else {
@@ -1006,7 +1014,7 @@ pub(crate) fn tick_equipment(host: &mut dyn ServerHost, level: LevelRef, sample:
             };
             if sample.effects
                 && let Some((effect, duration, amplifier, unlock)) = worn_effect(&id)
-                && research::can_use(host, player, unlock)
+                && permissions.allows_worn(host, player, &dimension, &id, unlock)
                 && let Some(key) = host.effect_key(effect)
             {
                 let _ = living.remove_effect(host, key);
@@ -1020,7 +1028,7 @@ pub(crate) fn tick_equipment(host: &mut dyn ServerHost, level: LevelRef, sample:
                     id.as_str(),
                     "RAINBOW_HELMET" | "RAINBOW_CHESTPLATE" | "RAINBOW_LEGGINGS" | "RAINBOW_BOOTS"
                 )
-                && research::can_use(host, player, &RAINBOW_ARMOR)
+                && permissions.allows_worn(host, player, &dimension, &id, &RAINBOW_ARMOR)
                 && item
                     .apply_components(&Compound::from([(
                         "minecraft:dyed_color".into(),

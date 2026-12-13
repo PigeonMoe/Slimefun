@@ -61,6 +61,7 @@ mod gold_pan;
 mod gps_controls;
 mod gps_transport;
 mod gps_waypoints;
+mod player_sync;
 mod pm_profile;
 mod profile_load;
 mod grappling_hook;
@@ -339,7 +340,7 @@ impl Slimefun {
             self.guide.item_permissions.configure(&toml::Table::new());
             research::policy::configure(None);
             geo_deposits::load_config(true, None);
-            backpacks::configure(None);
+            player_sync::configure(None);
             *settings = Settings::default();
             self.guide.configure_machine_display(*settings);
             enchantment_machines::configure(&toml::Table::new());
@@ -364,7 +365,7 @@ impl Slimefun {
             self.guide.item_permissions.configure(&table);
         }
         geo_deposits::load_config(fresh, Some(&table));
-        backpacks::configure(table.get("player-sync"));
+        player_sync::configure(table.get("player-sync"));
         output_chest::configure(&table);
         research::policy::configure(table.get("researches"));
         self.guide.configure(table.get("guide"), table.get("researches"));
@@ -553,6 +554,9 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::MerchantSlotClickPreEvent<'_>,
     ) -> Flow {
+        if player_sync::acting_blocked(host) {
+            return Flow::Cancel;
+        }
         if event.hotbar_swap {
             return Flow::Cancel;
         }
@@ -644,8 +648,12 @@ impl Hooks for Slimefun {
         self.read_config(event.config, true);
     }
 
-    fn config_reloading(&self, _: HostSide<'_>, event: &mut ConfigReloadingEvent<'_>) {
+    fn config_reloading(&self, host: HostSide<'_>, event: &mut ConfigReloadingEvent<'_>) {
+        let was_strict = player_sync::strict();
         self.read_config(event.config, false);
+        if !was_strict && player_sync::strict() && let HostSide::Server(host) = host {
+            player_sync::recheck_online(host);
+        }
     }
 
     #[listener(priority = -100, receive_cancelled)]
@@ -657,6 +665,9 @@ impl Hooks for Slimefun {
         let Some(player) = host.players().acting_player() else {
             return Flow::Continue;
         };
+        if player_sync::blocked(host, player.uuid()) {
+            return Flow::Cancel;
+        }
         let Some(level) = player.entity().level(host) else {
             return Flow::Continue;
         };
@@ -809,7 +820,9 @@ impl Hooks for Slimefun {
         host: &dyn mod_api::Host,
         event: &mut mod_api::PlayerLeashChangePreEvent<'_>,
     ) -> Flow {
-        if event.attach && grappling_hook::main_hand_has_hook(host, event.player) {
+        if !player_sync::admitted(host, event.player)
+            || (event.attach && grappling_hook::main_hand_has_hook(host, event.player))
+        {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -886,6 +899,9 @@ impl Hooks for Slimefun {
         let HostSide::Server(host) = host else {
             return None;
         };
+        if player_sync::acting_blocked(host) {
+            return Some(InteractionResult::Consume);
+        }
         if let Some(stack) = event.stack
             && let Some(player) = host.players().acting_player()
             && (self.guide.refuses_stack_use(host, player, stack)
@@ -941,6 +957,9 @@ impl Hooks for Slimefun {
         let Some(player) = host.players().acting_player() else {
             return Flow::Continue;
         };
+        if player_sync::blocked(host, player.uuid()) {
+            return Flow::Cancel;
+        }
         if event.cancelled {
             return self
                 .block_event_placements
@@ -1027,9 +1046,12 @@ impl Hooks for Slimefun {
 
     fn brewing_stand_click(
         &self,
-        _: &dyn mod_api::Host,
+        host: &dyn mod_api::Host,
         event: &mut mod_api::BrewingStandClickEvent<'_>,
     ) -> Flow {
+        if event.player.is_some_and(|owner| !player_sync::admitted(host, owner)) {
+            return Flow::Cancel;
+        }
         if event.hotbar_swap {
             return Flow::Cancel;
         }
@@ -1066,6 +1088,9 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::BucketEmptyEvent<'_>,
     ) -> Flow {
+        if player_sync::blocked(host, event.player) {
+            return Flow::Cancel;
+        }
         let Some(level) = host
             .player(event.player)
             .and_then(|player| player.level(host))
@@ -1279,6 +1304,12 @@ impl Hooks for Slimefun {
         if !matches!(path.next(), Some("slimefun" | "sf")) {
             return Flow::Continue;
         }
+        if let CommandSource::Player { player, .. } = *event.source
+            && player_sync::blocked(host, player.uuid())
+        {
+            let _ = host.commands().feedback(Text::literal(player_sync::NOT_READY));
+            return Flow::Cancel;
+        }
         let lines = match path.next() {
             Some("charge") => vec![admin_commands::charge(host, event.source).into()],
             Some("give") => {
@@ -1485,6 +1516,13 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerCommandEvent<'_>,
     ) -> Flow {
+        if player_sync::strict()
+            && player_sync::command(event.command)
+            && player_sync::blocked(host, event.player)
+        {
+            event.replies.push(Text::literal(player_sync::NOT_READY));
+            return Flow::Cancel;
+        }
         if !event.command.eq_ignore_ascii_case("help slimefun") {
             return Flow::Continue;
         }
@@ -1498,6 +1536,9 @@ impl Hooks for Slimefun {
 
     #[listener(priority = -100)]
     fn left_click_block(&self, host: &mut dyn ServerHost, event: &mut mod_api::LeftClickBlockEvent) -> Flow {
+        if player_sync::acting_blocked(host) {
+            return Flow::Cancel;
+        }
         if let Some(player) = host.players().acting_player()
             && debug_fish::left_click(host, player, event.pos, &self.guide)
         {
@@ -1512,6 +1553,12 @@ impl Hooks for Slimefun {
         let HostSide::Server(host) = host else {
             return Flow::Continue;
         };
+        if player_sync::blocked(host, event.click.player) {
+            *event.use_block = TriState::False;
+            *event.use_item = TriState::False;
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
+        }
         self.block_event_placements.forget(event.click.player);
         if let Some(held) = event.click.stack
             && (grappling_hook::GRAPPLING_HOOK.matches(host, held)
@@ -1845,6 +1892,10 @@ impl Hooks for Slimefun {
         let HostSide::Server(host) = host else {
             return Flow::Continue;
         };
+        if player_sync::blocked(host, event.click.player) {
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
+        }
         let Some(player) = host.player(event.click.player) else {
             return Flow::Continue;
         };
@@ -1948,6 +1999,9 @@ impl Hooks for Slimefun {
     }
 
     fn item_toss(&self, host: &mut dyn ServerHost, event: &mut mod_api::ItemTossEvent) -> Flow {
+        if player_sync::blocked(host, event.player) {
+            return Flow::Cancel;
+        }
         self.soulbound_rituals.tossed(host, event, &self.guide);
         Flow::Continue
     }
@@ -1961,6 +2015,10 @@ impl Hooks for Slimefun {
         host: &dyn ServerHost,
         event: &mut mod_api::PlayerTransferProfileCaptureEvent<'_>,
     ) {
+        if player_sync::blocked(host, event.owner) {
+            *event.reply = Some(Err(player_sync::NOT_READY.into()));
+            return;
+        }
         *event.reply = Some(pm_profile::capture_prepared(
             host,
             event.owner,
@@ -1984,8 +2042,23 @@ impl Hooks for Slimefun {
         ));
     }
 
+    fn player_login(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerLoginEvent<'_>) -> Flow {
+        if player_sync::strict() && !player_sync::expected(host, event.player) {
+            *event.reason = Some(Text::literal(player_sync::NOT_READY));
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
     fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
         if let Some(player) = host.player(event.player) {
+            let generation = match player_sync::placed(host, player) {
+                Ok(generation) => generation,
+                Err(error) => {
+                    let _ = player.disconnect(host, Text::literal(error));
+                    return;
+                }
+            };
             developer_commands::log(developer_commands::PLAYER_PROFILE_DATA, || {
                 format!("Getting PlayerProfile for {:032x}", player.uuid())
             });
@@ -1993,6 +2066,10 @@ impl Hooks for Slimefun {
             research::import_synchronized_profile(host, player);
             match gps_waypoints::import(host, event.player) {
                 Ok(()) => profile_load::loaded(host, player),
+                Err(_) if generation.is_some() => {
+                    let _ = player.disconnect(host, Text::literal(player_sync::NOT_READY));
+                    return;
+                }
                 Err(error) => {
                     let _ = player.tell(host, Text::literal(error));
                 }
@@ -2002,10 +2079,17 @@ impl Hooks for Slimefun {
                 return;
             }
             self.guide.logged_in(host, player);
+            if let Some(generation) = generation {
+                player_sync::ready(player, generation);
+            }
         }
     }
 
     fn player_first_join(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerFirstJoinEvent<'_>) {
+        if player_sync::strict() {
+            // Only the transferred profile may issue the first network guide.
+            return;
+        }
         let issued = host.player(event.player).is_some_and(|player| {
             research::transferred_guide_managed(host, player)
                 || research::sync_guide_already_issued(host, player)
@@ -2020,6 +2104,7 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerLoggedOutEvent<'_>,
     ) {
+        player_sync::forget(event.player);
         self.item_clicks.logout(event.player);
         self.block_event_clicks.forget(event.player);
         self.block_event_placements.forget(event.player);
@@ -2043,6 +2128,9 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::ServerChatEvent<'_>,
     ) -> Flow {
+        if player_sync::blocked(host, event.player) {
+            return Flow::Continue;
+        }
         if self.gps.take_chat(&self.guide, host, event.player, event.raw_text) {
             return Flow::Cancel;
         }
@@ -2068,6 +2156,9 @@ impl Hooks for Slimefun {
         level: &dyn LevelHost,
         event: &mut mod_api::BlockTriggerEntityPreEvent<'_>,
     ) -> Flow {
+        if event.player.is_some_and(player_sync::physical_blocked) {
+            return Flow::Cancel;
+        }
         let pos = [event.pos.x, event.pos.y, event.pos.z];
         if let Some(player) = event.player
             && level
@@ -2117,7 +2208,23 @@ impl Hooks for Slimefun {
         }
     }
 
+    fn player_container_open(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerContainerOpenEvent<'_>,
+    ) {
+        if player_sync::blocked(host, event.player)
+            && let Some(menu) = host.player(event.player).and_then(|player| player.container_menu(host))
+        {
+            let _ = menu.close_container(host);
+        }
+    }
+
     fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClickedEvent) {
+        if player_sync::blocked(host, event.uuid) {
+            host.close_menu(event.uuid);
+            return;
+        }
         self.guide.clicked(host, event);
         auto_crafter::clicked(host, event);
         factory::VIEWERS.clicked(&self.guide, host, event);
@@ -2148,6 +2255,9 @@ impl Hooks for Slimefun {
         host: &dyn mod_api::Host,
         event: &mut mod_api::PlayerRecipeResultEvent<'_>,
     ) -> Flow {
+        if event.player.is_some_and(|owner| !player_sync::admitted(host, owner)) {
+            return Flow::Cancel;
+        }
         let blocked = match event.menu {
             "minecraft:crafting" => {
                 !items::usable_in_workbench(event.result)
@@ -2181,6 +2291,9 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::AnvilCraftPreEvent<'_>,
     ) -> Flow {
+        if player_sync::blocked(host, event.player) {
+            return Flow::Cancel;
+        }
         if ![event.craft.left.as_ref(), event.craft.right.as_ref()]
             .into_iter()
             .flatten()
@@ -2215,6 +2328,9 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerEnchantItemPreEvent<'_>,
     ) {
+        if player_sync::blocked(host, event.player.uuid()) {
+            return;
+        }
         self.talismans.enchant(
             host,
             event.player,
@@ -2307,6 +2423,9 @@ impl Hooks for Slimefun {
     ) -> Flow {
         match host {
             HostSide::Server(host) => {
+                if event.entity.is_none() && player_sync::acting_blocked(host) {
+                    return Flow::Cancel;
+                }
                 let result = thermal_machines::start_eating_jerky(host, event);
                 if result != Flow::Continue {
                     return result;
@@ -2331,6 +2450,9 @@ impl Hooks for Slimefun {
         event: &mut mod_api::LivingEntityUseItemFinishEvent<'_>,
     ) {
         if let HostSide::Server(host) = host {
+            if event.entity.is_none() && player_sync::acting_blocked(host) {
+                return;
+            }
             juice::finish(host, event);
             let jerky_saturation = self.settings.lock().unwrap().jerky_saturation;
             thermal_machines::finish_eating_jerky(host, event, jerky_saturation);
@@ -2473,8 +2595,8 @@ impl Hooks for Slimefun {
             auto_crafter::refresh(host, event.level);
             let equipment = self.armor_schedule.lock().unwrap().sample();
             if let Some(equipment) = equipment {
-                armor_forge::tick_equipment(host, event.level, equipment);
-                self.solar_helmet.tick(host, event.level, equipment.tick);
+                armor_forge::tick_equipment(host, event.level, equipment, &self.guide.item_permissions);
+                self.solar_helmet.tick(host, event.level, equipment.tick, &self.guide.item_permissions);
             }
             self.magnets.tick(host, event.level);
             self.bee_wings.tick(host, event.level);
@@ -2575,6 +2697,7 @@ impl Hooks for Slimefun {
     }
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _: &mut ServerStoppingEvent) {
+        player_sync::clear();
         network_runtime::flush_retired_energy(host);
         network_runtime::clear_energy_removals();
         self.debug_fish.clear();

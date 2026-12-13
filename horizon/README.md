@@ -73,7 +73,11 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 
 反应堆熔毁提交后发送 `slimefun:reactor_explode`，消息包含 `dimension`、`position` 和反应堆 ID `reactor`。已加载方块使用改写成功的结果，未加载方块以保存写入回执为准。两种通知均通过 Horizon 服务端队列投递。队列拒绝时照常结算，亦不重试通知。
 
-`slimefun-server.toml` 的 `[player-sync]` 中，`enabled` 默认为 `false`。开启后，玩家只能打开或升级自己的已绑定背包。冷藏器自动饮用也遵守同一归属规则。已有跨服同步档案的玩家及其背包自动应用此规则，无需修改配置。换服锁定期间，增强工作台和魔法工作台拒绝加工，已经排队的冷藏器动作也会重新核对。普通单服玩家之间仍可借用或升级未同步的背包，原有背包编号、所有者和内容会保留。
+单服和 PigeonAuth 直连服请保留 `slimefun-server.toml` 中 `[player-sync]` 的默认值 `enabled = false`。普通玩家仍可借用或升级未同步的背包，原有背包编号、所有者和内容会保留。
+
+启用 `enabled = true` 前，先为参与交接的 Horizon 后端配置 Velocity 转发、`[transfer]` 的 `enabled`、`backend_id` 和 `allowed_sources`，并在 `server.toml` 的 `[transfer.required_profiles]` 中加入 `"slimefun:profile" = 1`。代理须为每次连接预告玩家，并完成档案交接或恢复。启用严格模式后，未获预告或未配置对应档案版本的连接会在进入世界前被拒绝，即使本服有该玩家的历史存档。在线开启时会重新核验当前玩家，已完成交接和初始化的玩家可以继续游戏，其他玩家需通过代理重新加入。
+
+严格模式会核对本次会话的已提交档案、研究数据和本服 GPS 数据，再开放指南、研究、命令和背包等交互。只复制旧版 SFP1 或启用插件配置无法代替代理交接。玩家只能打开或升级自己的已绑定背包，冷藏器自动饮用也遵守同一归属规则。已有跨服同步档案的玩家及其背包自动应用归属限制。换服锁定期间，增强工作台和魔法工作台拒绝加工，已排队的冷藏器动作也会重新核对。
 
 `[options]` 的 `drop-block-creative` 默认为 `true`。设为 `false` 时，创造模式破坏远古工艺机器不掉落机器本身，机器菜单中原本会直接掉落的物品照常掉落。
 

@@ -423,6 +423,7 @@ impl UniversalStorage {
         let slot = (key & ((1 << SLOT_BITS) - 1)) as u32;
         let view = self.0.lock().unwrap().open.get(&id)?.clone();
         if view.slots & (1 << slot) == 0
+            || crate::player_sync::blocked(host, view.player.uuid())
             || view
                 .player
                 .permission_level(host)

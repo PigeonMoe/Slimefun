@@ -731,6 +731,9 @@ impl Guide {
         mut path: Vec<Page>,
         presentation: Presentation,
     ) {
+        if crate::player_sync::blocked(host, player.uuid()) {
+            return;
+        }
         let cheat = matches!(path.first(), Some(Page::Cheat));
         if !cheat && !availability::world_enabled(host.dimension()) {
             availability::Denied::World.tell(host, player);

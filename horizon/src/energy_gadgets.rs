@@ -226,7 +226,13 @@ impl SolarHelmet {
         *self.0.lock().unwrap() = config;
     }
 
-    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef, tick: u64) {
+    pub(crate) fn tick(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        tick: u64,
+        permissions: &crate::item_permissions::ItemPermissions,
+    ) {
         let config = *self.0.lock().unwrap();
         if !config.enabled
             || !config
@@ -239,6 +245,9 @@ impl SolarHelmet {
         {
             return;
         }
+        let Some(dimension) = level.dimension().id(host) else {
+            return;
+        };
         for player in level.online_players(host).unwrap_or_default() {
             let Some(slots) = player.inventory_slots(host) else {
                 continue;
@@ -246,7 +255,15 @@ impl SolarHelmet {
             let wearing = slots
                 .iter()
                 .any(|(slot, stack)| *slot == 39 && SOLAR_HELMET.matches(host, stack));
-            if !wearing || !research::can_use(host, player, &SOLAR_PANEL_AND_HELMET_RESEARCH) {
+            if !wearing
+                || !permissions.allows_worn(
+                    host,
+                    player,
+                    &dimension,
+                    SOLAR_HELMET.id(),
+                    &SOLAR_PANEL_AND_HELMET_RESEARCH,
+                )
+            {
                 continue;
             }
             let Some(eyes) = player.entity().eye_position(host) else {

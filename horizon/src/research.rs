@@ -107,6 +107,9 @@ pub(crate) fn bulk_change(
     player: PlayerRef,
     change: BulkChange,
 ) -> Result<usize, &'static str> {
+    if crate::player_sync::blocked(host, player.uuid()) {
+        return Err(crate::player_sync::NOT_READY);
+    }
     let mut data = player.persistent_data(host).ok_or(UPDATE_ERROR)?;
     let changed = apply_bulk_change(&mut data, change, |key| !action_cancelled(host, player, key, None))?;
     player.set_persistent_data(host, data).map_err(|_| UPDATE_ERROR)?;
@@ -185,6 +188,9 @@ pub(crate) fn begin(
     delayed: bool,
     clicked_item: Option<&str>,
 ) -> Result<Purchase, String> {
+    if crate::player_sync::blocked(host, player.uuid()) {
+        return Err(crate::player_sync::NOT_READY.into());
+    }
     let mut data = player
         .persistent_data(host)
         .ok_or("远古工艺无法读取你的研究数据。")?;
@@ -242,6 +248,9 @@ pub(crate) fn advance(
     step: usize,
     next: Option<i8>,
 ) -> Result<bool, ()> {
+    if crate::player_sync::blocked(host, player.uuid()) {
+        return Err(());
+    }
     let mut data = player.persistent_data(host).ok_or(())?;
     if !advance_saved(&mut data, research, step, next) {
         return Ok(false);
@@ -286,6 +295,9 @@ pub(crate) fn grant_live(
     data: &mut Compound,
     key: &str,
 ) -> Result<bool, &'static str> {
+    if crate::player_sync::blocked(host, player.uuid()) {
+        return Err(crate::player_sync::NOT_READY);
+    }
     let saved = saved_data(data).ok_or(UPDATE_ERROR)?;
     if saved.get(&key.into()) == Some(&Tag::Byte(1)) || action_cancelled(host, player, key, None) {
         return Ok(false);

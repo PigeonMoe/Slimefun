@@ -88,6 +88,9 @@ pub(crate) fn give(
     let Some(player) = host.players().player_by_name(target) else {
         return format!("玩家 {target} 当前不在线。");
     };
+    if crate::player_sync::blocked(host, player.uuid()) {
+        return format!("玩家 {target} 的同步档案尚未就绪。");
+    }
     let id = id.to_ascii_uppercase();
     let kind = match guide::command_item(&id) {
         Some(Ok(kind)) => kind,

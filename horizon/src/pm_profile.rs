@@ -40,7 +40,7 @@ const DIGEST_BYTES: usize = 32;
 const OVERSIZE: &str = "Slimefun 同步档案大小超出允许范围。";
 const INVALID_DATA: &str = "Slimefun 同步档案包含无效数据。";
 const TRUNCATED: &str = "Slimefun 同步档案不完整。";
-static SECTION: LazyLock<Identifier> =
+pub(crate) static SECTION: LazyLock<Identifier> =
     LazyLock::new(|| Identifier::parse("slimefun:profile").expect("Slimefun transfer section"));
 static COMMITTED_CACHE: Mutex<Option<CachedProfile>> = Mutex::new(None);
 

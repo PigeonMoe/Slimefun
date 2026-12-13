@@ -2,10 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{
-        LazyLock, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{LazyLock, Mutex},
 };
 
 use mod_api::{
@@ -785,21 +782,10 @@ static RECORDS_ID: LazyLock<Identifier> = LazyLock::new(|| {
 pub(crate) struct GlobalBackpacks;
 
 pub(crate) const DEFAULT_CONFIG: &str = "\n[player-sync]\nenabled = false\n";
-static PLAYER_SYNC: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn configure(options: Option<&toml::Value>) {
-    PLAYER_SYNC.store(
-        options
-            .and_then(|config| config.get("enabled"))
-            .and_then(toml::Value::as_bool)
-            == Some(true),
-        Ordering::Relaxed,
-    );
-}
 
 fn available_generation(host: &dyn ServerHost, player: u128) -> Result<Option<u128>, String> {
     require_unfrozen_owner(host, player)?;
-    crate::pm_profile::committed_generation(host, player)
+    crate::player_sync::active_generation(host, player)
 }
 
 fn check_owner(
@@ -829,7 +815,7 @@ fn accessible_generation(
         actor,
         actor_generation,
         owner,
-        PLAYER_SYNC.load(Ordering::Relaxed),
+        crate::player_sync::strict(),
     )
 }
 
@@ -838,7 +824,7 @@ pub(crate) fn check_workbench(
     player: PlayerRef,
     slots: &[Option<ItemStack>; 9],
 ) -> Result<(), String> {
-    check_workbench_access(host, player, slots, PLAYER_SYNC.load(Ordering::Relaxed))
+    check_workbench_access(host, player, slots, crate::player_sync::strict())
 }
 
 fn check_workbench_access(
