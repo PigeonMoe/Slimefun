@@ -11,6 +11,10 @@ sdk = "50888ff4785835889760a3e904dacd22310e9121"
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[features]
+# Opt in only when checking against the 26.4 SDK. The release still uses 26.3.
+sdk-26-4 = []
+
 [dependencies]
 base64 = "0.22"
 horizon-mod-api = { path = ".horizon/sdk/crates/horizon-mod-api" }

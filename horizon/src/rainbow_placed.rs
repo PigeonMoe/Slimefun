@@ -727,6 +727,22 @@ mod tests {
 
         struct PaneStates;
         impl BlockMetadata for PaneStates {
+            #[cfg(feature = "sdk-26-4")]
+            fn visit_properties(
+                &self,
+                state: BlockStateRecord,
+                visit: &mut dyn FnMut(&str, &str),
+            ) -> Result<(), BlockStateError> {
+                let mut names = PANE_PROPERTIES;
+                names.sort_unstable();
+                for name in names {
+                    if let Some(value) = self.property(state, name)? {
+                        visit(name, value);
+                    }
+                }
+                Ok(())
+            }
+
             fn name(&self, _: BlockKey) -> Result<&str, BlockStateError> {
                 unreachable!()
             }

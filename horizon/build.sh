@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 ]]; then
-    echo "Usage: $0 HORIZON_CHECKOUT [check|test|build|probe|probe-lib]" >&2
+if [[ $# -lt 1 || $# -gt 3 ]]; then
+    echo "Usage: $0 HORIZON_CHECKOUT [check|test|build|probe|probe-lib] [--sdk-26-4]" >&2
     exit 2
 fi
 
@@ -16,6 +16,11 @@ case "$mode" in
     probe-lib) probe_target=--lib ;;
     *) echo "Unknown mode: $mode" >&2; exit 2 ;;
 esac
+
+if [[ $# == 3 && ( -z "$probe_target" || "$3" != --sdk-26-4 ) ]]; then
+    echo "Only probe and probe-lib accept the optional --sdk-26-4 flag." >&2
+    exit 2
+fi
 
 pin=$(sed -nE 's/^sdk = "([[:xdigit:]]{40})"$/\1/p' "$source_dir/Cargo.toml")
 if [[ -n "$probe_target" ]]; then
@@ -54,8 +59,13 @@ if [[ -n "$probe_target" ]]; then
     sdk_dir=$(printf '%s' "$game_dir" | sed 's/["\\]/\\&/g; s/[&\\#]/\\&/g')
     sed "s#\.horizon/sdk/crates/horizon-mod-api#$sdk_dir/crates/horizon-mod-api#g" \
         "$source_dir/Cargo.toml" > "$work/Cargo.toml"
+    if [[ $# == 3 ]]; then
+        set -- --features sdk-26-4
+    else
+        set --
+    fi
     CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$stage_dir/sdk-probe"} \
-        cargo check "$probe_target" --manifest-path "$work/Cargo.toml"
+        cargo check "$probe_target" --manifest-path "$work/Cargo.toml" "$@"
     exit 0
 fi
 
