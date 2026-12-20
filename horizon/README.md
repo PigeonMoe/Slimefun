@@ -129,6 +129,15 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 ./horizon/build.sh ../horizon build
 ```
 
+升级前可以对候选 SDK 分别检查插件代码和测试代码，避免测试替身的编译错误遮住实际接口差异。
+
+```sh
+./horizon/build.sh ../horizon-research probe-lib  # cargo check --lib
+./horizon/build.sh ../horizon-research probe      # cargo check --tests
+```
+
+这两种模式只在临时副本里解析依赖，保留仓库中的 SDK 版本和 `Cargo.lock`，编译失败时返回非零状态。它们不执行测试或生成插件包。正式的 `check`、`test` 和 `build` 仍要求服务端源码包含指定的 SDK 提交。
+
 构建产物位于 `horizon/target/horizon-mod/slimefun.hmod`。如需自行生成匹配的 Wasm 标准库，在 Horizon 服务端源码目录用该目录的打包工具运行以下指令。预发布中的标准库也使用这条命令生成。
 
 ```sh

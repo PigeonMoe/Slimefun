@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-    echo "Usage: $0 HORIZON_CHECKOUT [check|test|build]" >&2
+    echo "Usage: $0 HORIZON_CHECKOUT [check|test|build|probe|probe-lib]" >&2
     exit 2
 fi
 
@@ -11,28 +11,52 @@ source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 game_dir=$(cd -- "$1" && pwd)
 mode=${2:-build}
 case "$mode" in
-    check|test|build) ;;
+    check|test|build) probe_target="" ;;
+    probe) probe_target=--tests ;;
+    probe-lib) probe_target=--lib ;;
     *) echo "Unknown mode: $mode" >&2; exit 2 ;;
 esac
 
 pin=$(sed -nE 's/^sdk = "([[:xdigit:]]{40})"$/\1/p' "$source_dir/Cargo.toml")
-if [[ -z "$pin" ]] || ! git -C "$game_dir" merge-base --is-ancestor "$pin" HEAD; then
+if [[ -n "$probe_target" ]]; then
+    # A candidate SDK may have different transitive dependencies. Only the
+    # scratch copy of Cargo.lock can change, and this mode never packs a mod.
+    if [[ ! -f "$game_dir/crates/horizon-mod-api/Cargo.toml" ]]; then
+        echo "Missing Horizon Mod API in $game_dir" >&2
+        exit 1
+    fi
+    echo "Probing candidate SDK $game_dir $probe_target (release baseline: $pin)" >&2
+    stage_dir="$source_dir/target"
+elif [[ -z "$pin" ]] || ! git -C "$game_dir" merge-base --is-ancestor "$pin" HEAD; then
     echo "The Horizon checkout must contain API baseline $pin." >&2
     exit 1
+else
+    stage_dir="$game_dir/target"
 fi
 
-mkdir -p "$game_dir/target"
-work=$(mktemp -d "$game_dir/target/slimefun-mod.XXXXXXXX")
+mkdir -p "$stage_dir"
+work=$(mktemp -d "$stage_dir/slimefun-mod.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 cp "$source_dir/horizon-mod.toml" "$work/"
 cp -R "$source_dir/src" "$work/"
-if [[ "$mode" == test ]]; then
+if [[ "$mode" == test || "$mode" == probe ]]; then
     mkdir -p "$work/tools/paper-storage-export"
     cp -R "$source_dir/tools/paper-storage-export/fixtures" "$work/tools/paper-storage-export/"
 fi
 if [[ -f "$source_dir/Cargo.lock" ]]; then
     cp "$source_dir/Cargo.lock" "$work/"
+fi
+
+if [[ -n "$probe_target" ]]; then
+    # Use an absolute path so Cargo inherits workspace metadata from Horizon.
+    # Escape it for the TOML string and then for the sed replacement.
+    sdk_dir=$(printf '%s' "$game_dir" | sed 's/["\\]/\\&/g; s/[&\\#]/\\&/g')
+    sed "s#\.horizon/sdk/crates/horizon-mod-api#$sdk_dir/crates/horizon-mod-api#g" \
+        "$source_dir/Cargo.toml" > "$work/Cargo.toml"
+    CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$stage_dir/sdk-probe"} \
+        cargo check "$probe_target" --manifest-path "$work/Cargo.toml"
+    exit 0
 fi
 
 # Building inside the checkout uses its Mod API source without downloading an SDK.
