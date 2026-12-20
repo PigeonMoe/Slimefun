@@ -63,6 +63,7 @@ mod gps_controls;
 mod gps_transport;
 mod gps_waypoints;
 mod player_sync;
+mod player_title;
 mod pm_profile;
 mod profile_load;
 mod grappling_hook;

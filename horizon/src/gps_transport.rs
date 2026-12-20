@@ -810,7 +810,7 @@ fn title(
     let title = Text::literal(title);
     let mut subtitle = Text::literal(subtitle.into());
     subtitle.style.color = Some("aqua".into());
-    let _ = player.title(host, &title, &subtitle, times);
+    let _ = crate::player_title::show(host, player, title, subtitle, times);
 }
 
 fn tell(host: &mut dyn ServerHost, player: PlayerRef, message: impl Into<String>) {

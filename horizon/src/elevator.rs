@@ -358,7 +358,7 @@ impl Elevators {
         {
             self.0.lock().unwrap().arrived.insert(player.uuid());
             let title = colored_label(&format!("&f{live_name}"));
-            let _ = player.title(host, &title, &Text::literal(""), [20, 60, 20]);
+            let _ = crate::player_title::show(host, player, title, Text::literal(""), [20, 60, 20]);
         }
     }
 

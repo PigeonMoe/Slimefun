@@ -212,7 +212,7 @@ impl Learning {
                     let name = language.research(topic.id);
                     let title = colored_label(if language == Language::CHINESE { "&a解锁成功" } else { "&aResearch complete" });
                     let subtitle = colored_label(&format!("&f“{name}”"));
-                    let _ = player.title(host, &title, &subtitle, [0, SUCCESS_DISPLAY_TICKS as i32, 0]);
+                    let _ = crate::player_title::show(host, player, title, subtitle, [0, SUCCESS_DISPLAY_TICKS as i32, 0]);
                 }
                 return None;
             }
@@ -244,7 +244,7 @@ impl Learning {
                 let language = language(host, player);
                 let title = progress_title(language, topic, percent);
                 let subtitle = progress_bar(language, percent);
-                let _ = player.title(host, &title, &subtitle, [0, 25, 5]);
+                let _ = crate::player_title::show(host, player, title, subtitle, [0, 25, 5]);
                 None
             }
             Ok(true) => {
@@ -252,7 +252,7 @@ impl Learning {
                 let name = language.research(topic.id);
                 let title = progress_title(language, topic, percent);
                 let subtitle = progress_bar(language, percent);
-                let _ = player.title(host, &title, &subtitle, [0, FULL_PROGRESS_TICKS as i32, 0]);
+                let _ = crate::player_title::show(host, player, title, subtitle, [0, FULL_PROGRESS_TICKS as i32, 0]);
                 self.announce_completion(host, player, name, language);
                 let mut active = self.active.lock().unwrap();
                 if let Some(study) = active.get_mut(&uuid) {
@@ -298,7 +298,9 @@ impl Learning {
         if let Some((player, topic)) = preview && player.name(host).is_some() {
             let language = guide.player_language(host, player);
             player.play_sound(host, "minecraft:entity.bat.takeoff", SoundSource::Master, 0.7, 1.0);
-            let _ = player.title(host, &progress_title(language, topic, 0), &progress_bar(language, 0), [0, 25, 5]);
+            let _ = crate::player_title::show(
+                host, player, progress_title(language, topic, 0), progress_bar(language, 0), [0, 25, 5],
+            );
         }
     }
 
@@ -398,6 +400,9 @@ mod tests {
         sounds: usize,
         messages: usize,
         titles: Vec<(String, String)>,
+        title_times: Vec<[i32; 3]>,
+        #[cfg(feature = "sdk-26-4")]
+        pending_subtitle: Option<Text>,
         permission: u8,
     }
 
@@ -473,6 +478,13 @@ mod tests {
         }
     }
 
+    fn title_line(text: &Text) -> String {
+        text.children.iter().filter_map(|child| match &child.content {
+            TextContent::Literal(text) => Some(text.as_str()),
+            _ => None,
+        }).collect()
+    }
+
     impl PlayersBackendMut for StudyHost {
         fn player_set_persistent_data(
             &mut self,
@@ -496,16 +508,33 @@ mod tests {
             Ok(true)
         }
 
+        #[cfg(not(feature = "sdk-26-4"))]
         fn player_title(
-            &mut self, _: PlayerRef, title: &Text, subtitle: &Text, _: [i32; 3],
+            &mut self, _: PlayerRef, title: &Text, subtitle: &Text, times: [i32; 3],
         ) -> Result<bool, TextFormError> {
-            fn line(text: &Text) -> String {
-                text.children.iter().filter_map(|child| match &child.content {
-                    TextContent::Literal(text) => Some(text.as_str()),
-                    _ => None,
-                }).collect()
-            }
-            self.titles.push((line(title), line(subtitle)));
+            self.title_times.push(times);
+            self.titles.push((title_line(title), title_line(subtitle)));
+            Ok(true)
+        }
+
+        #[cfg(feature = "sdk-26-4")]
+        fn player_title_times(&mut self, _: PlayerRef, fade_in: i32, stay: i32, fade_out: i32) -> bool {
+            assert_eq!(self.title_times.len(), self.titles.len());
+            self.title_times.push([fade_in, stay, fade_out]);
+            true
+        }
+
+        #[cfg(feature = "sdk-26-4")]
+        fn player_subtitle(&mut self, _: PlayerRef, subtitle: Text) -> Result<bool, TextFormError> {
+            assert_eq!(self.title_times.len(), self.titles.len() + 1, "timing must precede subtitle");
+            assert!(self.pending_subtitle.replace(subtitle).is_none());
+            Ok(true)
+        }
+
+        #[cfg(feature = "sdk-26-4")]
+        fn player_title(&mut self, _: PlayerRef, title: Text) -> Result<bool, TextFormError> {
+            let subtitle = self.pending_subtitle.take().expect("subtitle must precede title");
+            self.titles.push((title_line(&title), title_line(&subtitle)));
             Ok(true)
         }
 
@@ -589,6 +618,9 @@ mod tests {
             sounds: 0,
             messages: 0,
             titles: vec![],
+            title_times: vec![],
+            #[cfg(feature = "sdk-26-4")]
+            pending_subtitle: None,
             permission: 0,
         };
         let mut profile = crate::pm_profile::Profile {
@@ -681,6 +713,9 @@ mod tests {
             sounds: 0,
             messages: 0,
             titles: vec![],
+            title_times: vec![],
+            #[cfg(feature = "sdk-26-4")]
+            pending_subtitle: None,
             permission: 0,
         };
         assert!(matches!(research::begin(&mut host, player, topic, false, true, Some("GRIND_STONE")), Ok(research::Purchase::GuideCancelled)));
@@ -708,6 +743,7 @@ mod tests {
         guide.scheduled_task(&mut host, &due);
         guide.scheduled_task(&mut host, &due);
         assert_eq!(host.titles.len(), 1);
+        assert_eq!(host.title_times, [[0, 25, 5]]);
         assert_eq!(host.sounds, 1);
         assert!(guide.learning.active.lock().unwrap().is_empty());
         assert!(host.state.0.is_empty());
@@ -738,6 +774,9 @@ mod tests {
             sounds: 0,
             messages: 0,
             titles: vec![],
+            title_times: vec![],
+            #[cfg(feature = "sdk-26-4")]
+            pending_subtitle: None,
             permission: 0,
         };
         assert!(!super::super::can_cheat(&host, player));
@@ -784,6 +823,8 @@ mod tests {
         assert_eq!(host.titles.last(), Some(&full));
         assert!(reopened.tick(&mut host, player, |_, _| Language::CHINESE).is_none());
         assert_eq!(host.titles.last(), Some(&("解锁成功".into(), format!("“{name}”"))));
+        assert_eq!(host.title_times[..5], [[0, 25, 5]; 5]);
+        assert_eq!(host.title_times[5..], [[0, 10, 0], [0, 25, 0]]);
     }
 
     #[test]
