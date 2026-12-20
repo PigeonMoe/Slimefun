@@ -154,6 +154,20 @@ impl ConfigFiles for OrphanHost {
         Ok(())
     }
 
+    #[cfg(feature = "sdk-26-4")]
+    fn delete(&self, file: &ConfigPath) -> Result<(), ConfigFileError> {
+        let mut files = self.1.files.lock().unwrap();
+        let name = file.as_str();
+        let prefix = format!("{name}/");
+        if name.is_empty() || files.keys().any(|key| key.starts_with(&prefix)) {
+            return Err(ConfigFileError::NotAFile);
+        }
+        files
+            .remove(name)
+            .map(|_| ())
+            .ok_or(ConfigFileError::NotFound)
+    }
+
     fn list(
         &self,
         _: &ConfigPath,

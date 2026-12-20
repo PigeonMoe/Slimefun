@@ -383,6 +383,21 @@ mod tests {
             *self.data.lock().unwrap() = Some(bytes.to_vec());
             Ok(())
         }
+        #[cfg(feature = "sdk-26-4")]
+        fn delete(&self, file: &ConfigPath) -> Result<(), ConfigFileError> {
+            if matches!(file.as_str(), "" | "waypoints") {
+                return Err(ConfigFileError::NotAFile);
+            }
+            if file != &path(31, false) {
+                return Err(ConfigFileError::NotFound);
+            }
+            self.data
+                .lock()
+                .unwrap()
+                .take()
+                .map(|_| ())
+                .ok_or(ConfigFileError::NotFound)
+        }
         fn list(
             &self,
             _: &ConfigPath,

@@ -318,6 +318,22 @@ mod dispatch_tests {
             Ok(())
         }
 
+        #[cfg(feature = "sdk-26-4")]
+        fn delete(&self, path: &ConfigPath) -> Result<(), ConfigFileError> {
+            if matches!(path.as_str(), "" | "waypoints") {
+                return Err(ConfigFileError::NotAFile);
+            }
+            if path.as_str() != format!("waypoints/{:032x}.toml", 42) {
+                return Err(ConfigFileError::NotFound);
+            }
+            self.waypoints
+                .lock()
+                .unwrap()
+                .take()
+                .map(|_| ())
+                .ok_or(ConfigFileError::NotFound)
+        }
+
         fn list(
             &self,
             _: &ConfigPath,

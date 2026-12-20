@@ -161,6 +161,17 @@ impl ConfigFiles for TomeHost {
         panic!("donor records are read only")
     }
 
+    #[cfg(feature = "sdk-26-4")]
+    fn delete(&self, file: &ConfigPath) -> Result<(), ConfigFileError> {
+        if matches!(file.as_str(), "" | "research-import") {
+            return Err(ConfigFileError::NotAFile);
+        }
+        if self.legacy.is_none() || file.as_str() != format!("research-import/{DONOR:032x}.txt") {
+            return Err(ConfigFileError::NotFound);
+        }
+        Err(ConfigFileError::Io("donor records are read only".into()))
+    }
+
     fn list(
         &self,
         _: &ConfigPath,
