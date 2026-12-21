@@ -1734,6 +1734,16 @@ fn saved_inventory_endpoint(
     })
 }
 
+/// The 26.4 presence query has no mutable server host. Never create a marker
+/// or migrate energy inventory while deciding whether a handler is offered.
+#[cfg(feature = "sdk-26-4")]
+fn resident_marker(level: &dyn LevelHost, entity: BlockEntityRef) -> Option<BlockData> {
+    let saved = level.block_entity_saved_attachment(
+        entity, NETWORK_STATE.namespace, NETWORK_STATE.name,
+    )?;
+    (NETWORK_STATE.codec.as_ref()?.decode)(&saved).ok()
+}
+
 pub(crate) fn saved_factory_identity(
     level: &dyn LevelHost,
     dimension: &str,

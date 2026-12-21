@@ -545,6 +545,20 @@ impl Store {
 
 pub(crate) fn register(registrar: &mut dyn Registrar) {
     let skull = registrar.block_key(DEVICE);
+    #[cfg(feature = "sdk-26-4")]
+    registrar.block_capability_before_game(&ITEMS, &skull, |level, _, _, _, entity, offer| {
+        let Some(entity) = entity else { return };
+        if level.block_entity_saved_attachment(entity, MACHINE.namespace, MACHINE.name)
+            .is_some_and(|saved| Machine::decode(&saved).is_ok())
+        {
+            offer.offer(|_, at| Box::new(Store {
+                level: at.level,
+                position: at.pos,
+                accessible: at.side.is_none(),
+            }));
+        }
+    });
+    #[cfg(not(feature = "sdk-26-4"))]
     registrar.block_capability_before_game(&ITEMS, &skull, |host, at, _, _| {
         data(host, at.level, at.pos)?;
         Some(Box::new(Store {

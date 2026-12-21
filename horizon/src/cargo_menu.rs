@@ -236,6 +236,22 @@ pub(crate) fn register(registrar: &mut dyn mod_api::Registrar) {
     network_visuals::register(registrar);
     trash::register(registrar);
     let head = registrar.block_key("minecraft:player_wall_head");
+    #[cfg(feature = "sdk-26-4")]
+    registrar.block_capability_before_game(&ITEMS, &head, |level, _, side, _, entity, offer| {
+        let Some(entity) = entity.filter(|_| side.is_none()) else { return };
+        let Some(data) = super::resident_marker(level, entity) else { return };
+        if data.cargo.is_some() && matches!(
+            Component::for_item(&data.id),
+            Some(Component::CargoInput | Component::CargoOutput { advanced: true })
+        ) {
+            offer.offer(move |_, at| Box::new(FilterInventory {
+                level: at.level,
+                pos: at.pos,
+                entity,
+            }));
+        }
+    });
+    #[cfg(not(feature = "sdk-26-4"))]
     registrar.block_capability_before_game(&ITEMS, &head, |host, at, _, entity| {
         let entity = entity?;
         let data = block_data(host, at.level, at.pos)?;

@@ -806,6 +806,24 @@ pub(crate) fn register(registrar: &mut dyn mod_api::Registrar) {
     {
         let block = registrar.block_key(material);
         registrar.block_part(block, MachineDestruction);
+        #[cfg(feature = "sdk-26-4")]
+        registrar.block_capability_before_game(&ITEMS, &block, move |level, pos, _, _, entity, offer| {
+            let plain = network_runtime::is_plain_carrier(material);
+            if plain == entity.is_some() {
+                return;
+            }
+            let Some(dimension) = level.dimension_name() else { return };
+            let Some(machine) = network_runtime::saved_factory_identity(level, &dimension, pos, material)
+                .and_then(|id| placed_machine(&id, material))
+            else { return };
+            offer.offer(move |_, at| Box::new(MachineInventory {
+                storage: machine.storage(at.level, at.pos),
+                slot_keys: machine.slot_keys(),
+                // A sided lookup must also mask the backing vanilla inventory.
+                size: if at.side.is_none() { machine.slot_count() } else { 0 },
+            }));
+        });
+        #[cfg(not(feature = "sdk-26-4"))]
         registrar.block_capability_before_game(&ITEMS, &block, move |host, at, _, entity| {
             let id = network_runtime::factory_identity(host, at.level, at.pos)?;
             let machine = ElectricMachine::for_item(&id)
