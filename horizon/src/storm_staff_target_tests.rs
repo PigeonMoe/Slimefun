@@ -81,7 +81,6 @@ impl KeysBackend for CastHost {
         self.game.item_key_id(key)
     }
 }
-#[cfg(feature = "sdk-26-4")]
 impl mod_api::prelude::LevelsClientBackend for CastHost {}
 
 impl LevelsBackend for CastHost {

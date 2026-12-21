@@ -401,7 +401,6 @@ mod tests {
         messages: usize,
         titles: Vec<(String, String)>,
         title_times: Vec<[i32; 3]>,
-        #[cfg(feature = "sdk-26-4")]
         pending_subtitle: Option<Text>,
         permission: u8,
     }
@@ -418,7 +417,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "sdk-26-4")]
     impl PlayersHost for StudyHost {
         fn player(&self, uuid: u128) -> Option<PlayerRef> {
             let mut identity = FakeHost::new();
@@ -426,13 +424,9 @@ mod tests {
             identity.player(uuid)
         }
     }
-    #[cfg(feature = "sdk-26-4")]
     mod_api::impl_host_areas!(StudyHost, except(players));
-    #[cfg(not(feature = "sdk-26-4"))]
-    mod_api::impl_host_areas!(StudyHost);
     mod_api::impl_server_host_areas!(StudyHost, except(mod_state, menus, players));
     impl mod_api::prelude::PlayersServerHost for StudyHost {
-        #[cfg(feature = "sdk-26-4")]
         fn permission_query_read(
             &self,
             key: &mod_api::PermissionNode,
@@ -445,17 +439,6 @@ mod tests {
                 value: mod_api::PermissionValue::Boolean(self.permission > 0),
                 builtin: false,
             })
-        }
-        #[cfg(not(feature = "sdk-26-4"))]
-        fn permission_value(
-            &self,
-            key: &mod_api::PermissionKey,
-            target: mod_api::PermissionTarget,
-            _: &mod_api::PermissionContexts,
-        ) -> Result<mod_api::PermissionValue, mod_api::PermissionQueryError> {
-            assert_eq!(key.name, "slimefun.cheat.items");
-            assert!(matches!(target, mod_api::PermissionTarget::Online(_)));
-            Ok(mod_api::PermissionValue::Bool(self.permission > 0))
         }
     }
     mod_api::impl_backend_areas!(StudyHost, except(players));
@@ -534,30 +517,18 @@ mod tests {
             Ok(true)
         }
 
-        #[cfg(not(feature = "sdk-26-4"))]
-        fn player_title(
-            &mut self, _: PlayerRef, title: &Text, subtitle: &Text, times: [i32; 3],
-        ) -> Result<bool, TextFormError> {
-            self.title_times.push(times);
-            self.titles.push((title_line(title), title_line(subtitle)));
-            Ok(true)
-        }
-
-        #[cfg(feature = "sdk-26-4")]
         fn player_title_times(&mut self, _: PlayerRef, fade_in: i32, stay: i32, fade_out: i32) -> bool {
             assert_eq!(self.title_times.len(), self.titles.len());
             self.title_times.push([fade_in, stay, fade_out]);
             true
         }
 
-        #[cfg(feature = "sdk-26-4")]
         fn player_subtitle(&mut self, _: PlayerRef, subtitle: Text) -> Result<bool, TextFormError> {
             assert_eq!(self.title_times.len(), self.titles.len() + 1, "timing must precede subtitle");
             assert!(self.pending_subtitle.replace(subtitle).is_none());
             Ok(true)
         }
 
-        #[cfg(feature = "sdk-26-4")]
         fn player_title(&mut self, _: PlayerRef, title: Text) -> Result<bool, TextFormError> {
             let subtitle = self.pending_subtitle.take().expect("subtitle must precede title");
             self.titles.push((title_line(&title), title_line(&subtitle)));
@@ -645,7 +616,6 @@ mod tests {
             messages: 0,
             titles: vec![],
             title_times: vec![],
-            #[cfg(feature = "sdk-26-4")]
             pending_subtitle: None,
             permission: 0,
         };
@@ -740,7 +710,6 @@ mod tests {
             messages: 0,
             titles: vec![],
             title_times: vec![],
-            #[cfg(feature = "sdk-26-4")]
             pending_subtitle: None,
             permission: 0,
         };
@@ -801,7 +770,6 @@ mod tests {
             messages: 0,
             titles: vec![],
             title_times: vec![],
-            #[cfg(feature = "sdk-26-4")]
             pending_subtitle: None,
             permission: 0,
         };

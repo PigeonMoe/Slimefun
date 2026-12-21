@@ -168,9 +168,6 @@ mod tests {
 
     struct CommandHost {
         game: FakeHost,
-        #[cfg(not(feature = "sdk-26-4"))]
-        permissions: mod_api::__private::permission_service::PermissionService,
-        #[cfg(feature = "sdk-26-4")]
         permissions: crate::item_permissions::tests::PermissionService,
         admin: PlayerRef,
         target: PlayerRef,
@@ -194,7 +191,6 @@ mod tests {
         }
     }
     impl mod_api::prelude::PlayersServerHost for CommandHost {
-        #[cfg(feature = "sdk-26-4")]
         fn permission_query_read(
             &self,
             node: &mod_api::PermissionNode,
@@ -202,15 +198,6 @@ mod tests {
             _: &[mod_api::PermissionContext],
         ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
             self.permissions.answer(self, node, uuid)
-        }
-        #[cfg(not(feature = "sdk-26-4"))]
-        fn permission_value(
-            &self,
-            key: &mod_api::PermissionKey,
-            target: mod_api::PermissionTarget,
-            contexts: &mod_api::PermissionContexts,
-        ) -> Result<mod_api::PermissionValue, mod_api::PermissionQueryError> {
-            self.permissions.query_wire(self, key, target, contexts)
         }
     }
     mod_api::impl_host_areas!(CommandHost, except(players));

@@ -172,11 +172,6 @@ pub(super) fn open_ender(host: &mut dyn ServerHost, player: PlayerRef, stack: &I
         );
         return true;
     }
-    #[cfg(not(feature = "sdk-26-4"))]
-    let opened = player
-        .open_ender_chest_menu(host, mod_api::MenuReplace::CloseFirst)
-        .is_some();
-    #[cfg(feature = "sdk-26-4")]
     let opened = player.open_ender_chest(host);
     if opened {
         let _ = player.play_sound(

@@ -1,11 +1,11 @@
-# Slimefun for Horizon 26.3
+# Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。已发布版本为服务端 WebAssembly 预览，提供部分多方块机器。全量 1:1 移植仍在开发。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.33` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
 
 ## 安装
 
-1. 从同一预发布下载 `slimefun.hmod` 和 `horizon-wasm-std.wasm`，使用 `SHA256SUMS` 核对文件。使用该预发布标明的 PigeonMoe Horizon Fork 提交构建服务端，将配套的 `horizon-wasm-std.wasm` 放在游戏引擎可执行文件旁。
-2. 将文件放进服务端游戏目录的 `horizon-mods/`，在该游戏目录的 `horizon-mods.txt` 添加 `mod.slimefun:true`，然后重启。
+1. 使用同一构建产出的 `slimefun.hmod` 和 `horizon-wasm-std.wasm`，核对交付目录中的 `SHA256SUMS`。使用下方锁定的 PigeonMoe Horizon 引擎，将配套的 `horizon-wasm-std.wasm` 放在游戏引擎可执行文件旁。
+2. 将 `slimefun.hmod` 放进服务端游戏目录的 `horizon-mods/`，在该游戏目录的 `horizon-mods.txt` 添加 `mod.slimefun:true`，然后重启。
 3. 如使用 PigeonMoe Horizon Panel，将 [slimefun.toml](panel-plugins/slimefun.toml) 放进服务端实例目录的 `panel-plugins/`。启用面板后，该条目调用固定的 `slimefun status` 查询命令。
 
 ## 游戏内
@@ -118,11 +118,11 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 
 玩家可在指南设置中选择语言，选择会随玩家存档保存。选中服务器默认语言会清除个人选择。默认英文并自动读取客户端语言。服主可在 `[options]` 设置 `language = "zh-CN"`，并通过 `auto-detect-language = false` 统一默认显示。指南翻译保留原有物品名称和说明，已存物品的组件会继续随存档保存。
 
-旧预览已使用实际 26.3 客户端验证部分离线联机功能。本分支的新增功能仍在独立存档进行同服验收。
+旧预览曾使用 26.3 客户端验证部分离线联机功能。26.4.1 候选版仅做后台构建和测试。玩家使用能连接目标服务器的客户端即可，无需安装 Slimefun。当前未验证旧版客户端跨协议连接。
 
 ## 构建与检查
 
-准备 Rust 和 [PigeonMoe Horizon 服务端源码](https://github.com/PigeonMoe/horizon)。源码 checkout 需包含 `horizon/Cargo.toml` 钉住的 Mod API 提交。Horizon 的打包工具会使用其指定的 WebAssembly 编译工具链。
+从插件仓库根目录操作。准备包含 `horizon/Cargo.toml` 所列 `sdk` 提交的本地 PigeonMoe Horizon 源码，以下示例路径为 `../horizon`。复现本次构建时将引擎检出到该提交。公开的 26.3 分支缺少新版接口。工具链版本以引擎的 `tools/ci/rust-version` 为准，需要对应的 `rust-src` 和 `wasm32-unknown-unknown`。
 
 ```sh
 ./horizon/build.sh ../horizon test
@@ -134,19 +134,16 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 ```sh
 ./horizon/build.sh ../horizon-research probe-lib  # cargo check --lib
 ./horizon/build.sh ../horizon-research probe      # cargo check --tests
-./horizon/build.sh ../horizon probe-lib --sdk-26-4
-./horizon/build.sh ../horizon probe --sdk-26-4
 ```
 
 这两种模式只在临时副本里解析依赖，保留仓库中的 SDK 版本和 `Cargo.lock`，编译失败时返回非零状态。它们不执行测试或生成插件包。正式的 `check`、`test` 和 `build` 仍要求服务端源码包含指定的 SDK 提交。
 
-对 26.4.1 迁移分支预检时添加 `--sdk-26-4`，启用新版标题发送和测试宿主接口。省略该参数可检查原有实现。正式构建不接受这个选项。
-
-构建产物位于 `horizon/target/horizon-mod/slimefun.hmod`。如需自行生成匹配的 Wasm 标准库，在 Horizon 服务端源码目录用该目录的打包工具运行以下指令。预发布中的标准库也使用这条命令生成。
+`build` 会调用 Horizon 的打包工具检查包格式，并在 `horizon/target/horizon-mod/` 生成 `slimefun.hmod` 和配套的 `horizon-wasm-std.wasm`。如需验证真实包的安装扫描、编译、初始化和跨服档案读写，在插件仓库根目录执行以下后台测试。测试使用临时目录与模拟玩家。
 
 ```sh
-cargo build --locked -p cargo-horizon-mod
-target/debug/cargo-horizon-mod wasm-std target/horizon-wasm-std.wasm
+export HORIZON_SLIMEFUN_HMOD="$PWD/horizon/target/horizon-mod/slimefun.hmod"
+export HORIZON_WASM_STD="$PWD/horizon/target/horizon-mod/horizon-wasm-std.wasm"
+(cd ../horizon && cargo test --locked -p horizon-mod-wasm --features runtime-fixture --test pigeon_slimefun)
 ```
 
 Java 版源码和原有构建指令位于仓库根目录。

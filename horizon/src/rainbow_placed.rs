@@ -727,7 +727,6 @@ mod tests {
 
         struct PaneStates;
         impl BlockMetadata for PaneStates {
-            #[cfg(feature = "sdk-26-4")]
             fn visit_properties(
                 &self,
                 state: BlockStateRecord,

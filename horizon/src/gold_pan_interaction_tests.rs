@@ -85,7 +85,6 @@ impl ModStateServerHost for PanHost {
     }
 }
 
-#[cfg(feature = "sdk-26-4")]
 impl mod_api::prelude::LevelsClientBackend for PanHost {}
 
 impl LevelsBackend for PanHost {

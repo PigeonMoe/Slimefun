@@ -6,13 +6,10 @@ use std::{
 };
 
 use crate::command_permissions;
-#[cfg(feature = "sdk-26-4")]
 use mod_api::{
     NodeDefault, PermissionDeclaration as PermissionNodeRegistration, PermissionLevel,
     PermissionValueType,
 };
-#[cfg(not(feature = "sdk-26-4"))]
-use mod_api::{PermissionContexts, PermissionNodeRegistration, PermissionTarget};
 use mod_api::{PermissionNode, PlayerRef, ServerHost};
 
 #[derive(Default)]
@@ -88,7 +85,6 @@ impl ItemPermissions {
                 node,
                 command_permissions::GUIDE | command_permissions::SEARCH
             );
-            #[cfg(feature = "sdk-26-4")]
             out.push(PermissionNodeRegistration {
                 node: PermissionNode::new(node, PermissionValueType::Boolean),
                 default: NodeDefault::Level(if public {
@@ -97,17 +93,6 @@ impl ItemPermissions {
                     PermissionLevel::Moderators
                 }),
             });
-            #[cfg(not(feature = "sdk-26-4"))]
-            out.push(PermissionNodeRegistration::new(
-                &PermissionNode::<bool>::owned(node.to_owned()),
-                [],
-                move |host, player, _, _| {
-                    Ok(public
-                        || player
-                            .and_then(|p| p.permission_level(host))
-                            .is_some_and(|level| level > 0))
-                },
-            ));
         }
     }
 
@@ -137,19 +122,8 @@ impl ItemPermissions {
         id: &str,
     ) -> Option<BlockedItem> {
         let rule = self.0.read().unwrap().get(id).cloned()?;
-        #[cfg(feature = "sdk-26-4")]
         let allowed =
             valid_name(&rule.node) && command_permissions::allowed(host, player, &rule.node);
-        #[cfg(not(feature = "sdk-26-4"))]
-        let allowed = valid_name(&rule.node)
-            && matches!(
-                PermissionNode::<bool>::owned(rule.node.to_string()).query(
-                    host,
-                    PermissionTarget::Online(player),
-                    &PermissionContexts::default(),
-                ),
-                Ok(true)
-            );
         if allowed {
             None
         } else {
@@ -158,15 +132,8 @@ impl ItemPermissions {
     }
 }
 
-#[cfg(feature = "sdk-26-4")]
 fn valid_name(node: &str) -> bool {
     mod_api::check_node_name(node).is_ok()
-}
-
-#[cfg(not(feature = "sdk-26-4"))]
-fn valid_name(node: &str) -> bool {
-    !node.split('.').any(str::is_empty)
-        && !node.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 #[cfg(test)]
@@ -180,13 +147,6 @@ pub(crate) mod tests {
         prelude::{
             PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersHost, PlayersServerHost,
         },
-    };
-    #[cfg(not(feature = "sdk-26-4"))]
-    use mod_api::{
-        __private::permission_service::{
-            PermissionDefinition, PermissionHandler, PermissionQuery, PermissionService,
-        },
-        PermissionKey, PermissionQueryError,
     };
 
     #[derive(Default)]
@@ -238,7 +198,6 @@ pub(crate) mod tests {
         }
     }
     impl PlayersServerHost for World {
-        #[cfg(feature = "sdk-26-4")]
         fn permission_query_read(
             &self,
             node: &PermissionNode,
@@ -247,17 +206,6 @@ pub(crate) mod tests {
         ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
             self.queries.borrow_mut().push(node.name.clone());
             self.service.answer(self, node, uuid)
-        }
-        #[cfg(not(feature = "sdk-26-4"))]
-        fn permission_value(
-            &self,
-            key: &PermissionKey,
-            player: PermissionTarget,
-            contexts: &PermissionContexts,
-        ) -> Result<PermissionValue, PermissionQueryError> {
-            assert!(matches!(player, PermissionTarget::Online(_)));
-            self.queries.borrow_mut().push(key.name.clone());
-            self.service.query_wire(self, key, player, contexts)
         }
     }
     impl mod_api::prelude::ServicesServerHost for World {
@@ -276,78 +224,12 @@ pub(crate) mod tests {
     }
     mod_api::impl_backend_mut_areas!(World, except(players));
 
-    #[cfg(not(feature = "sdk-26-4"))]
-    struct GiveOnly;
-    #[cfg(not(feature = "sdk-26-4"))]
-    impl PermissionHandler for GiveOnly {
-        fn resolve(
-            &self,
-            node: &PermissionDefinition,
-            query: &PermissionQuery<'_>,
-        ) -> Result<PermissionValue, String> {
-            Ok(PermissionValue::Bool(
-                query.player.is_some() && node.key().name == "slimefun.cheat.items",
-            ))
-        }
-    }
-
-    #[cfg(not(feature = "sdk-26-4"))]
-    struct RefusingPolicy;
-    #[cfg(not(feature = "sdk-26-4"))]
-    impl PermissionHandler for RefusingPolicy {
-        fn resolve(
-            &self,
-            _: &PermissionDefinition,
-            _: &PermissionQuery<'_>,
-        ) -> Result<PermissionValue, String> {
-            Err("policy unavailable".into())
-        }
-    }
-
-    #[cfg(not(feature = "sdk-26-4"))]
-    pub(crate) fn registered(rules: &ItemPermissions, policy: Option<&str>) -> PermissionService {
-        let mut service = PermissionService::default();
-        service
-            .open(
-                policy,
-                |factories| {
-                    factories
-                        .register("policy", "fixture.give", |_| Ok(Box::new(GiveOnly)))
-                        .map_err(|error| format!("{error:?}"))?;
-                    factories
-                        .register("policy", "fixture.policy", |_| Ok(Box::new(RefusingPolicy)))
-                        .map_err(|error| format!("{error:?}"))
-                },
-                |registry| {
-                    let mut declarations = Vec::new();
-                    rules.register(&mut declarations);
-                    for node in declarations {
-                        registry
-                            .register_wire("slimefun", node.key, node.contexts, move |query| {
-                                node.default.resolve(
-                                    query.host,
-                                    query.player,
-                                    query.uuid,
-                                    query.contexts,
-                                )
-                            })
-                            .map_err(|error| format!("{error:?}"))?;
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
-        service
-    }
-
-    #[cfg(feature = "sdk-26-4")]
     #[derive(Default)]
     pub(crate) struct PermissionService {
         rules: BTreeMap<PermissionNode, NodeDefault>,
         policy: Option<String>,
     }
 
-    #[cfg(feature = "sdk-26-4")]
     impl PermissionService {
         pub(crate) fn answer(
             &self,
@@ -375,7 +257,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(feature = "sdk-26-4")]
     pub(crate) fn registered(rules: &ItemPermissions, policy: Option<&str>) -> PermissionService {
         let mut declarations = Vec::new();
         rules.register(&mut declarations);

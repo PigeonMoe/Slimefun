@@ -40,6 +40,7 @@ pub(crate) struct BackpackId {
 }
 
 impl BackpackId {
+    #[cfg(test)]
     pub(crate) fn storage_key(self) -> String {
         self.storage_key_for(None)
     }

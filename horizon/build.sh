@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 3 ]]; then
-    echo "Usage: $0 HORIZON_CHECKOUT [check|test|build|probe|probe-lib] [--sdk-26-4]" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+    echo "Usage: $0 HORIZON_CHECKOUT [check|test|build|probe|probe-lib]" >&2
     exit 2
 fi
 
@@ -16,11 +16,6 @@ case "$mode" in
     probe-lib) probe_target=--lib ;;
     *) echo "Unknown mode: $mode" >&2; exit 2 ;;
 esac
-
-if [[ $# == 3 && ( -z "$probe_target" || "$3" != --sdk-26-4 ) ]]; then
-    echo "Only probe and probe-lib accept the optional --sdk-26-4 flag." >&2
-    exit 2
-fi
 
 pin=$(sed -nE 's/^sdk = "([[:xdigit:]]{40})"$/\1/p' "$source_dir/Cargo.toml")
 if [[ -n "$probe_target" ]]; then
@@ -59,13 +54,8 @@ if [[ -n "$probe_target" ]]; then
     sdk_dir=$(printf '%s' "$game_dir" | sed 's/["\\]/\\&/g; s/[&\\#]/\\&/g')
     sed "s#\.horizon/sdk/crates/horizon-mod-api#$sdk_dir/crates/horizon-mod-api#g" \
         "$source_dir/Cargo.toml" > "$work/Cargo.toml"
-    if [[ $# == 3 ]]; then
-        set -- --features sdk-26-4
-    else
-        set --
-    fi
     CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$stage_dir/sdk-probe"} \
-        cargo check "$probe_target" --manifest-path "$work/Cargo.toml" "$@"
+        cargo check "$probe_target" --manifest-path "$work/Cargo.toml"
     exit 0
 fi
 
@@ -84,12 +74,17 @@ case "$mode" in
         tool_dir=$(cd -- "$tool_dir" && pwd)
         CARGO_TARGET_DIR="$tool_dir" cargo build \
             --manifest-path "$game_dir/Cargo.toml" --locked -p cargo-horizon-mod
+        tool="$tool_dir/debug/cargo-horizon-mod"
         (
             cd -- "$work"
-            "$tool_dir/debug/cargo-horizon-mod" build --wasm
+            "$tool" build --wasm
+            "$tool" check target/horizon-mod/slimefun.hmod --json
+            "$tool" wasm-std target/horizon-mod/horizon-wasm-std.wasm
         )
         install -d "$source_dir/target/horizon-mod"
-        install -m 0644 "$work/target/horizon-mod/slimefun.hmod" \
-            "$source_dir/target/horizon-mod/slimefun.hmod"
+        for file in slimefun.hmod horizon-wasm-std.wasm; do
+            install -m 0644 "$work/target/horizon-mod/$file" \
+                "$source_dir/target/horizon-mod/$file"
+        done
         ;;
 esac

@@ -25,8 +25,6 @@ use mod_api::{
     },
     testing::FakeHost,
 };
-#[cfg(not(feature = "sdk-26-4"))]
-use mod_api::{PermissionContexts, PermissionKey, PermissionQueryError, PermissionTarget};
 use serde_json::{Value, json};
 
 const AT: [i32; 3] = [4, 64, 9];
@@ -193,7 +191,6 @@ impl PlayersHost for CraftHost {
     }
 }
 impl PlayersServerHost for CraftHost {
-    #[cfg(feature = "sdk-26-4")]
     fn permission_query_read(
         &self,
         key: &mod_api::PermissionNode,
@@ -213,27 +210,6 @@ impl PlayersServerHost for CraftHost {
             value: PermissionValue::Boolean(false),
             builtin: false,
         })
-    }
-    #[cfg(not(feature = "sdk-26-4"))]
-    fn permission_value(
-        &self,
-        key: &PermissionKey,
-        target: PermissionTarget,
-        _: &PermissionContexts,
-    ) -> Result<PermissionValue, PermissionQueryError> {
-        assert_eq!(key.name, "test.original_output");
-        assert_eq!(
-            target,
-            PermissionTarget::Online(self.game.player(1).unwrap())
-        );
-        assert_eq!(
-            self.calls.len(),
-            1,
-            "the edit event must run before the query"
-        );
-        self.permission_queries
-            .set(self.permission_queries.get() + 1);
-        Ok(PermissionValue::Bool(false))
     }
 
     fn player_frozen_handover(&self, owner: u128) -> Option<u128> {
@@ -282,7 +258,6 @@ impl LevelsHost for CraftHost {
     }
 }
 
-#[cfg(feature = "sdk-26-4")]
 impl mod_api::prelude::LevelsClientBackend for CraftHost {}
 
 impl LevelsBackend for CraftHost {

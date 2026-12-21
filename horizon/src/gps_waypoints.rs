@@ -383,7 +383,6 @@ mod tests {
             *self.data.lock().unwrap() = Some(bytes.to_vec());
             Ok(())
         }
-        #[cfg(feature = "sdk-26-4")]
         fn delete(&self, file: &ConfigPath) -> Result<(), ConfigFileError> {
             if matches!(file.as_str(), "" | "waypoints") {
                 return Err(ConfigFileError::NotAFile);

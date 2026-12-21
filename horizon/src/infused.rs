@@ -381,7 +381,6 @@ mod tests {
     mod_api::impl_backend_areas!(Drops, except(entities, item_entities, levels));
     mod_api::impl_backend_mut_areas!(Drops, except(entities));
 
-    #[cfg(feature = "sdk-26-4")]
     impl mod_api::prelude::LevelsClientBackend for Drops {}
 
     impl LevelsBackend for Drops {

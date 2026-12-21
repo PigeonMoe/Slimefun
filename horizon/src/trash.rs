@@ -212,7 +212,6 @@ pub(super) fn registered(host: &mut dyn ServerHost, level: LevelRef, pos: Positi
 pub(super) fn register(registrar: &mut dyn Registrar) {
     for material in ["minecraft:player_head", "minecraft:player_wall_head"] {
         let key = registrar.block_key(material);
-        #[cfg(feature = "sdk-26-4")]
         registrar.block_capability_before_game(&ITEMS, &key, |level, _, side, _, entity, offer| {
             let Some(entity) = entity.filter(|_| side.is_none()) else { return };
             if super::resident_marker(level, entity).is_some_and(|data| data.id == TRASH_CAN_BLOCK.id()) {
@@ -222,17 +221,6 @@ pub(super) fn register(registrar: &mut dyn Registrar) {
                     entity,
                 }));
             }
-        });
-        #[cfg(not(feature = "sdk-26-4"))]
-        registrar.block_capability_before_game(&ITEMS, &key, |host, at, _, entity| {
-            let entity = entity?;
-            (at.side.is_none() && registered(host, at.level, at.pos)).then_some(Box::new(
-                TrashInventory {
-                    level: at.level,
-                    pos: at.pos,
-                    entity,
-                },
-            ))
         });
     }
 }

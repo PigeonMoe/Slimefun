@@ -1,19 +1,15 @@
 [package]
 name = "slimefun-horizon"
-version = "0.1.0-dev.32"
+version = "0.1.0-dev.33"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
 [package.metadata.horizon]
-sdk = "50888ff4785835889760a3e904dacd22310e9121"
+sdk = "0e5f5ae73e4358819f3cc49d4ae9c8b8b0c7aec5"
 
 [lib]
 crate-type = ["rlib", "cdylib"]
-
-[features]
-# Opt in only when checking against the 26.4 SDK. The release still uses 26.3.
-sdk-26-4 = []
 
 [dependencies]
 base64 = "0.22"

@@ -370,14 +370,20 @@ pub(crate) fn with_archive<T>(
 
 #[derive(Debug)]
 pub(crate) struct StagedProfile {
+    #[cfg(test)]
     pub(crate) owner: u128,
     pub(crate) player_data: Compound,
+    #[cfg(test)]
     pub(crate) guide_issued: bool,
+    #[cfg(test)]
     pub(crate) unknown_researches: BTreeSet<String>,
+    #[cfg(test)]
     pub(crate) unknown_legacy_researches: BTreeSet<i32>,
+    #[cfg(test)]
     backpack_records: BTreeMap<u32, Compound>,
 }
 
+#[cfg(test)]
 impl StagedProfile {
     /// Project the owner-wide replacement onto the current map, read under the
     /// coordinator's commit fence. Do not reuse a map read before staging or
@@ -440,7 +446,9 @@ fn stage_apply_with_decoder(
     bytes: &[u8],
     mut decode: impl FnMut(&[u8]) -> Option<ItemStack>,
 ) -> Result<StagedProfile, String> {
-    let mut profile = Profile::decode(owner, bytes)?;
+    let profile = Profile::decode(owner, bytes)?;
+    #[cfg(test)]
+    let mut profile = profile;
     let mut saved_researches = profile.slimefun_researches();
     // A disabled topic is opaque in transit, but an explicit earned key can
     // also be retained locally if the administrator later enables the topic.
@@ -450,6 +458,9 @@ fn stage_apply_with_decoder(
     let player_data =
         research::stage_replacement(base_player_data, &saved_researches, profile.guide_issued)?;
 
+    // Validate every bag. The production player reads its committed sidecar by
+    // generation. Only the projection tests need a second copy of all bag records.
+    #[cfg(test)]
     let mut backpack_records = BTreeMap::new();
     for (number, slots) in profile.backpacks {
         let staged = backpacks::stage_snapshot_bag(
@@ -458,20 +469,29 @@ fn stage_apply_with_decoder(
             slots.iter().map(Cow::as_ref),
             &mut decode,
         )?;
+        #[cfg(test)]
         backpack_records.insert(number, staged);
+        #[cfg(not(test))]
+        drop(staged);
     }
     // Resolve matches against the full incoming legacy set first, so every
     // registered research sharing a historical number acquires the unlock.
+    #[cfg(test)]
     for (id, legacy) in paper_researches().filter(|(id, _)| research::policy::registered(id)) {
         profile.researches.remove(&format!("slimefun:{id}"));
         profile.legacy_researches.remove(&legacy);
     }
     Ok(StagedProfile {
+        #[cfg(test)]
         owner,
         player_data,
+        #[cfg(test)]
         guide_issued: profile.guide_issued,
+        #[cfg(test)]
         unknown_researches: profile.researches,
+        #[cfg(test)]
         unknown_legacy_researches: profile.legacy_researches,
+        #[cfg(test)]
         backpack_records,
     })
 }

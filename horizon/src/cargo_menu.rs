@@ -236,7 +236,6 @@ pub(crate) fn register(registrar: &mut dyn mod_api::Registrar) {
     network_visuals::register(registrar);
     trash::register(registrar);
     let head = registrar.block_key("minecraft:player_wall_head");
-    #[cfg(feature = "sdk-26-4")]
     registrar.block_capability_before_game(&ITEMS, &head, |level, _, side, _, entity, offer| {
         let Some(entity) = entity.filter(|_| side.is_none()) else { return };
         let Some(data) = super::resident_marker(level, entity) else { return };
@@ -250,23 +249,6 @@ pub(crate) fn register(registrar: &mut dyn mod_api::Registrar) {
                 entity,
             }));
         }
-    });
-    #[cfg(not(feature = "sdk-26-4"))]
-    registrar.block_capability_before_game(&ITEMS, &head, |host, at, _, entity| {
-        let entity = entity?;
-        let data = block_data(host, at.level, at.pos)?;
-        let component = Component::for_item(&data.id)?;
-        let filters = matches!(
-            component,
-            Component::CargoInput | Component::CargoOutput { advanced: true }
-        );
-        (filters && at.side.is_none() && data.cargo.is_some()).then_some(Box::new(
-            FilterInventory {
-                level: at.level,
-                pos: at.pos,
-                entity,
-            },
-        ))
     });
 }
 

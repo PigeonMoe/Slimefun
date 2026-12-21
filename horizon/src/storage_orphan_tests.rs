@@ -47,7 +47,6 @@ mod_api::impl_server_host_areas!(OrphanHost, except(config, items, mod_state));
 mod_api::impl_backend_areas!(OrphanHost, except(levels, keys));
 impl mod_api::Backend for OrphanHost {}
 
-#[cfg(feature = "sdk-26-4")]
 impl mod_api::prelude::LevelsClientBackend for OrphanHost {}
 
 impl LevelsBackend for OrphanHost {
@@ -157,7 +156,6 @@ impl ConfigFiles for OrphanHost {
         Ok(())
     }
 
-    #[cfg(feature = "sdk-26-4")]
     fn delete(&self, file: &ConfigPath) -> Result<(), ConfigFileError> {
         let mut files = self.1.files.lock().unwrap();
         let name = file.as_str();

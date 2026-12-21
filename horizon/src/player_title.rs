@@ -10,11 +10,6 @@ pub(crate) fn show(
     subtitle: Text,
     times: [i32; 3],
 ) -> Result<bool, TextFormError> {
-    #[cfg(not(feature = "sdk-26-4"))]
-    {
-        player.title(host, &title, &subtitle, times)
-    }
-    #[cfg(feature = "sdk-26-4")]
     {
         // The final title displays the client's last timings and subtitle. Validate
         // both components first, then stop on the first refused or stale write.

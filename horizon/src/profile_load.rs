@@ -318,7 +318,6 @@ mod dispatch_tests {
             Ok(())
         }
 
-        #[cfg(feature = "sdk-26-4")]
         fn delete(&self, path: &ConfigPath) -> Result<(), ConfigFileError> {
             if matches!(path.as_str(), "" | "waypoints") {
                 return Err(ConfigFileError::NotAFile);
