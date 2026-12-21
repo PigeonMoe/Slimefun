@@ -385,6 +385,9 @@ mod tests {
     mod_api::impl_server_host_areas!(ClockHost);
     mod_api::impl_backend_areas!(ClockHost, except(levels));
 
+    #[cfg(feature = "sdk-26-4")]
+    impl mod_api::prelude::LevelsClientBackend for ClockHost {}
+
     impl LevelsBackend for ClockHost {
         fn dimension_key_id(&self, key: DimensionKey) -> Option<String> {
             (key == self.level.level().dimension()).then(|| self.dimension.into())

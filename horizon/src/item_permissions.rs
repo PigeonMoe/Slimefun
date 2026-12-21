@@ -6,10 +6,14 @@ use std::{
 };
 
 use crate::command_permissions;
+#[cfg(feature = "sdk-26-4")]
 use mod_api::{
-    PermissionContexts, PermissionNode, PermissionNodeRegistration, PermissionTarget, PlayerRef,
-    ServerHost,
+    NodeDefault, PermissionDeclaration as PermissionNodeRegistration, PermissionLevel,
+    PermissionValueType,
 };
+#[cfg(not(feature = "sdk-26-4"))]
+use mod_api::{PermissionContexts, PermissionNodeRegistration, PermissionTarget};
+use mod_api::{PermissionNode, PlayerRef, ServerHost};
 
 #[derive(Default)]
 pub(crate) struct ItemPermissions(RwLock<BTreeMap<String, Rule>>);
@@ -84,6 +88,16 @@ impl ItemPermissions {
                 node,
                 command_permissions::GUIDE | command_permissions::SEARCH
             );
+            #[cfg(feature = "sdk-26-4")]
+            out.push(PermissionNodeRegistration {
+                node: PermissionNode::new(node, PermissionValueType::Boolean),
+                default: NodeDefault::Level(if public {
+                    PermissionLevel::All
+                } else {
+                    PermissionLevel::Moderators
+                }),
+            });
+            #[cfg(not(feature = "sdk-26-4"))]
             out.push(PermissionNodeRegistration::new(
                 &PermissionNode::<bool>::owned(node.to_owned()),
                 [],
@@ -123,6 +137,10 @@ impl ItemPermissions {
         id: &str,
     ) -> Option<BlockedItem> {
         let rule = self.0.read().unwrap().get(id).cloned()?;
+        #[cfg(feature = "sdk-26-4")]
+        let allowed =
+            valid_name(&rule.node) && command_permissions::allowed(host, player, &rule.node);
+        #[cfg(not(feature = "sdk-26-4"))]
         let allowed = valid_name(&rule.node)
             && matches!(
                 PermissionNode::<bool>::owned(rule.node.to_string()).query(
@@ -140,6 +158,12 @@ impl ItemPermissions {
     }
 }
 
+#[cfg(feature = "sdk-26-4")]
+fn valid_name(node: &str) -> bool {
+    mod_api::check_node_name(node).is_ok()
+}
+
+#[cfg(not(feature = "sdk-26-4"))]
 fn valid_name(node: &str) -> bool {
     !node.split('.').any(str::is_empty)
         && !node.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -150,17 +174,19 @@ pub(crate) mod tests {
     use super::*;
     use crate::guide::Guide;
     use mod_api::{
-        __private::{
-            game::{BackendMutRefOf, BackendRefOf, player_ref},
-            permission_service::{
-                PermissionDefinition, PermissionHandler, PermissionQuery, PermissionService,
-            },
-        },
-        Backend, BackendMut, BackendMutRef, BackendRef, Compound, EntityRef, Host, PermissionKey,
-        PermissionQueryError, PermissionValue, Tag, Text, TextFormError, WorldEpoch,
+        __private::game::{BackendMutRefOf, BackendRefOf, player_ref},
+        Backend, BackendMut, BackendMutRef, BackendRef, Compound, EntityRef, Host, PermissionValue,
+        Tag, Text, TextFormError, WorldEpoch,
         prelude::{
             PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersHost, PlayersServerHost,
         },
+    };
+    #[cfg(not(feature = "sdk-26-4"))]
+    use mod_api::{
+        __private::permission_service::{
+            PermissionDefinition, PermissionHandler, PermissionQuery, PermissionService,
+        },
+        PermissionKey, PermissionQueryError,
     };
 
     #[derive(Default)]
@@ -212,6 +238,17 @@ pub(crate) mod tests {
         }
     }
     impl PlayersServerHost for World {
+        #[cfg(feature = "sdk-26-4")]
+        fn permission_query_read(
+            &self,
+            node: &PermissionNode,
+            uuid: u128,
+            _: &[mod_api::PermissionContext],
+        ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+            self.queries.borrow_mut().push(node.name.clone());
+            self.service.answer(self, node, uuid)
+        }
+        #[cfg(not(feature = "sdk-26-4"))]
         fn permission_value(
             &self,
             key: &PermissionKey,
@@ -239,7 +276,9 @@ pub(crate) mod tests {
     }
     mod_api::impl_backend_mut_areas!(World, except(players));
 
+    #[cfg(not(feature = "sdk-26-4"))]
     struct GiveOnly;
+    #[cfg(not(feature = "sdk-26-4"))]
     impl PermissionHandler for GiveOnly {
         fn resolve(
             &self,
@@ -252,7 +291,9 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(not(feature = "sdk-26-4"))]
     struct RefusingPolicy;
+    #[cfg(not(feature = "sdk-26-4"))]
     impl PermissionHandler for RefusingPolicy {
         fn resolve(
             &self,
@@ -263,6 +304,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(not(feature = "sdk-26-4"))]
     pub(crate) fn registered(rules: &ItemPermissions, policy: Option<&str>) -> PermissionService {
         let mut service = PermissionService::default();
         service
@@ -295,6 +337,60 @@ pub(crate) mod tests {
                 },
             )
             .unwrap();
+        service
+    }
+
+    #[cfg(feature = "sdk-26-4")]
+    #[derive(Default)]
+    pub(crate) struct PermissionService {
+        rules: BTreeMap<PermissionNode, NodeDefault>,
+        policy: Option<String>,
+    }
+
+    #[cfg(feature = "sdk-26-4")]
+    impl PermissionService {
+        pub(crate) fn answer(
+            &self,
+            host: &dyn ServerHost,
+            node: &PermissionNode,
+            uuid: u128,
+        ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+            use mod_api::{PermissionError, PermissionRead};
+            let player = host.player(uuid).ok_or(PermissionError::UnknownPlayer)?;
+            let default = self.rules.get(node).ok_or(PermissionError::Unregistered)?;
+            let grant = match self.policy.as_deref() {
+                Some("fixture.give") => node.name == "slimefun.cheat.items",
+                Some(_) => return Err(PermissionError::HandlerFailed),
+                None => match default {
+                    NodeDefault::Level(level) => player
+                        .permission_level(host)
+                        .is_some_and(|actual| actual >= level.level()),
+                    _ => return Err(PermissionError::WrongType),
+                },
+            };
+            Ok(PermissionRead {
+                value: PermissionValue::Boolean(grant),
+                builtin: self.policy.is_none(),
+            })
+        }
+    }
+
+    #[cfg(feature = "sdk-26-4")]
+    pub(crate) fn registered(rules: &ItemPermissions, policy: Option<&str>) -> PermissionService {
+        let mut declarations = Vec::new();
+        rules.register(&mut declarations);
+        let mut service = PermissionService {
+            policy: policy.map(str::to_owned),
+            ..Default::default()
+        };
+        for declaration in declarations {
+            assert!(
+                service
+                    .rules
+                    .insert(declaration.node, declaration.default)
+                    .is_none()
+            );
+        }
         service
     }
 

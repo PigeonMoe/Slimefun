@@ -280,7 +280,7 @@ fn shockwave(host: &mut dyn ServerHost, player: PlayerRef, level: LevelRef) -> O
             (level.block_state(host, ground), level.block(host, ground))
         {
             if let Some(appearance) = host.block_state_default(material) {
-                level.block_break_effect(host, ground, appearance);
+                let _ = level.block_break_effect(host, ground, appearance);
             }
             let [x, y, z] = ground;
             if matches!(

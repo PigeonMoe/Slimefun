@@ -956,7 +956,7 @@ fn harvest(
         Ok(true)
     });
     if result == Ok(true) {
-        level.block_break_effect(host, target, old);
+        let _ = level.block_break_effect(host, target, old);
     }
 }
 
@@ -1193,6 +1193,9 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sdk-26-4")]
+    impl mod_api::prelude::LevelsClientBackend for AndroidHost {}
+
     impl LevelsBackend for AndroidHost {
         fn dimension_key_id(&self, _: DimensionKey) -> Option<String> {
             Some("minecraft:overworld".into())
@@ -1276,12 +1279,26 @@ mod tests {
             Ok(true)
         }
 
+        #[cfg(not(feature = "sdk-26-4"))]
         fn level_block_break_effect(&mut self, _: LevelRef, pos: Position, _: BlockState) -> bool {
             if self.farm.is_some() {
                 assert_eq!(pos, self.target_at);
                 self.trace.get_mut().push("effect");
             }
             true
+        }
+        #[cfg(feature = "sdk-26-4")]
+        fn level_block_break_effect(
+            &mut self,
+            _: LevelRef,
+            pos: Position,
+            _: BlockState,
+        ) -> Result<(), mod_api::LevelWriteError> {
+            if self.farm.is_some() {
+                assert_eq!(pos, self.target_at);
+                self.trace.get_mut().push("effect");
+            }
+            Ok(())
         }
     }
 

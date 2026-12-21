@@ -640,6 +640,16 @@ impl Hooks for Slimefun {
         ));
     }
 
+    #[cfg(feature = "sdk-26-4")]
+    fn permission_gather_server_nodes(
+        &self,
+        _: &dyn ServerHost,
+        event: &mut mod_api::PermissionGatherServerNodesEvent<'_>,
+    ) {
+        self.guide.item_permissions.register(event.nodes);
+    }
+
+    #[cfg(not(feature = "sdk-26-4"))]
     fn permission_gather_nodes(
         &self, _: &dyn ServerHost, event: &mut mod_api::PermissionGatherNodesEvent<'_>,
     ) {
@@ -3231,6 +3241,9 @@ mod tests {
                     .unwrap()
             }
         }
+        #[cfg(feature = "sdk-26-4")]
+        impl mod_api::prelude::LevelsClientBackend for Fixture {}
+
         impl LevelsBackend for Fixture {
             fn level_in_place(&self, level: LevelRef) -> bool {
                 self.level == level

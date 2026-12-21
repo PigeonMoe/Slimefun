@@ -97,7 +97,7 @@ pub(crate) fn dig(
         Ok(())
     });
     if removed.is_ok() {
-        level.block_break_effect(host, target, old);
+        let _ = level.block_break_effect(host, target, old);
         if retained {
             generator_effect(host, level, target);
         }

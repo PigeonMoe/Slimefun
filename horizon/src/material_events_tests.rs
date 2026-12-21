@@ -302,6 +302,9 @@ impl PlayersBackendMut for EventHost {
         true
     }
 }
+#[cfg(feature = "sdk-26-4")]
+impl mod_api::prelude::LevelsClientBackend for EventHost {}
+
 impl LevelsBackend for EventHost {
     fn dimension_key_id(&self, _: DimensionKey) -> Option<String> {
         Some(WORLD.into())
@@ -377,10 +380,22 @@ impl LevelsBackendMut for EventHost {
         self.trace.push("ordinary explosion");
         Ok(vec![FIRST, SECOND, LOCKED])
     }
+    #[cfg(not(feature = "sdk-26-4"))]
     fn level_block_break_effect(&mut self, _: LevelRef, pos: [i32; 3], _: BlockState) -> bool {
         assert_eq!(pos, TARGET);
         self.trace.push("placement effect");
         true
+    }
+    #[cfg(feature = "sdk-26-4")]
+    fn level_block_break_effect(
+        &mut self,
+        _: LevelRef,
+        pos: [i32; 3],
+        _: BlockState,
+    ) -> Result<(), mod_api::LevelWriteError> {
+        assert_eq!(pos, TARGET);
+        self.trace.push("placement effect");
+        Ok(())
     }
     fn level_set_block(
         &mut self,

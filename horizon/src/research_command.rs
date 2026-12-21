@@ -168,7 +168,10 @@ mod tests {
 
     struct CommandHost {
         game: FakeHost,
+        #[cfg(not(feature = "sdk-26-4"))]
         permissions: mod_api::__private::permission_service::PermissionService,
+        #[cfg(feature = "sdk-26-4")]
+        permissions: crate::item_permissions::tests::PermissionService,
         admin: PlayerRef,
         target: PlayerRef,
         messages: Vec<(PlayerRef, Text)>,
@@ -191,6 +194,16 @@ mod tests {
         }
     }
     impl mod_api::prelude::PlayersServerHost for CommandHost {
+        #[cfg(feature = "sdk-26-4")]
+        fn permission_query_read(
+            &self,
+            node: &mod_api::PermissionNode,
+            uuid: u128,
+            _: &[mod_api::PermissionContext],
+        ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+            self.permissions.answer(self, node, uuid)
+        }
+        #[cfg(not(feature = "sdk-26-4"))]
         fn permission_value(
             &self,
             key: &mod_api::PermissionKey,

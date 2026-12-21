@@ -85,7 +85,7 @@ pub(crate) fn apply(host: &mut dyn ServerHost, event: &PlayerFallReactionPostEve
         if let Some(material) = level.block(host, pos)
             && let Some(state) = host.block_state_default(material)
         {
-            level.block_break_effect(host, pos, state);
+            let _ = level.block_break_effect(host, pos, state);
         }
     }
 }

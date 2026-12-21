@@ -418,9 +418,35 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sdk-26-4")]
+    impl PlayersHost for StudyHost {
+        fn player(&self, uuid: u128) -> Option<PlayerRef> {
+            let mut identity = FakeHost::new();
+            identity.join(1, 100);
+            identity.player(uuid)
+        }
+    }
+    #[cfg(feature = "sdk-26-4")]
+    mod_api::impl_host_areas!(StudyHost, except(players));
+    #[cfg(not(feature = "sdk-26-4"))]
     mod_api::impl_host_areas!(StudyHost);
     mod_api::impl_server_host_areas!(StudyHost, except(mod_state, menus, players));
     impl mod_api::prelude::PlayersServerHost for StudyHost {
+        #[cfg(feature = "sdk-26-4")]
+        fn permission_query_read(
+            &self,
+            key: &mod_api::PermissionNode,
+            uuid: u128,
+            _: &[mod_api::PermissionContext],
+        ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+            assert_eq!(key.name, "slimefun.cheat.items");
+            assert_eq!(uuid, 1);
+            Ok(mod_api::PermissionRead {
+                value: mod_api::PermissionValue::Boolean(self.permission > 0),
+                builtin: false,
+            })
+        }
+        #[cfg(not(feature = "sdk-26-4"))]
         fn permission_value(
             &self,
             key: &mod_api::PermissionKey,

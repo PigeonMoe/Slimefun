@@ -47,6 +47,9 @@ mod_api::impl_server_host_areas!(OrphanHost, except(config, items, mod_state));
 mod_api::impl_backend_areas!(OrphanHost, except(levels, keys));
 impl mod_api::Backend for OrphanHost {}
 
+#[cfg(feature = "sdk-26-4")]
+impl mod_api::prelude::LevelsClientBackend for OrphanHost {}
+
 impl LevelsBackend for OrphanHost {
     fn dimension_key_id(&self, key: DimensionKey) -> Option<String> {
         (key == self.0.level.level().dimension()).then(|| "minecraft:overworld".into())

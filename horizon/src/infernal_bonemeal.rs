@@ -130,7 +130,7 @@ pub(crate) fn use_on(
         return Flow::Continue;
     }
     if let Some(redstone) = host.block_state_id("minecraft:redstone_block") {
-        level.block_break_effect(host, pos, redstone);
+        let _ = level.block_break_effect(host, pos, redstone);
     }
     *event.cancellation_result = InteractionResult::Consume;
     Flow::Cancel

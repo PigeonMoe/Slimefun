@@ -80,7 +80,7 @@ pub(crate) fn chop(
     };
 
     if let Some(old) = level.block_state(host, log) {
-        level.block_break_effect(host, log, old);
+        let _ = level.block_break_effect(host, log, old);
         if level.allow_device_breaking(host, owner, log) {
             let kind = old.block().id(host);
             let sapling = (log[1] == target[1]).then(|| sapling(&kind)).flatten();
@@ -121,7 +121,7 @@ pub(crate) fn chop(
                 Ok(())
             });
             if result.is_ok() {
-                level.block_break_effect(host, log, old);
+                let _ = level.block_break_effect(host, log, old);
                 if let Some((item, _)) = sapling.filter(|_| !plant)
                     && let Some(stack) = Kind::Vanilla(item).stack(host, 1)
                 {

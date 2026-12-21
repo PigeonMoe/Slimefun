@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Paper's player command gates. Item configuration can reference these same nodes.
-use mod_api::{PermissionContexts, PermissionNode, PermissionTarget, PlayerRef, ServerHost};
+#[cfg(not(feature = "sdk-26-4"))]
+use mod_api::{PermissionContexts, PermissionNode, PermissionTarget};
+use mod_api::{PlayerRef, ServerHost};
 
 pub(crate) const GUIDE: &str = "slimefun.command.guide";
 pub(crate) const SEARCH: &str = "slimefun.command.search";
@@ -33,6 +35,23 @@ pub(crate) const NODES: &[&str] = &[
     DEBUGGING,
 ];
 
+#[cfg(feature = "sdk-26-4")]
+pub(crate) fn allowed(host: &dyn ServerHost, player: PlayerRef, node: &str) -> bool {
+    use mod_api::{PermissionNode, PermissionRead, PermissionValue, PermissionValueType};
+    if host.player(player.uuid()) != Some(player) {
+        return false;
+    }
+    let node = PermissionNode::new(node, PermissionValueType::Boolean);
+    matches!(
+        host.permission_query_read(&node, player.uuid(), &[]),
+        Ok(PermissionRead {
+            value: PermissionValue::Boolean(true),
+            ..
+        })
+    )
+}
+
+#[cfg(not(feature = "sdk-26-4"))]
 pub(crate) fn allowed(host: &dyn ServerHost, player: PlayerRef, node: &'static str) -> bool {
     matches!(
         PermissionNode::<bool>::new(node).query(

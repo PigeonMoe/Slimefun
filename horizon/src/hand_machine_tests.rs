@@ -14,9 +14,8 @@ use mod_api::{
     },
     AttachmentStore, BackendMutRef, BackendRef, BlockEntityRef, BlockKey, BlockSide, BlockState,
     BlockStateRecord, BlockUpdateFlags, Compound, DimensionKey, EntityRef, ItemKey, LegacyRandom,
-    LevelWriteError, PermissionContexts, PermissionKey, PermissionQueryError, PermissionTarget,
-    PermissionValue, RandomSource, RegistryEntry, ScheduleError, ScheduledTaskEvent,
-    StackWriteError, Tag, TaskId, TextFormError, Transaction, TransactionSeal,
+    LevelWriteError, PermissionValue, RandomSource, RegistryEntry, ScheduleError,
+    ScheduledTaskEvent, StackWriteError, Tag, TaskId, TextFormError, Transaction, TransactionSeal,
     prelude::{
         BlockEntitiesBackend, BlockEntitiesHost, BlockStatesHost, ConfigHost, EntitiesHost,
         ItemsBackend, ItemsBackendMut, ItemsHost, ItemsServerHost, KeysBackend, KeysHost,
@@ -26,6 +25,8 @@ use mod_api::{
     },
     testing::FakeHost,
 };
+#[cfg(not(feature = "sdk-26-4"))]
+use mod_api::{PermissionContexts, PermissionKey, PermissionQueryError, PermissionTarget};
 use serde_json::{Value, json};
 
 const AT: [i32; 3] = [4, 64, 9];
@@ -192,6 +193,28 @@ impl PlayersHost for CraftHost {
     }
 }
 impl PlayersServerHost for CraftHost {
+    #[cfg(feature = "sdk-26-4")]
+    fn permission_query_read(
+        &self,
+        key: &mod_api::PermissionNode,
+        uuid: u128,
+        _: &[mod_api::PermissionContext],
+    ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+        assert_eq!(key.name, "test.original_output");
+        assert_eq!(uuid, self.game.player(1).unwrap().uuid());
+        assert_eq!(
+            self.calls.len(),
+            1,
+            "the edit event must run before the query"
+        );
+        self.permission_queries
+            .set(self.permission_queries.get() + 1);
+        Ok(mod_api::PermissionRead {
+            value: PermissionValue::Boolean(false),
+            builtin: false,
+        })
+    }
+    #[cfg(not(feature = "sdk-26-4"))]
     fn permission_value(
         &self,
         key: &PermissionKey,
@@ -258,6 +281,9 @@ impl LevelsHost for CraftHost {
             .then(|| mod_api::ChunkRef::new(level, pos))
     }
 }
+
+#[cfg(feature = "sdk-26-4")]
+impl mod_api::prelude::LevelsClientBackend for CraftHost {}
 
 impl LevelsBackend for CraftHost {
     fn dimension_key_id(&self, key: DimensionKey) -> Option<String> {

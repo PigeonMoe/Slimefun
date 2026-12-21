@@ -171,7 +171,7 @@ pub(crate) fn destroyed(host: &mut dyn ServerHost, event: &PlayerDestroyedBlockE
             })
             .is_ok()
         {
-            level.block_break_effect(host, pos, old);
+            let _ = level.block_break_effect(host, pos, old);
         }
     }
 }
