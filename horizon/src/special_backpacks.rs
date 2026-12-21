@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    Host, HostSide, InteractionResult, ItemPart, ItemStack, MenuReplace, PlayerRef, Registrar,
+    Host, HostSide, InteractionResult, ItemPart, ItemStack, PlayerRef, Registrar,
     ServerHost, SoundSource, Tag, Text, UseOnEvent,
 };
 
@@ -172,10 +172,13 @@ pub(super) fn open_ender(host: &mut dyn ServerHost, player: PlayerRef, stack: &I
         );
         return true;
     }
-    if player
-        .open_ender_chest_menu(host, MenuReplace::CloseFirst)
-        .is_some()
-    {
+    #[cfg(not(feature = "sdk-26-4"))]
+    let opened = player
+        .open_ender_chest_menu(host, mod_api::MenuReplace::CloseFirst)
+        .is_some();
+    #[cfg(feature = "sdk-26-4")]
+    let opened = player.open_ender_chest(host);
+    if opened {
         let _ = player.play_sound(
             host,
             "minecraft:entity.enderman.teleport",
