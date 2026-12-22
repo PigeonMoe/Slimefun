@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    BlockState, BlockUpdateFlags, Host, HostBlockStates, ItemResource, LevelRef, ServerHost, Tag,
-    Transaction,
+    BlockState, BlockUpdateFlags, Host, HostBlockStates, LevelRef, ServerHost, Tag, Transaction,
 };
 
 use crate::{
@@ -13,8 +12,8 @@ use crate::{
 };
 
 use super::{
-    animal_machines::ANIMAL_GROWTH_ACCELERATOR,
-    tree_growth::{MENU_SLOTS, horizontal_square, is_fertilizer, particles},
+    animal_machines::{ANIMAL_GROWTH_ACCELERATOR, stage_supply},
+    tree_growth::{horizontal_square, is_fertilizer, particles},
 };
 
 type Position = [i32; 3];
@@ -157,29 +156,23 @@ impl Machine {
         level: LevelRef,
         origin: Position,
     ) -> Result<Growth, ()> {
-        let (input, fertilizer) = (0..MENU_SLOTS.len())
-            .find_map(|slot| {
-                let place = super::place(level, origin, slot);
-                let stack = place
-                    .stack(host)
-                    .filter(|stack| is_fertilizer(host, stack))?;
-                Some((place, stack))
-            })
-            .ok_or(())?;
-
         // Paper displays a speed by tier, then advances one crop by one age in its tick.
-        let growth = horizontal_square(origin, self.radius)
-            .find_map(|pos| {
-                let growth = growth_at(host, level, pos)?;
-                level
-                    .allow_inventory_transfer(host, origin, pos, &fertilizer)
-                    .then_some(growth)
-            })
-            .ok_or(())?;
-
-        (input.extract(host, tx, &ItemResource::of(&fertilizer), 1) == 1)
-            .then_some(growth)
-            .ok_or(())
+        stage_supply(
+            host,
+            tx,
+            level,
+            origin,
+            is_fertilizer,
+            |host, fertilizer| {
+                horizontal_square(origin, self.radius).find_map(|pos| {
+                    let growth = growth_at(host, level, pos)?;
+                    level
+                        .allow_inventory_transfer(host, origin, pos, fertilizer)
+                        .then_some(growth)
+                })
+            },
+        )
+        .ok_or(())
     }
 }
 

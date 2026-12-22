@@ -3,12 +3,10 @@
 use std::sync::OnceLock;
 
 use mod_api::{
-    ItemResource, ItemStack, LevelRef, ParticleKey, ParticleOptions, Registrar, ServerHost,
-    Transaction,
+    ItemStack, LevelRef, ParticleKey, ParticleOptions, Registrar, ServerHost, Transaction,
 };
 
 use crate::{
-    food_machines::PRODUCE,
     heated_pressure::MAGNESIUM_SALT,
     items::{CARBONADO, ELECTRIC_MOTOR, Kind, item},
     network_recipes::BIG_CAPACITOR,
@@ -65,19 +63,20 @@ pub(crate) fn stage(
     level: LevelRef,
     machine: [i32; 3],
 ) -> Option<[i32; 3]> {
-    let (input, fertilizer) = (0..MENU_SLOTS.len()).find_map(|i| {
-        let place = super::place(level, machine, i);
-        let stack = place
-            .stack(host)
-            .filter(|stack| is_fertilizer(host, stack))?;
-        Some((place, stack))
-    })?;
-    let sapling = horizontal_square(machine, RADIUS).find(|&target| {
-        is_sapling(host, level, target)
-            && level.allow_inventory_transfer(host, machine, target, &fertilizer)
-            && is_sapling(host, level, target)
-    })?;
-    (input.extract(host, tx, &ItemResource::of(&fertilizer), 1) == 1).then_some(sapling)
+    super::animal_machines::stage_supply(
+        host,
+        tx,
+        level,
+        machine,
+        is_fertilizer,
+        |host, fertilizer| {
+            horizontal_square(machine, RADIUS).find(|&target| {
+                is_sapling(host, level, target)
+                    && level.allow_inventory_transfer(host, machine, target, fertilizer)
+                    && is_sapling(host, level, target)
+            })
+        },
+    )
 }
 
 pub(crate) fn grow(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) {
@@ -120,9 +119,7 @@ pub(super) fn horizontal_square(
 }
 
 pub(super) fn is_fertilizer(host: &dyn ServerHost, stack: &ItemStack) -> bool {
-    PRODUCE
-        .iter()
-        .any(|produce| produce.fertilizer.matches(host, stack))
+    super::animal_machines::matches_organic(host, stack, "FERTILIZER")
 }
 
 #[cfg(test)]

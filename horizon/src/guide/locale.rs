@@ -49,7 +49,7 @@ impl Language {
         }
     }
 
-    pub(super) fn all() -> impl Iterator<Item = Self> {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
         LOCALES["order"]
             .as_array()
             .into_iter()
@@ -160,7 +160,7 @@ impl Language {
             .unwrap_or_default()
     }
 
-    pub(super) fn message(self, key: &str) -> &'static str {
+    pub(crate) fn message(self, key: &str) -> &'static str {
         let mut keys = vec!["guide"];
         keys.extend(key.split('.'));
         self.value(&keys).and_then(Value::as_str).unwrap_or("")
@@ -219,9 +219,21 @@ impl Language {
             .unwrap_or(fallback)
     }
 
-    pub(super) fn item_name(self, id: &str) -> Option<&'static str> {
+    pub(crate) fn item_name(self, id: &str) -> Option<&'static str> {
+        let id = organic_base(id).unwrap_or(id);
         if self == Self::CHINESE {
             item_name(id).or_else(|| Self::ENGLISH.item_name(id))
+        } else {
+            self.value(&["items", id, "name"]).and_then(Value::as_str)
+        }
+    }
+
+    // SlimefunItems reuses the parent name. The variant's only string literal
+    // is the "Content: ..." lore line, stored as "name" by the locale importer.
+    pub(crate) fn organic_content(self, id: &str) -> Option<&'static str> {
+        organic_base(id)?;
+        if self == Self::CHINESE {
+            ZH_CN["items"][id]["name"].as_str()
         } else {
             self.value(&["items", id, "name"]).and_then(Value::as_str)
         }
@@ -273,6 +285,14 @@ impl Language {
         let Some(Tag::List(lore)) = components.get_mut(&"minecraft:lore".into()) else {
             return;
         };
+        if let Some(content) = self.organic_content(id) {
+            for line in lore {
+                if literal(line).starts_with("Content: ") {
+                    *line = colored_lore(content);
+                }
+            }
+            return;
+        }
         let Some(lines) = self.pack()["items"][id]["lore"].as_array() else {
             return;
         };
@@ -500,8 +520,19 @@ pub(super) fn select(
     remember(&mut data, language) && player.set_persistent_data(host, data).is_ok()
 }
 
+fn organic_base(id: &str) -> Option<&'static str> {
+    crate::food_machines::product(id)?;
+    if id.starts_with("ORGANIC_FOOD_") {
+        Some("ORGANIC_FOOD")
+    } else if id.starts_with("FERTILIZER_") {
+        Some("FERTILIZER")
+    } else {
+        None
+    }
+}
+
 pub(in crate::guide) fn item_name(id: &str) -> Option<&'static str> {
-    ZH_CN["items"][id]["name"].as_str()
+    ZH_CN["items"][organic_base(id).unwrap_or(id)]["name"].as_str()
 }
 
 pub(super) fn recipe_badge(id: &str) -> Option<(&'static str, Vec<&'static str>)> {
@@ -570,12 +601,7 @@ fn shared_lore(line: &str) -> Option<&'static str> {
 
 /// Localize newly created Slimefun items without changing their identity or state.
 pub(crate) fn localize_item_components(id: &str, components: &mut Compound) {
-    let name = item_name(id);
-    let base = ["ORGANIC_FOOD", "FERTILIZER"].into_iter().find(|base| {
-        id.strip_prefix(*base)
-            .is_some_and(|suffix| suffix.starts_with('_'))
-    });
-    if let Some(display_name) = base.and_then(item_name).or(name) {
+    if let Some(display_name) = item_name(id) {
         components.insert("minecraft:custom_name".into(), colored_lore(display_name));
     }
 
@@ -588,11 +614,10 @@ pub(crate) fn localize_item_components(id: &str, components: &mut Compound) {
             Some((styled, target))
         })
         .collect();
+    let content = Language::CHINESE.organic_content(id);
     for line in lore {
         let displayed = literal(line);
-        let content = base
-            .and(name)
-            .filter(|_| displayed.starts_with("Content: "));
+        let content = content.filter(|_| displayed.starts_with("Content: "));
         let styled = crate::network_runtime::paper_text(line);
         let translated = content
             .or_else(|| {

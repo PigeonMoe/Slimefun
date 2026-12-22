@@ -817,6 +817,13 @@ impl Networks {
         self.cold_energy.remove(dimension);
         self.cargo_relays.remove(dimension);
         self.solar_sources.remove(dimension);
+        self.gps_signals.remove(dimension);
+    }
+
+    fn forget_gps_signal(&mut self, dimension: &str, pos: Position) {
+        if let Some(signals) = self.gps_signals.get_mut(dimension) {
+            signals.remove(&pos);
+        }
     }
 
     pub(crate) fn begin_tick(&mut self, running_tick: Option<u64>) {
@@ -1083,6 +1090,8 @@ impl Networks {
             Ok::<_, String>(())
         })?;
         if fresh_energy {
+            // A new installation at the same position may belong to a different player.
+            self.forget_gps_signal(&dimension, pos);
             energy_store::placed(&energy_store::key(&dimension, pos));
             if let Some(scan) = self.cold_energy.get_mut(&dimension) {
                 scan.forget(pos);
@@ -1458,9 +1467,10 @@ pub(crate) fn observe_gps_change(
         return;
     }
     let dimension = plain_network::dimension(&event.dimension);
-    if let Some(signals) = networks.lock().unwrap().gps_signals.get_mut(dimension) {
-        signals.remove(&[event.pos.x, event.pos.y, event.pos.z]);
-    }
+    networks
+        .lock()
+        .unwrap()
+        .forget_gps_signal(dimension, [event.pos.x, event.pos.y, event.pos.z]);
 }
 
 pub(crate) fn observe_saved_network_change(
@@ -2811,6 +2821,14 @@ pub(crate) fn tick(
         network_visuals::reconcile(host, level, &dimension, labels);
     }
     let mut networks = networks.lock().unwrap();
+    if let Some(previous) = networks.gps_signals.get(&dimension) {
+        network_discovery::retain_unloaded_transmitters(
+            previous,
+            &mut gps_signals,
+            &active,
+            &connected,
+        );
+    }
     if gps_signals.is_empty() {
         networks.gps_signals.remove(&dimension);
     } else {
@@ -3751,6 +3769,14 @@ mod tests {
         assert_eq!(networks.gps_complexity(2), 620);
         assert_eq!(networks.gps_complexity(1), 600);
         assert_eq!(networks.gps_complexity(3), 0);
+        networks.forget_gps_signal("minecraft:overworld", [0, 125, 0]);
+        assert_eq!(networks.gps_complexity(2), 20);
+        assert_eq!(networks.gps_complexity(1), 600);
+        networks.unload_level("minecraft:overworld");
+        assert_eq!(networks.gps_complexity(1), 0);
+        assert_eq!(networks.gps_complexity(2), 20);
+        networks.clear();
+        assert_eq!(networks.gps_complexity(2), 0);
     }
 
     #[test]

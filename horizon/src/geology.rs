@@ -22,6 +22,12 @@ use crate::{
 
 const REQUIRED_COMPLEXITY: u32 = 600;
 
+// ResourceManager.scan uses HeadTexture.MINECRAFT_CHUNK in the top row.
+const CHUNK_SKIN: HeadTexture = HeadTexture {
+    profile: [-762316248, -1060152253, -1746547358, 1800183234],
+    value: "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHA6Ly90ZXh0dXJlcy5taW5lY3JhZnQubmV0L3RleHR1cmUvODQ0OWI5MzE4ZTMzMTU4ZTY0YTQ2YWIwZGUxMjFjM2Q0MDAwMGUzMzMyYzE1NzQ5MzJiM2M4NDlkOGZhMGRjMiJ9fX0=",
+};
+
 const GPS_SKIN: HeadTexture = HeadTexture {
     profile: [-1803799176, -734907139, -1390473943, -44097310],
     value: "eyJ0ZXh0dXJlcyI6eyJTS0lOIjp7InVybCI6Imh0dHBzOi8vdGV4dHVyZXMubWluZWNyYWZ0Lm5ldC90ZXh0dXJlL2IwYzljMWEwMjJmNDBiNzNmMTRiNGNiYTM3YzcxOGM2YTUzM2YzYTI4NjRiNjUzNmQ1ZjQ1NjkzNGNjMWYifX19",
@@ -455,39 +461,14 @@ pub(crate) fn open_scanner(
             return;
         }
     };
-    let [x, z] = geo_deposits::chunk(pos);
-    let mut filler = Kind::Vanilla("minecraft:gray_stained_glass_pane").stack(host, 1);
-    if let Some(pane) = &mut filler {
-        describe(pane, " ", &[]);
-    }
-    let mut items = vec![filler; 54];
     let dimension = level.dimension().id(host).unwrap_or_default();
-    items[4] = Kind::Vanilla("minecraft:map").stack(host, 1);
-    if let Some(stack) = &mut items[4] {
-        describe(
-            stack,
-            &format!("&e{}", language.geo_tooltip("chunk")),
-            &[
-                "",
-                &format!("&8⇨ &7{}: {dimension}", language.geo_tooltip("world")),
-                &format!("&8⇨ &7X: {x} Z: {z}"),
-            ],
-        );
-    }
-    for (slot, (resource, remaining)) in (10..).zip(deposits) {
-        let Some(mut item) = resource.item().stack(host, 1) else {
-            continue;
-        };
-        let limit = crate::factory::max_stack(host, &mod_api::ItemResource::of(&item));
-        let _ = item.set_count(remaining.clamp(1, limit));
-        // These are read-only menu overlays. The resource's inventory item keeps its original lore.
-        describe(
-            &mut item,
-            &format!("&f{}", resource_name(language, resource)),
-            &[&resource_amount(language, remaining)],
-        );
-        items[slot] = Some(item);
-    }
+    let items = scan_items(
+        host,
+        language,
+        &dimension,
+        geo_deposits::chunk(pos),
+        deposits,
+    );
     let title = scan_title(language);
     let opened = match entity {
         Some(entity) => {
@@ -502,6 +483,66 @@ pub(crate) fn open_scanner(
     {
         host.close_menu(player.uuid());
     }
+}
+
+fn scan_items(
+    host: &dyn mod_api::Host,
+    language: Language,
+    dimension: &str,
+    [x, z]: [i32; 2],
+    deposits: impl IntoIterator<Item = (Resource, u32)>,
+) -> Vec<Option<ItemStack>> {
+    let mut filler = Kind::Vanilla("minecraft:gray_stained_glass_pane").stack(host, 1);
+    if let Some(pane) = &mut filler {
+        describe(pane, " ", &[]);
+    }
+    let mut items = vec![None; 54];
+    for slot in [
+        0, 1, 2, 3, 5, 6, 7, 8, 9, 17, 18, 26, 27, 35, 36, 44, 45, 46, 48, 49, 50, 52, 53,
+    ] {
+        items[slot] = filler.clone();
+    }
+    items[4] = Kind::Vanilla("minecraft:player_head").stack(host, 1);
+    if let Some(stack) = &mut items[4] {
+        let _ = stack.apply_components(&Compound::from([(
+            "minecraft:profile".into(),
+            CHUNK_SKIN.component(),
+        )]));
+        describe(
+            stack,
+            &format!("&e{}", language.geo_tooltip("chunk")),
+            &[
+                "",
+                &format!("&8⇨ &7{}: {dimension}", language.geo_tooltip("world")),
+                &format!("&8⇨ &7X: {x} Z: {z}"),
+            ],
+        );
+    }
+    // The four stock resources always fit on one page, including with disabled resources.
+    for (slot, name) in [
+        (47, format!("&8⇦ {}", language.message("pages.previous"))),
+        (51, format!("&8{} ⇨", language.message("pages.next"))),
+    ] {
+        items[slot] = Kind::Vanilla("minecraft:black_stained_glass_pane").stack(host, 1);
+        if let Some(pane) = &mut items[slot] {
+            describe(pane, &name, &["", "&7(1 / 1)"]);
+        }
+    }
+    for (slot, (resource, remaining)) in (10..).zip(deposits) {
+        let Some(mut item) = resource.item().stack(host, 1) else {
+            continue;
+        };
+        let limit = crate::factory::max_stack(host, &mod_api::ItemResource::of(&item));
+        let _ = item.set_count(remaining.clamp(1, limit.max(1)));
+        // These are read-only menu overlays. The resource's inventory item keeps its original lore.
+        describe(
+            &mut item,
+            &format!("&f{}", resource_name(language, resource)),
+            &[&resource_amount(language, remaining)],
+        );
+        items[slot] = Some(item);
+    }
+    items
 }
 
 pub(crate) fn held_scanner_item(
@@ -559,6 +600,66 @@ fn describe(item: &mut ItemStack, name: &str, lore: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_frame_has_the_chunk_profile_empty_center_and_localized_inactive_page_buttons() {
+        use mod_api::{Identifier, testing::FakeHost};
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [
+                    "minecraft:player_head",
+                    "minecraft:gray_stained_glass_pane",
+                    "minecraft:black_stained_glass_pane",
+                    "minecraft:sugar",
+                ]
+                .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let items = scan_items(
+            &host,
+            Language::CHINESE,
+            "minecraft:overworld",
+            [-2, 5],
+            [(Resource::Salt, 77), (Resource::Uranium, 0)],
+        );
+        let stack = |slot: usize| items[slot].as_ref().unwrap();
+        let tags = |slot| stack(slot).components().unwrap().as_nbt();
+        assert_eq!(stack(4).item().id(&host), "minecraft:player_head");
+        assert_eq!(
+            tags(4).get(&"minecraft:profile".into()),
+            Some(&CHUNK_SKIN.component())
+        );
+        assert_eq!(stack(10).count(), 64);
+        assert_eq!(stack(11).count(), 1);
+        assert_eq!(items.iter().flatten().count(), 28);
+        for (slot, name) in [(47, "&8⇦ 上一页"), (51, "&8下一页 ⇨")] {
+            assert_eq!(
+                stack(slot).item().id(&host),
+                "minecraft:black_stained_glass_pane"
+            );
+            assert_eq!(
+                tags(slot).get(&"minecraft:custom_name".into()),
+                Some(&colored_lore(name))
+            );
+            assert_eq!(
+                tags(slot).get(&"minecraft:lore".into()),
+                Some(&Tag::List(vec![
+                    colored_lore(""),
+                    colored_lore("&7(1 / 1)")
+                ]))
+            );
+        }
+        for row in 1..=4 {
+            for col in 1..=7 {
+                let slot = row * 9 + col;
+                assert_eq!(items[slot].is_some(), matches!(slot, 10 | 11));
+            }
+        }
+    }
 
     #[test]
     fn scan_uses_paper_localized_titles_amounts_and_order_for_existing_or_new_reserves() {

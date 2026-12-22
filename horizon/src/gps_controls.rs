@@ -10,15 +10,14 @@ use mod_api::{
 use crate::{
     geology::{GPS_SETUP, GPS_TRANSMITTER},
     gps_waypoints::{self, Location, MAX_PLAYER_WAYPOINTS, Waypoint},
-    guide::Guide,
-    hologram_projector::colored_lore,
+    guide::{Guide, Language},
+    hologram_projector::{colored_label, colored_lore},
     items::{
         ADVANCED_CIRCUIT_BOARD, ALUMINUM_BRASS_INGOT, COBALT_INGOT, ELECTRO_MAGNET, HeadTexture,
         Kind, item, text,
     },
     network_runtime::Networks,
     recipes::{CraftingRecipe, Stack},
-    research,
 };
 
 type Position = [i32; 3];
@@ -111,7 +110,7 @@ impl Controls {
         pos: Position,
         face: Position,
     ) {
-        if !known(host, player) {
+        if guide.refuses_activation(host, player, crate::geology::GPS_MARKER_TOOL.id()) {
             return;
         }
         match gps_waypoints::load(host, player.uuid()) {
@@ -160,6 +159,7 @@ impl Controls {
 
     pub fn use_panel(
         &self,
+        guide: &Guide,
         networks: &Mutex<Networks>,
         host: &mut dyn ServerHost,
         player: PlayerRef,
@@ -172,8 +172,9 @@ impl Controls {
         let Some(entity) = host.block_entity(level, pos) else {
             return true;
         };
-        if known(host, player) {
+        if !guide.refuses_activation(host, player, GPS_CONTROL_PANEL.id()) {
             self.open_panel(
+                guide,
                 networks,
                 host,
                 player,
@@ -186,6 +187,7 @@ impl Controls {
 
     fn open_panel(
         &self,
+        guide: &Guide,
         networks: &Mutex<Networks>,
         host: &mut dyn ServerHost,
         player: PlayerRef,
@@ -196,7 +198,7 @@ impl Controls {
         let complexity = signals
             .iter()
             .fold(0u32, |sum, (_, _, strength)| sum.saturating_add(*strength));
-        let status = if complexity > 0 { "ONLINE" } else { "OFFLINE" };
+        let language = guide.player_language(host, player);
         let background = icon(
             host,
             Kind::Vanilla("minecraft:gray_stained_glass_pane"),
@@ -207,41 +209,37 @@ impl Controls {
         for slot in VISIBLE {
             items[slot] = None;
         }
-        items[2] = icon(host, GPS_TRANSMITTER, "Transmitters", &[]);
-        items[4] = icon(
-            host,
-            GPS_CONTROL_PANEL,
-            "Network Info",
-            &[
-                format!("Status: {status}"),
-                format!("Complexity: {complexity}"),
-            ],
-        );
-        items[6] = world_icon(host, "&7Waypoints");
+        panel_header(host, &mut items, language, tab, complexity);
         let mut entries = BTreeMap::new();
         match tab {
             Tab::Transmitters => {
                 for (slot, (dim, [x, y, z], strength)) in VISIBLE.into_iter().zip(signals) {
-                    items[slot] = icon(
-                        host,
-                        GPS_TRANSMITTER,
-                        "GPS Transmitter",
-                        &[
-                            format!("World: {dim}"),
-                            format!("X: {x}"),
-                            format!("Y: {y}"),
-                            format!("Z: {z}"),
-                            format!("Signal Strength: {strength}"),
-                            format!("Ping: {:.2}ms", 1000.0 / f64::from(y)),
-                        ],
-                    );
+                    let mut lines = coordinates(language, &dim, [x, y, z].map(f64::from));
+                    lines.push(String::new());
+                    let (name, signal, ping) = if language == Language::CHINESE {
+                        ("&bGPS 发射器", "信号强度", "延迟")
+                    } else {
+                        ("&bGPS Transmitter", "Signal Strength", "Ping")
+                    };
+                    lines.push(format!("&8⇨ &7{signal}: &f{strength}"));
+                    lines.push(format!("&8⇨ &7{ping}: &f{}ms", latency(y)));
+                    items[slot] = panel_icon(host, GPS_TRANSMITTER, name, &lines);
                 }
             }
             Tab::Waypoints => match gps_waypoints::load(host, player.uuid()) {
                 Ok(points) => {
                     for (slot, (id, point)) in VISIBLE.into_iter().zip(points.entries) {
-                        let mut lore = location_lines(&point.location);
-                        lore.push("Click to delete".into());
+                        let mut lore = coordinates(
+                            language,
+                            &point.location.dimension,
+                            point.location.position,
+                        );
+                        lore.push(String::new());
+                        lore.push(if language == Language::CHINESE {
+                            "&8⇨ &c单击删除".into()
+                        } else {
+                            "&8⇨ &cClick to delete".into()
+                        });
                         items[slot] = waypoint_icon(host, &point, &lore);
                         entries.insert(slot, (id, point));
                     }
@@ -252,8 +250,10 @@ impl Controls {
                 }
             },
         }
-        let mut title = Text::literal("GPS Control Panel");
-        title.style.color = Some("blue".into());
+        let title = colored_label(&format!(
+            "&9{}",
+            language.command_message("machines.GPS_CONTROL_PANEL.title")
+        ));
         if let Ok(Some(window)) = host.open_block_inventory_menu(
             player,
             anchor.entity,
@@ -283,11 +283,12 @@ impl Controls {
 
     pub fn click(
         &self,
+        guide: &Guide,
         networks: &Mutex<Networks>,
         host: &mut dyn ServerHost,
         event: &MenuClickedEvent,
     ) {
-        if event.mode != 0 || !matches!(event.button, 0 | 1) {
+        if !menu_action(event) {
             return;
         }
         let Some(view) = self
@@ -307,7 +308,7 @@ impl Controls {
         if player.entity().level(host) != Some(anchor.level)
             || host.block_entity(anchor.level, anchor.pos) != Some(anchor.entity)
             || !crate::network_runtime::gps_panel_at(host, anchor.level, anchor.pos)
-            || !known(host, player)
+            || guide.refuses_activation(host, player, GPS_CONTROL_PANEL.id())
         {
             host.close_menu(event.uuid);
             return;
@@ -341,7 +342,7 @@ impl Controls {
             }
             _ => return,
         };
-        self.open_panel(networks, host, player, anchor, tab);
+        self.open_panel(guide, networks, host, player, anchor, tab);
     }
 
     pub fn close(&self, event: &MenuClosedEvent) {
@@ -354,6 +355,13 @@ impl Controls {
         }
     }
 
+    pub fn unload(&self, host: &dyn Host, dimension: &str) {
+        self.views
+            .lock()
+            .unwrap()
+            .retain(|_, view| view.anchor.level.dimension().id(host).as_deref() != Some(dimension));
+    }
+
     pub fn logout(&self, uuid: u128) {
         self.views.lock().unwrap().remove(&uuid);
     }
@@ -363,29 +371,97 @@ impl Controls {
     }
 }
 
-fn known(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
-    if !research::can_use(host, player, &GPS_SETUP) {
-        tell(
-            host,
-            player,
-            "Unlock Basic GPS Setup with /sf research gps_setup.",
-        );
-        return false;
+// ChestMenu treats both ordinary and Shift left/right clicks as button
+// activations. A number key, double click or drag must not delete a waypoint.
+pub(super) fn menu_action(event: &MenuClickedEvent) -> bool {
+    matches!(event.mode, 0 | 1) && matches!(event.button, 0 | 1)
+}
+
+fn panel_header(
+    host: &dyn Host,
+    items: &mut [Option<ItemStack>],
+    language: Language,
+    tab: Tab,
+    complexity: u32,
+) {
+    let open = [
+        String::new(),
+        format!("&7⇨ {}", language.message("tooltips.open-itemgroup")),
+    ];
+    let transmitters = format!(
+        "&7{}",
+        language.command_message("machines.GPS_CONTROL_PANEL.transmitters")
+    );
+    items[2] = panel_icon(
+        host,
+        GPS_TRANSMITTER,
+        &transmitters,
+        if tab == Tab::Transmitters { &[] } else { &open },
+    );
+    let status = if complexity > 0 {
+        format!("&2&l{}", language.command_message("gps.status-online"))
+    } else {
+        format!("&4&l{}", language.command_message("gps.status-offline"))
+    };
+    let (title, state, value) = if language == Language::CHINESE {
+        ("&7网络信息", "状态", "复杂度")
+    } else {
+        ("&7Network Info", "Status", "Complexity")
+    };
+    items[4] = panel_icon(
+        host,
+        GPS_CONTROL_PANEL,
+        title,
+        &[
+            String::new(),
+            format!("&8⇨ &7{state}: {status}"),
+            format!("&8⇨ &7{value}: &f{complexity}"),
+        ],
+    );
+    let waypoints = format!(
+        "&7{}",
+        language.command_message("machines.GPS_CONTROL_PANEL.waypoints")
+    );
+    items[6] = colored_head_icon(
+        host,
+        &OVERWORLD,
+        &waypoints,
+        if tab == Tab::Waypoints { &[] } else { &open },
+    );
+}
+
+fn panel_icon(host: &dyn Host, kind: Kind, name: &str, lore: &[String]) -> Option<ItemStack> {
+    let mut icon = kind.stack(host, 1)?;
+    icon.apply_components(&Compound::from([
+        ("minecraft:custom_name".into(), colored_lore(name)),
+        (
+            "minecraft:lore".into(),
+            Tag::List(lore.iter().map(|line| colored_lore(line)).collect()),
+        ),
+    ]))
+    .ok()?;
+    Some(icon)
+}
+
+fn latency(y: i32) -> String {
+    if y == 0 {
+        return "∞".to_owned();
     }
-    true
+    let value = format!("{:.2}", 1000.0 / f64::from(y));
+    value.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn tell(host: &mut dyn ServerHost, player: PlayerRef, message: impl Into<String>) {
     let _ = player.tell(host, Text::literal(message.into()));
 }
 
-pub(crate) fn location_lines(location: &Location) -> Vec<String> {
-    let [x, y, z] = location.position;
+pub(super) fn coordinates(language: Language, dimension: &str, [x, y, z]: [f64; 3]) -> Vec<String> {
+    let world = language.geo_tooltip("world");
     vec![
-        format!("World: {}", location.dimension),
-        format!("X: {x}"),
-        format!("Y: {y}"),
-        format!("Z: {z}"),
+        format!("&8⇨ &7{world}: &f{dimension}"),
+        format!("&8⇨ &7X: &f{x:?}"),
+        format!("&8⇨ &7Y: &f{y:?}"),
+        format!("&8⇨ &7Z: &f{z:?}"),
     ]
 }
 

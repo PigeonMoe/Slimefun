@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub(crate) fn teleporter(
+    guide: &crate::guide::Guide,
     host: &mut dyn ServerHost,
     source: &CommandSource,
     command: &CommandInvocation,
@@ -26,7 +27,7 @@ pub(crate) fn teleporter(
     }
     let owner = waypoint_owner(host.players(), player.uuid(), command.argument("target"))?;
     transport
-        .open_admin(host, player, owner)
+        .open_admin(guide, host, player, owner)
         .map_err(str::to_owned)
 }
 

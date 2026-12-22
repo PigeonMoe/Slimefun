@@ -242,6 +242,27 @@ pub(crate) fn is_placed_product(id: &str) -> bool {
     product(id).is_some()
 }
 
+// A Block Placer has no acting player. Its original item identifies the
+// product, while an imported skull must still pass paper_marker_needed.
+pub(crate) fn place_product(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    stack: &ItemStack,
+) -> bool {
+    let Some((kind, _)) = crate::items::item_id(stack).as_deref().and_then(product) else {
+        return false;
+    };
+    kind.matches(host, stack)
+        && level.in_place(host)
+        && level
+            .block(host, pos)
+            .is_some_and(|block| block.id(host) == kind.material())
+        && PLACED_PRODUCE
+            .set(host, Holder::BlockEntity(pos), kind.id().to_owned())
+            .is_ok()
+}
+
 fn paper_marker_needed(
     id: &str,
     skull: &Compound,

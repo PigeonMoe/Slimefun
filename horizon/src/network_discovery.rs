@@ -11,6 +11,30 @@ use super::{
     Component, Network, Node, Position, cargo_topology::Filter, network_paper_order::PaperLocations,
 };
 
+pub(super) fn retain_unloaded_transmitters(
+    previous: &BTreeMap<Position, (u128, u32)>,
+    powered: &mut BTreeMap<Position, (u128, u32)>,
+    active: &BTreeMap<Position, (&Node, u32)>,
+    connected: &BTreeMap<Position, (&Node, u32)>,
+) {
+    // Paper's TickerTask skips unloaded chunks, so GPSNetwork keeps the last
+    // paid signal until the next loaded tick. A cold energy balance alone
+    // cannot start a transmitter, even if a remote regulator has filled it.
+    for (&pos, &(owner, strength)) in previous {
+        if active.contains_key(&pos) {
+            continue;
+        }
+        // Only verified, non-retired energy accounts enter connected while cold.
+        if let Some(&(node, _)) = connected.get(&pos)
+            && crate::geology::transmitter(&node.id)
+                .is_some_and(|spec| spec.strength(pos[1]) == strength)
+            && crate::availability::globally_enabled(&node.id)
+        {
+            powered.entry(pos).or_insert((owner, strength));
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Role {
     Regulator,
@@ -480,6 +504,63 @@ mod tests {
             channel: 0,
             passes_unfiltered: true,
         }
+    }
+
+    #[test]
+    fn a_paid_transmitter_keeps_its_signal_while_unloaded_without_drawing_power_or_cold_starting() {
+        use crate::network_runtime::{connected_nodes, energy_store, imported};
+        use mod_api::testing::FakeHost;
+
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let paid = [-260, 125, 27];
+        let idle = [288, 125, 27];
+        let key = |pos| energy_store::key("minecraft:overworld", pos);
+        let mut nodes = BTreeMap::new();
+        for (pos, charge) in [(paid, 0), (idle, 64)] {
+            let (node, mut data) = imported("GPS_TRANSMITTER_2", &toml::Table::new()).unwrap();
+            data.owner = Some(7);
+            data.charge = charge;
+            energy_store::create(&mut host, &key(pos), &mut data).unwrap();
+            nodes.insert(pos, node);
+        }
+        let active = BTreeMap::new();
+        let previous = BTreeMap::from([(paid, (7, 600))]);
+        for charge in [0, 12] {
+            let connected = connected_nodes(&mut host, level, &nodes, &active, |_, _| false, None);
+            assert_eq!(connected[&paid].1, charge);
+            assert_eq!(connected[&idle].1, 64);
+            let mut next = BTreeMap::new();
+            retain_unloaded_transmitters(&previous, &mut next, &active, &connected);
+            assert_eq!(next, previous);
+            assert_eq!(
+                energy_store::offline_charge(&mut host, &key(paid), "GPS_TRANSMITTER_2"),
+                Some(charge)
+            );
+            if charge == 0 {
+                energy_store::update_offline(&mut host, &key(paid), "GPS_TRANSMITTER_2", 0, 12)
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn gps_drops_missing_changed_and_unpowered_transmitters_and_respects_a_new_owner() {
+        let original = node("GPS_TRANSMITTER_2");
+        let replacement = node("GPS_TRANSMITTER_3");
+        let [missing, changed, drained, moved] = [0, 16, 32, 48].map(|x| [x, 125, 16]);
+        let previous = BTreeMap::from([
+            (missing, (7, 600)),
+            (changed, (7, 600)),
+            (drained, (7, 600)),
+            (moved, (7, 600)),
+        ]);
+        let active = BTreeMap::from([(drained, (&original, 0)), (moved, (&original, 3))]);
+        let mut connected = active.clone();
+        connected.insert(changed, (&replacement, 64));
+        let mut next = BTreeMap::from([(moved, (8, 600))]);
+        retain_unloaded_transmitters(&previous, &mut next, &active, &connected);
+        assert_eq!(next, BTreeMap::from([(moved, (8, 600))]));
     }
 
     #[test]

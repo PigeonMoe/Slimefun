@@ -279,7 +279,7 @@ impl Slimefun {
         true
     }
 
-    fn use_editor(
+    fn use_device_menu(
         &self,
         host: &mut dyn ServerHost,
         player: mod_api::PlayerRef,
@@ -288,6 +288,15 @@ impl Slimefun {
         id: Option<&str>,
     ) -> bool {
         match id {
+            Some("GPS_CONTROL_PANEL") => {
+                self.gps.use_panel(&self.guide, &self.networks, host, player, level, pos)
+            }
+            Some("GPS_GEO_SCANNER") => {
+                self.guide.refuses_activation(host, player, geology::GPS_GEO_SCANNER.id())
+                    || network_runtime::open_scanner(
+                        &self.guide, &self.networks, host, player, level, pos, false, &self.rolls,
+                    )
+            }
             Some("HOLOGRAM_PROJECTOR") => self.holograms.use_at(&self.guide, host, player, level, pos),
             Some("ELEVATOR_PLATE") => self.elevators.editor(&self.guide, host, player, level, pos),
             _ => false,
@@ -1480,7 +1489,7 @@ impl Hooks for Slimefun {
             }
             Some("teleporter") => {
                 if let Err(message) =
-                    admin_commands::teleporter(host, event.source, event.command, &self.transport)
+                    admin_commands::teleporter(&self.guide, host, event.source, event.command, &self.transport)
                 {
                     let _ = host.commands().feedback(Text::literal(message));
                 }
@@ -1940,14 +1949,40 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        // Opening an existing editor does not require permission to place
+        if (survival_or_creative || mode == Some(GameMode::Adventure))
+            && *event.use_item != TriState::False
+            && let Some(level) = target_level
+            && let Some(held) = event.click.stack
+            && let Some(item) = geology::held_scanner_item(host, player, event.click.hand)
+            && item.matches(host, held)
+        {
+            if item == geology::PORTABLE_GEO_SCANNER {
+                network_runtime::open_scanner(
+                    &self.guide,
+                    &self.networks,
+                    host,
+                    player,
+                    level,
+                    event.click.pos,
+                    true,
+                    &self.rolls,
+                );
+            } else {
+                self.gps
+                    .start_waypoint(&self.guide, host, player, level, event.click.pos, event.click.hit.face);
+            }
+            self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
+        }
+        // Opening an existing device does not require permission to place
         // a block. Keep the item and block vetoes independent in Adventure.
         if !survival_or_creative {
             if mode == Some(GameMode::Adventure)
                 && event.click.hand == Hand::Main
                 && *event.use_block != TriState::False
                 && let Some(level) = target_level
-                && self.use_editor(host, player, level, event.click.pos, clicked_id)
+                && self.use_device_menu(host, player, level, event.click.pos, clicked_id)
             {
                 *event.cancellation_result = InteractionResult::Consume;
                 return Flow::Cancel;
@@ -1981,27 +2016,6 @@ impl Hooks for Slimefun {
         let Some(level) = player.entity().level(host) else {
             return Flow::Continue;
         };
-        if *event.use_item != TriState::False
-            && let Some(item) = geology::held_scanner_item(host, player, event.click.hand)
-        {
-            if item == geology::PORTABLE_GEO_SCANNER {
-                network_runtime::open_scanner(
-                    &self.guide,
-                    &self.networks,
-                    host,
-                    player,
-                    level,
-                    event.click.pos,
-                    true,
-                    &self.rolls,
-                );
-            } else {
-                self.gps
-                    .start_waypoint(&self.guide, host, player, level, event.click.pos, event.click.hit.face);
-            }
-            *event.cancellation_result = InteractionResult::Consume;
-            return Flow::Cancel;
-        }
         if event.click.hand != Hand::Main || *event.use_block == TriState::False {
             return Flow::Continue;
         }
@@ -2021,27 +2035,7 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if network_runtime::open_scanner(
-            &self.guide,
-            &self.networks,
-            host,
-            player,
-            level,
-            event.click.pos,
-            false,
-            &self.rolls,
-        ) {
-            *event.cancellation_result = InteractionResult::Consume;
-            return Flow::Cancel;
-        }
-        if self
-            .gps
-            .use_panel(&self.networks, host, player, level, event.click.pos)
-        {
-            *event.cancellation_result = InteractionResult::Consume;
-            return Flow::Cancel;
-        }
-        if self.use_editor(host, player, level, event.click.pos, clicked_id) {
+        if self.use_device_menu(host, player, level, event.click.pos, clicked_id) {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
@@ -2155,8 +2149,10 @@ impl Hooks for Slimefun {
         let mode = player.game_mode(host);
         if self.use_portable_menu(host, player, event.click.hand, event.click.stack, mode)
             || (matches!(mode, Some(GameMode::Survival | GameMode::Creative))
-                && (tape_measure::in_air(host, player, event.click.stack)
-                    || geology::held_scanner_item(host, player, event.click.hand).is_some()))
+                && tape_measure::in_air(host, player, event.click.stack))
+            || (matches!(mode, Some(GameMode::Survival | GameMode::Creative | GameMode::Adventure))
+                && geology::held_scanner_item(host, player, event.click.hand)
+                    .is_some_and(|item| item.matches(host, event.click.stack)))
         {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
@@ -2396,7 +2392,7 @@ impl Hooks for Slimefun {
         event: &mut mod_api::PlayerTeleportedEvent<'_>,
     ) {
         self.transport
-            .teleported(host, event.player, event.dimension, event.to);
+            .teleported(&self.guide, host, event.player, event.dimension, event.to);
     }
 
     fn player_toggle_sneak(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerToggleSneakEvent<'_>) {
@@ -2443,10 +2439,10 @@ impl Hooks for Slimefun {
         self.guide.clicked(host, event);
         auto_crafter::clicked(&self.guide, host, event);
         factory::VIEWERS.clicked(&self.guide, host, event);
-        self.gps.click(&self.networks, host, event);
+        self.gps.click(&self.guide, &self.networks, host, event);
         self.holograms.clicked(&self.guide, host, event);
         self.androids.clicked(&self.guide, host, event);
-        self.transport.clicked(host, event);
+        self.transport.clicked(&self.guide, host, event);
         self.elevators.clicked(&self.guide, host, event);
         network_runtime::menu_click(&self.networks, host, event);
     }
@@ -2888,6 +2884,8 @@ impl Hooks for Slimefun {
         self.soulbound_rituals.unload(host, event.dimension);
         self.elevators.unload(host, event.dimension);
         self.guide.unload_prompts(host, event.dimension);
+        self.gps.unload(host, event.dimension);
+        self.transport.unload(host, event.dimension);
         rainbow::placed::unload_level(event.dimension);
         self.networks.lock().unwrap().unload_level(event.dimension);
         self.block_placers.unload(host, event.dimension);
@@ -3344,6 +3342,7 @@ mod tests {
             pub(super) block_events: Vec<(String, serde_json::Value)>,
             pub(super) marked_output: bool,
             pub(super) saved_network: Option<mod_api::Compound>,
+            pub(super) gps: super::gps_journeys::State,
             pub(super) handler_messages: Vec<Text>,
             pub(super) xp_levels: i32,
             pub(super) fills: usize,
@@ -3368,10 +3367,10 @@ mod tests {
         impl BackendMut for Fixture {}
         mod_api::impl_host_areas!(
             Fixture,
-            except(block_entities, config, entities, items, keys, mod_state, players)
+            except(block_entities, config, entities, items, keys, living, mod_state, players)
         );
         mod_api::impl_server_host_areas!(Fixture, except(config, menus, mod_state, services, players));
-        mod_api::impl_backend_areas!(Fixture, except(entities, items, keys, levels, players));
+        mod_api::impl_backend_areas!(Fixture, except(entities, items, keys, levels, living, players));
         mod_api::impl_backend_mut_areas!(Fixture, except(items, players));
         impl PlayersClientBackend for Fixture {}
         impl PlayersClientBackendMut for Fixture {}
@@ -3405,16 +3404,30 @@ mod tests {
             }
         }
         impl ConfigServerHost for Fixture {
+            fn world_data_files(&self) -> &dyn mod_api::ConfigFiles { &self.gps }
             fn server_monotonic_millis(&self) -> u64 { 0 }
         }
         impl mod_api::prelude::MenusServerHost for Fixture {
+            fn open_menu(
+                &mut self, player: u128, rows: u8, title: Text, items: Vec<Option<ItemStack>>,
+                _: mod_api::MenuReplace,
+            ) -> Result<Option<i32>, mod_api::StackWriteError> {
+                assert_eq!((player, rows, items.len()), (1, 6, 54));
+                self.gps.title = title.plain();
+                self.gps.items = items;
+                self.active_window = self.next_window.take();
+                Ok(self.active_window)
+            }
+
             fn open_block_inventory_menu(
-                &mut self, player: PlayerRef, body: BlockEntityRef, rows: u8, _: Text,
+                &mut self, player: PlayerRef, body: BlockEntityRef, rows: u8, title: Text,
                 items: Vec<Option<ItemStack>>, _: mod_api::MenuReplace,
             ) -> Result<Option<i32>, mod_api::StackWriteError> {
                 assert_eq!(player.uuid(), 1);
                 assert_eq!(Some(body), self.game.block_entity(self.level, POS));
                 assert_eq!((rows, items.len()), (6, 54));
+                self.gps.items = items;
+                self.gps.title = title.plain();
                 self.menu_attempts += 1;
                 let opened = self.next_window.take();
                 if let Some(window) = opened {
@@ -3508,6 +3521,14 @@ mod tests {
                 Some(POS)
             }
 
+            fn entity_position(&self, _: EntityRef) -> Option<[f64; 3]> {
+                self.gps.position
+            }
+
+            fn entity_rotation(&self, _: EntityRef) -> Option<[f32; 2]> {
+                Some([73.0, 18.0])
+            }
+
             fn entity_is_crouching(&self, _: EntityRef) -> Option<bool> {
                 Some(self.crouching)
             }
@@ -3542,7 +3563,7 @@ mod tests {
 
         impl LevelsBackend for Fixture {
             fn level_game_time(&self, _: LevelRef) -> Option<i64> {
-                Some(0)
+                Some(self.gps.now)
             }
 
             fn level_in_place(&self, level: LevelRef) -> bool {
@@ -3599,6 +3620,37 @@ mod tests {
             }
         }
         impl PlayersBackendMut for Fixture {
+            fn player_back_mod_menu_slots(
+                &mut self, _: PlayerRef, window: i32, places: Vec<mod_api::MenuSlotPlace>,
+            ) -> Result<(), mod_api::MenuSlotBackRefusal> {
+                assert_eq!(Some(window), self.active_window);
+                assert_eq!(places.len(), 54);
+                assert!(places.iter().all(|slot| matches!(slot, mod_api::MenuSlotPlace::Decoration)));
+                Ok(())
+            }
+
+            fn player_teleport_checked(
+                &mut self, _: PlayerRef, dimension: &str, pos: [f64; 3], rotation: Option<[f32; 2]>,
+            ) -> Result<mod_api::PlayerTeleportStatus, mod_api::PlayerTeleportError> {
+                self.gps.moves.push((dimension.to_owned(), pos, rotation.unwrap()));
+                self.gps.result.take().expect("unexpected duplicate teleport")
+            }
+
+            fn player_title_times(&mut self, _: PlayerRef, a: i32, b: i32, c: i32) -> bool {
+                self.gps.times.push([a, b, c]);
+                true
+            }
+
+            fn player_subtitle(&mut self, _: PlayerRef, text: Text) -> Result<bool, TextFormError> {
+                self.gps.subtitles.push(text);
+                Ok(true)
+            }
+
+            fn player_title(&mut self, _: PlayerRef, text: Text) -> Result<bool, TextFormError> {
+                self.gps.titles.push(text.plain());
+                Ok(true)
+            }
+
             fn player_set_experience_levels(&mut self, _: PlayerRef, level: i32) -> bool {
                 self.xp_levels = level;
                 true
@@ -3628,6 +3680,8 @@ mod tests {
                 [
                     "minecraft:iron_ingot", "minecraft:gold_ingot",
                     "minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(),
+                    "minecraft:gray_stained_glass_pane", "minecraft:player_head",
+                    geology::GPS_MARKER_TOOL.material(), geology::PORTABLE_GEO_SCANNER.material(),
                     "minecraft:leather_boots", "minecraft:leather_chestplate",
                     gps_transport::PORTABLE_TELEPORTER.material(), backpacks::SMALL_BACKPACK.material(),
                     "minecraft:leather_helmet", "minecraft:leather_leggings",
@@ -3666,6 +3720,7 @@ mod tests {
             block_events: Vec::new(),
             marked_output: false,
             saved_network: None,
+            gps: Default::default(),
             handler_messages: Vec::new(),
             xp_levels: 2,
             fills: 0,
@@ -3679,6 +3734,7 @@ mod tests {
 
     mod cargo_damage;
     mod machine_dialogs;
+    mod gps_journeys;
 
     impl click_fixture::Fixture {
         fn mark_crafter(&mut self, id: &str) {

@@ -110,8 +110,31 @@ pub(crate) fn has_saved_marker(read: impl FnOnce(&str, &str) -> Option<Compound>
         .is_some()
 }
 
-fn marker(host: &dyn Host, entity: BlockEntityRef) -> Option<Option<u128>> {
-    decode_owner(&host.block_entity_saved_attachment(entity, OWNER.namespace, OWNER.name)?)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Marker {
+    Missing,
+    Invalid,
+    Placer(Option<u128>),
+}
+
+impl Marker {
+    fn read(data: Option<&Compound>) -> Self {
+        match data {
+            None => Self::Missing,
+            Some(data) => decode_owner(data).map_or(Self::Invalid, Self::Placer),
+        }
+    }
+
+    fn permits(self, expected: Option<u128>, check: impl FnOnce(u128) -> bool) -> bool {
+        self == Self::Placer(expected) && expected.is_none_or(check)
+    }
+}
+
+fn marker(host: &dyn Host, entity: BlockEntityRef) -> Marker {
+    Marker::read(
+        host.block_entity_saved_attachment(entity, OWNER.namespace, OWNER.name)
+            .as_ref(),
+    )
 }
 
 pub(crate) struct Placement;
@@ -280,12 +303,26 @@ fn allowed_material(
     )
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CustomBlock {
     OutputChest,
     Altar(Kind),
     ReinforcedSpawner,
-    Network(String),
+    Rainbow(Kind),
+    Organic(Kind),
+    Network(Kind),
+}
+
+impl CustomBlock {
+    fn kind(self) -> Kind {
+        match self {
+            Self::OutputChest => OUTPUT_CHEST,
+            Self::Altar(kind) | Self::Rainbow(kind) | Self::Organic(kind) | Self::Network(kind) => {
+                kind
+            }
+            Self::ReinforcedSpawner => crate::spawner_repair::REINFORCED_SPAWNER,
+        }
+    }
 }
 
 fn placeable_custom(id: &str) -> Option<CustomBlock> {
@@ -301,10 +338,17 @@ fn placeable_custom(id: &str) -> Option<CustomBlock> {
     if !crate::ticker_policy::Tickers::current().allows(id) {
         return None;
     }
+    if let Some((_, block)) = crate::rainbow::block(id) {
+        return Some(CustomBlock::Rainbow(block.kind));
+    }
+    if let Some((kind, _)) = crate::food_machines::product(id) {
+        return Some(CustomBlock::Organic(kind));
+    }
     let component = Component::for_item(id)?;
     if matches!(
         component,
-        Component::EnergyRegulator
+        Component::Android
+            | Component::EnergyRegulator
             | Component::CargoInput
             | Component::CargoOutput { .. }
             | Component::CargoConnector
@@ -319,7 +363,9 @@ fn placeable_custom(id: &str) -> Option<CustomBlock> {
     ) {
         return None;
     }
-    Some(CustomBlock::Network(id.to_owned()))
+    Some(CustomBlock::Network(
+        crate::network_runtime::placeable_item(id)?,
+    ))
 }
 
 fn custom_name(stack: &ItemStack) -> Option<String> {
@@ -342,6 +388,7 @@ struct Attempt {
     level: LevelRef,
     source: Pos,
     carrier: BlockEntityRef,
+    owner: Option<u128>,
     target: Pos,
     resource: ItemResource,
     placement: BlockState,
@@ -365,6 +412,25 @@ pub(crate) struct Placers {
 impl Placers {
     pub(crate) fn configure(&self, banned: Option<Vec<String>>) {
         *self.banned.lock().unwrap() = banned;
+    }
+
+    fn allows(
+        &self,
+        host: &dyn Host,
+        level: LevelRef,
+        target: Pos,
+        material: &str,
+        block: BlockKey,
+    ) -> bool {
+        block.id(host) == material
+            && allowed_material(
+                host,
+                level,
+                target,
+                material,
+                block,
+                self.banned.lock().unwrap().as_deref(),
+            )
     }
 
     pub(crate) fn clear(&self) {
@@ -393,12 +459,14 @@ impl Placers {
         let Some(carrier) = host.block_entity(level, event.pos) else {
             return Flow::Continue;
         };
-        let Some(owner) = marker(host, carrier) else {
-            return Flow::Continue;
-        };
-        if block_is(host, level, below(event.pos), "minecraft:hopper") {
+        let source = marker(host, carrier);
+        if source == Marker::Missing || block_is(host, level, below(event.pos), "minecraft:hopper")
+        {
             return Flow::Continue;
         }
+        let Marker::Placer(owner) = source else {
+            return Flow::Cancel;
+        };
         if owner.is_some_and(|owner| !level.allow_device_placement(host, owner, event.target)) {
             return Flow::Cancel;
         }
@@ -412,19 +480,7 @@ impl Placers {
         let Some(block) = host.item_block(event.stack.item()) else {
             return Flow::Cancel;
         };
-        let allowed = {
-            let banned = self.banned.lock().unwrap();
-            block.id(host) == material
-                && allowed_material(
-                    host,
-                    level,
-                    event.target,
-                    &material,
-                    block,
-                    banned.as_deref(),
-                )
-        };
-        if !allowed {
+        if !self.allows(host, level, event.target, &material, block) {
             return Flow::Cancel;
         }
         let Some(placement) = host.block_state_default(block) else {
@@ -440,8 +496,8 @@ impl Placers {
                 {
                     return Flow::Cancel;
                 }
-                Some(custom) => Some(custom),
-                None => return Flow::Cancel,
+                Some(custom) if custom.kind().matches(host, event.stack) => Some(custom),
+                _ => return Flow::Cancel,
             },
             None => None,
         };
@@ -455,6 +511,7 @@ impl Placers {
                     level,
                     source: event.pos,
                     carrier,
+                    owner,
                     target: event.target,
                     resource: ItemResource::of(event.stack),
                     placement,
@@ -486,7 +543,7 @@ impl Placers {
             return;
         };
         if attempt.level.in_place(host) {
-            attempt.place(host, networks);
+            attempt.place(host, networks, self);
         } else if host.block_entity(attempt.level, attempt.source) == Some(attempt.carrier) {
             self.queue.lock().unwrap().ready.push(attempt);
         }
@@ -506,7 +563,7 @@ impl Placers {
             .extract_if(.., |entry| entry.level == level)
             .collect();
         for attempt in work {
-            attempt.place(host, networks);
+            attempt.place(host, networks, self);
         }
     }
 }
@@ -522,47 +579,82 @@ fn edit_placement(
         "block_placer": event.pos,
         "target": event.target,
     });
-    crate::item_action::edit_bounded_stack(
-        host,
-        "slimefun:block_placer_place",
-        context,
-        &original,
-    )
+    crate::item_action::edit_bounded_stack(host, "slimefun:block_placer_place", context, &original)
+}
+
+fn consume_for_placement(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    source: Pos,
+    resource: &ItemResource,
+    place: impl FnOnce(&mut dyn ServerHost) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let items = level.capability(host, &ITEMS, source, None).ok_or(())?;
+    host.transaction(|host, tx| {
+        // CraftInventory.removeItem matches the full resource in inventory order.
+        if !(0..SLOTS.min(items.size(host))).any(|slot| {
+            items.resource(host, slot).as_ref() == Some(resource)
+                && items.extract(host, tx, slot, resource, 1) == 1
+        }) {
+            return Err(());
+        }
+        place(host)
+    })
 }
 
 impl Attempt {
-    fn place(self, host: &mut dyn ServerHost, networks: &Mutex<Networks>) {
-        if self.custom == Some(CustomBlock::OutputChest)
-            && !crate::output_chest::enabled(host.dimension())
+    fn place(self, host: &mut dyn ServerHost, networks: &Mutex<Networks>, placers: &Placers) {
+        let dimension = host.dimension();
+        if crate::availability::use_denial(dimension, BLOCK_PLACER.id()).is_some()
+            || self.custom.is_some_and(|custom| {
+                crate::availability::use_denial(dimension, custom.kind().id()).is_some()
+            })
+            || (self.custom == Some(CustomBlock::OutputChest)
+                && !crate::output_chest::enabled(dimension))
+        {
+            return;
+        }
+        // The event and actual write are separated by two ticks. Re-read the
+        // authority, support and material policy before touching the dispenser.
+        if host.block_entity(self.level, self.source) != Some(self.carrier)
+            || !marker(host, self.carrier).permits(self.owner, |owner| {
+                self.level.allow_device_placement(host, owner, self.target)
+            })
+            || !placers.allows(
+                host,
+                self.level,
+                self.target,
+                &self.resource.item().id(host),
+                self.placement.block(),
+            )
         {
             return;
         }
         let Some(expected) = empty(host, self.level, self.target) else {
             return;
         };
-        if host.block_entity(self.level, self.source) != Some(self.carrier)
-            || marker(host, self.carrier).is_none()
-        {
-            return;
-        }
         // Paper emits the effect even when the matching material was removed during the delay.
         let _ = self
             .level
             .block_break_effect(host, self.target, self.placement);
-        let Some(items) = self.level.capability(host, &ITEMS, self.source, None) else {
-            return;
-        };
         let (level, target) = (self.level, self.target);
         let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
-        let _: Result<(), ()> = host.transaction(|host, tx| {
-            // CraftInventory.removeItem matches the full resource in inventory order.
-            if !(0..SLOTS.min(items.size(host))).any(|slot| {
-                items.resource(host, slot).as_ref() == Some(&self.resource)
-                    && items.extract(host, tx, slot, &self.resource, 1) == 1
-            }) || host.block_entity(level, self.source) != Some(self.carrier)
+        let _ = consume_for_placement(host, level, self.source, &self.resource, |host| {
+            if host.block_entity(level, self.source) != Some(self.carrier)
+                || marker(host, self.carrier) != Marker::Placer(self.owner)
                 || level.block_state(host, target) != Some(expected)
                 || level.set_block(host, target, self.placement, flags) != Ok(true)
             {
+                return Err(());
+            }
+            // A chest or pane can connect to neighbours during set_block. Record
+            // the actual state so a failed marker write can undo that placement.
+            let installed = self.custom.as_ref().and_then(|_| {
+                let state = level.block_state(host, target)?;
+                (state.block() == self.placement.block())
+                    .then(|| (state, host.block_entity(level, target)))
+            });
+            if self.custom.is_some() && installed.is_none() {
                 return Err(());
             }
             let marked = match self.custom {
@@ -577,6 +669,15 @@ impl Attempt {
                     &toml::Table::new(),
                 )
                 .is_ok(),
+                Some(CustomBlock::Rainbow(kind)) => {
+                    crate::rainbow::placed::restore_paper(host, level, target, kind.id()).is_ok()
+                }
+                Some(CustomBlock::Organic(_)) => crate::food_machines::place_product(
+                    host,
+                    level,
+                    target,
+                    self.resource.as_stack(),
+                ),
                 Some(CustomBlock::ReinforcedSpawner) => crate::spawner_repair::place_repaired(
                     host,
                     level,
@@ -587,14 +688,14 @@ impl Attempt {
                         .as_ref()
                         .unwrap_or(self.resource.as_stack()),
                 ),
-                Some(CustomBlock::Network(ref id)) => networks
+                Some(CustomBlock::Network(kind)) => networks
                     .lock()
                     .unwrap()
                     .restore(
                         host,
                         level,
                         target,
-                        id,
+                        kind.id(),
                         &toml::Table::new(),
                         &toml::Table::new(),
                     )
@@ -611,7 +712,10 @@ impl Attempt {
             if marked {
                 return Ok(());
             }
-            if level.block_state(host, target) == Some(self.placement) {
+            if let Some((state, entity)) = installed
+                && level.block_state(host, target) == Some(state)
+                && host.block_entity(level, target) == entity
+            {
                 let _ = level.set_block(host, target, expected, flags);
             }
             Err(())
@@ -642,6 +746,18 @@ mod tests {
             Tag::String("4756f182-1f24-418f-96b1-2761dcd2edb0".into()),
         )]);
         assert_eq!(decode_owner(&paper), Some(Some(owner)));
+        assert_eq!(Marker::read(None), Marker::Missing);
+        assert_eq!(Marker::read(Some(&data)), Marker::Invalid);
+        assert!(!Marker::Invalid.permits(None, |_| true));
+        assert!(!Marker::Missing.permits(None, |_| true));
+        let current = Marker::read(Some(&paper));
+        assert!(current.permits(Some(owner), |id| id == owner));
+        assert!(!current.permits(Some(owner), |_| false));
+        assert!(!current.permits(Some(owner + 1), |_| true));
+        assert!(!current.permits(None, |_| true));
+        let legacy = Marker::read(Some(&Compound::new()));
+        assert!(legacy.permits(None, |_| panic!("legacy devices have no owner")));
+        assert!(!legacy.permits(Some(owner), |_| true));
     }
 
     #[test]
@@ -652,13 +768,35 @@ mod tests {
         assert_eq!(placeable_custom("ENERGY_REGULATOR"), None);
         assert_eq!(placeable_custom("DUCT_TAPE"), None);
         assert_eq!(placeable_custom("BROKEN_SPAWNER"), None);
+        assert_eq!(placeable_custom("PROGRAMMABLE_ANDROID"), None);
+        assert_eq!(placeable_custom("PROGRAMMABLE_ANDROID_MINER"), None);
+        assert_eq!(placeable_custom("PROGRAMMABLE_ANDROID_2_FARMER"), None);
+        assert_eq!(placeable_custom("CHRISTMAS_COOKIE"), None);
+        for id in [
+            "RAINBOW_GLASS",
+            "RAINBOW_GLASS_PANE_XMAS",
+            "RAINBOW_WOOL_VALENTINE",
+        ] {
+            assert_eq!(
+                placeable_custom(id),
+                Some(CustomBlock::Rainbow(crate::rainbow::item(id).unwrap()))
+            );
+        }
+        for id in ["ORGANIC_FOOD_CARROT", "FERTILIZER_WHEAT"] {
+            assert_eq!(
+                placeable_custom(id),
+                Some(CustomBlock::Organic(
+                    crate::food_machines::product(id).unwrap().0
+                ))
+            );
+        }
         assert_eq!(
             placeable_custom("REINFORCED_SPAWNER"),
             Some(CustomBlock::ReinforcedSpawner)
         );
         assert_eq!(
             placeable_custom("ELECTRIC_FURNACE"),
-            Some(CustomBlock::Network("ELECTRIC_FURNACE".into()))
+            Some(CustomBlock::Network(crate::items::ELECTRIC_FURNACE))
         );
         assert_eq!(
             placeable_custom("ANCIENT_PEDESTAL"),
@@ -666,6 +804,151 @@ mod tests {
         );
         assert_eq!(CRAFTING.inputs[4], Some(ELECTRIC_MOTOR));
         assert_eq!(CRAFTING.research.cost, 17);
+    }
+
+    #[test]
+    fn delayed_placement_matches_the_entire_stack_and_refunds_a_failed_install() {
+        use mod_api::{
+            __private::{ModPhase, PhaseOwner},
+            Identifier,
+            testing::FakeHost,
+        };
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let pos = [3, 65, -4];
+        host.registries
+            .resolve_items(
+                ["minecraft:player_head", "minecraft:stone"]
+                    .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let food = crate::food_machines::product("ORGANIC_FOOD_CARROT")
+            .unwrap()
+            .0;
+        let other = crate::food_machines::product("FERTILIZER_CARROT")
+            .unwrap()
+            .0;
+        let mut forged = Kind::Vanilla("minecraft:stone").stack(&host, 1).unwrap();
+        forged
+            .apply_components(&Compound::from([(
+                "minecraft:custom_data".into(),
+                crate::items::paper_item_data(food.id()),
+            )]))
+            .unwrap();
+        assert_eq!(item_id(&forged).as_deref(), Some(food.id()));
+        assert!(
+            !placeable_custom(food.id())
+                .unwrap()
+                .kind()
+                .matches(&host, &forged)
+        );
+        let target = ItemResource::of(&food.stack(&host, 1).unwrap());
+        let mut expected = vec![None; SLOTS];
+        expected[0] = other.stack(&host, 1);
+        expected[3] = food.stack(&host, 3);
+        expected[6] = food.stack(&host, 1);
+        host.level
+            .block_entity(pos)
+            .with_items(SLOTS)
+            .items
+            .as_mut()
+            .unwrap()
+            .slots = expected.clone();
+        assert!(consume_for_placement(&mut host, level, pos, &target, |_| Err(())).is_err());
+        assert_eq!(
+            host.level.block_entity(pos).items.as_ref().unwrap().slots,
+            expected
+        );
+        assert!(consume_for_placement(&mut host, level, pos, &target, |_| Ok(())).is_ok());
+        expected[3] = food.stack(&host, 2);
+        assert_eq!(
+            host.level.block_entity(pos).items.as_ref().unwrap().slots,
+            expected
+        );
+        expected[3] = None;
+        expected[6] = None;
+        host.level.block_entity(pos).items.as_mut().unwrap().slots = expected.clone();
+        assert!(
+            consume_for_placement(&mut host, level, pos, &target, |_| panic!("wrong product"))
+                .is_err()
+        );
+        assert_eq!(
+            host.level.block_entity(pos).items.as_ref().unwrap().slots,
+            expected
+        );
+    }
+
+    #[test]
+    fn paper_placer_import_is_atomic_and_does_not_refill_dispensed_items() {
+        use mod_api::{
+            __private::{ModPhase, PhaseOwner},
+            Identifier,
+            testing::FakeHost,
+        };
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let pos = [-1, 65, 9];
+        host.registries
+            .resolve_items(
+                ["minecraft:stone", "minecraft:dirt"].map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let stone = Kind::Vanilla("minecraft:stone").stack(&host, 2).unwrap();
+        let dirt = Kind::Vanilla("minecraft:dirt").stack(&host, 1).unwrap();
+        let row: toml::Table = r#"
+            paper_inventory = "archive"
+            paper_items = [{slot=1, id="minecraft:stone", count=2}, {slot=5, id="minecraft:dirt", count=1}]
+        "#.parse().unwrap();
+        let restore = |host: &mut dyn ServerHost| {
+            restore_contents(
+                host,
+                level,
+                pos,
+                Some(42),
+                &row,
+                BTreeMap::from([(1, stone.clone()), (5, dirt.clone())]),
+            )
+        };
+        host.level
+            .block_entity(pos)
+            .with_items(SLOTS)
+            .items
+            .as_mut()
+            .unwrap()
+            .slots[5] = Some(stone.clone());
+        assert!(restore(&mut host).is_err());
+        let slots = &mut host.level.block_entity(pos).items.as_mut().unwrap().slots;
+        assert!(slots[1].is_none());
+        assert_eq!(slots[5].as_ref(), Some(&stone));
+        slots[5] = None;
+        let aborted = host.transaction(|host, _| {
+            restore(host).unwrap();
+            Err::<(), ()>(())
+        });
+        assert_eq!(aborted, Err(()));
+        assert!(
+            host.level
+                .block_entity(pos)
+                .items
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .all(Option::is_none)
+        );
+        restore(&mut host).unwrap();
+        let slots = &mut host.level.block_entity(pos).items.as_mut().unwrap().slots;
+        assert_eq!(slots[1].as_ref(), Some(&stone));
+        assert_eq!(slots[5].as_ref(), Some(&dirt));
+        slots[1] = None;
+        restore(&mut host).unwrap();
+        assert!(host.level.block_entity(pos).items.as_ref().unwrap().slots[1].is_none());
     }
 }
 
@@ -710,14 +993,38 @@ pub(crate) fn restore_paper(
     let carrier = host
         .block_entity(level, pos)
         .ok_or("The imported Block Placer has no live dispenser inventory.")?;
-    if marker(host, carrier).is_some_and(|existing| existing != owner) {
-        return Err("The live Block Placer already has a different owner.".into());
+    match marker(host, carrier) {
+        Marker::Invalid => return Err("The live Block Placer owner is unreadable.".into()),
+        Marker::Placer(existing) if existing != owner => {
+            return Err("The live Block Placer already has a different owner.".into());
+        }
+        _ => {}
     }
     let archived = if row.contains_key("paper_inventory") {
         storage::validate_inventory_preset(row, BLOCK_PLACER.id())?;
         storage::decode_archived_slots(host, row, SLOTS as u32)?
     } else {
         Default::default()
+    };
+    restore_contents(host, level, pos, owner, row, archived)
+}
+
+fn restore_contents(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Pos,
+    owner: Option<u128>,
+    row: &toml::Table,
+    archived: BTreeMap<u32, ItemStack>,
+) -> Result<String, String> {
+    let receipt = if row.contains_key("paper_inventory") {
+        let Some(receipt) = storage::prepare_menu_receipt(host, pos, row, BLOCK_PLACER.id())?
+        else {
+            return Ok("The Paper inventory for BLOCK_PLACER was already restored.".into());
+        };
+        Some(receipt)
+    } else {
+        None
     };
     let items = level
         .capability(host, &ITEMS, pos, None)
@@ -744,6 +1051,9 @@ pub(crate) fn restore_paper(
         OWNER
             .set(host, Holder::BlockEntity(pos), owner)
             .map_err(|_| "The dispenser cannot store its Block Placer owner.")?;
+        if let Some(receipt) = receipt {
+            receipt.save(host)?;
+        }
         Ok("Restored the Slimefun Block Placer.".into())
     })
 }

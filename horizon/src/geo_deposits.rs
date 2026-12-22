@@ -230,9 +230,13 @@ pub(crate) fn load_config(fresh: bool, config: Option<&toml::Table>) {
 }
 
 pub(crate) fn registered_miner_resources() -> impl Iterator<Item = Resource> {
+    miner_resources(DISABLED.load(Ordering::Relaxed))
+}
+
+fn miner_resources(disabled: u8) -> impl Iterator<Item = Resource> {
     MINER_RESOURCES
         .into_iter()
-        .filter(|resource| resource.enabled())
+        .filter(move |resource| disabled & resource.disabled_bit() == 0)
 }
 
 const PAPER_IMPORT: &str = "paper_import";
@@ -587,16 +591,9 @@ pub(crate) fn mining(
     pos: [i32; 3],
 ) -> Result<Mining, &'static str> {
     let holder = holder(host, level, chunk(pos))?;
-    let mut resources = registered_miner_resources().peekable();
-    if resources.peek().is_none() {
-        for resource in SCANNER_RESOURCES {
-            if read(host, holder, resource)?.is_some() {
-                return Ok(Mining::Exhausted);
-            }
-        }
-        return Ok(Mining::Unscanned);
-    }
-    choose(resources, |resource| {
+    // GEOMiner.start only requests a scan for a registered mineable resource.
+    // With none registered, even an untouched chunk immediately shows Finished.
+    choose(registered_miner_resources(), |resource| {
         read(host, holder, resource).map(|saved| saved.map(|saved| saved.remaining))
     })
 }
@@ -632,16 +629,27 @@ mod tests {
             mask,
             Resource::NetherIce.disabled_bit() | Resource::Uranium.disabled_bit()
         );
-        let registered = MINER_RESOURCES
-            .into_iter()
-            .filter(|resource| mask & resource.disabled_bit() == 0);
         assert_eq!(
-            choose(registered, |resource| {
+            choose(miner_resources(mask), |resource| {
                 assert_eq!(resource, Resource::Salt);
                 Ok(Some(2))
             }),
             Ok(Mining::Available(Resource::Salt))
         );
+    }
+
+    #[test]
+    fn no_mineable_resources_finishes_without_reading_or_requiring_an_oil_scan() {
+        for oil in [true, false] {
+            let config = format!("nether_ice=false\nuranium=false\nsalt=false\noil={oil}")
+                .parse::<toml::Table>()
+                .unwrap();
+            let mask = disabled_resources(Some(&toml::Value::Table(config)));
+            assert_eq!(
+                choose(miner_resources(mask), |_| panic!("no mineable reserves")),
+                Ok(Mining::Exhausted)
+            );
+        }
     }
 
     #[test]

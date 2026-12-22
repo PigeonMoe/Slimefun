@@ -21,6 +21,7 @@ use crate::{
     gps_controls::{self, GPS_CONTROL_PANEL, VISIBLE},
     gps_waypoints::{self, Location, Waypoint},
     guide::{Guide, Language},
+    hologram_projector::colored_label,
     items::{
         BILLON_INGOT, COBALT_INGOT, ELECTRO_MAGNET, HEATING_COIL, Kind, LEAD_INGOT,
         REINFORCED_ALLOY_INGOT, REINFORCED_PLATE, ZINC_INGOT, item,
@@ -379,11 +380,12 @@ impl Transport {
             // Paper takes the charge before opening a portable menu.
             let complexity = networks.lock().unwrap().gps_complexity(player.uuid());
             self.open(
+                guide,
                 host,
                 player,
                 level,
                 player.uuid(),
-                [x, y - 1, z],
+                [x, y.saturating_sub(1), z],
                 None,
                 complexity,
             );
@@ -401,6 +403,7 @@ impl Transport {
 
     pub(crate) fn open_admin(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         owner: u128,
@@ -415,6 +418,7 @@ impl Transport {
             .ok_or("无法读取你的当前位置。")?;
         let below = y.checked_sub(1).ok_or("无法读取你的当前位置。")?;
         self.open(
+            guide,
             host,
             player,
             level,
@@ -428,6 +432,7 @@ impl Transport {
 
     fn open(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         level: LevelRef,
@@ -467,26 +472,22 @@ impl Transport {
         for slot in VISIBLE {
             items[slot] = None;
         }
-        items[4] = gps_controls::world_icon(host, "&e你的传送点");
+        let language = guide.player_language(host, player);
+        let header = language.command_message("machines.TELEPORTER.gui.title");
+        items[4] = gps_controls::world_icon(host, &format!("&e{header}"));
         let mut entries = BTreeMap::new();
         for (slot, (id, waypoint)) in VISIBLE.into_iter().zip(points.entries) {
             let time = time_steps(complexity, source, &dimension, &waypoint.location);
-            let [x, y, z] = waypoint.location.position;
-            let lore = [
-                String::new(),
-                format!("&8⇨ &7世界：&f{}", waypoint.location.dimension),
-                format!("&8⇨ &7X: &f{x:?}"),
-                format!("&8⇨ &7Y: &f{y:?}"),
-                format!("&8⇨ &7Z: &f{z:?}"),
-                format!("&8⇨ &7预计时间：&f{:.1}s", f64::from(time) / 2.0),
-                String::new(),
-                "&8⇨ &c单击传送".into(),
-            ];
+            let lore = destination_lore(language, &waypoint.location, time);
             items[slot] = gps_controls::waypoint_icon(host, &waypoint, &lore);
             entries.insert(slot, (id, waypoint));
         }
 
-        let mut title = Text::literal("传送器");
+        let mut title = Text::literal(if language == Language::CHINESE {
+            "传送器"
+        } else {
+            "Teleporter"
+        });
         title.style.color = Some("dark_aqua".into());
         let opened = match plate {
             Some(plate) => host.open_inventory_menu_at(
@@ -524,39 +525,52 @@ impl Transport {
         }
     }
 
-    pub fn clicked(&self, host: &mut dyn ServerHost, event: &MenuClickedEvent) {
-        if event.mode != 0 || !matches!(event.button, 0 | 1) {
-            return;
+    fn take_selection(&self, event: &MenuClickedEvent) -> Option<View> {
+        if !gps_controls::menu_action(event) {
+            return None;
         }
-        let Some(view) = self
-            .viewers
-            .lock()
-            .unwrap()
-            .get(&event.uuid)
-            .cloned()
-            .filter(|view| view.window == event.window)
-        else {
+        let mut viewers = self.viewers.lock().unwrap();
+        let view = viewers.get(&event.uuid)?;
+        if view.window != event.window
+            || !view
+                .entries
+                .contains_key(&usize::try_from(event.slot).ok()?)
+        {
+            return None;
+        }
+        // Consume the window before closing it. Its close notification can
+        // arrive after the next click or even after a new window has opened.
+        viewers.remove(&event.uuid)
+    }
+
+    pub fn clicked(&self, guide: &Guide, host: &mut dyn ServerHost, event: &MenuClickedEvent) {
+        let Some(view) = self.take_selection(event) else {
             return;
         };
+        host.close_menu(event.uuid);
         let Some((id, point)) = view.entries.get(&(event.slot as usize)) else {
             return;
         };
         let Some(player) = host.player(event.uuid) else {
             return;
         };
-        let Some(now) = view.level.game_time(host) else {
+        let Some(now) = view
+            .level
+            .game_time(host)
+            .filter(|_| stays_near(host, player, view.level, view.source))
+        else {
+            cancelled(guide, host, player);
             return;
         };
-        if !stays_near(host, player, view.level, view.source) {
-            host.close_menu(event.uuid);
-            cancelled(host, player);
-            return;
-        }
         if !gps_waypoints::load(host, view.owner)
             .is_ok_and(|points| points.entries.get(id) == Some(point))
         {
-            host.close_menu(event.uuid);
-            tell(host, player, "That GPS waypoint has changed.");
+            let message = if guide.player_language(host, player) == Language::CHINESE {
+                "&c该传送点已更改，请重新打开传送菜单。"
+            } else {
+                "&cThat GPS waypoint has changed. Reopen the teleporter."
+            };
+            let _ = player.tell(host, guide.prefixed_message(message));
             return;
         }
         let time = time_steps(
@@ -575,8 +589,7 @@ impl Transport {
             waiting: false,
         };
         self.journeys.lock().unwrap().insert(event.uuid, journey);
-        host.close_menu(event.uuid);
-        progress(host, player, view.level, view.source, 0);
+        progress(guide, host, player, view.level, view.source, 0);
     }
 
     pub fn tick(
@@ -625,7 +638,16 @@ impl Transport {
                 .unwrap()
                 .insert((dimension.clone(), uuid), plate);
             let complexity = networks.lock().unwrap().gps_complexity(owner);
-            self.open(host, player, level, owner, origin, Some(plate), complexity);
+            self.open(
+                guide,
+                host,
+                player,
+                level,
+                owner,
+                origin,
+                Some(plate),
+                complexity,
+            );
         }
 
         let due: Vec<_> = self
@@ -643,13 +665,16 @@ impl Transport {
             let Some(player) = host.player(uuid) else {
                 continue;
             };
-            if journey.waiting || !stays_near(host, player, journey.origin, journey.source) {
-                cancelled(host, player);
+            if journey.waiting
+                || crate::player_sync::blocked(host, uuid)
+                || !stays_near(host, player, journey.origin, journey.source)
+            {
+                cancelled(guide, host, player);
                 continue;
             }
             journey.progress += journey.step;
             if journey.progress < 100 {
-                progress(host, player, level, journey.source, journey.progress);
+                progress(guide, host, player, level, journey.source, journey.progress);
                 journey.due = now.saturating_add(INTERVAL);
                 self.journeys.lock().unwrap().insert(uuid, journey);
                 continue;
@@ -662,14 +687,14 @@ impl Transport {
                 Some(destination.rotation),
             ) {
                 Ok(PlayerTeleportStatus::Moved) => {
-                    arrived(host, player, level, destination.position)
+                    arrived(guide, host, player, level, destination.position)
                 }
                 Ok(PlayerTeleportStatus::Queued) => {
                     journey.waiting = true;
                     journey.due = now.saturating_add(ARRIVAL_TIMEOUT);
                     self.journeys.lock().unwrap().insert(uuid, journey);
                 }
-                _ => cancelled(host, player),
+                _ => cancelled(guide, host, player),
             }
         }
     }
@@ -709,6 +734,7 @@ impl Transport {
 
     pub fn teleported(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         uuid: u128,
         dimension: &str,
@@ -727,8 +753,27 @@ impl Transport {
         if let Some(player) = host.player(uuid)
             && let Some(level) = player.entity().level(host)
         {
-            arrived(host, player, level, position);
+            arrived(guide, host, player, level, position);
         }
+    }
+
+    pub fn unload(&self, host: &dyn Host, dimension: &str) {
+        self.viewers
+            .lock()
+            .unwrap()
+            .retain(|_, view| view.dimension != dimension);
+        self.journeys.lock().unwrap().retain(|_, journey| {
+            journey.origin.dimension().id(host).as_deref() != Some(dimension)
+                && journey.location.dimension != dimension
+        });
+        self.activations
+            .lock()
+            .unwrap()
+            .retain(|(dim, _), _| dim != dimension);
+        self.standing
+            .lock()
+            .unwrap()
+            .retain(|(dim, _), _| dim != dimension);
     }
 
     pub fn close(&self, event: &MenuClosedEvent) {
@@ -817,31 +862,32 @@ fn pylons([x, y, z]: Position) -> impl Iterator<Item = Position> {
 }
 
 fn progress(
+    guide: &Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
     at: [f64; 3],
     progress: u32,
 ) {
-    title(
-        host,
-        player,
-        "传送中...",
-        format!("{progress}%"),
-        [0, 60, 0],
-    );
+    show(guide, host, player, Status::Progress(progress));
     particles(host, level, at, (progress * 2) as i32);
     play(host, player, "minecraft:block.beacon.ambient", 0.6);
 }
 
-fn arrived(host: &mut dyn ServerHost, player: PlayerRef, level: LevelRef, at: [f64; 3]) {
-    title(host, player, "传送成功!", "100%", [20, 60, 20]);
+fn arrived(
+    guide: &Guide,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    level: LevelRef,
+    at: [f64; 3],
+) {
+    show(guide, host, player, Status::Arrived);
     particles(host, level, [at[0], at[1] + 1.0, at[2]], 200);
     play(host, player, "minecraft:block.beacon.activate", 1.0);
 }
 
-fn cancelled(host: &mut dyn ServerHost, player: PlayerRef) {
-    title(host, player, "传送被取消!", "40%", [20, 60, 20]);
+fn cancelled(guide: &Guide, host: &mut dyn ServerHost, player: PlayerRef) {
+    show(guide, host, player, Status::Cancelled);
 }
 
 fn particles(host: &mut dyn ServerHost, level: LevelRef, at: [f64; 3], count: i32) {
@@ -858,16 +904,57 @@ fn particles(host: &mut dyn ServerHost, level: LevelRef, at: [f64; 3], count: i3
     }
 }
 
-fn title(
-    host: &mut dyn ServerHost,
-    player: PlayerRef,
-    title: &str,
-    subtitle: impl Into<String>,
-    times: [i32; 3],
-) {
-    let title = Text::literal(title);
-    let mut subtitle = Text::literal(subtitle.into());
-    subtitle.style.color = Some("aqua".into());
+fn destination_lore(language: Language, location: &Location, time: u32) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    lines.extend(gps_controls::coordinates(
+        language,
+        &location.dimension,
+        location.position,
+    ));
+    let estimate = language.command_message("machines.TELEPORTER.gui.time");
+    let action = language.command_message("machines.TELEPORTER.gui.tooltip");
+    lines.push(format!("&8⇨ &7{estimate}: &f{:.1}s", f64::from(time) / 2.0));
+    lines.push(String::new());
+    lines.push(format!("&8⇨ &c{action}"));
+    lines
+}
+
+enum Status {
+    Progress(u32),
+    Arrived,
+    Cancelled,
+}
+
+impl Status {
+    fn title(self, language: Language) -> (Text, Text, [i32; 3]) {
+        let (key, subtitle, times) = match self {
+            Self::Progress(value) => (
+                "machines.TELEPORTER.teleporting",
+                format!("&b{value}%"),
+                [0, 60, 0],
+            ),
+            Self::Arrived => (
+                "machines.TELEPORTER.teleported",
+                "&b100%".into(),
+                [20, 60, 20],
+            ),
+            // Paper deliberately obfuscates the digits instead of reporting 40% progress.
+            Self::Cancelled => (
+                "machines.TELEPORTER.cancelled",
+                "&c&k40&f&c%".into(),
+                [20, 60, 20],
+            ),
+        };
+        (
+            colored_label(language.command_message(key)),
+            colored_label(&subtitle),
+            times,
+        )
+    }
+}
+
+fn show(guide: &Guide, host: &mut dyn ServerHost, player: PlayerRef, status: Status) {
+    let (title, subtitle, times) = status.title(guide.player_language(host, player));
     let _ = crate::player_title::show(host, player, title, subtitle, times);
 }
 

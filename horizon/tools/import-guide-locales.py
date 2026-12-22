@@ -76,7 +76,11 @@ def main():
         command_pack["anvil.not-working"] = messages.get("anvil", {}).get("not-working")
         command_pack["cauldron.no-discoloring"] = messages.get("cauldron", {}).get("no-discoloring")
         gps = messages.get("gps", {})
-        command_pack["gps.deathpoint"] = gps.get("deathpoint")
+        for key in ("deathpoint", "status-online", "status-offline"):
+            command_pack[f"gps.{key}"] = gps.get(key)
+        teleporter = messages.get("machines", {}).get("TELEPORTER", {})
+        for key in ("title", "time", "tooltip"):
+            command_pack[f"machines.TELEPORTER.gui.{key}"] = teleporter.get("gui", {}).get(key)
         for key in ("new", "added", "max", "duplicate"):
             command_pack[f"gps.waypoint.{key}"] = gps.get("waypoint", {}).get(key)
         command_pack["research.reset"] = commands.get("research", {}).get("reset")
@@ -97,6 +101,8 @@ def main():
             for key in keys_to_import:
                 command_pack[f"{item}.{key}"] = outcomes.get(key)
         for machine, keys_to_import in [
+            ("TELEPORTER", ("teleporting", "teleported", "cancelled")),
+            ("GPS_CONTROL_PANEL", ("title", "transmitters", "waypoints")),
             ("ANCIENT_ALTAR", ("not-enough-pedestals", "unknown-catalyst", "unknown-recipe")),
             ("ANCIENT_PEDESTAL", ("obstructed",)),
             ("HOLOGRAM_PROJECTOR", ("enter-text", "inventory-title")),
