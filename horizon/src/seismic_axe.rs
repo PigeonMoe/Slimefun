@@ -226,7 +226,15 @@ fn hit_targets(
             && pushed.insert(target.id())
             && target.allows_player_damage(host, player) == Some(true)
         {
-            target.set_velocity(host, motion);
+            if let Some(other) = target
+                .known_uuid(host)
+                .and_then(|uuid| host.player(uuid))
+                .filter(|other| other.entity() == target)
+            {
+                other.set_velocity(host, motion);
+            } else {
+                target.set_velocity(host, motion);
+            }
             // The Paper synthetic attack attributes the permission check to the
             // player; its subsequent LivingEntity.damage(double) is sourceless.
             target.hurt(host, "minecraft:generic", 6.0, None, None);
@@ -333,6 +341,28 @@ pub(crate) fn activate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seismic_motion_distinguishes_players_from_mobs_and_respects_denied_hits() {
+        use mod_api::prelude::PlayersHost;
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = crate::stomper::tests::Landing::new();
+        let player = host.player(1).unwrap();
+        let level = host.game.level.level();
+        let targets = [2, 5, 6, 10, 5].map(|id| EntityRef::new(level.epoch(), id));
+        hit_targets(
+            &mut host,
+            player,
+            [0.0; 3],
+            [1, 0, 0],
+            &targets,
+            &mut BTreeSet::new(),
+        );
+        let motion = [f64::from(1.2_f32), f64::from(0.9_f32), 0.0];
+        assert_eq!(host.velocities, [(5, motion), (6, motion), (10, motion)]);
+        assert_eq!(host.hits, [(5, 6.0), (6, 6.0), (10, 6.0)]);
+    }
 
     #[test]
     fn traverses_the_paper_block_iterator_cells_and_includes_the_first_obstacle() {

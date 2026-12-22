@@ -238,6 +238,11 @@ pub(crate) fn discharge(host: &dyn Host, stack: &ItemStack, amount: f32) -> Opti
 }
 
 pub(crate) fn action(host: &dyn Host, stack: &ItemStack) -> Option<Action> {
+    // Only ChargingBench restricts its input to one item. Equipment and
+    // portable devices use Rechargeable on the held stack in place.
+    if stack.count() != 1 {
+        return None;
+    }
     update_charge(host, stack, Change::Add(COST as f32 / 2.0))
 }
 
@@ -265,9 +270,6 @@ enum Change {
 }
 
 fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change) -> Option<Action> {
-    if stack.count() != 1 && !matches!(change, Change::Fill) {
-        return None;
-    }
     let id = item_id(stack)?;
     let Some((carrier, maximum)) = rechargeable(&id) else {
         return crate::guide::has_stock_item_id(&id).then_some(Action::ReturnOther);
@@ -405,6 +407,29 @@ mod tests {
                 charge_lore(charge, capacity),
             ])
         );
+    }
+
+    #[test]
+    fn a_stack_of_teleporters_shares_one_charge_value_without_bypassing_the_bench_limit() {
+        let host = host();
+        let mut devices = paper_stack(
+            &host,
+            "PORTABLE_TELEPORTER",
+            "minecraft:compass",
+            Some(19.5),
+            charge_lore(19.5, 50.0),
+        );
+        devices.set_count(3).unwrap();
+        assert!(action(&host, &devices).is_none());
+        let charged = recharge(&host, &devices, 0.5).unwrap();
+        assert_eq!(charged.count(), 3);
+        assert_charge(&charged, 20.0, 50.0);
+        let spent = discharge(&host, &charged, 10.0).unwrap();
+        assert_eq!(spent.count(), 3);
+        assert_charge(&spent, 10.0, 50.0);
+        assert!(action(&host, &spent).is_none());
+        assert!(discharge(&host, &spent, 10.1).is_none());
+        assert_charge(&devices, 19.5, 50.0);
     }
 
     #[test]

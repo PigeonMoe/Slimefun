@@ -783,12 +783,27 @@ impl Networks {
         self.machine_recipes.clone()
     }
 
-    pub(crate) fn gps_network(&self, player: u128) -> Vec<(String, Position, u32)> {
+    pub(crate) fn gps_network(&self, player: u128) -> Vec<(String, Position, i64)> {
         self.gps_signals
             .iter()
             .flat_map(|(dimension, signals)| {
+                let nodes = self.levels.get(dimension);
                 signals.iter().filter_map(move |(&pos, &(owner, signal))| {
-                    (owner == player).then(|| (dimension.clone(), pos, signal))
+                    if owner != player {
+                        return None;
+                    }
+                    // The paid signal is clamped below Y=0. Look up the actual
+                    // model in this dimension's node index, even for cold chunks.
+                    let display = if pos[1] < 0 {
+                        nodes
+                            .and_then(|nodes| nodes.get(&pos))
+                            .and_then(|node| geology::transmitter(&node.id))
+                            .filter(|spec| spec.strength(pos[1]) == signal)
+                            .map_or(i64::from(signal), |spec| spec.display_strength(pos[1]))
+                    } else {
+                        i64::from(signal)
+                    };
+                    Some((dimension.clone(), pos, display))
                 })
             })
             .collect()
@@ -3811,6 +3826,61 @@ mod tests {
         assert!(!accepts_carrier(pylon.component, "minecraft:blue_stained_glass"));
         assert_eq!(data.id, GPS_TELEPORTER_PYLON.id());
         assert_eq!(data.owner, None);
+    }
+
+    #[test]
+    fn underground_gps_details_show_raw_altitude_without_reducing_network_complexity() {
+        let mut networks = Networks::default();
+        let world = "minecraft:overworld";
+        let other = "minecraft:the_nether";
+        let positions = [0, 16, 32, 48].map(|x| [x, -40, 0]);
+        let mut indexed = BTreeMap::new();
+        let mut paid = BTreeMap::new();
+        for (pos, id) in positions.into_iter().zip([
+            "GPS_TRANSMITTER",
+            "GPS_TRANSMITTER_2",
+            "GPS_TRANSMITTER_3",
+            "GPS_TRANSMITTER_4",
+        ]) {
+            indexed.insert(pos, node(id));
+            paid.insert(pos, (7, geology::transmitter(id).unwrap().strength(pos[1])));
+        }
+        indexed.insert([64, -40, 0], node("GPS_TRANSMITTER_4"));
+        indexed.insert([80, -40, 0], node("GPS_TRANSMITTER_3"));
+        paid.insert([80, -40, 0], (8, 500));
+        networks.levels.insert(world.into(), Arc::new(indexed));
+        networks.gps_signals.insert(world.into(), paid);
+        // A second world can have a different tier at exactly the same position.
+        networks.levels.insert(
+            other.into(),
+            Arc::new(BTreeMap::from([
+                (positions[0], node("GPS_TRANSMITTER_2")),
+                ([16, 125, 0], node("GPS_TRANSMITTER_2")),
+            ])),
+        );
+        networks.gps_signals.insert(
+            other.into(),
+            BTreeMap::from([(positions[0], (7, 100)), ([16, 125, 0], (7, 600))]),
+        );
+
+        let details = |networks: &Networks, owner| {
+            networks
+                .gps_network(owner)
+                .into_iter()
+                .map(|(_, _, value)| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(networks.gps_complexity(7), 3400);
+        assert_eq!(
+            details(&networks, 7),
+            ["-40", "-60", "-140", "-460", "-60", "600"]
+        );
+        assert_eq!(details(&networks, 8), ["-140"]);
+        assert_eq!(networks.gps_complexity(8), 500);
+        networks.unload_level(world);
+        assert_eq!(details(&networks, 7), ["-60", "600"]);
+        assert_eq!(networks.gps_complexity(7), 700);
+        assert!(details(&networks, 8).is_empty());
     }
 
     #[test]

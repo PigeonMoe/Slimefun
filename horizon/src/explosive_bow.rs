@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use mod_api::{GameMode, LevelRef, ParticleKey, ParticleOptions, ServerHost, SoundSource};
+use mod_api::{
+    EntityRef, GameMode, LevelRef, ParticleKey, ParticleOptions, PlayerRef, ServerHost, SoundSource,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Blast {
@@ -82,20 +84,27 @@ impl Blast {
             let Some(position) = target.position(host) else {
                 continue;
             };
-            if target.allows_player_damage(host, player) != Some(true) {
-                continue;
-            }
-            let Some(velocity) = target.velocity(host) else {
-                continue;
-            };
-            let (amount, push) = splash(self.origin, position, range, self.damage);
-            // Paper asks protection with the arrow's shooter, then applies a generic hurt.
-            let _ = target.set_velocity(
+            hit(
                 host,
-                std::array::from_fn(|axis| velocity[axis] + push[axis]),
+                player,
+                target,
+                splash(self.origin, position, range, self.damage),
             );
-            let _ = target.hurt(host, "minecraft:generic", amount, None, None);
         }
+    }
+}
+
+fn hit(
+    host: &mut dyn ServerHost,
+    shooter: PlayerRef,
+    target: EntityRef,
+    (amount, knockback): (f32, [f64; 3]),
+) {
+    // The shooter's protection check gates both effects. Entity.push adds to
+    // existing motion and sends a player's client its own motion packet.
+    if target.allows_player_damage(host, shooter) == Some(true) {
+        let _ = target.push(host, knockback);
+        let _ = target.hurt(host, "minecraft:generic", amount, None, None);
     }
 }
 
@@ -111,6 +120,84 @@ fn splash(origin: [f64; 3], target: [f64; 3], range: i32, damage: f32) -> (f32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mod_api::{
+        __private::game::BackendMutRefOf,
+        Backend, BackendMut, BackendMutRef, Host,
+        prelude::{EntitiesBackendMut, PlayersHost},
+        testing::FakeHost,
+    };
+
+    #[derive(Default)]
+    struct Targets {
+        pushes: Vec<(u32, [f64; 3])>,
+        hits: Vec<(u32, f32)>,
+    }
+    impl Host for Targets {}
+    impl ServerHost for Targets {
+        fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
+            Some(BackendMutRef::of(self))
+        }
+    }
+    impl Backend for Targets {}
+    impl BackendMut for Targets {}
+    mod_api::impl_host_areas!(Targets);
+    mod_api::impl_server_host_areas!(Targets);
+    mod_api::impl_backend_areas!(Targets);
+    mod_api::impl_backend_mut_areas!(Targets, except(entities));
+    impl EntitiesBackendMut for Targets {
+        fn entity_allows_player_damage(
+            &mut self,
+            target: EntityRef,
+            shooter: PlayerRef,
+        ) -> Option<bool> {
+            assert_eq!(shooter.uuid(), 1);
+            match target.id() {
+                2 | 3 => Some(true),
+                4 => Some(false),
+                _ => None,
+            }
+        }
+        fn entity_push(&mut self, target: EntityRef, delta: [f64; 3]) -> bool {
+            self.pushes.push((target.id(), delta));
+            true
+        }
+        fn entity_hurt(
+            &mut self,
+            target: EntityRef,
+            damage: &str,
+            amount: f32,
+            direct: Option<EntityRef>,
+            source: Option<EntityRef>,
+        ) -> Option<bool> {
+            assert_eq!((damage, direct, source), ("minecraft:generic", None, None));
+            self.hits.push((target.id(), amount));
+            Some(true)
+        }
+    }
+
+    #[test]
+    fn splash_adds_motion_to_players_and_mobs_only_when_the_shooter_can_damage_them() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut game = FakeHost::new();
+        for id in [1, 2, 4] {
+            game.join(u128::from(id), id);
+        }
+        let shooter = game.player(1).unwrap();
+        let epoch = game.level.level().epoch();
+        let mut host = Targets::default();
+        let effect = splash([0.0; 3], [1.0, 0.0, 0.0], 3, 9.0);
+        for target in [
+            game.player(2).unwrap().entity(),
+            EntityRef::new(epoch, 3),
+            game.player(4).unwrap().entity(),
+            EntityRef::new(epoch, 5),
+        ] {
+            hit(&mut host, shooter, target, effect);
+        }
+        assert_eq!(host.pushes, [(2, effect.1), (3, effect.1)]);
+        assert_eq!(host.hits, [(2, effect.0), (3, effect.0)]);
+    }
 
     #[test]
     fn paper_uses_height_for_damage_and_fixed_lift_for_additive_knockback() {

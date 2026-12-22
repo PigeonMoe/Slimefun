@@ -236,6 +236,67 @@ fn shift_panel_navigation_and_deletion_preserve_replaced_waypoints() {
 }
 
 #[test]
+fn stacked_portable_teleporters_pay_once_on_open_even_when_travel_is_interrupted() {
+    use crate::{factory::charging_bench, gps_transport::PORTABLE_TELEPORTER};
+
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for (mode, count) in [
+        (GameMode::Survival, 3),
+        (GameMode::Adventure, 3),
+        (GameMode::Creative, 1),
+        (GameMode::Creative, 3),
+    ] {
+        for (hand, slot, other) in [(Hand::Main, 0, -106), (Hand::Off, -106, 0)] {
+            let (plugin, mut host) = setup();
+            host.mode = Some(mode);
+            host.blocks = &[(POS, "minecraft:chest")];
+            point(&host, 1, NETHER);
+            plugin.transport.configure(
+                &"[portable-teleporter]\nteleportation-cost = 17"
+                    .parse()
+                    .unwrap(),
+            );
+            let single = PORTABLE_TELEPORTER.stack(&host, 1).unwrap();
+            let full = charging_bench::fully_charge(&host, &single).unwrap();
+            let mut paid = charging_bench::discharge(&host, &full, 17.0).unwrap();
+            paid.set_count(count).unwrap();
+            let mut held = full.clone();
+            held.set_count(count).unwrap();
+            let state = host.game.players.get_mut(1).unwrap();
+            state.persistent_data.insert(
+                "PlayerPersisted".into(),
+                Tag::compound([("slimefun:portable_teleporter", Tag::Byte(1))]),
+            );
+            state.slots.insert(slot, held.clone());
+            state.slots.insert(other, full);
+            let mut expected = state.slots.clone();
+            expected.insert(slot, paid.clone());
+            host.next_window = Some(12);
+            for stack in [&held, &paid] {
+                let result = host.block_click(
+                    &plugin,
+                    hand,
+                    TriState::Default,
+                    TriState::Default,
+                    false,
+                    Some(stack),
+                );
+                assert_eq!(result.0, (Flow::Cancel, InteractionResult::Consume));
+                assert_eq!(host.active_window, Some(12));
+                assert_eq!(host.game.players.get(1).unwrap().slots, expected);
+            }
+            plugin.menu_clicked(&mut host, &mut click(12, 19, 0, 0));
+            host.gps.position = Some([1.5, 64.0, 0.5]);
+            tick(&plugin, &mut host, 10);
+            assert_eq!(host.gps.titles.last().unwrap(), "Teleportation cancelled!");
+            assert!(host.gps.moves.is_empty());
+            assert_eq!(host.game.players.get(1).unwrap().slots, expected);
+        }
+    }
+}
+
+#[test]
 fn admin_teleport_uses_target_profile_and_finishes_only_on_confirmed_arrival() {
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
@@ -306,6 +367,42 @@ fn admin_teleport_uses_target_profile_and_finishes_only_on_confirmed_arrival() {
         assert_eq!(host.gps.subtitles[1].plain(), "100%");
         assert_eq!(host.gps.moves.len(), 1);
     }
+}
+
+#[test]
+fn queued_cross_world_timeout_allows_retry_and_ignores_late_arrival() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host) = setup();
+    point(&host, 1, NETHER);
+    open(&plugin, &mut host, 1, 1);
+    plugin.menu_clicked(&mut host, &mut click(1, 19, 0, 0));
+    host.gps.result = Some(Ok(PlayerTeleportStatus::Queued));
+    tick(&plugin, &mut host, 10);
+    tick(&plugin, &mut host, 1209);
+    assert_eq!(host.gps.titles, ["Teleporting..."]);
+    assert_eq!(host.gps.moves.len(), 1);
+    tick(&plugin, &mut host, 1210);
+    assert_eq!(host.gps.titles.last().unwrap(), "Teleportation cancelled!");
+
+    // The former request must not finish a new journey to another world.
+    point(&host, 1, WORLD);
+    open(&plugin, &mut host, 1, 2);
+    plugin.menu_clicked(&mut host, &mut click(2, 19, 0, 0));
+    plugin
+        .transport
+        .teleported(&plugin.guide, &mut host, 1, NETHER, [7.25, 65.0, 29.5]);
+    assert_eq!(host.gps.titles.last().unwrap(), "Teleporting...");
+    host.gps.result = Some(Ok(PlayerTeleportStatus::Moved));
+    tick(&plugin, &mut host, 1220);
+    assert_eq!(host.gps.titles.last().unwrap(), "Teleported!");
+    assert_eq!(
+        host.gps.moves,
+        [
+            (NETHER.into(), [7.25, 65.0, 29.5], [73.0, -10.0]),
+            (WORLD.into(), [7.25, 65.0, 29.5], [73.0, -10.0]),
+        ]
+    );
 }
 
 #[test]

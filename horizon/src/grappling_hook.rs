@@ -478,7 +478,7 @@ fn pull(host: &mut dyn ServerHost, level: LevelRef, player: PlayerRef, target: [
     } else if delta[1] > 0.0 {
         delta = [0.0, 0.2, 0.0];
     }
-    let _ = player.entity().set_velocity(host, delta);
+    let _ = player.set_velocity(host, delta);
 }
 
 fn squared_length(delta: [f64; 3]) -> f64 {
@@ -501,6 +501,22 @@ fn ballistic([x, y, z]: [f64; 3]) -> [f64; 3] {
 mod tests {
     use super::*;
     use crate::items::Kind;
+
+    #[test]
+    fn grapple_moves_the_player_for_close_and_ballistic_pulls() {
+        use mod_api::prelude::PlayersHost;
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = crate::stomper::tests::Landing::new();
+        let player = host.player(1).unwrap();
+        let level = host.game.level.level();
+        pull(&mut host, level, player, [1.0, 1.0, 0.0]);
+        pull(&mut host, level, player, [4.0, 0.5, 0.0]);
+        assert_eq!(
+            host.velocities,
+            [(1, [0.0, 0.2, 0.0]), (1, ballistic([3.0, 0.0, 0.0]))]
+        );
+    }
 
     #[test]
     fn paper_chain_and_ballistic_pull_use_original_values() {

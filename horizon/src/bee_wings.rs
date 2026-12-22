@@ -15,8 +15,23 @@ use crate::{
 pub(crate) struct BeeWings(Mutex<HashMap<u128, Glide>>);
 
 struct Glide {
+    player: PlayerRef,
+    level: LevelRef,
     first_check: i64,
     last_y: f64,
+}
+
+impl Glide {
+    fn descending(&mut self, level: LevelRef, y: f64) -> bool {
+        // A dimension transfer can keep the glide active. The arrival altitude
+        // is the first sample in this level, not a dive from the old world's Y.
+        if self.level != level {
+            self.level = level;
+            self.last_y = y;
+            return false;
+        }
+        y < self.last_y
+    }
 }
 
 impl BeeWings {
@@ -43,6 +58,8 @@ impl BeeWings {
             self.0.lock().unwrap().insert(
                 uuid,
                 Glide {
+                    player,
+                    level,
                     first_check: tick + 3,
                     last_y: y,
                 },
@@ -73,6 +90,9 @@ impl BeeWings {
             let Some(player) = host.player(*uuid) else {
                 return false;
             };
+            if player != glide.player {
+                return false;
+            }
             if player.level(host) != Some(level) || now < glide.first_check {
                 return true;
             }
@@ -90,7 +110,7 @@ impl BeeWings {
             let Some([_, y, _]) = player.entity().position(host) else {
                 return false;
             };
-            if y < glide.last_y {
+            if glide.descending(level, y) {
                 let Some(distance) = surface_distance(host, player) else {
                     return true;
                 };
@@ -205,6 +225,25 @@ mod tests {
                 Some(false)
             }
         }
+    }
+
+    #[test]
+    fn a_lower_dimension_arrival_is_not_a_dive_but_the_next_descent_is() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut game = FakeHost::new();
+        game.join(1, 12);
+        let mut glide = super::Glide {
+            player: game.player(1).unwrap(),
+            level: game.level.level(),
+            first_check: 3,
+            last_y: 230.0,
+        };
+        let nether = mod_api::testing::FakeLevel::new("minecraft:the_nether").level();
+        assert!(!glide.descending(nether, 64.0));
+        assert!(!glide.descending(nether, 64.0));
+        assert!(glide.descending(nether, 63.5));
+        assert!(!glide.descending(game.level.level(), 20.0));
     }
 
     #[test]

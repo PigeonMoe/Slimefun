@@ -2855,6 +2855,10 @@ impl Hooks for Slimefun {
 
     fn player_died(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerDiedEvent<'_>) {
         self.grapple.abandon(host, event.player);
+        self.jetpacks.forget(host, event.player);
+        self.jet_boots.forget(host, event.player);
+        self.bee_wings.stop(event.player);
+        self.magnets.stop(event.player);
         gps_waypoints::deathpoint(&self.guide, host, event.player);
     }
 
@@ -3612,7 +3616,22 @@ mod tests {
                 &mut self, place: &ItemPlace, resource: &mod_api::ItemResource,
                 amount: u32, tx: &mod_api::Transaction,
             ) -> Result<u32, mod_api::StackWriteError> {
+                // The native creative hand supplies items without consuming them.
+                if self.mode == Some(GameMode::Creative)
+                    && matches!(place, ItemPlace::PlayerHand { .. })
+                    && let Some(held) = self.game.game_stack(place)
+                    && mod_api::ItemResource::of(&held) == *resource
+                {
+                    return Ok(amount.min(held.count()));
+                }
                 self.game.game_extract(place, resource, amount, tx)
+            }
+
+            fn game_edit(
+                &mut self, place: &ItemPlace, resource: &mod_api::ItemResource,
+                tx: &mod_api::Transaction,
+            ) -> Result<bool, mod_api::StackWriteError> {
+                self.game.game_edit(place, resource, tx)
             }
         }
         impl EntitiesBackend for Fixture {

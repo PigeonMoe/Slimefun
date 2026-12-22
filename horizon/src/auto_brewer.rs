@@ -124,7 +124,7 @@ pub(crate) fn next(host: &dyn Host, inputs: &[Option<ItemStack>]) -> Option<Plan
         } else {
             return None;
         };
-    if ingredient.components().is_some() || ingredient.damage_component().is_some() {
+    if !crate::auto_crafter::plain_ingredient(host, ingredient) {
         return None;
     }
     // Paper's PotionMeta returns the resolved base type. Saved machine
@@ -165,6 +165,79 @@ pub(crate) fn next(host: &dyn Host, inputs: &[Option<ItemStack>]) -> Option<Plan
 mod tests {
     use super::*;
     use mod_api::testing::FakeHost;
+
+    #[test]
+    fn auto_brewer_accepts_restored_plain_turtle_helmets_but_rejects_real_meta() {
+        let mut host = FakeHost::new();
+        let helmet = "minecraft:turtle_helmet";
+        host.registries
+            .resolve_items([helmet, POTION].map(|id| Identifier::parse(id).unwrap()))
+            .unwrap();
+        host.registries
+            .item_component(helmet, "minecraft:damage", Tag::Int(0))
+            .item_component(
+                helmet,
+                "minecraft:enchantments",
+                Tag::Compound(Compound::new()),
+            )
+            .item_component(helmet, "minecraft:max_damage", Tag::Int(275));
+        let mut bottle = Kind::Vanilla(POTION).stack(&host, 1).unwrap();
+        bottle
+            .set_components(Compound::from([(
+                CONTENTS.into(),
+                Tag::String("awkward".into()),
+            )]))
+            .unwrap();
+        let mut restored = Kind::Vanilla(helmet).stack(&host, 1).unwrap();
+        restored
+            .set_components(Compound::from([
+                ("minecraft:damage".into(), Tag::Int(0)),
+                ("minecraft:max_damage".into(), Tag::Short(275)),
+                (
+                    "minecraft:enchantments".into(),
+                    Tag::Compound(Compound::new()),
+                ),
+            ]))
+            .unwrap();
+        let brew = |item| next(&host, &[Some(item), Some(bottle.clone())]);
+        let recipe = brew(restored.clone()).unwrap();
+        assert_eq!(
+            recipe.consumed,
+            [(0, restored.clone(), 1), (1, bottle.clone(), 1)]
+        );
+        assert_eq!(recipe.work_ticks, 60);
+        assert_eq!(
+            recipe.outputs[0]
+                .components()
+                .unwrap()
+                .as_nbt()
+                .get(&CONTENTS.into())
+                .unwrap()
+                .get("potion"),
+            Some(&Tag::String("minecraft:turtle_master".into()))
+        );
+        for (key, value) in [
+            ("minecraft:damage", Tag::Int(1)),
+            ("minecraft:max_damage", Tag::Int(276)),
+            (
+                "minecraft:enchantments",
+                Tag::compound([("minecraft:mending", Tag::Int(1))]),
+            ),
+            ("minecraft:custom_name", Tag::String("Protected".into())),
+            (
+                "minecraft:custom_data",
+                crate::items::paper_item_data("BATTERY"),
+            ),
+        ] {
+            let mut changed = restored.clone();
+            changed
+                .apply_components(&Compound::from([(key.into(), value)]))
+                .unwrap();
+            assert!(brew(changed).is_none(), "{key}");
+        }
+        restored.clear_damage();
+        assert!(brew(restored).is_none());
+    }
 
     #[test]
     fn brewing_preserves_the_paper_modern_branch_for_potion_modifiers() {

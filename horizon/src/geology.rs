@@ -238,6 +238,12 @@ const TRANSMITTERS: &[Transmitter] = &[
 ];
 
 impl Transmitter {
+    // GPSNetwork.openTransmitterControlPanel passes the original block Y.
+    pub(crate) fn display_strength(self, y: i32) -> i64 {
+        i64::from(y) * i64::from(self.scale) + i64::from(self.base)
+    }
+
+    // GPSNetwork.getNetworkComplexity clamps altitude for actual network use.
     pub(crate) fn strength(self, y: i32) -> u32 {
         (y.max(0) as u32)
             .saturating_mul(self.scale)

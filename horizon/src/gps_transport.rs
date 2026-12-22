@@ -9,7 +9,7 @@ use std::{
 };
 
 use mod_api::{
-    GameMode, Hand, Host, HostTransaction, ItemPlace, ItemResource, ItemStack, LevelRef,
+    GameMode, Hand, Host, HostTransaction, ItemPlace, ItemStack, LevelRef,
     MenuClickedEvent, MenuClosedEvent, MenuReplace, MenuSlotPlace, ParticleKey, ParticleOptions,
     PlayerRef, PlayerTeleportStatus, Registrar, ServerHost, SoundSource, Text,
 };
@@ -369,8 +369,16 @@ impl Transport {
             }
         };
         let paid = host.transaction(|host, tx| {
-            if held.extract(host, tx, &ItemResource::of(&stack), 1) != 1
-                || held.insert(host, tx, &ItemResource::of(&replacement), 1) != 1
+            // A creative hand supplies items without losing the original.
+            // Paper edits the held stack in place, including its shared charge.
+            let mut matched = false;
+            if !held.edit(host, tx, |live| {
+                if live == &stack {
+                    live.copy_component_from(&replacement, "minecraft:custom_data");
+                    live.copy_component_from(&replacement, "minecraft:lore");
+                    matched = true;
+                }
+            }) || !matched
             {
                 return Err(());
             }

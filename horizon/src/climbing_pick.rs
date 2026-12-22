@@ -252,7 +252,7 @@ impl Climbing {
         else {
             return;
         };
-        if !entity.set_velocity(host, velocity) {
+        if !player.set_velocity(host, velocity) {
             return;
         }
         let _ = entity.reset_fall_distance(host);

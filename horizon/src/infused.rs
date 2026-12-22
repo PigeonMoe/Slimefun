@@ -103,14 +103,18 @@ pub(crate) fn lore(id: &str) -> Option<Tag> {
             "as long as it is somewhere in",
             "your Inventory",
             "",
-            "Hold Shift to pick up nearby Items",
+            "&7Hold &eShift&7 to pick up nearby Items",
         ],
         _ => return None,
     };
     Some(Tag::List(
         lines
             .iter()
-            .map(|line| text(line, "white", false))
+            .map(|line| match *line {
+                "" => Tag::String("".into()),
+                value if value.starts_with('&') => crate::hologram_projector::colored_lore(value),
+                value => text(value, "white", false),
+            })
             .collect(),
     ))
 }
@@ -182,7 +186,7 @@ impl Magnets {
         player.inventory_slots(host).is_some_and(|items| {
             items
                 .iter()
-                .any(|(slot, stack)| *slot < 36 && INFUSED_MAGNET.matches(host, stack))
+                .any(|(slot, stack)| *slot < 36 && INFUSED_MAGNET.matches_ingredient(host, stack))
         })
     }
 
@@ -374,6 +378,35 @@ mod tests {
         },
         testing::FakeLevel,
     };
+
+    #[test]
+    fn paper_magnet_requires_the_complete_formatted_description_without_an_id() {
+        use mod_api::{Identifier, testing::FakeHost};
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let mut stack = INFUSED_MAGNET
+            .guide_stack(&host, 1, crate::guide::Language::ENGLISH)
+            .unwrap();
+        let mut parts = stack.components().unwrap().as_nbt().clone();
+        parts.remove(&"minecraft:custom_data".into());
+        parts.remove(&"minecraft:profile".into());
+        let Tag::List(mut lines) = parts.remove(&"minecraft:lore".into()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(lines.len(), 7);
+        lines[6] =
+            crate::hologram_projector::colored_lore("&7Hold &eShift&7 to pick up nearby Items");
+        parts.insert("minecraft:lore".into(), Tag::List(lines));
+        stack.set_components(parts.clone()).unwrap();
+        assert!(INFUSED_MAGNET.matches_ingredient(&host, &stack));
+        parts.remove(&"minecraft:lore".into());
+        stack.set_components(parts).unwrap();
+        assert!(!INFUSED_MAGNET.matches_ingredient(&host, &stack));
+    }
 
     struct Drops {
         delays: [Option<i32>; 6],

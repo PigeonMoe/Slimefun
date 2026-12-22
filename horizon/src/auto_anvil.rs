@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use mod_api::{ItemStack, ServerHost, Tag};
+use mod_api::{ComponentId, ItemResource, ItemStack, ServerHost, Tag};
 
 use crate::{
     advanced_processing::{Family, Machine, Plan},
@@ -189,31 +189,53 @@ pub(crate) fn next(
         _ => return None,
     };
 
+    let damage_id = ComponentId::new("minecraft:damage")?;
     for (slot, item) in items.into_iter().enumerate() {
-        let Some(damage) = item.damage_component().filter(|&damage| damage != 0) else {
-            continue;
-        };
         // Bukkit's Material.getMaxDurability uses the material's prototype.
         let Some(maximum) = host.max_damage(item.item()).filter(|&value| value != 0) else {
             continue;
         };
+        // Damageable.getDamage reads the effective damage, including the
+        // prototype value unless this stack explicitly removed it.
+        let resource = ItemResource::of(item);
+        let damage = match resource.value(host, &damage_id) {
+            Some(Tag::Byte(value)) => u32::try_from(value).ok()?,
+            Some(Tag::Short(value)) => u32::try_from(value).ok()?,
+            Some(Tag::Int(value)) => u32::try_from(value).ok()?,
+            Some(Tag::Long(value)) => u32::try_from(value).ok()?,
+            Some(Tag::Double(bits)) => {
+                let value = f64::from_bits(bits);
+                if value.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&value) {
+                    return None;
+                }
+                value as u32
+            }
+            _ => continue,
+        };
+        if damage == 0 {
+            continue;
+        }
         let tape = items[1 - slot];
         // AutoAnvil checks isItemSimilar(..., true, false). Recognize an
         // intact pre-PDC template, but never a renamed or conflicting head.
         if !DUCT_TAPE.matches_ingredient(host, tape) {
             return None;
         }
-        let mut repaired = item.clone();
-        // The repair consumes one tool. Preserve that amount even on imported
-        // stacks carrying unusual nonvanilla count overrides.
-        repaired.set_count(1).ok()?;
         let damage = damage.saturating_sub(maximum / divisor);
-        if damage == 0 {
-            let plain = ItemStack::new(item.item(), 1)?;
-            repaired.copy_component_from(&plain, "minecraft:damage");
+        // Elide a redundant override, but keep zero when clearing it would
+        // bring back damage from a customized equipment prototype.
+        let repaired = if damage == 0
+            && host
+                .item_default_component(item.item(), damage_id.as_str())
+                .is_none()
+        {
+            resource.without_component(host, &damage_id)
         } else {
-            repaired.set_damage(damage);
+            resource
+                .with_component(host, &damage_id, Tag::Int(i32::try_from(damage).ok()?))
+                .ok()?
         }
+        .to_stack(1)?;
         return Some(Plan {
             consumed: vec![(slot, item.clone(), 1), (1 - slot, tape.clone(), 1)],
             outputs: vec![repaired],
@@ -227,6 +249,45 @@ pub(crate) fn next(
 mod tests {
     use super::*;
     use mod_api::{Compound, Identifier, testing::FakeHost};
+
+    #[test]
+    fn anvil_repairs_inherited_damage_and_preserves_an_explicit_zero_across_saves() {
+        let mut host = FakeHost::new();
+        let tool = "minecraft:shears";
+        host.registries
+            .resolve_items([tool, DUCT_TAPE.material()].map(|id| Identifier::parse(id).unwrap()))
+            .unwrap();
+        host.registries
+            .item_component(tool, "minecraft:max_damage", Tag::Int(238))
+            .item_component(tool, "minecraft:damage", Tag::Long(35));
+        let mut shears = Kind::Vanilla(tool).stack(&host, 1).unwrap();
+        let data = Compound::from([(
+            "minecraft:custom_name".into(),
+            Tag::String("Clipper".into()),
+        )]);
+        shears.set_components(data.clone()).unwrap();
+        let tape = DUCT_TAPE.stack(&host, 3).unwrap();
+        let repair = |machine, tool| next(&host, machine, &[Some(tool), Some(tape.clone())]);
+        let partly = repair(&MACHINES[0], shears.clone()).unwrap();
+        assert_eq!(partly.outputs[0].damage_component(), Some(12));
+        for mut damaged in [shears.clone(), partly.outputs[0].clone()] {
+            let plan = repair(&MACHINES[1], damaged.clone()).unwrap();
+            assert_eq!(
+                plan.consumed,
+                [(0, damaged.clone(), 1), (1, tape.clone(), 1)]
+            );
+            let fixed =
+                ItemStack::from_nbt(&host, &plan.outputs[0].to_nbt(&host).unwrap()).unwrap();
+            assert_eq!(fixed.damage_component(), Some(0));
+            assert_eq!(fixed.components().unwrap().as_nbt(), &data);
+            assert!(repair(&MACHINES[0], fixed).is_none());
+            damaged.clear_damage();
+            assert!(repair(&MACHINES[1], damaged).is_none());
+        }
+        shears.set_damage(58);
+        let exact = repair(&MACHINES[0], shears).unwrap();
+        assert_eq!(exact.outputs[0].damage_component(), None);
+    }
 
     #[test]
     fn auto_anvil_repairs_with_legacy_tape_but_rejects_partial_or_conflicting_heads() {

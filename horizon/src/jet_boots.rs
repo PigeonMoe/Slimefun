@@ -404,7 +404,7 @@ impl Drive for JetBoots {
         }
         charged_thrust(
             host,
-            entity,
+            player,
             (feet, &stack, COST),
             |host, level| {
                 let view = entity.view_vector(host)?;

@@ -581,6 +581,59 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_legacy_talisman_pays_once_before_ender_storage_and_preserves_metadata() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for ender in [false, true] {
+            let (mut host, snapshot) = fixture();
+            let kind = if ender {
+                ENDER_ANVIL_TALISMAN
+            } else {
+                ANVIL_TALISMAN
+            };
+            let mut legacy = kind
+                .guide_stack(&host, 2, crate::guide::Language::ENGLISH)
+                .unwrap();
+            let mut parts = legacy.components().unwrap().as_nbt().clone();
+            parts.insert(
+                "minecraft:custom_data".into(),
+                Tag::compound([("keep", Tag::Int(12))]),
+            );
+            legacy.set_components(parts.clone()).unwrap();
+            let mut renamed = legacy.clone();
+            let mut partial = parts.clone();
+            partial.remove(&"minecraft:lore".into());
+            renamed.set_components(partial).unwrap();
+            let mut conflict = legacy.clone();
+            parts.insert(
+                "minecraft:custom_data".into(),
+                crate::items::paper_item_data("BATTERY"),
+            );
+            conflict.set_components(parts).unwrap();
+            let backup = ENDER_ANVIL_TALISMAN.stack(&host, 2).unwrap();
+            host.ender.insert(20, backup.clone());
+            let slots = if ender {
+                &mut host.ender
+            } else {
+                &mut host.slots
+            };
+            slots.insert(0, renamed.clone());
+            slots.insert(1, conflict.clone());
+            slots.insert(2, legacy.clone());
+            let repairs = Repairs::default();
+            repairs.broke(&mut host, &Talismans::default(), PLAYER, 4, &snapshot);
+            let slots = if ender { &host.ender } else { &host.slots };
+            assert_eq!(slots[&0], renamed);
+            assert_eq!(slots[&1], conflict);
+            assert_eq!(slots[&2], legacy.shrink(1).unwrap());
+            assert_eq!(host.ender[&20], backup);
+            assert_eq!(host.scheduled, [1]);
+            repairs.due(&mut host, "slimefun", TASK);
+            assert_eq!(host.slots[&4].damage(), 0);
+        }
+    }
+
+    #[test]
     fn unreadable_inventory_never_spends_an_ender_charge() {
         mod_api::__private::initialize().unwrap();
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);

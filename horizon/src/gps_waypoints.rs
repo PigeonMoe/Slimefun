@@ -108,8 +108,10 @@ fn add(
     name: &str,
     location: Location,
 ) -> Result<bool, String> {
-    let mut points = load(host, owner)?;
-    if points.entries.len() >= MAX_PLAYER_WAYPOINTS {
+    if crate::player_sync::blocked(host, owner) {
+        return Ok(false);
+    }
+    if load(host, owner)?.entries.len() >= MAX_PLAYER_WAYPOINTS {
         return Err(language.command_message("gps.waypoint.max").to_owned());
     }
     // Paper checks capacity before the event and checks the edited name for duplicates after it.
@@ -133,10 +135,20 @@ fn add(
     if !waypoint.location.valid() {
         return Err("Invalid GPS waypoint location.".to_owned());
     }
+    // The event can run another waypoint operation. Paper iterates the live
+    // profile after the listener returns. A pre-event snapshot would undo
+    // changes made by that listener, including a successful nested creation.
+    if crate::player_sync::blocked(host, owner) {
+        return Ok(false);
+    }
+    let mut points = load(host, owner)?;
     if points.entries.contains_key(&id) {
         return Err(language
             .command_message("gps.waypoint.duplicate")
             .replace("%waypoint%", &waypoint.name));
+    }
+    if points.entries.len() >= MAX_PLAYER_WAYPOINTS {
+        return Err(language.command_message("gps.waypoint.max").to_owned());
     }
     points.entries.insert(id, waypoint);
     save(host, owner, &points)?;
@@ -196,7 +208,7 @@ pub(crate) fn deathpoint(guide: &Guide, host: &mut dyn ServerHost, uuid: u128) {
     let carries_transmitter = player.inventory_slots(host).is_some_and(|slots| {
         slots
             .iter()
-            .any(|(slot, item)| *slot < 36 && GPS_EMERGENCY_TRANSMITTER.matches(host, item))
+            .any(|(slot, item)| *slot < 36 && GPS_EMERGENCY_TRANSMITTER.matches_ingredient(host, item))
     });
     if !carries_transmitter {
         return;
@@ -354,6 +366,7 @@ mod tests {
         data: Mutex<Option<Vec<u8>>>,
         requests: Vec<(serde_json::Value, Waypoint)>,
         response: Option<String>,
+        listener_write: Option<Vec<u8>>,
     }
 
     impl Host for WaypointHost {
@@ -421,6 +434,9 @@ mod tests {
                 serde_json::from_str(context).unwrap(),
                 serde_json::from_str(proposed).unwrap(),
             ));
+            if let Some(data) = self.listener_write.take() {
+                self.write(&path(31, false), &data).unwrap();
+            }
             self.response.clone()
         }
     }
@@ -485,6 +501,67 @@ mod tests {
                 .contains("maximum amount of waypoints")
         );
         assert_eq!(host.requests.len(), calls);
+    }
+
+    #[test]
+    fn waypoint_callbacks_cannot_overwrite_new_points_revive_deleted_ones_or_exceed_capacity() {
+        let location = Location {
+            dimension: "minecraft:overworld".to_owned(),
+            position: [-25.0, 65.0, 99.0],
+            rotation: [0.0, 0.0],
+        };
+        let point = |name: &str| Waypoint {
+            name: name.into(),
+            location: location.clone(),
+        };
+        let mut host = WaypointHost::default();
+        let mut old = Waypoints::default();
+        old.entries.insert("REMOVED".into(), point("Removed"));
+        save(&host, 31, &old).unwrap();
+        let mut nested = Waypoints::default();
+        nested.entries.insert("HOME".into(), point("Home"));
+        nested.imported = true;
+        host.listener_write = Some(encode(31, &nested).into_bytes());
+        host.response = Some(serde_json::to_string(&point("Spawn")).unwrap());
+        assert!(add(&mut host, 31, Language::ENGLISH, "Spawn", location.clone()).unwrap());
+        let result = load(&host, 31).unwrap();
+        assert!(result.imported);
+        assert_eq!(result.entries.len(), 2);
+        assert_eq!(result.entries["HOME"], point("Home"));
+        assert_eq!(result.entries["SPAWN"], point("Spawn"));
+
+        for duplicate in [true, false] {
+            let mut changed = Waypoints::default();
+            if duplicate {
+                changed.entries.insert("WEST".into(), point("West"));
+            } else {
+                for n in 0..MAX_PLAYER_WAYPOINTS {
+                    changed.entries.insert(n.to_string(), point(&n.to_string()));
+                }
+            }
+            let snapshot = encode(31, &changed).into_bytes();
+            host.listener_write = Some(snapshot.clone());
+            host.response = Some(serde_json::to_string(&point("West")).unwrap());
+            assert!(
+                add(
+                    &mut host,
+                    31,
+                    Language::ENGLISH,
+                    "Destination",
+                    location.clone()
+                )
+                .is_err()
+            );
+            assert_eq!(host.data.lock().unwrap().as_ref(), Some(&snapshot));
+        }
+        host.listener_write = Some(b"not a waypoint archive".to_vec());
+        host.response = Some(serde_json::to_string(&point("West")).unwrap());
+        save(&host, 31, &old).unwrap();
+        assert!(add(&mut host, 31, Language::ENGLISH, "West", location).is_err());
+        assert_eq!(
+            host.data.lock().unwrap().as_deref(),
+            Some(&b"not a waypoint archive"[..])
+        );
     }
 
     #[test]

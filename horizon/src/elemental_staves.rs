@@ -318,7 +318,7 @@ pub(crate) fn use_wind(
         return;
     };
     let power = f64::from(power());
-    if !entity.set_velocity(host, view.map(|axis| axis * power)) {
+    if !player.set_velocity(host, view.map(|axis| axis * power)) {
         return;
     }
     if cost != 0 {
@@ -454,6 +454,23 @@ mod tests {
             assert_eq!((recipe.output.kind, recipe.output.count), (kind, 1));
             assert_eq!((recipe.research.id, recipe.research.cost), (id, cost));
         }
+    }
+
+    #[test]
+    fn wind_uses_player_motion_and_only_spends_food_after_success() {
+        use mod_api::prelude::PlayersHost;
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = crate::stomper::tests::Landing::new();
+        let player = host.player(1).unwrap();
+        host.allow_motion = false;
+        use_wind(&mut host, player, || 5, true);
+        assert!(host.velocities.is_empty());
+        assert_eq!(host.food, 10);
+        host.allow_motion = true;
+        use_wind(&mut host, player, || 5, true);
+        assert_eq!(host.velocities, [(1, [0.0, 3.0, 4.0])]);
+        assert_eq!(host.food, 8);
     }
 
     #[test]

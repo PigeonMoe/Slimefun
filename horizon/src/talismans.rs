@@ -1404,7 +1404,7 @@ enum StorageSlot {
 }
 
 fn carried_talisman(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     player: PlayerRef,
     spec: &Talisman,
 ) -> Option<(StorageSlot, ItemStack)> {
@@ -1421,14 +1421,14 @@ fn carried_talisman(
 }
 
 fn first_matching(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     slots: impl IntoIterator<Item = (u32, ItemStack)>,
     size: u32,
     expected: Kind,
 ) -> Option<(u32, ItemStack)> {
     slots
         .into_iter()
-        .filter(|(slot, stack)| *slot < size && expected.matches(host, stack))
+        .filter(|(slot, stack)| *slot < size && expected.matches_ingredient(host, stack))
         .min_by_key(|(slot, _)| *slot)
 }
 

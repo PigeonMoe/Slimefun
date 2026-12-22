@@ -421,7 +421,7 @@ impl Drive for Flight {
         match self {
             Flight::Parachute => {
                 if !matches!(Self::equipped(host, player), Some(Self::Parachute))
-                    || !entity.set_velocity(host, [0.0, -0.1, 0.0])
+                    || !player.set_velocity(host, [0.0, -0.1, 0.0])
                 {
                     return false;
                 }
@@ -438,7 +438,7 @@ impl Drive for Flight {
                 }
                 charged_thrust(
                     host,
-                    entity,
+                    player,
                     (chest, &stack, COST),
                     |host, _| Some(thrust(spec.thrust, entity.view_vector(host)?)),
                     "minecraft:entity.generic.explode",

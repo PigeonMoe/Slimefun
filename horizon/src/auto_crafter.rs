@@ -6,10 +6,11 @@ use std::{
 };
 
 use mod_api::{
-    AttachmentCodec, AttachmentError, AttachmentType, BlockEntityRef, Capability, Compound, Hand,
-    Holder, Host, ITEMS, Identifier, Ingredient, ItemPlace, ItemResource, ItemStack, LevelRef,
-    MenuClickedEvent, MenuClosedEvent, MenuReplace, ParticleKey, ParticleOptions, PlayerRef,
-    Registrar, ResourceHandler, ServerHost, SoundSource, Tag, Text, Transaction,
+    AttachmentCodec, AttachmentError, AttachmentType, BlockEntityRef, Capability, ComponentId,
+    Compound, Hand, Holder, Host, ITEMS, Identifier, Ingredient, ItemPlace, ItemResource,
+    ItemStack, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuReplace, ParticleKey,
+    ParticleOptions, PlayerRef, Registrar, ResourceHandler, ServerHost, SoundSource, Tag, Text,
+    Transaction,
 };
 
 use crate::{
@@ -491,12 +492,48 @@ enum IngredientKind<'a> {
 impl IngredientKind<'_> {
     fn matches(self, host: &dyn ServerHost, stack: &ItemStack) -> bool {
         match self {
+            Self::Slimefun(Kind::Vanilla(id)) => {
+                stack.item().id(host) == id && plain_ingredient(host, stack)
+            }
             Self::Slimefun(kind) => kind.matches_ingredient(host, stack),
             Self::Vanilla(ingredient) => {
                 crate::items::usable_in_workbench(stack) && ingredient.test(host, stack)
             }
         }
     }
+}
+
+// Paper compares a plain ingredient with ItemStack.hasItemMeta(). Restored
+// inventories can still contain explicit copies of the item's defaults.
+// Let the same component codec as a host write distinguish those from edits.
+pub(crate) fn plain_ingredient(host: &dyn Host, stack: &ItemStack) -> bool {
+    if stack.components().is_none() && stack.damage_component().is_none() {
+        return true;
+    }
+    let plain = ItemResource::of(&ItemStack::of(stack.item()));
+    let unchanged = |key: &str, value: &Tag| {
+        if let Some(id) = key.strip_prefix('!') {
+            return matches!(value, Tag::Compound(empty) if empty.is_empty())
+                && ComponentId::new(id)
+                    .is_some_and(|id| plain.without_component(host, &id) == plain);
+        }
+        ComponentId::new(key).is_some_and(|id| {
+            plain
+                .with_component(host, &id, value.clone())
+                .is_ok_and(|result| result == plain)
+        })
+    };
+    if let Some(damage) = stack.damage_component()
+        && !unchanged("minecraft:damage", &Tag::Long(i64::from(damage)))
+    {
+        return false;
+    }
+    stack.components().is_none_or(|patch| {
+        patch
+            .as_nbt()
+            .iter()
+            .all(|(key, value)| key.to_string().is_ok_and(|id| unchanged(&id, value)))
+    })
 }
 
 enum RecipeView<'a> {
@@ -1493,6 +1530,95 @@ mod tests {
         assert_eq!(recipe("CRAFTING_MOTOR").unwrap().output.count, 2);
         assert_eq!(recipe("ENHANCED_AUTO_CRAFTER").unwrap().research.cost, 30);
         assert_eq!(PREVIEW_SLOTS, [11, 12, 13, 20, 21, 22, 29, 30, 31]);
+    }
+
+    #[test]
+    fn restored_water_bucket_feeds_the_magnesium_generator_recipe_and_returns_one_bucket() {
+        let mut host = FakeHost::new();
+        let selected = recipe("MAGNESIUM_GENERATOR").unwrap();
+        let water = Kind::Vanilla("minecraft:water_bucket");
+        let bucket = Kind::Vanilla("minecraft:bucket");
+        let ids = selected
+            .inputs
+            .iter()
+            .flatten()
+            .copied()
+            .chain([selected.output.kind, bucket])
+            .map(Kind::material)
+            .collect::<std::collections::BTreeSet<_>>();
+        host.registries
+            .resolve_items(ids.into_iter().map(|id| Identifier::parse(id).unwrap()))
+            .unwrap();
+        host.registries
+            .item_component(water.id(), "minecraft:max_stack_size", Tag::Int(1));
+        let mut sample = water.stack(&host, 1).unwrap();
+        sample
+            .set_components(Compound::from([
+                ("minecraft:max_stack_size".into(), Tag::Byte(1)),
+                (
+                    "!minecraft:custom_name".into(),
+                    Tag::Compound(Compound::new()),
+                ),
+            ]))
+            .unwrap();
+        let mut foreign = sample.clone();
+        foreign
+            .apply_components(&Compound::from([(
+                "minecraft:custom_data".into(),
+                crate::items::paper_item_data("BATTERY"),
+            )]))
+            .unwrap();
+        let mut removed = water.stack(&host, 1).unwrap();
+        removed
+            .set_components(Compound::from([(
+                "!minecraft:max_stack_size".into(),
+                Tag::Compound(Compound::new()),
+            )]))
+            .unwrap();
+        let mut inputs = vec![Some(foreign.clone()), Some(removed.clone())];
+        for kind in selected.inputs.into_iter().flatten() {
+            inputs.push(if kind == water {
+                Some(sample.clone())
+            } else {
+                kind.stack(&host, 1)
+            });
+        }
+        inputs.push(None);
+        let level = host.level.level();
+        let chest = [3, 65, 8];
+        let size = inputs.len();
+        host.level
+            .block_entity(chest)
+            .with_items(size)
+            .items
+            .as_mut()
+            .unwrap()
+            .slots = inputs;
+        let result = host.transaction(|host, tx| {
+            let storage = level.capability(host, &ITEMS, chest, None).unwrap();
+            run(
+                host,
+                tx,
+                level,
+                &storage,
+                RecipeView::Slimefun(selected),
+                |_, _, _| true,
+            )
+        });
+        assert_eq!(result, Ok(None));
+        let slots = &host
+            .level
+            .block_entity_at(chest)
+            .unwrap()
+            .items
+            .as_ref()
+            .unwrap()
+            .slots;
+        assert_eq!(slots[0], Some(foreign));
+        assert_eq!(slots[1], Some(removed));
+        assert_eq!(slots[2], selected.output.kind.stack(&host, 1));
+        assert_eq!(slots[3], bucket.stack(&host, 1));
+        assert!(slots[4..].iter().all(Option::is_none));
     }
 
     #[test]

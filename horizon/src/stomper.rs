@@ -48,7 +48,7 @@ pub(crate) fn apply(host: &mut dyn ServerHost, event: &PlayerFallReactionPostEve
     let Some(level) = player.level(host) else {
         return;
     };
-    player.set_velocity(host, [0.0, 0.7, 0.0]);
+    event.player.set_velocity(host, [0.0, 0.7, 0.0]);
     let [min, max] = event.bounds;
     let min = min.map(|value| value - 4.0);
     let max = max.map(|value| value + 4.0);
@@ -67,16 +67,22 @@ pub(crate) fn apply(host: &mut dyn ServerHost, event: &PlayerFallReactionPostEve
         if living.health(host).is_none_or(|health| health <= 0.0) {
             continue;
         }
-        if let Some(other) = target.known_uuid(host).and_then(|uuid| host.player(uuid))
-            && other.entity() == target
-            && other.is_collidable(host) != Some(true)
-        {
+        let other = target
+            .known_uuid(host)
+            .and_then(|uuid| host.player(uuid))
+            .filter(|other| other.entity() == target);
+        if other.is_some_and(|other| other.is_collidable(host) != Some(true)) {
             continue;
         }
         let Some(position) = target.position(host) else {
             continue;
         };
-        target.set_velocity(host, shockwave(event.origin, position));
+        let motion = shockwave(event.origin, position);
+        if let Some(other) = other {
+            other.set_velocity(host, motion);
+        } else {
+            target.set_velocity(host, motion);
+        }
         if target.allows_player_damage(host, event.player) == Some(true) {
             target.hurt(host, "minecraft:generic", event.damage / 2.0, None, None);
         }
@@ -104,7 +110,7 @@ fn shockwave(origin: [f64; 3], target: [f64; 3]) -> [f64; 3] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mod_api::{
         __private::{
@@ -117,10 +123,27 @@ mod tests {
         testing::FakeHost,
     };
 
-    struct Landing {
-        game: FakeHost,
-        velocities: Vec<(u32, [f64; 3])>,
-        hits: Vec<(u32, f32)>,
+    pub(crate) struct Landing {
+        pub(crate) game: FakeHost,
+        pub(crate) velocities: Vec<(u32, [f64; 3])>,
+        pub(crate) hits: Vec<(u32, f32)>,
+        pub(crate) food: i32,
+        pub(crate) allow_motion: bool,
+    }
+    impl Landing {
+        pub(crate) fn new() -> Self {
+            let mut game = FakeHost::new();
+            for id in 1..=5 {
+                game.join(u128::from(id), id);
+            }
+            Self {
+                game,
+                velocities: Vec::new(),
+                hits: Vec::new(),
+                food: 10,
+                allow_motion: true,
+            }
+        }
     }
     impl Host for Landing {
         fn backend(&self) -> Option<BackendRef<'_>> {
@@ -137,10 +160,13 @@ mod tests {
     mod_api::impl_host_areas!(Landing, except(entities, living, players));
     mod_api::impl_server_host_areas!(Landing);
     mod_api::impl_backend_areas!(Landing, except(entities, levels, living, players));
-    mod_api::impl_backend_mut_areas!(Landing, except(entities));
+    mod_api::impl_backend_mut_areas!(Landing, except(entities, players));
 
     impl LevelsClientBackend for Landing {}
     impl LevelsBackend for Landing {
+        fn dimension_key_id(&self, _: mod_api::DimensionKey) -> Option<String> {
+            Some("minecraft:overworld".into())
+        }
         fn level_entities_in(
             &self,
             level: LevelRef,
@@ -168,6 +194,16 @@ mod tests {
     }
     impl PlayersClientBackend for Landing {}
     impl PlayersBackend for Landing {
+        fn player_food(&self, _: PlayerRef) -> Option<mod_api::PlayerFood> {
+            Some(
+                mod_api::__private::built::PlayerFood {
+                    level: self.food,
+                    saturation: 0.0,
+                    exhaustion: 0.0,
+                }
+                .into(),
+            )
+        }
         fn player_game_mode(&self, player: PlayerRef) -> Option<GameMode> {
             Some(if player.uuid() == 4 {
                 GameMode::Spectator
@@ -181,6 +217,39 @@ mod tests {
                 5 => None,
                 _ => Some(true),
             }
+        }
+    }
+    impl PlayersBackendMut for Landing {
+        fn player_set_velocity(&mut self, player: PlayerRef, velocity: [f64; 3]) -> bool {
+            assert_eq!(self.player(player.uuid()), Some(player));
+            if self.allow_motion {
+                self.velocities.push((player.entity().id(), velocity));
+            }
+            self.allow_motion
+        }
+        fn player_set_food_level(&mut self, _: PlayerRef, level: i32) -> bool {
+            self.food = level;
+            true
+        }
+        fn player_play_sound(
+            &mut self,
+            _: PlayerRef,
+            _: &str,
+            _: mod_api::SoundSource,
+            _: f32,
+            _: f32,
+        ) -> bool {
+            true
+        }
+        fn player_teleport_checked(
+            &mut self,
+            _: PlayerRef,
+            _: &str,
+            pos: [f64; 3],
+            _: Option<[f32; 2]>,
+        ) -> Result<mod_api::PlayerTeleportStatus, mod_api::PlayerTeleportError> {
+            assert_eq!(pos, [1.0, 0.5, 0.0]);
+            Ok(mod_api::PlayerTeleportStatus::Moved)
         }
     }
     impl LivingHost for Landing {
@@ -204,7 +273,17 @@ mod tests {
             Some(self.game.level.level())
         }
         fn entity_known_uuid(&self, entity: EntityRef) -> Option<u128> {
-            (entity.id() <= 5).then_some(u128::from(entity.id()))
+            match entity.id() {
+                1..=5 => Some(u128::from(entity.id())),
+                10 => Some(3), // A stale UUID match must not move player 3.
+                _ => None,
+            }
+        }
+        fn entity_view_vector(&self, _: EntityRef) -> Option<[f64; 3]> {
+            Some([0.0, 0.6, 0.8])
+        }
+        fn entity_block_position(&self, entity: EntityRef) -> Option<[i32; 3]> {
+            (entity.id() != 1).then_some([1, 0, 0])
         }
         fn entity_bounding_box(&self, _: EntityRef) -> Option<[[f64; 3]; 2]> {
             Some([[1.0; 3], [2.0; 3]])
@@ -221,7 +300,15 @@ mod tests {
         }
     }
     impl EntitiesBackendMut for Landing {
+        fn entity_reset_fall_distance(&mut self, _: EntityRef) -> bool {
+            true
+        }
         fn entity_set_velocity(&mut self, entity: EntityRef, velocity: [f64; 3]) -> bool {
+            // Horizon's EntityRef setter rejects players, whose own clients
+            // need the motion packet sent by PlayerRef::set_velocity.
+            if entity.id() <= 5 {
+                return false;
+            }
             self.velocities.push((entity.id(), velocity));
             true
         }
@@ -245,21 +332,13 @@ mod tests {
     fn collision_and_gravity_gate_the_whole_stomp_while_pvp_only_gates_damage() {
         mod_api::__private::initialize().unwrap();
         let _phase = PhaseOwner::scope(ModPhase::World);
-        let mut game = FakeHost::new();
-        for id in 1..=5 {
-            game.join(u128::from(id), id);
-        }
+        let mut host = Landing::new();
         let landing = PlayerFallReactionPostEvent {
-            player: game.player(1).unwrap(),
+            player: host.player(1).unwrap(),
             reaction: STOMP,
             origin: [0.0; 3],
             bounds: [[0.0; 3], [1.0; 3]],
             damage: 8.0,
-        };
-        let mut host = Landing {
-            game,
-            velocities: Vec::new(),
-            hits: Vec::new(),
         };
         apply(&mut host, &landing);
         assert_eq!(

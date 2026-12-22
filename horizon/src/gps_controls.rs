@@ -194,10 +194,15 @@ impl Controls {
         anchor: Anchor,
         tab: Tab,
     ) {
-        let signals = networks.lock().unwrap().gps_network(player.uuid());
-        let complexity = signals
-            .iter()
-            .fold(0u32, |sum, (_, _, strength)| sum.saturating_add(*strength));
+        let (complexity, signals) = {
+            let networks = networks.lock().unwrap();
+            let signals = if tab == Tab::Transmitters {
+                networks.gps_network(player.uuid())
+            } else {
+                Vec::new()
+            };
+            (networks.gps_complexity(player.uuid()), signals)
+        };
         let language = guide.player_language(host, player);
         let background = icon(
             host,
