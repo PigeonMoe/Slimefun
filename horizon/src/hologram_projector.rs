@@ -479,12 +479,12 @@ impl Editors {
         host: &mut dyn ServerHost,
         event: &MenuClickedEvent,
     ) {
-        if !matches!(event.mode, 0 | 1)
-            || !matches!(event.button, 0 | 1)
-            || !matches!(event.slot, 0 | 1)
-        {
+        if !matches!(event.slot, 0 | 1) {
             return;
         }
+        let Some(click) = crate::menu_click::classify(event) else {
+            return;
+        };
         let Some((_, editor)) = self
             .active
             .lock()
@@ -511,7 +511,7 @@ impl Editors {
         } else {
             record.offset = record
                 .offset
-                .saturating_add(if event.button == 1 { -10 } else { 10 });
+                .saturating_add(if click.right { -10 } else { 10 });
             if save(host, editor.pos, Some(&record)) {
                 sync_projection(host, editor.level, editor.pos, &record);
                 self.open(guide, host, player, editor, &record);

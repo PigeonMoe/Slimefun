@@ -258,7 +258,7 @@ impl Elevators {
         host: &mut dyn ServerHost,
         event: &MenuClickedEvent,
     ) {
-        if !matches!(event.mode, 0 | 1) || !matches!(event.button, 0 | 1) {
+        if crate::menu_click::classify(event).is_none() {
             return;
         }
         let Some(view) = self
@@ -281,6 +281,9 @@ impl Elevators {
         let Ok(slot) = usize::try_from(event.slot) else {
             return;
         };
+        if slot >= 36 || (matches!(view.menu, Menu::Editor) && slot >= 9) {
+            return;
+        }
         if guide.refuses_activation(host, player, ELEVATOR_PLATE.id()) {
             return;
         }
@@ -623,6 +626,63 @@ mod tests {
     use mod_api::{Identifier, prelude::PlayersHost, testing::FakeHost};
 
     use super::*;
+
+    #[test]
+    fn floor_buttons_schedule_the_displayed_destination_for_hotkeys_but_never_drags() {
+        use mod_api::Hooks;
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = crate::tests::click_world();
+        host.game
+            .players
+            .get_mut(1)
+            .unwrap()
+            .persistent_data
+            .insert(
+                "PlayerPersisted".into(),
+                Tag::compound([("slimefun:elevator", Tag::Byte(1))]),
+            );
+        let plugin = crate::Slimefun::default();
+        let anchor = Anchor {
+            level: host.game.level.level(),
+            pos: [0, 64, 0],
+        };
+        let floors = enumerate_floors([(64, "Lobby".into()), (83, "Roof".into())].into_iter());
+        plugin.elevators.0.lock().unwrap().viewers.insert(
+            1,
+            View {
+                window: 52,
+                anchor,
+                menu: Menu::Selector { floors, page: 1 },
+            },
+        );
+        let click = |window, slot, mode, button| MenuClickedEvent {
+            uuid: 1,
+            window,
+            slot,
+            mode,
+            button,
+        };
+        for (window, slot, mode, button) in [
+            (51, 0, 2, 1),
+            (52, 1, 2, 1),
+            (52, 2, 4, 0),
+            (52, 0, 2, 9),
+            (52, 0, 5, 1),
+        ] {
+            plugin.menu_clicked(&mut host, &mut click(window, slot, mode, button));
+            assert_eq!(host.tasks, 0);
+        }
+        plugin.menu_clicked(&mut host, &mut click(52, 0, 2, 1));
+        assert_eq!(host.tasks, 1);
+        let state = plugin.elevators.0.lock().unwrap();
+        let trip = &state.journeys[&TaskId(1)];
+        assert_eq!(
+            (trip.player, trip.floor.y, trip.floor.name.as_str()),
+            (1, 83, "Roof")
+        );
+    }
 
     #[test]
     fn elevator_checks_permission_before_consuming_the_arrival_suppression() {

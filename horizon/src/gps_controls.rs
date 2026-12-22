@@ -293,7 +293,7 @@ impl Controls {
         host: &mut dyn ServerHost,
         event: &MenuClickedEvent,
     ) {
-        if !menu_action(event) {
+        if event.slot >= 54 || crate::menu_click::classify(event).is_none() {
             return;
         }
         let Some(view) = self
@@ -374,12 +374,6 @@ impl Controls {
     pub fn clear(&self) {
         self.views.lock().unwrap().clear();
     }
-}
-
-// ChestMenu treats both ordinary and Shift left/right clicks as button
-// activations. A number key, double click or drag must not delete a waypoint.
-pub(super) fn menu_action(event: &MenuClickedEvent) -> bool {
-    matches!(event.mode, 0 | 1) && matches!(event.button, 0 | 1)
 }
 
 fn panel_header(

@@ -30,6 +30,8 @@ const WINDOW: i32 = 12;
 struct CargoHost {
     game: FakeHost,
     backing: Vec<MenuSlotPlace>,
+    shown: Vec<Option<ItemStack>>,
+    refreshes: usize,
     generation: u64,
     closed: bool,
     ignore_write: bool,
@@ -203,7 +205,20 @@ impl MenusServerHost for CargoHost {
         assert_eq!(player.uuid(), PLAYER);
         assert_eq!(items.len(), usize::from(rows) * 9);
         self.closed = false;
+        self.shown = items;
         Ok(Some(WINDOW))
+    }
+    fn menu_set_items(
+        &mut self,
+        uuid: u128,
+        window: i32,
+        items: Vec<Option<ItemStack>>,
+    ) -> Result<(), mod_api::MenuItemsRefusal> {
+        assert!(self.menu(uuid, window).is_some());
+        assert_eq!(items.len(), self.backing.len());
+        self.shown = items;
+        self.refreshes += 1;
+        Ok(())
     }
     fn menu(&self, uuid: u128, window: i32) -> Option<MenuRef> {
         let player = self.player(uuid)?;
@@ -225,6 +240,10 @@ impl MenusBackend for CargoHost {
 }
 
 fn open(id: &str, unavailable: bool) -> (CargoHost, Mutex<Networks>) {
+    open_at_channel(id, unavailable, 5)
+}
+
+fn open_at_channel(id: &str, unavailable: bool, channel: u8) -> (CargoHost, Mutex<Networks>) {
     let mut game = FakeHost::new();
     game.registries
         .resolve_items(
@@ -235,6 +254,12 @@ fn open(id: &str, unavailable: bool) -> (CargoHost, Mutex<Networks>) {
                 "minecraft:paper",
                 "minecraft:player_head",
                 "minecraft:cyan_stained_glass_pane",
+                "minecraft:white_wool",
+                "minecraft:black_wool",
+                "minecraft:lime_wool",
+                "minecraft:map",
+                "minecraft:written_book",
+                "minecraft:writable_book",
             ]
             .map(|item| Identifier::parse(item).unwrap()),
         )
@@ -242,13 +267,15 @@ fn open(id: &str, unavailable: bool) -> (CargoHost, Mutex<Networks>) {
     let level = game.level.level();
     game.level.block_entity(POS);
     let mut networks = Networks::default();
-    let metadata = r#"
-frequency = "5"
+    let metadata = format!(
+        r#"
+frequency = "{channel}"
 filter-type = "whitelist"
 filter-lore = "true"
 round-robin = "true"
 smart-fill = "true"
 "#
+    )
     .parse()
     .unwrap();
     networks.bind_fixture_node(&mut game, level, POS, id, &metadata, true);
@@ -277,6 +304,8 @@ smart-fill = "true"
     let mut host = CargoHost {
         game,
         backing: Vec::new(),
+        shown: Vec::new(),
+        refreshes: 0,
         generation: 1,
         closed: true,
         ignore_write: false,
@@ -299,6 +328,17 @@ smart-fill = "true"
 }
 
 fn click(host: &mut CargoHost, networks: &Mutex<Networks>, window: i32, slot: usize, button: u8) {
+    press(host, networks, window, slot, 2, button);
+}
+
+fn press(
+    host: &mut CargoHost,
+    networks: &Mutex<Networks>,
+    window: i32,
+    slot: usize,
+    mode: u8,
+    button: u8,
+) {
     menu_click(
         networks,
         &Guide::default(),
@@ -308,7 +348,7 @@ fn click(host: &mut CargoHost, networks: &Mutex<Networks>, window: i32, slot: us
             window,
             slot: slot as _,
             button: button as _,
-            mode: 2,
+            mode: mode as _,
         },
     );
 }
@@ -316,6 +356,143 @@ fn click(host: &mut CargoHost, networks: &Mutex<Networks>, window: i32, slot: us
 fn saved(host: &mut CargoHost) -> CargoSettings {
     let level = host.game.level.level();
     block_data(host, level, POS).unwrap().cargo.unwrap()
+}
+
+#[test]
+fn cargo_channel_buttons_wrap_on_hotkeys_drop_clone_and_double_click() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for (id, center) in [
+        ("CARGO_NODE_OUTPUT", 13usize),
+        ("CARGO_NODE_OUTPUT_ADVANCED", 42),
+        ("CARGO_NODE_INPUT", 42),
+    ] {
+        let (mut host, networks) = open_at_channel(id, false, 0);
+        let stone = Kind::Vanilla("minecraft:stone").stack(&host, 4).unwrap();
+        let slots = BTreeMap::from([(0, stone.clone()), (8, stone.clone()), (-106, stone)]);
+        host.game.players.get_mut(PLAYER).unwrap().slots = slots.clone();
+        let mut expected = saved(&mut host);
+        let first = host.shown[center].clone().unwrap();
+        for (mode, button) in [
+            (2, 0),
+            (2, 8),
+            (2, 40),
+            (3, 2),
+            (4, 0),
+            (4, 1),
+            (6, 0),
+            (6, 1),
+        ] {
+            let count = host.refreshes;
+            press(&mut host, &networks, WINDOW, center - 1, mode, button);
+            expected.channel = 15;
+            assert_eq!(saved(&mut host), expected, "{id} {mode}/{button}");
+            assert_eq!(host.refreshes, count + 1);
+            assert_ne!(host.shown[center].as_ref().unwrap(), &first);
+            press(&mut host, &networks, WINDOW, center, mode, button);
+            assert_eq!(saved(&mut host), expected);
+            assert_eq!(host.refreshes, count + 1);
+            press(&mut host, &networks, WINDOW, center + 1, mode, button);
+            expected.channel = 0;
+            assert_eq!(saved(&mut host), expected);
+            assert_eq!(host.refreshes, count + 2);
+            assert_eq!(host.shown[center].as_ref(), Some(&first));
+            assert_eq!(host.game.players.get(PLAYER).unwrap().slots, slots);
+        }
+        // A migrated terminal can initially show channel 17. Both arrows
+        // lead back into the ordinary sixteen-channel cycle.
+        for (slot, channel) in [(center - 1, 15), (center + 1, 0)] {
+            let (mut host, networks) = open_at_channel(id, false, 16);
+            assert_eq!(saved(&mut host).channel, 16);
+            click(&mut host, &networks, WINDOW, slot, 40);
+            assert_eq!(saved(&mut host).channel, channel);
+            assert_eq!(host.refreshes, 1);
+        }
+    }
+}
+
+#[test]
+fn cargo_filter_buttons_dispatch_once_and_preserve_live_and_unavailable_samples() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for id in ["CARGO_NODE_INPUT", "CARGO_NODE_OUTPUT_ADVANCED"] {
+        let (mut host, networks) = open(id, true);
+        let stone = Kind::Vanilla("minecraft:stone").stack(&host, 8).unwrap();
+        let dirt = Kind::Vanilla("minecraft:dirt").stack(&host, 3).unwrap();
+        let slots = BTreeMap::from([(7, stone.clone()), (-106, dirt)]);
+        host.game.players.get_mut(PLAYER).unwrap().slots = slots.clone();
+        let mut expected = saved(&mut host);
+        click(&mut host, &networks, WINDOW, 20, 7);
+        expected.filters.insert(20, stone.to_nbt(&host).unwrap());
+        assert_eq!(saved(&mut host), expected);
+        assert_eq!(host.refreshes, 0);
+        for (slot, mode, button) in [
+            (15usize, 2, 40),
+            (25, 4, 1),
+            (16, 3, 2),
+            (24, 6, 0),
+            (15, 6, 1),
+            (25, 2, 7),
+            (16, 4, 0),
+            (24, 2, 40),
+        ] {
+            let before = host.shown[slot].clone().unwrap();
+            let count = host.refreshes;
+            press(&mut host, &networks, WINDOW, slot, mode, button);
+            match slot {
+                15 => expected.blacklist = !expected.blacklist,
+                25 => expected.lore = !expected.lore,
+                16 if id == "CARGO_NODE_INPUT" => expected.smart_fill = !expected.smart_fill,
+                24 if id == "CARGO_NODE_INPUT" => expected.round_robin = !expected.round_robin,
+                _ => {
+                    assert_eq!(saved(&mut host), expected);
+                    assert_eq!(host.refreshes, count);
+                    continue;
+                }
+            }
+            assert_eq!(saved(&mut host), expected, "{id} {slot} {mode}/{button}");
+            assert_eq!(host.refreshes, count + 1);
+            assert_ne!(host.shown[slot].as_ref().unwrap(), &before);
+            assert_eq!(host.shown[20].as_ref(), Some(&stone));
+            assert_eq!(host.backing[19], MenuSlotPlace::Decoration);
+        }
+        click(&mut host, &networks, WINDOW, 20, 7);
+        expected.filters.remove(&20);
+        assert_eq!(saved(&mut host), expected);
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots, slots);
+    }
+}
+
+#[test]
+fn cargo_controls_ignore_drags_bad_buttons_frozen_players_and_stale_backing() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, networks) = open("CARGO_NODE_INPUT", false);
+    let before = saved(&mut host);
+    for (mode, button) in [
+        (0, 2),
+        (1, 2),
+        (2, 9),
+        (3, 0),
+        (4, 2),
+        (5, 1),
+        (6, 2),
+        (7, 0),
+    ] {
+        press(&mut host, &networks, WINDOW, 15, mode, button);
+    }
+    press(&mut host, &networks, WINDOW - 1, 15, 0, 0);
+    host.game.frozen_player_handovers.insert(PLAYER, 1);
+    press(&mut host, &networks, WINDOW, 15, 0, 1);
+    host.game.frozen_player_handovers.remove(&PLAYER);
+    host.backing.swap(15, 19);
+    press(&mut host, &networks, WINDOW, 15, 1, 1);
+    host.backing.swap(15, 19);
+    assert_eq!(host.refreshes, 0);
+    assert_eq!(saved(&mut host), before);
+    press(&mut host, &networks, WINDOW, 15, 1, 1);
+    assert_eq!(host.refreshes, 1);
+    assert!(saved(&mut host).blacklist);
 }
 
 #[test]
@@ -341,7 +518,7 @@ fn cargo_node_hotkeys_swap_live_samples_without_changing_filter_controls() {
             .unwrap()
             .slots
             .extend([(8, sample.clone()), (-106, dirt.clone())]);
-        for slot in [2, 15, 16, 24, 25, 41, 42, 43] {
+        for slot in [0, 2, 12, 13, 14, 42] {
             click(&mut host, &networks, WINDOW, slot, 8);
             assert_eq!(saved(&mut host), before);
             assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&8], sample);
@@ -400,7 +577,7 @@ fn cargo_node_hotkeys_use_the_correct_player_rows_for_both_inventory_sizes() {
             BTreeMap::from([(9, dirt), (-106, stone)])
         );
         let slots = host.game.players.get(PLAYER).unwrap().slots.clone();
-        for slot in [12, 13, 14, size + 36] {
+        for slot in [11, 13, 17, size + 36] {
             click(&mut host, &networks, WINDOW, slot, 40);
         }
         assert_eq!(host.game.players.get(PLAYER).unwrap().slots, slots);

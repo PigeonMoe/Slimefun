@@ -18,6 +18,9 @@ use mod_api::{
 };
 use std::{collections::BTreeMap, sync::Mutex};
 
+#[path = "gps_buttons.rs"]
+mod gps_buttons;
+
 const WORLD: &str = "minecraft:overworld";
 const NETHER: &str = "minecraft:the_nether";
 
@@ -226,7 +229,7 @@ fn shift_panel_navigation_and_deletion_preserve_replaced_waypoints() {
             .dimension,
         NETHER
     );
-    for (window, mode, button) in [(12, 0, 0), (13, 2, 0), (13, 0, 2), (13, 5, 0)] {
+    for (window, mode, button) in [(12, 0, 0), (13, 2, 9), (13, 0, 2), (13, 5, 0)] {
         plugin.menu_clicked(&mut host, &mut click(window, 19, mode, button));
         assert_eq!(gps_waypoints::load(&host, 1).unwrap().entries.len(), 1);
     }
@@ -325,7 +328,7 @@ fn admin_teleport_uses_target_profile_and_finishes_only_on_confirmed_arrival() {
         assert!(paper_text(&lines[7]).unwrap().contains("Click to teleport"));
         for (window, slot, mode, button) in [
             (5, 19, 0, 0),
-            (4, 19, 2, 0),
+            (4, 19, 2, 9),
             (4, 18, 0, 0),
             (4, 19, 1, 1),
             (4, 19, 0, 0),

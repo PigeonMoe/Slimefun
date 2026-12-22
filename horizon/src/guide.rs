@@ -946,9 +946,9 @@ impl Guide {
     }
 
     pub(crate) fn clicked(&self, host: &mut dyn ServerHost, event: &MenuClickedEvent) {
-        if !matches!(event.mode, 0 | 1) || !matches!(event.button, 0 | 1) {
+        let Some(click) = crate::menu_click::classify(event) else {
             return;
-        }
+        };
         let Ok(slot) = usize::try_from(event.slot) else {
             return;
         };
@@ -996,7 +996,7 @@ impl Guide {
                 path.push(page);
             }
             Action::Back if matches!(path.first(), Some(Page::Cheat))
-                || (event.mode == 1 && !matches!(path.last(), Some(Page::Info | Page::Languages))) => {
+                || (click.shift && !matches!(path.last(), Some(Page::Info | Page::Languages))) => {
                 path.truncate(1);
             }
             Action::Back => {
@@ -1066,7 +1066,7 @@ impl Guide {
                     return;
                 }
                 if let Some(stack) = inventory_template(host, entry) {
-                    give_cheat_item(host, player, &stack, !from_search && event.mode == 1);
+                    give_cheat_item(host, player, &stack, !from_search && click.shift);
                 }
                 return;
             }

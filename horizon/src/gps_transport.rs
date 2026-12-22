@@ -534,9 +534,7 @@ impl Transport {
     }
 
     fn take_selection(&self, event: &MenuClickedEvent) -> Option<View> {
-        if !gps_controls::menu_action(event) {
-            return None;
-        }
+        crate::menu_click::classify(event)?;
         let mut viewers = self.viewers.lock().unwrap();
         let view = viewers.get(&event.uuid)?;
         if view.window != event.window

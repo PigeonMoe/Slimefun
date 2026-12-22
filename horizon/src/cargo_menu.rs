@@ -199,13 +199,23 @@ pub(crate) fn menu_click(
         host.close_menu(event.uuid);
         return;
     };
-    if event.mode == 2 {
-        let Some(menu) = host.menu(event.uuid, event.window) else {
-            return;
-        };
-        let size = if node.filters_items() { 54 } else { 27 };
-        if session.filters_items != node.filters_items() || menu.slot_count(host) != Some(size + 36)
-        {
+    let Some(menu) = host.menu(event.uuid, event.window) else {
+        return;
+    };
+    let size = if node.filters_items() { 54 } else { 27 };
+    if session.filters_items != node.filters_items()
+        || menu.slot_count(host) != Some(size + 36)
+        || host.player_frozen_handover(event.uuid).is_some()
+    {
+        return;
+    }
+    // MenuListener dispatches registered top-slot handlers before vanilla
+    // inventory actions. A number key or F on a control must not swap its icon.
+    let cargo = data
+        .cargo
+        .get_or_insert_with(|| CargoSettings::legacy(node.channel, node.passes_unfiltered));
+    if !settings_click(node, cargo, event) {
+        if event.mode != 2 {
             return;
         }
         // Both layouts support swaps in the player's inventory. Only the
@@ -243,10 +253,10 @@ pub(crate) fn menu_click(
         // until AbstractCargoNode's close handler invalidates it.
         return;
     }
-    let cargo = data
-        .cargo
-        .get_or_insert_with(|| CargoSettings::legacy(node.channel, node.passes_unfiltered));
-    if !settings_click(node, cargo, event) {
+    if !matches!(
+        menu.slot_backing(host, event.slot as usize),
+        Some(mod_api::MenuSlotBacking::Place(MenuSlotPlace::Decoration))
+    ) {
         return;
     }
     if NETWORK_STATE
@@ -446,9 +456,8 @@ impl ResourceHandler<ItemResource> for FilterInventory {
 }
 
 fn settings_click(node: &Node, cargo: &mut CargoSettings, event: &MenuClickedEvent) -> bool {
-    // Paper's cargo controls ignore ClickAction.isShiftClicked(). Horizon handles
-    // QUICK_MOVE on backed sample slots itself and forwards decorative buttons here.
-    if !matches!(event.mode, 0 | 1) || !matches!(event.button, 0 | 1) {
+    // None of the cargo button handlers inspect ClickAction's right/shift flags.
+    if crate::menu_click::classify(event).is_none() {
         return false;
     }
     let Ok(slot) = usize::try_from(event.slot) else {
@@ -905,7 +914,7 @@ mod paper_archive_tests {
                     {
                         assert!(!settings_click(&node, &mut settings, &click(slot)));
                     }
-                    for (mode, button) in [(0, 2), (1, 2), (2, 0), (4, 0), (5, 1), (6, 0)] {
+                    for (mode, button) in [(0, 2), (1, 2), (2, 9), (4, 2), (5, 1), (7, 0)] {
                         let event = MenuClickedEvent {
                             mode,
                             button,

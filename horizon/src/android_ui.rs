@@ -60,15 +60,11 @@ impl Screen {
     }
 
     fn click(&self, event: &MenuClickedEvent) -> Option<(usize, Click)> {
-        if !matches!(event.mode, 0 | 1) || !matches!(event.button, 0 | 1) {
-            return None;
-        }
+        let crate::menu_click::Click { right, shift } = crate::menu_click::classify(event)?;
         let slot = usize::try_from(event.slot).ok()?;
-        if slot >= 54 || (matches!(self, Self::Main) && PAPER_SLOTS.contains(&slot)) {
+        if slot >= 54 || (matches!(self, Self::Main) && !matches!(slot, 15..=17)) {
             return None;
         }
-        let shift = event.mode == 1;
-        let right = event.button == 1;
         // Paper only assigns special Shift actions to existing instructions
         // and uploaded scripts. All navigation and picker buttons ignore it.
         let click = match self {
@@ -331,7 +327,14 @@ impl Menus {
         }
         // Permission listeners may close or replace a menu, including by
         // reopening the same Android with the same numeric window id.
-        let swap_menu = swap.then(|| host.menu(event.uuid, event.window)).flatten();
+        let special_menu = if event.mode > 1 {
+            let Some(menu) = host.menu(event.uuid, event.window) else {
+                return;
+            };
+            Some(menu)
+        } else {
+            None
+        };
         let Some(player) = host.player(event.uuid) else {
             return;
         };
@@ -356,7 +359,7 @@ impl Menus {
             return;
         };
         if swap {
-            let Some(menu) = swap_menu else {
+            let Some(menu) = special_menu else {
                 return;
             };
             let current = |host: &mut dyn ServerHost, index: usize| {
@@ -400,6 +403,15 @@ impl Menus {
             return;
         }
         let Some((slot, click)) = action else { return };
+        // Only bound top-menu decorations are Android buttons. A key over
+        // the player's inventory below a short script must never edit it.
+        if let Some(menu) = special_menu
+            && (host.menu(event.uuid, event.window) != Some(menu)
+                || menu.slot_backing(host, slot)
+                    != Some(mod_api::MenuSlotBacking::Place(MenuSlotPlace::Decoration)))
+        {
+            return;
+        }
         if view.screen.stale_edit(slot, &view.saved, &machine.script) {
             tell(host, player, "The Android script changed in another menu.");
             return;
@@ -1312,10 +1324,12 @@ mod tests {
             (0, 1, Some(Click::Delete), None),
             (1, 1, Some(Click::Duplicate), Some(Click::Vote(false))),
             (1, 2, None, None),
-            (2, 0, None, None),
-            (4, 1, None, None),
+            (2, 1, Some(Click::Activate), Some(Click::Activate)),
+            (2, 40, Some(Click::Activate), Some(Click::Activate)),
+            (3, 2, Some(Click::Activate), Some(Click::Activate)),
+            (4, 1, Some(Click::Activate), Some(Click::Activate)),
             (5, 0, None, None),
-            (6, 0, None, None),
+            (6, 1, Some(Click::Activate), Some(Click::Activate)),
         ] {
             let event = MenuClickedEvent {
                 uuid: 1,

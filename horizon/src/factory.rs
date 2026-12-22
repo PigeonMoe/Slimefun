@@ -257,27 +257,13 @@ pub(crate) struct FactoryViewers(Mutex<BTreeMap<u128, Viewer>>);
 pub(crate) static VIEWERS: FactoryViewers = FactoryViewers(Mutex::new(BTreeMap::new()));
 
 impl FactoryViewers {
-    fn swap(&self, guide: &Guide, host: &mut dyn ServerHost, event: &mod_api::MenuClickedEvent) {
-        let viewer = self.0.lock().unwrap().get(&event.uuid).copied();
-        let Some(viewer) = viewer.filter(|v| v.window == event.window) else {
-            return;
-        };
-        let Some(player) = host.player(event.uuid) else {
-            return;
-        };
-        let Some(menu) = host.menu(event.uuid, event.window) else {
-            return;
-        };
+    fn swap(
+        host: &mut dyn ServerHost,
+        event: &mod_api::MenuClickedEvent,
+        viewer: Viewer,
+        menu: mod_api::MenuRef,
+    ) {
         let Storage { level, pos, .. } = viewer.storage;
-        if player.entity().level(host) != Some(level)
-            || host.block_entity(level, pos) != viewer.entity
-            || network_runtime::factory_identity(host, level, pos).as_deref()
-                != Some(viewer.furnace.id)
-            || guide.refuses_activation(host, player, viewer.furnace.id)
-        {
-            host.close_menu(event.uuid);
-            return;
-        }
         let Some(size) = menu
             .slot_count(host)
             .and_then(|n| n.checked_sub(36))
@@ -316,25 +302,28 @@ impl FactoryViewers {
         host: &mut dyn ServerHost,
         event: &mod_api::MenuClickedEvent,
     ) {
-        if event.mode == 2 {
-            self.swap(guide, host, event);
-            return;
-        }
-        if !matches!(event.mode, 0 | 1)
-            || !matches!(event.button, 0 | 1)
-            || !matches!(event.slot, 4 | 22 | 31 | 49)
-        {
-            return;
-        }
-        let viewer = self.0.lock().unwrap().get(&event.uuid).copied();
-        let Some(viewer) = viewer.filter(|viewer| {
-            viewer.window == event.window
-                && (viewer.furnace.reactor_menu()
-                    || matches!(viewer.furnace.family, RecipeFamily::Assembler(_)))
-        }) else {
+        let Some(click) = crate::menu_click::classify(event) else {
             return;
         };
+        let viewer = self.0.lock().unwrap().get(&event.uuid).copied();
+        let Some(viewer) = viewer.filter(|viewer| viewer.window == event.window) else {
+            return;
+        };
+        // Paper routes number keys and F to a button's click handler first.
+        // The same slot can be real inventory on a different machine.
+        let control = match viewer.furnace.family {
+            RecipeFamily::Assembler(_) => matches!(event.slot, 22 | 31),
+            RecipeFamily::Reactor(_) => matches!(event.slot, 4 | 49),
+            RecipeFamily::ReactorPort => event.slot == 49,
+            _ => false,
+        };
+        if !control && event.mode != 2 {
+            return;
+        }
         let Some(player) = host.player(event.uuid) else {
+            return;
+        };
+        let Some(menu) = host.menu(event.uuid, event.window) else {
             return;
         };
         let Storage { level, pos, .. } = viewer.storage;
@@ -347,11 +336,23 @@ impl FactoryViewers {
             host.close_menu(event.uuid);
             return;
         }
+        if host.menu(event.uuid, event.window) != Some(menu) {
+            return;
+        }
+        if !control {
+            Self::swap(host, event, viewer, menu);
+            return;
+        }
+        if menu.slot_backing(host, event.slot as usize)
+            != Some(mod_api::MenuSlotBacking::Place(MenuSlotPlace::Decoration))
+        {
+            return;
+        }
         if matches!(viewer.furnace.family, RecipeFamily::Assembler(_)) {
             let _ = host.transaction(|host, _| {
                 let mut current = data_at(host, viewer.storage).ok_or(())?;
                 let next = assemblers::Controls::read(&current)
-                    .click(event.slot.into(), event.button.into())
+                    .click(event.slot.into(), i32::from(click.right))
                     .ok_or(())?;
                 next.write(&mut current);
                 save(host, viewer.storage, current).then_some(()).ok_or(())

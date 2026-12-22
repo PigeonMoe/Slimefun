@@ -1201,10 +1201,10 @@ pub(crate) fn clicked(guide: &Guide, host: &mut dyn ServerHost, event: &MenuClic
     let Ok(slot) = usize::try_from(event.slot) else {
         return;
     };
-    if !matches!(slot, PREVIOUS | CONTROL | NEXT)
-        || !matches!(event.mode, 0 | 1)
-        || !matches!(event.button, 0 | 1)
-    {
+    let Some(click) = crate::menu_click::classify(event) else {
+        return;
+    };
+    if !matches!(slot, PREVIOUS | CONTROL | NEXT) {
         return;
     }
     let viewer = VIEWERS.lock().unwrap().get(&event.uuid).cloned();
@@ -1219,7 +1219,7 @@ pub(crate) fn clicked(guide: &Guide, host: &mut dyn ServerHost, event: &MenuClic
         host.close_menu(event.uuid);
         return;
     }
-    let result = apply_click(guide, host, player, viewer, slot, event.button);
+    let result = apply_click(guide, host, player, viewer, slot, click.right);
     if let Err(message) = result {
         // A failed post-open check or write leaves the replacement on
         // screen but never registers it for clicks. Close the live window
@@ -1236,7 +1236,7 @@ fn apply_click(
     player: PlayerRef,
     mut viewer: Viewer,
     slot: usize,
-    button: i32,
+    right: bool,
 ) -> Result<(), MenuError> {
     let mut saved = read(host, viewer.pos)?.unwrap_or_default();
     if saved != viewer.saved || inventory(host, viewer.level, viewer.pos).is_none() {
@@ -1281,7 +1281,7 @@ fn apply_click(
     let message = if let Some(recipe) = &candidate {
         check_candidate(guide, host, player, recipe)?;
         "auto-crafting.recipe-set"
-    } else if button == 1 {
+    } else if right {
         saved = Selection::default();
         "auto-crafting.recipe-removed"
     } else {

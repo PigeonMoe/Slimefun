@@ -25,6 +25,7 @@ const WINDOW: i32 = 12;
 // Only the menu, registry and network-facing player methods are simulated.
 struct FurnaceHost {
     game: FakeHost,
+    carrier: &'static str,
     backing: Vec<MenuSlotPlace>,
     generation: u64,
     closed: bool,
@@ -90,11 +91,14 @@ impl KeysBackend for FurnaceHost {
     }
     fn block_key_id(&self, key: BlockKey) -> String {
         assert_eq!(key, block_key(0));
-        "minecraft:furnace".into()
+        self.carrier.into()
     }
 }
 impl LevelsClientBackend for FurnaceHost {}
 impl LevelsBackend for FurnaceHost {
+    fn dimension_key_id(&self, _: mod_api::DimensionKey) -> Option<String> {
+        Some("minecraft:overworld".into())
+    }
     fn level_in_place(&self, level: LevelRef) -> bool {
         self.game.level_in_place(level)
     }
@@ -184,6 +188,10 @@ impl MenusBackend for FurnaceHost {
 }
 
 fn furnace() -> (FurnaceHost, FactoryViewers, Storage) {
+    machine_menu("ELECTRIC_FURNACE")
+}
+
+fn machine_menu(id: &str) -> (FurnaceHost, FactoryViewers, Storage) {
     let mut game = FakeHost::new();
     game.registries
         .resolve_items(
@@ -196,10 +204,12 @@ fn furnace() -> (FurnaceHost, FactoryViewers, Storage) {
         )
         .unwrap();
     let level = game.level.level();
-    let furnace = ElectricMachine::for_item("ELECTRIC_FURNACE").unwrap();
+    let furnace = ElectricMachine::for_item(id).unwrap();
     let storage = furnace.storage(level, POS);
-    game.level.block_entity(POS);
-    let entity = game.block_entity(level, POS).unwrap();
+    if !storage.plain {
+        game.level.block_entity(POS);
+    }
+    let entity = game.block_entity(level, POS);
     network_runtime::Networks::default().bind_fixture_node(
         &mut game,
         level,
@@ -214,16 +224,14 @@ fn furnace() -> (FurnaceHost, FactoryViewers, Storage) {
         "PlayerPersisted".into(),
         Tag::compound([(key.as_str(), Tag::Byte(1))]),
     );
-    let mut backing = vec![MenuSlotPlace::Decoration; 45];
-    for (slot, raw) in [19, 20, 24, 25].into_iter().enumerate() {
-        backing[raw] = MenuSlotPlace::BlockEntityItems {
-            entity,
-            slot,
-            allow_insert: slot < 2,
-        };
+    let size = if furnace.reactor_menu() { 54 } else { 45 };
+    let mut backing = vec![MenuSlotPlace::Decoration; size];
+    for (slot, &raw) in furnace.menu_slots().iter().enumerate() {
+        backing[raw] = furnace.backing(block_key(0), storage, entity, slot);
     }
     let mut host = FurnaceHost {
         game,
+        carrier: furnace.carrier,
         backing,
         generation: 1,
         closed: false,
@@ -237,12 +245,110 @@ fn furnace() -> (FurnaceHost, FactoryViewers, Storage) {
         Viewer {
             furnace,
             storage,
-            entity: Some(entity),
+            entity,
             window: WINDOW,
             view,
         },
     );
     (host, viewers, storage)
+}
+
+#[test]
+fn assembler_paper_buttons_use_non_mouse_clicks_without_reversing_offset_or_swapping() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, viewers, storage) = machine_menu("IRON_GOLEM_ASSEMBLER");
+    let sand = Kind::Vanilla("minecraft:sand").stack(&host, 7).unwrap();
+    host.game
+        .players
+        .get_mut(PLAYER)
+        .unwrap()
+        .slots
+        .insert(1, sand.clone());
+    let action = |host: &mut FurnaceHost, slot, mode, button| {
+        viewers.clicked(
+            &Guide::default(),
+            host,
+            &MenuClickedEvent {
+                uuid: PLAYER,
+                window: WINDOW,
+                slot,
+                mode,
+                button,
+            },
+        );
+        assert!(!host.closed);
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&1], sand);
+        assemblers::Controls::read(&data_at(host, storage).unwrap())
+    };
+    let mut expected = assemblers::Controls::read(&Compound::new());
+    for (mode, button) in [(2, 9), (2, 39), (3, 0), (4, 2), (5, 0), (6, 2), (7, 0)] {
+        assert_eq!(action(&mut host, 22, mode, button), expected);
+    }
+    let input = ElectricMachine::for_item("IRON_GOLEM_ASSEMBLER")
+        .unwrap()
+        .menu_slots()[0];
+    host.backing.swap(input, 22);
+    assert_eq!(action(&mut host, 22, 2, 1), expected);
+    host.backing.swap(input, 22);
+    for (mode, button) in [
+        (2, 1),
+        (2, 40),
+        (3, 2),
+        (4, 0),
+        (4, 1),
+        (6, 0),
+        (6, 1),
+        (0, 1),
+        (1, 1),
+    ] {
+        for slot in [22, 31] {
+            let right = matches!(mode, 0 | 1) && button == 1;
+            expected = expected.click(slot, i32::from(right)).unwrap();
+            assert_eq!(
+                action(&mut host, slot, mode, button),
+                expected,
+                "{slot} {mode}/{button}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reactor_paper_focus_responds_once_per_button_click_and_rejects_drag_or_stale_window() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, viewers, storage) = machine_menu("NUCLEAR_REACTOR");
+    let mut production =
+        network_runtime::reactor_production(&mut host, storage.level, POS).unwrap();
+    for (mode, button, window) in [
+        (2, 8, WINDOW - 1),
+        (5, 0, WINDOW),
+        (2, 40, WINDOW),
+        (3, 2, WINDOW),
+        (4, 1, WINDOW),
+        (6, 1, WINDOW),
+    ] {
+        viewers.clicked(
+            &Guide::default(),
+            &mut host,
+            &MenuClickedEvent {
+                uuid: PLAYER,
+                window,
+                slot: 4,
+                mode,
+                button,
+            },
+        );
+        if window == WINDOW && mode != 5 {
+            production = !production;
+        }
+        assert!(!host.closed);
+        assert_eq!(
+            network_runtime::reactor_production(&mut host, storage.level, POS),
+            Some(production)
+        );
+    }
 }
 
 fn click(host: &mut FurnaceHost, viewers: &FactoryViewers, window: i32, slot: i32, button: i32) {

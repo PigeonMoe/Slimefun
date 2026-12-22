@@ -93,6 +93,7 @@ mod magic_weapons;
 #[cfg(test)]
 mod material_events_tests;
 mod medical;
+mod menu_click;
 mod menu_swap;
 mod multi_tool;
 mod nether_goo;
@@ -3476,7 +3477,7 @@ mod tests {
             Fixture,
             except(block_entities, config, entities, items, keys, living, mod_state, players)
         );
-        mod_api::impl_server_host_areas!(Fixture, except(config, menus, mod_state, services, players));
+        mod_api::impl_server_host_areas!(Fixture, except(config, entities, menus, mod_state, services, players));
         mod_api::impl_backend_areas!(Fixture, except(entities, items, keys, levels, living, players));
         mod_api::impl_backend_mut_areas!(Fixture, except(items, players));
         impl PlayersClientBackend for Fixture {}
@@ -3485,6 +3486,17 @@ mod tests {
         impl mod_api::prelude::EntitiesHost for Fixture {
             fn level(&self, dimension: &str) -> Option<LevelRef> {
                 (dimension == self.dimension()).then_some(self.level)
+            }
+        }
+        impl mod_api::prelude::EntitiesServerHost for Fixture {
+            fn summon(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: [f64; 3],
+                _: mod_api::Compound,
+            ) -> Option<u32> {
+                None
             }
         }
         impl BlockEntitiesHost for Fixture {
@@ -3511,6 +3523,7 @@ mod tests {
             }
         }
         impl ConfigServerHost for Fixture {
+            fn server_local_minute(&self) -> [i32; 5] { [2026, 12, 22, 15, 30] }
             fn world_data_files(&self) -> &dyn mod_api::ConfigFiles { &self.gps }
             fn server_monotonic_millis(&self) -> u64 { 0 }
         }
@@ -3519,7 +3532,10 @@ mod tests {
                 &mut self, player: u128, rows: u8, title: Text, items: Vec<Option<ItemStack>>,
                 _: mod_api::MenuReplace,
             ) -> Result<Option<i32>, mod_api::StackWriteError> {
-                assert_eq!((player, rows, items.len()), (1, 6, 54));
+                assert!(matches!(
+                    (player, rows, items.len()),
+                    (1, 6, 54) | (1, 1, 9)
+                ));
                 self.gps.title = title.plain();
                 self.gps.items = items;
                 self.active_window = self.next_window.take();
@@ -3708,6 +3724,9 @@ mod tests {
         impl mod_api::prelude::LevelsClientBackend for Fixture {}
 
         impl LevelsBackend for Fixture {
+            fn level_all_entities(&self, _: LevelRef) -> Option<Vec<EntityRef>> {
+                Some(vec![])
+            }
             fn level_game_time(&self, _: LevelRef) -> Option<i64> {
                 Some(self.gps.now)
             }
@@ -3864,6 +3883,7 @@ mod tests {
                     "minecraft:iron_ingot", "minecraft:gold_ingot", "minecraft:diamond_pickaxe",
                     "minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(),
                     "minecraft:gray_stained_glass_pane", "minecraft:player_head",
+                    "minecraft:name_tag", "minecraft:comparator",
                     geology::GPS_MARKER_TOOL.material(), geology::PORTABLE_GEO_SCANNER.material(),
                     "minecraft:leather_boots", "minecraft:leather_chestplate",
                     gps_transport::PORTABLE_TELEPORTER.material(), backpacks::SMALL_BACKPACK.material(),
@@ -3920,6 +3940,7 @@ mod tests {
     mod cargo_damage;
     mod machine_dialogs;
     mod gps_journeys;
+    mod menu_buttons;
     mod machine_interactions;
     mod tool_interactions;
     mod paper_recipes;
@@ -4326,9 +4347,9 @@ mod tests {
         host.next_window = Some(45);
         preview(&mut host);
         host.next_window = Some(46);
-        // A number key must not edit the recipe. Shift-click on a
-        // non-transferable menu button behaves like an ordinary click.
-        control(&mut host, 45, 0, 2);
+        // Drag packets do not dispatch a button action. Shift-click
+        // on the confirm button behaves like an ordinary click.
+        control(&mut host, 45, 1, 5);
         assert_eq!(host.next_window, Some(46));
         assert_eq!(host.game.attachments.to_nbt(), before);
         control(&mut host, 45, 0, 1);

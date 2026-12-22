@@ -164,6 +164,9 @@ impl PlayersBackend for RobotHost {
     }
 }
 impl PlayersBackendMut for RobotHost {
+    fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, mod_api::TextFormError> {
+        Ok(true)
+    }
     fn player_back_mod_menu_slots(
         &mut self,
         _: PlayerRef,
@@ -206,7 +209,7 @@ impl MenusServerHost for RobotHost {
         items: Vec<Option<ItemStack>>,
         _: MenuReplace,
     ) -> Result<Option<i32>, StackWriteError> {
-        assert_eq!(rows, 6);
+        assert_eq!(usize::from(rows) * 9, items.len());
         self.shown = items;
         Ok(Some(WINDOW))
     }
@@ -249,6 +252,7 @@ fn robot() -> (crate::Slimefun, RobotHost) {
                 "minecraft:diamond",
                 "minecraft:stone",
                 "minecraft:player_head",
+                "minecraft:paper",
                 "minecraft:gray_stained_glass_pane",
                 "minecraft:orange_stained_glass_pane",
             ]
@@ -340,7 +344,7 @@ fn android_number_and_offhand_keys_swap_fuel_and_only_take_from_output() {
     let fuel = host.shown[43].clone().unwrap();
     let product = host.shown[31].clone().unwrap();
     let before = host.game.attachments.to_nbt();
-    for slot in [15, 16, 17, 34, 19, 20, 31, 90, -999] {
+    for slot in [34, 19, 20, 31, 90, -999] {
         swap(&plugin, &mut host, slot, 8);
         assert!(!host.closed);
         assert_eq!(host.game.players.get(PLAYER).unwrap().slots, original);
@@ -372,6 +376,62 @@ fn android_number_and_offhand_keys_swap_fuel_and_only_take_from_output() {
             .slots
             .contains_key(&-106)
     );
+}
+
+#[test]
+fn android_paper_buttons_use_keyboard_drop_middle_and_double_without_deleting_or_swapping() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host) = robot();
+    let level = host.game.level.level();
+    let original = host.game.players.get(PLAYER).unwrap().slots.clone();
+    let machine = |host: &mut RobotHost| android_machine::data(host, level, POS).unwrap();
+    let script = machine(&mut host).script;
+    let click = |host: &mut RobotHost, slot, mode, button| {
+        plugin.menu_clicked(
+            host,
+            &mut MenuClickedEvent {
+                uuid: PLAYER,
+                window: WINDOW,
+                slot,
+                button,
+                mode,
+            },
+        );
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots, original);
+    };
+    for (mode, button) in [(2, 9), (2, 39), (3, 0), (4, 2), (5, 0), (6, 2), (7, 0)] {
+        click(&mut host, 15, mode, button);
+        assert!(!host.closed && machine(&mut host).paused);
+    }
+    host.backing.swap(15, 43);
+    click(&mut host, 15, 2, 8);
+    assert!(!host.closed && machine(&mut host).paused);
+    host.backing.swap(15, 43);
+    click(&mut host, 16, 2, 40); // F opens the memory menu
+    assert_eq!(host.shown.len(), 9);
+    click(&mut host, 1, 3, 2); // middle opens the existing script
+    assert!(matches!(
+        plugin.androids.views.lock().unwrap()[&PLAYER].screen,
+        Screen::Script(_)
+    ));
+    click(&mut host, 1, 2, 1); // key 2 edits instead of deleting
+    assert_eq!(host.shown.len(), 18);
+    assert_eq!(machine(&mut host).script, script);
+    click(&mut host, 10, 4, 1); // Ctrl+Q selects WAIT
+    assert_eq!(machine(&mut host).script.source(), "START-WAIT-REPEAT");
+    click(&mut host, 1, 6, 1); // double click edits instead of deleting
+    assert_eq!(host.shown.len(), 18);
+    assert_eq!(machine(&mut host).script.source(), "START-WAIT-REPEAT");
+    click(&mut host, 9, 4, 0); // Q selects Do Nothing
+    assert_eq!(machine(&mut host).script.source(), "START-REPEAT");
+    click(&mut host, 0, 6, 0);
+    assert_eq!(host.shown.len(), 54);
+    click(&mut host, 15, 2, 8);
+    assert!(host.closed && !machine(&mut host).paused);
 }
 
 #[test]
