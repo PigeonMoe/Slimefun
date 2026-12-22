@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::{collections::BTreeMap, sync::Mutex};
+
 use mod_api::{Compound, EntityRef, Host, ItemStack, LevelRef, ServerHost, Tag};
 
 use super::Pos;
@@ -33,7 +35,10 @@ fn strip_legacy_colors(text: &str) -> String {
 
 fn probe_id(text: &str) -> Option<i64> {
     let plain = strip_legacy_colors(text);
-    let token = plain.strip_prefix(PREFIX)?;
+    serial(plain.strip_prefix(PREFIX)?)
+}
+
+fn serial(token: &str) -> Option<i64> {
     let id = token.parse::<i64>().ok()?;
     (id.to_string() == token).then_some(id)
 }
@@ -100,17 +105,20 @@ fn string(tag: Option<&Tag>) -> Option<String> {
 }
 
 /// Paper cancels ItemDespawnEvent for its colored legacy display probes.
-pub(super) fn keep_until_restore(stack: &ItemStack) -> bool {
+pub(crate) fn keep_until_restore(stack: &ItemStack) -> bool {
     let Some(name) = displayed_name(stack) else {
         return false;
     };
     if let Some(legacy) = string(Some(name)) {
-        return legacy.starts_with("§dALTAR §3Probe - §e") && probe_id(&legacy).is_some();
+        return legacy
+            .strip_prefix("§dALTAR §3Probe - §e")
+            .and_then(serial)
+            .is_some();
     }
     let Some(Tag::List(parts)) = name.get("extra") else {
         return false;
     };
-    let [altar, probe, serial] = parts.as_slice() else {
+    let [altar, probe, number] = parts.as_slice() else {
         return false;
     };
     string(name.get("text")).as_deref() == Some("")
@@ -118,10 +126,127 @@ pub(super) fn keep_until_restore(stack: &ItemStack) -> bool {
         && string(altar.get("color")).as_deref() == Some("light_purple")
         && string(probe.get("text")).as_deref() == Some("Probe - ")
         && string(probe.get("color")).as_deref() == Some("dark_aqua")
-        && string(serial.get("color")).as_deref() == Some("yellow")
-        && stack_probe(stack)
-            .and_then(|name| probe_id(&name))
+        && string(number.get("color")).as_deref() == Some("yellow")
+        && [altar, probe, number]
+            .iter()
+            .all(|part| part.get("extra").is_none())
+        && string(number.get("text"))
+            .as_deref()
+            .and_then(serial)
             .is_some()
+}
+
+// Hopper callbacks (including minecarts) only carry the source coordinates,
+// material and count. Keep this index strictly transient. Only a verified
+// pedestal restoration is allowed to discard a probe or its armor stand.
+#[derive(Default)]
+pub(crate) struct PickupGuard(Mutex<BTreeMap<String, BTreeMap<u32, Probe>>>);
+
+struct Probe {
+    entity: EntityRef,
+    position: [f64; 3],
+    material: String,
+    count: u32,
+}
+
+impl PickupGuard {
+    pub(crate) fn joined(&self, host: &dyn Host, event: &mod_api::EntityJoinLevelEvent<'_>) {
+        if event.kind != "minecraft:item" || !event.loaded_from_disk {
+            return;
+        }
+        let Some(entity) = host.entity(event.entity) else {
+            return;
+        };
+        let Some(stack) = host.item_entity(entity).and_then(|item| item.stack(host)) else {
+            return;
+        };
+        if keep_until_restore(&stack) {
+            let probe = Probe {
+                entity,
+                position: event.pos,
+                material: stack.item().id(host),
+                count: stack.count(),
+            };
+            self.0
+                .lock()
+                .unwrap()
+                .entry(event.dimension.to_owned())
+                .or_default()
+                .insert(event.entity, probe);
+        }
+    }
+
+    pub(crate) fn departed(&self, event: &mod_api::EntityLeaveLevelEvent<'_>) {
+        if event.kind != "minecraft:item" {
+            return;
+        }
+        let mut world = self.0.lock().unwrap();
+        if let Some(probes) = world.get_mut(event.dimension) {
+            probes.remove(&event.entity);
+            if probes.is_empty() {
+                world.remove(event.dimension);
+            }
+        }
+    }
+
+    pub(crate) fn unload(&self, dimension: &str) {
+        self.0.lock().unwrap().remove(dimension);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    pub(crate) fn refresh(&self, host: &dyn Host, level: LevelRef) {
+        if self.0.lock().unwrap().is_empty() {
+            return;
+        }
+        let Some(dimension) = level.dimension().id(host) else {
+            return;
+        };
+        let entities: Vec<_> = {
+            let world = self.0.lock().unwrap();
+            let Some(probes) = world.get(&dimension) else {
+                return;
+            };
+            probes.values().map(|probe| probe.entity).collect()
+        };
+        // Never call a host function while holding a guest lock.
+        for entity in entities {
+            let position = entity.position(host);
+            let mut world = self.0.lock().unwrap();
+            let Some(probes) = world.get_mut(&dimension) else {
+                return;
+            };
+            if let Some(probe) = probes.get_mut(&entity.id())
+                && probe.entity == entity
+            {
+                if let Some(position) = position {
+                    probe.position = position;
+                } else {
+                    probes.remove(&entity.id());
+                }
+            }
+            if probes.is_empty() {
+                world.remove(&dimension);
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn protects(&self, event: &mod_api::HopperPickupItemPreEvent<'_>) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(crate::network_runtime::dimension_name(&event.dimension))
+            .is_some_and(|probes| {
+                probes.values().any(|probe| {
+                    probe.position == event.source
+                        && probe.material == event.item
+                        && probe.count == event.count
+                })
+            })
+    }
 }
 
 fn flag(data: &Compound, key: &str) -> bool {
@@ -348,6 +473,36 @@ mod tests {
             ]),
         );
         assert!(!sole_saved_passenger(&stand, &item));
+    }
+
+    #[test]
+    fn piglins_cannot_take_a_paper_pedestal_ingredient_even_after_its_delay_expires() {
+        use mod_api::{Flow, Hooks, PiglinPickupPreEvent};
+        let mut host = FakeHost::new();
+        let key = Identifier::parse("minecraft:gold_ingot").unwrap();
+        host.registries.resolve_items([key.clone()]).unwrap();
+        let mut stack = ItemStack::new(host.item_key(&key).unwrap(), 1).unwrap();
+        let plugin = crate::Slimefun::default();
+        for (name, blocked) in [
+            (probe_component(), true),
+            (Tag::String("§dALTAR §3Probe - §e42".into()), true),
+            (Tag::String("ALTAR Probe - 42".into()), false),
+            (Tag::String("§dALTAR §3Probe - §e042".into()), false),
+            (Tag::String("§dALTAR §3Probe - §e4§a2".into()), false),
+        ] {
+            stack
+                .apply_components(&Compound::from([("minecraft:custom_name".into(), name)]))
+                .unwrap();
+            let mut event = PiglinPickupPreEvent {
+                piglin: 4,
+                stack: &stack,
+                cancelled: false,
+            };
+            assert_eq!(
+                matches!(plugin.piglin_pickup_pre(&host, &mut event), Flow::Cancel),
+                blocked
+            );
+        }
     }
 
     #[test]

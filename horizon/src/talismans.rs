@@ -1410,11 +1410,12 @@ fn carried_talisman(
 ) -> Option<(StorageSlot, ItemStack)> {
     // Bukkit's getStorageContents checks ordinary inventory first. A normal
     // talisman in armor, offhand, or a nested container does not activate.
-    let main = player.inventory_slots(host).unwrap_or_default();
+    // An unavailable inventory is not evidence that the normal charge is absent.
+    let main = player.inventory_slots(host)?;
     if let Some((slot, stack)) = first_matching(host, main, 36, spec.normal) {
         return Some((StorageSlot::Inventory(slot), stack));
     }
-    let ender = player.ender_chest(host).unwrap_or_default();
+    let ender = player.ender_chest(host)?;
     first_matching(host, ender, 27, spec.ender)
         .map(|(slot, stack)| (StorageSlot::EnderChest(slot), stack))
 }

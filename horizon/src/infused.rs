@@ -341,6 +341,10 @@ fn pull(
             continue;
         };
         if item.pickup_delay(host).is_none_or(|delay| delay > 0)
+            || item
+                .stack(host)
+                .as_ref()
+                .is_some_and(crate::ancient_altar::is_paper_probe)
             || !entity.position(host).is_some_and(|from| {
                 from.into_iter()
                     .zip(target)
@@ -373,6 +377,7 @@ mod tests {
 
     struct Drops {
         delays: [Option<i32>; 6],
+        display: Option<mod_api::ItemStack>,
         pulled: Vec<u32>,
     }
 
@@ -415,6 +420,10 @@ mod tests {
     }
 
     impl ItemEntitiesBackend for Drops {
+        fn item_entity_stack(&self, item: ItemEntityRef) -> Option<mod_api::ItemStack> {
+            self.display.clone().filter(|_| item.entity().id() == 3)
+        }
+
         fn item_entity_pickup_delay(&self, item: ItemEntityRef) -> Option<i32> {
             self.delays[item.entity().id() as usize - 1]
         }
@@ -445,9 +454,27 @@ mod tests {
         let level = FakeLevel::default().level();
         let target = [0.0; 3];
         let mut host = Drops {
+            display: None,
             delays: [Some(-7), Some(0), Some(1), Some(32_767), None, Some(-7)],
             pulled: Vec::new(),
         };
+        assert!(pull(&mut host, level, [target; 2], target, 3.5, 0.25, None));
+        assert_eq!(host.pulled, [1, 2]);
+
+        use mod_api::{Compound, Identifier, prelude::ItemsHost, testing::FakeHost};
+        let mut game = FakeHost::new();
+        let key = Identifier::parse("minecraft:gold_ingot").unwrap();
+        game.registries.resolve_items([key.clone()]).unwrap();
+        let mut probe = mod_api::ItemStack::new(game.item_key(&key).unwrap(), 1).unwrap();
+        probe
+            .apply_components(&Compound::from([(
+                "minecraft:custom_name".into(),
+                Tag::String("§dALTAR §3Probe - §e42".into()),
+            )]))
+            .unwrap();
+        host.display = Some(probe);
+        host.delays[2] = Some(0);
+        host.pulled.clear();
         assert!(pull(&mut host, level, [target; 2], target, 3.5, 0.25, None));
         assert_eq!(host.pulled, [1, 2]);
     }

@@ -1544,17 +1544,29 @@ fn move_to_first(
                 destination.resource(host, slot)
             };
             let mut insert_resource = &source_resource;
-            if let Some(held) = &stored
-                && let Some(current) = held.to_stack(destination.amount(host, slot))
-            {
+            let mut existing = 0;
+            let mut offered = stack.count();
+            if let Some(held) = &stored {
+                existing = destination.amount(host, slot);
+                let current = held.to_stack(existing).ok_or(())?;
                 if !similar(host, &current, stack, true) {
                     continue;
                 }
-                // Paper grows the matching stack in place, keeping its components.
+                // CargoUtils grows a matching stack up to the material's limit,
+                // even if its components permit a taller stack. An empty slot
+                // takes the shipment as-is. The handler still enforces lower caps.
                 insert_resource = held;
-                if !direct_ingredient
-                    && input.options.smart_fill
-                    && current.count() >= destination.capacity(host, slot, insert_resource)
+                let limit = host.max_stack_size(held.item()).ok_or(())?;
+                offered = offered.min(limit.saturating_sub(existing));
+                if offered == 0 {
+                    if input.options.smart_fill {
+                        return Ok(0);
+                    }
+                    continue;
+                }
+                if input.options.smart_fill
+                    && !direct_ingredient
+                    && existing >= destination.capacity(host, slot, insert_resource)
                 {
                     return Ok(0);
                 }
@@ -1569,8 +1581,10 @@ fn move_to_first(
             {
                 continue;
             }
-            if insert_resource != &source_resource
-                && destination.resource(host, slot).as_ref() != Some(insert_resource)
+            // A transfer listener may have changed the space we just measured.
+            if !vacated
+                && (destination.amount(host, slot) != existing
+                    || (stored.is_some() && destination.resource(host, slot) != stored))
             {
                 return Err(());
             }
@@ -1595,12 +1609,13 @@ fn move_to_first(
                 // and rejects non-reagents even though Paper cargo sends them to this slot.
                 let brewer = host.block_entity(level, to).ok_or(())?;
                 let held = brewer.item_slot(host, 3).map_err(|_| ())?;
-                insert_direct_slot(stack, insert_resource, held, |replacement| {
+                let incoming = source_resource.to_stack(offered).ok_or(())?;
+                insert_direct_slot(&incoming, insert_resource, held, |replacement| {
                     brewer.set_item_slot(host, tx, 3, Some(replacement))
                 })
                 .map_err(|_| ())?
             } else {
-                destination.insert(host, tx, slot, insert_resource, stack.count())
+                destination.insert(host, tx, slot, insert_resource, offered)
             };
             if moved == 0 {
                 // A brewer has no other ingredient slot. A full matching stack
@@ -2090,6 +2105,127 @@ mod tests {
 
     fn stock_cargo_slot(host: &mut FakeHost, pos: Position, stack: ItemStack) {
         host.level.block_entity(pos).items.as_mut().unwrap().slots[0] = Some(stack);
+    }
+
+    #[test]
+    fn cargo_limits_merges_by_material_but_delivers_the_whole_remainder_to_an_empty_slot() {
+        let pearl = "minecraft:ender_pearl";
+        let limit = "minecraft:max_stack_size";
+        for kind in [
+            InventoryKind::Ordinary,
+            InventoryKind::Factory { smeltery: false },
+        ] {
+            for (cap, initial, expected) in [(64, 14, 16), (8, 7, 8)] {
+                let (mut host, _, source, mut outputs) = cargo_fixture(&[pearl]);
+                host.registries.item_component(pearl, limit, Tag::Int(16));
+                let level = host.level.level();
+                outputs[0].as_mut().unwrap().kind = kind;
+                let first = outputs[0].as_ref().unwrap().inventory;
+                let next = outputs[1].as_ref().unwrap().inventory;
+                let item = item_key(&host, pearl).unwrap();
+                let stack = |count, maximum, batch| {
+                    let mut stack = ItemStack::new(item, count).unwrap();
+                    stack
+                        .set_components(Compound::from([
+                            (limit.into(), Tag::Int(maximum)),
+                            (
+                                "minecraft:custom_data".into(),
+                                Tag::compound([("batch", Tag::Int(batch))]),
+                            ),
+                        ]))
+                        .unwrap();
+                    stack
+                };
+                stock_cargo_slot(&mut host, source.inventory, stack(20, 64, 1));
+                stock_cargo_slot(&mut host, first, stack(initial, cap, 2));
+                let mut offers = Vec::new();
+                let cursor = route(&mut host, level, &source, &outputs, 0, |_, _, to, stack| {
+                    offers.push((to, stack.count()));
+                    true
+                });
+                let rest = 20 - (expected - initial);
+                assert_eq!(cursor, Some(2));
+                assert_eq!(offers, [(first, 20), (next, rest)]);
+                assert_eq!(
+                    cargo_test_slot(&host, first),
+                    Some(&stack(expected, cap, 2))
+                );
+                assert_eq!(cargo_test_slot(&host, next), Some(&stack(rest, 64, 1)));
+                assert_eq!(cargo_test_slot(&host, source.inventory), None);
+            }
+        }
+    }
+
+    #[test]
+    fn smart_fill_stops_at_a_material_full_machine_slot_while_normal_cargo_skips_it() {
+        let pearl = "minecraft:ender_pearl";
+        let limit = "minecraft:max_stack_size";
+        for smart_fill in [false, true] {
+            let (mut host, _, mut source, mut outputs) = cargo_fixture(&[pearl]);
+            host.registries.item_component(pearl, limit, Tag::Int(16));
+            let level = host.level.level();
+            source.options.smart_fill = smart_fill;
+            let machine = outputs[0].as_mut().unwrap();
+            machine.kind = InventoryKind::Factory { smeltery: false };
+            let target = machine.inventory;
+            let fallback = outputs[1].as_ref().unwrap().inventory;
+            host.level.block_entity(target).with_items(4);
+            let mut full = ItemStack::new(item_key(&host, pearl).unwrap(), 16).unwrap();
+            full.set_components(Compound::from([(limit.into(), Tag::Int(64))]))
+                .unwrap();
+            let shipment = ItemResource::of(&full).to_stack(5).unwrap();
+            stock_cargo_slot(&mut host, source.inventory, shipment.clone());
+            stock_cargo_slot(&mut host, target, full.clone());
+            let cursor = route(&mut host, level, &source, &outputs, 0, |_, _, _, _| true);
+            assert_eq!(cursor, Some(if smart_fill { 2 } else { 1 }));
+            let slots = &host
+                .level
+                .block_entity_at(target)
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap()
+                .slots;
+            assert_eq!(slots[0], Some(full));
+            assert_eq!(slots[1].as_ref(), (!smart_fill).then_some(&shipment));
+            assert_eq!(
+                cargo_test_slot(&host, fallback),
+                smart_fill.then_some(&shipment)
+            );
+            assert_eq!(cargo_test_slot(&host, source.inventory), None);
+        }
+    }
+
+    #[test]
+    fn cargo_rejects_stale_merge_room_when_a_transfer_listener_grows_the_same_stack() {
+        let (mut host, item, source, outputs) = round_robin_fixture();
+        let level = host.level.level();
+        let target = outputs[0].as_ref().unwrap().inventory;
+        let shipment = ItemStack::new(item, 3).unwrap();
+        let held = ItemStack::new(item, 61).unwrap();
+        stock_cargo_slot(&mut host, source.inventory, shipment.clone());
+        stock_cargo_slot(&mut host, target, held.clone());
+        let cursor = route(
+            &mut host,
+            level,
+            &source,
+            &outputs[..1],
+            0,
+            |host, _, to, _| {
+                let inventory = level.capability(host, &ITEMS, to, None).unwrap();
+                let resource = ItemResource::of(&held);
+                assert_eq!(
+                    host.transaction(|host, tx| {
+                        Ok::<_, ()>(inventory.insert(host, tx, 0, &resource, 1))
+                    }),
+                    Ok(1)
+                );
+                true
+            },
+        );
+        assert_eq!(cursor, None);
+        assert_eq!(cargo_test_slot(&host, target), Some(&held));
+        assert_eq!(cargo_test_slot(&host, source.inventory), Some(&shipment));
     }
 
     #[test]

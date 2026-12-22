@@ -421,6 +421,7 @@ pub(crate) fn stage_received_profile(
     if id != &*SECTION || schema != 1 {
         return Err("不支持此 Slimefun 同步档案版本。".into());
     }
+    crate::talismans::anvil::transfer_ready(candidate)?;
     let mut projected = stage_apply(host, owner, candidate, payload)?.player_data;
     match projected.remove(&"PlayerPersisted".into()) {
         Some(Tag::Compound(entries)) => Ok(entries),
@@ -514,6 +515,7 @@ pub(crate) fn capture_prepared(
     let data = player
         .persistent_data(host)
         .ok_or("无法读取当前玩家的研究档案。")?;
+    crate::talismans::anvil::transfer_ready(&data)?;
     let generation = committed_generation(host, owner)?;
     if let Some(generation) = generation {
         let profile = committed_profile(host, owner, generation)?;
@@ -646,6 +648,28 @@ mod tests {
         assert_eq!(entries.get(&"unrelated_root".into()), None);
         assert!(stage_received_profile(&host, OWNER, &SECTION, 2, &candidate, &bytes).is_err());
         assert!(stage_received_profile(&host, OWNER + 1, &SECTION, 1, &candidate, &bytes).is_err());
+    }
+
+    #[test]
+    fn pending_anvil_repairs_must_settle_locally_before_either_side_of_transfer() {
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let player = host.players.join(OWNER, 1, level);
+        let candidate = Compound::from([(
+            "PlayerPersisted".into(),
+            Tag::compound([(
+                "slimefun:pending_anvil_repairs",
+                Tag::compound([("0", Tag::compound([("slot", Tag::Int(4))]))]),
+            )]),
+        )]);
+        player.persistent_data = candidate.clone();
+        let bytes = checksummed(empty_payload());
+        assert!(stage_received_profile(&host, OWNER, &SECTION, 1, &candidate, &bytes)
+            .unwrap_err()
+            .contains("铁砧护身符"));
+        assert!(capture_prepared(&host, OWNER, &SECTION, 1)
+            .unwrap_err()
+            .contains("铁砧护身符"));
     }
 
     #[test]

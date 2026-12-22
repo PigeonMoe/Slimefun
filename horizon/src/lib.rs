@@ -158,6 +158,7 @@ struct Slimefun {
     jetpacks: sneak_equipment::Task<jetpack::Flight>,
     smelters_pickaxes: smelters_pickaxe::SmeltersPickaxes,
     spawners: spawner_repair::Spawners,
+    pedestal_pickups: ancient_altar::PickupGuard,
     magic_weapons: magic_weapons::Weapons,
     grapple: grappling_hook::GrapplingHooks,
     multi_tools: multi_tool::MultiTools,
@@ -211,6 +212,7 @@ impl Default for Slimefun {
             jetpacks: sneak_equipment::Task::default(),
             smelters_pickaxes: smelters_pickaxe::SmeltersPickaxes::default(),
             spawners: spawner_repair::Spawners::default(),
+            pedestal_pickups: ancient_altar::PickupGuard::default(),
             magic_weapons: magic_weapons::Weapons::default(),
             grapple: grappling_hook::GrapplingHooks::default(),
             multi_tools: multi_tool::MultiTools::default(),
@@ -898,6 +900,7 @@ impl Hooks for Slimefun {
         if grappling_hook::expired_saved_entity(host, event) {
             Flow::Cancel
         } else {
+            self.pedestal_pickups.joined(host, event);
             hologram_projector::protect_loaded_projection(host, event);
             Flow::Continue
         }
@@ -918,6 +921,7 @@ impl Hooks for Slimefun {
     }
 
     fn entity_leave_level(&self, _: &mut dyn ServerHost, event: &mut mod_api::EntityLeaveLevelEvent<'_>) {
+        self.pedestal_pickups.departed(event);
         self.magic_weapons.departed(event.entity);
     }
 
@@ -1028,12 +1032,39 @@ impl Hooks for Slimefun {
             .then_some(InteractionResult::Consume)
     }
 
+    fn item_picked_up(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::ItemPickedUpEvent<'_>,
+    ) {
+        if event
+            .item
+            .stack(host)
+            .as_ref()
+            .is_some_and(ancient_altar::is_paper_probe)
+        {
+            *event.can_pickup = TriState::False;
+        }
+    }
+
+    fn hopper_pickup_item_pre(
+        &self,
+        _: &dyn LevelHost,
+        event: &mut mod_api::HopperPickupItemPreEvent<'_>,
+    ) -> Flow {
+        if self.pedestal_pickups.protects(event) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
     fn piglin_pickup_pre(
         &self,
         _: &dyn mod_api::Host,
         event: &mut mod_api::PiglinPickupPreEvent<'_>,
     ) -> Flow {
-        if nether_goo::is_stock_item(event.stack) {
+        if nether_goo::is_stock_item(event.stack) || ancient_altar::is_paper_probe(event.stack) {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -2310,6 +2341,7 @@ impl Hooks for Slimefun {
             if let Some(generation) = generation {
                 player_sync::ready(player, generation);
             }
+            self.anvil_repairs.resume(host, player);
             self.guide.item_permissions.refresh_reactions(host, player);
         }
     }
@@ -2891,6 +2923,7 @@ impl Hooks for Slimefun {
     fn level_tick_pre(&self, host: HostSide<'_>, event: &mut LevelTickPreEvent) {
         if let HostSide::Server(host) = host {
             let settings = *self.settings.lock().unwrap();
+            self.pedestal_pickups.refresh(host, event.level);
             network_runtime::submit_cargo(
                 &self.networks,
                 host,
@@ -2929,6 +2962,7 @@ impl Hooks for Slimefun {
     }
 
     fn level_unload(&self, host: &mut dyn ServerHost, event: &mut mod_api::LevelUnloadEvent<'_>) {
+        self.pedestal_pickups.unload(event.dimension);
         self.debug_fish.unload(host, event.dimension);
         self.soulbound_rituals.unload(host, event.dimension);
         self.elevators.unload(host, event.dimension);
@@ -2994,6 +3028,7 @@ impl Hooks for Slimefun {
         self.grapple.clear(host);
         self.smelters_pickaxes.clear();
         self.soulbound_rituals.clear();
+        self.pedestal_pickups.clear();
         self.anvil_repairs.clear();
         self.elevators.clear();
         self.block_placers.clear();

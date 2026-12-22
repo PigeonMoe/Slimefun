@@ -3,6 +3,8 @@
 #[path = "ancient_altar/paper_projection.rs"]
 mod paper_projection;
 
+pub(crate) use paper_projection::{PickupGuard, keep_until_restore as is_paper_probe};
+
 pub(crate) fn item_expire(event: &mut mod_api::ItemExpireEvent<'_>) {
     if event.extra_life <= 0 && paper_projection::keep_until_restore(event.stack) {
         event.extra_life = 6000;

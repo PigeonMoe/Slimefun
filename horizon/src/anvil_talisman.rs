@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Mutex};
 
-use mod_api::{Host, HostTransaction, ItemStack, PlayerRef, ServerHost, Tag, TaskId};
+use mod_api::{Compound, Host, HostTransaction, ItemStack, PlayerRef, ServerHost, Tag, TaskId};
 
 use super::{COMMON_TALISMAN, LUMP_3, Talisman, Talismans, infused, recipe};
 use crate::{
@@ -93,10 +93,108 @@ pub(super) fn lore(id: &str) -> Option<Tag> {
 #[derive(Default)]
 pub(crate) struct Repairs(Mutex<BTreeMap<TaskId, Repair>>);
 
+const PENDING: &str = "slimefun:pending_anvil_repairs";
+
 struct Repair {
     player: PlayerRef,
+    key: String,
+}
+
+// Keep the item in the same player save as the paid charge, including across
+// respawns. A scheduled callback is just a wake-up, never a second item copy.
+fn save_repair(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
     slot: u32,
-    stack: ItemStack,
+    stack: &ItemStack,
+) -> Result<Repair, ()> {
+    let mut data = player.persistent_data(host).ok_or(())?;
+    let Tag::Compound(saved) = data
+        .entry("PlayerPersisted".into())
+        .or_insert_with(|| Tag::Compound(Compound::new()))
+    else {
+        return Err(());
+    };
+    let Tag::Compound(jobs) = saved
+        .entry(PENDING.into())
+        .or_insert_with(|| Tag::Compound(Compound::new()))
+    else {
+        return Err(());
+    };
+    let key = (0..=jobs.len())
+        .map(|n| n.to_string())
+        .find(|key| !jobs.contains_key(&key.as_str().into()))
+        .ok_or(())?;
+    let mut repaired = stack.clone();
+    repaired.set_damage(0);
+    jobs.insert(
+        key.as_str().into(),
+        Tag::compound([
+            ("slot", Tag::Int(slot as i32)),
+            (
+                "stack",
+                Tag::Compound(repaired.to_saved_nbt(host).ok_or(())?),
+            ),
+        ]),
+    );
+    player.set_persistent_data(host, data).map_err(|_| ())?;
+    Ok(Repair { player, key })
+}
+
+fn pending(data: &Compound) -> Option<&Tag> {
+    let Tag::Compound(saved) = data.get(&"PlayerPersisted".into())? else {
+        return None;
+    };
+    saved.get(&PENDING.into())
+}
+
+pub(crate) fn transfer_ready(data: &Compound) -> Result<(), &'static str> {
+    if pending(data).is_some() {
+        return Err("铁砧护身符正在返还装备，请留出背包空位后重试换服。");
+    }
+    Ok(())
+}
+
+fn deliver(host: &mut dyn ServerHost, repair: &Repair) -> Result<(), ()> {
+    let player = repair.player;
+    let mut data = player.persistent_data(host).ok_or(())?;
+    let Some(Tag::Compound(saved)) = data.get_mut(&"PlayerPersisted".into()) else {
+        return Ok(());
+    };
+    let Some(Tag::Compound(jobs)) = saved.get_mut(&PENDING.into()) else {
+        return Ok(());
+    };
+    let Some(Tag::Compound(job)) = jobs.remove(&repair.key.as_str().into()) else {
+        return Ok(());
+    };
+    let (Some(Tag::Int(slot)), Some(Tag::Compound(stack))) =
+        (job.get(&"slot".into()), job.get(&"stack".into()))
+    else {
+        return Err(());
+    };
+    let slot = *slot as u32;
+    let stack = ItemStack::from_saved_nbt(host, stack).ok_or(())?;
+    if !matches!(slot, 0..=8 | 36..=40) || stack.count() != 1 || stack.damage() != 0 {
+        return Err(());
+    }
+    let inventory = player.inventory_slots(host).ok_or(())?;
+    // The break hook is post-decrement. Anything now in the captured slot
+    // belongs to the player, even a second tool identical to the restored one.
+    if let Some((_, displaced)) = inventory.iter().find(|(at, _)| *at == slot) {
+        let free = (0..36)
+            .find(|at| !inventory.iter().any(|(taken, _)| taken == at))
+            .ok_or(())?;
+        player
+            .set_inventory_slot(host, free, Some(displaced.clone()))
+            .map_err(|_| ())?;
+    }
+    player
+        .set_inventory_slot(host, slot, Some(stack))
+        .map_err(|_| ())?;
+    if jobs.is_empty() {
+        saved.remove(&PENDING.into());
+    }
+    player.set_persistent_data(host, data).map_err(|_| ())
 }
 
 impl Repairs {
@@ -122,20 +220,9 @@ impl Repairs {
             let Some(slot) = repair_slot(host, player, inventory_slot, stack) else {
                 return Ok((approved, None));
             };
+            let repair = save_repair(host, player, slot, stack)?;
             let id = host.schedule_task(1, 0).map_err(|_| ())?;
-            let mut stack = stack.clone();
-            stack.set_damage(0);
-            Ok((
-                approved,
-                Some((
-                    id,
-                    Repair {
-                        player,
-                        slot,
-                        stack,
-                    },
-                )),
-            ))
+            Ok((approved, Some((id, repair))))
         }) else {
             return;
         };
@@ -152,14 +239,42 @@ impl Repairs {
             return;
         }
         let repair = self.0.lock().unwrap().remove(&id);
-        if let Some(Repair {
-            player,
-            slot,
-            stack,
-        }) = repair
-            && host.player(player.uuid()) == Some(player)
+        if let Some(repair) = repair {
+            self.try_return(host, repair);
+        }
+    }
+
+    fn try_return(&self, host: &mut dyn ServerHost, repair: Repair) {
+        let player = repair.player;
+        if host.player(player.uuid()) != Some(player) {
+            return;
+        }
+        if (crate::player_sync::blocked(host, player.uuid())
+            || host.transaction(|host, _| deliver(host, &repair)).is_err())
+            && let Ok(id) = host.schedule_task(20, 0)
         {
-            let _ = player.set_inventory_slot(host, slot, Some(stack));
+            self.0.lock().unwrap().insert(id, repair);
+        }
+    }
+
+    pub(crate) fn resume(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+        let Some(data) = player.persistent_data(host) else {
+            return;
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|_, repair| repair.player.uuid() != player.uuid());
+        if let Some(Tag::Compound(jobs)) = pending(&data) {
+            for key in jobs.keys() {
+                self.try_return(
+                    host,
+                    Repair {
+                        player,
+                        key: key.to_string_lossy(),
+                    },
+                );
+            }
         }
     }
 
@@ -217,7 +332,10 @@ mod tests {
         identity: FakeHost,
         slots: Inventory,
         ender: Inventory,
-        journal: FakeJournal<(Inventory, Inventory)>,
+        journal: FakeJournal<(Inventory, Inventory, Compound)>,
+        saved: Compound,
+        unreadable_inventory: bool,
+        refuse_save: bool,
         learned: bool,
         refuse_task: bool,
         online: bool,
@@ -307,7 +425,7 @@ mod tests {
         }
 
         fn player_inventory_slots(&self, _: PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
-            Some(self.slots.clone().into_iter().collect())
+            (!self.unreadable_inventory).then(|| self.slots.clone().into_iter().collect())
         }
 
         fn player_ender_chest(&self, _: PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
@@ -315,14 +433,34 @@ mod tests {
         }
 
         fn player_persistent_data(&self, _: PlayerRef) -> Option<Compound> {
-            Some(Compound::from([(
-                "PlayerPersisted".into(),
-                Tag::compound([("slimefun:anvil_talisman", Tag::Byte(i8::from(self.learned)))]),
-            )]))
+            let mut data = self.saved.clone();
+            if let Tag::Compound(saved) = data
+                .entry("PlayerPersisted".into())
+                .or_insert_with(|| Tag::Compound(Compound::new()))
+            {
+                saved.insert(
+                    "slimefun:anvil_talisman".into(),
+                    Tag::Byte(i8::from(self.learned)),
+                );
+            }
+            Some(data)
         }
     }
 
     impl PlayersBackendMut for AnvilHost {
+        fn player_set_persistent_data(
+            &mut self,
+            player: PlayerRef,
+            data: Compound,
+        ) -> Result<(), PlayerDataRefusal> {
+            assert_eq!(player.uuid(), PLAYER);
+            if self.refuse_save {
+                return Err(PlayerDataRefusal::TooDeep);
+            }
+            self.saved = data;
+            Ok(())
+        }
+
         fn player_set_inventory_slot(
             &mut self,
             player: PlayerRef,
@@ -380,12 +518,13 @@ mod tests {
         }
 
         fn transaction_open(&mut self) -> TransactionSeal {
-            self.journal.open((self.slots.clone(), self.ender.clone()))
+            self.journal
+                .open((self.slots.clone(), self.ender.clone(), self.saved.clone()))
         }
 
         fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
             if let Some(state) = self.journal.close(seal, commit) {
-                (self.slots, self.ender) = state;
+                (self.slots, self.ender, self.saved) = state;
             }
         }
 
@@ -394,7 +533,7 @@ mod tests {
                 return Err(ScheduleError::TooMany);
             }
             self.scheduled.push(delay_ticks);
-            Ok(TASK)
+            Ok(TaskId(TASK.0 + self.scheduled.len() as u64 - 1))
         }
     }
 
@@ -442,6 +581,132 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_inventory_never_spends_an_ender_charge() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let (mut host, snapshot) = fixture();
+        host.ender
+            .insert(3, ENDER_ANVIL_TALISMAN.stack(&host, 2).unwrap());
+        host.unreadable_inventory = true;
+        Repairs::default().broke(&mut host, &Talismans::default(), PLAYER, 4, &snapshot);
+        assert_eq!(host.ender[&3].count(), 2);
+        assert!(host.activations.is_empty());
+        assert!(host.scheduled.is_empty());
+    }
+
+    #[test]
+    fn anvil_repair_never_overwrites_a_replacement_or_duplicates_it_after_a_retry() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let (mut host, mut snapshot) = fixture();
+        host.saved.insert("other:record".into(), Tag::Int(21));
+        host.ender
+            .insert(3, ENDER_ANVIL_TALISMAN.stack(&host, 2).unwrap());
+        let repairs = Repairs::default();
+        repairs.broke(&mut host, &Talismans::default(), PLAYER, 38, &snapshot);
+        assert_eq!(host.ender[&3].count(), 1);
+        let replacement = ANVIL_TALISMAN.stack(&host, 8).unwrap();
+        host.slots.insert(38, replacement.clone());
+        let charged = host.saved.clone();
+        host.refuse_save = true;
+        repairs.due(&mut host, "slimefun", TASK);
+        assert_eq!(host.slots, Inventory::from([(38, replacement.clone())]));
+        assert_eq!(host.saved, charged);
+        assert_eq!(host.scheduled, [1, 20]);
+        host.refuse_save = false;
+        repairs.due(&mut host, "slimefun", TaskId(TASK.0 + 1));
+        snapshot.set_damage(0);
+        assert_eq!(
+            host.slots,
+            Inventory::from([(0, replacement), (38, snapshot)])
+        );
+        assert_eq!(host.saved.get(&"other:record".into()), Some(&Tag::Int(21)));
+        host.slots.remove(&38);
+        repairs.due(&mut host, "slimefun", TASK);
+        repairs.due(&mut host, "slimefun", TaskId(TASK.0 + 1));
+        assert!(!host.slots.contains_key(&38));
+        assert_eq!(host.ender[&3].count(), 1);
+    }
+
+    #[test]
+    fn anvil_retries_a_full_inventory_and_delivers_both_items_once_space_opens() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let (mut host, mut snapshot) = fixture();
+        host.slots
+            .insert(0, ANVIL_TALISMAN.stack(&host, 2).unwrap());
+        let repairs = Repairs::default();
+        repairs.broke(&mut host, &Talismans::default(), PLAYER, 4, &snapshot);
+        let replacement = ENDER_ANVIL_TALISMAN.stack(&host, 17).unwrap();
+        host.slots
+            .extend((1..36).map(|slot| (slot, replacement.clone())));
+        let full = host.slots.clone();
+        repairs.due(&mut host, "slimefun", TASK);
+        assert_eq!(host.slots, full);
+        assert_eq!(host.scheduled, [1, 20]);
+        host.slots.remove(&8);
+        repairs.due(&mut host, "slimefun", TaskId(TASK.0 + 1));
+        snapshot.set_damage(0);
+        assert_eq!(host.slots[&4], snapshot);
+        assert_eq!(host.slots[&8], replacement);
+        assert_eq!(host.slots[&0].count(), 1);
+        assert_eq!(host.slots.len(), 36);
+        assert_eq!(host.actionbars.len(), 1);
+    }
+
+    #[test]
+    fn simultaneous_anvil_repairs_retain_only_the_unreturned_tool_after_logout() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let (mut host, mut snapshot) = fixture();
+        let repairs = Repairs::default();
+        let talismans = Talismans::default();
+        host.ender
+            .insert(3, ENDER_ANVIL_TALISMAN.stack(&host, 2).unwrap());
+        repairs.broke(&mut host, &talismans, PLAYER, 4, &snapshot);
+        repairs.broke(&mut host, &talismans, PLAYER, 40, &snapshot);
+        assert!(host.ender.is_empty());
+        assert_eq!(host.scheduled, [1, 1]);
+        repairs.due(&mut host, "slimefun", TASK);
+        host.online = false;
+        repairs.due(&mut host, "slimefun", TaskId(TASK.0 + 1));
+        repairs.clear();
+        snapshot.set_damage(0);
+        assert_eq!(host.slots, Inventory::from([(4, snapshot.clone())]));
+        let Tag::Compound(saved) = &host.saved[&"PlayerPersisted".into()] else {
+            panic!("missing player data");
+        };
+        let Tag::Compound(jobs) = &saved[&"slimefun:pending_anvil_repairs".into()] else {
+            panic!("missing pending repair");
+        };
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs.values().next(),
+            Some(&Tag::compound([
+                ("slot", Tag::Int(40)),
+                (
+                    "stack",
+                    Tag::Compound(snapshot.to_saved_nbt(&host).unwrap())
+                ),
+            ]))
+        );
+    }
+
+    #[test]
+    fn anvil_cannot_charge_for_a_repair_that_failed_to_persist() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let (mut host, snapshot) = fixture();
+        host.refuse_save = true;
+        host.slots
+            .insert(0, ANVIL_TALISMAN.stack(&host, 2).unwrap());
+        Repairs::default().broke(&mut host, &Talismans::default(), PLAYER, 4, &snapshot);
+        assert_eq!(host.slots[&0].count(), 2);
+        assert!(host.scheduled.is_empty());
+        assert!(host.actionbars.is_empty());
+    }
+
+    #[test]
     fn repair_uses_the_captured_slot_one_tick_later_and_preserves_the_snapshot() {
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let (mut host, snapshot) = fixture();
@@ -467,6 +732,7 @@ mod tests {
         let mut expected = snapshot.clone();
         expected.set_damage(0);
         assert_eq!(host.slots[&4], expected);
+        assert_eq!(host.slots[&1], ender);
         assert!(!host.slots.contains_key(&2));
         assert_eq!(snapshot.damage(), 1561);
 
@@ -641,6 +907,7 @@ mod tests {
         assert!(host.scheduled.is_empty());
         assert_eq!(host.ender[&1].count(), 2);
         assert_eq!(host.actionbars.len(), 0);
+        assert!(host.saved.is_empty());
 
         host.refuse_task = false;
         repairs.broke(&mut host, &talismans, PLAYER, 38, &snapshot);

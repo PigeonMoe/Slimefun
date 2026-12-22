@@ -588,21 +588,65 @@ const NUCLEAR_FUELS: &[(Kind, u32)] =
     &[(URANIUM, 2500), (NEPTUNIUM, 1200), (BOOSTED_URANIUM, 3000)];
 
 pub(crate) fn fuel_ticks(host: &dyn Host, tier: Tier, stack: &ItemStack) -> Option<u32> {
-    // MachineFuel's constructor takes seconds, but consumeFuel stores Slimefun
-    // ticks. Persisted fuel is already in ticks, including imported Paper data.
-    fuel_seconds(host, tier, stack).map(|seconds| seconds * 2)
+    fuel_duration(host, tier, stack, |fuel| fuel.matches(host, stack))
 }
 
-fn fuel_seconds(host: &dyn Host, tier: Tier, stack: &ItemStack) -> Option<u32> {
-    let table = match tier {
-        Tier::Solid => return solid_fuel(host, stack),
-        Tier::Liquid => LIQUID_FUELS,
-        Tier::Nuclear => NUCLEAR_FUELS,
+fn fuel_duration(
+    host: &dyn Host,
+    tier: Tier,
+    stack: &ItemStack,
+    matches: impl Fn(Kind) -> bool,
+) -> Option<u32> {
+    // MachineFuel's constructor takes seconds, but consumeFuel stores Slimefun
+    // ticks. Persisted fuel is already in ticks, including imported Paper data.
+    let seconds = match tier {
+        Tier::Solid => solid_fuel(host, stack)?,
+        Tier::Liquid => LIQUID_FUELS.iter().find(|(fuel, _)| matches(*fuel))?.1,
+        Tier::Nuclear => NUCLEAR_FUELS.iter().find(|(fuel, _)| matches(*fuel))?.1,
     };
-    table
-        .iter()
-        .find(|(fuel, _)| fuel.matches(host, stack))
-        .map(|(_, seconds)| *seconds)
+    Some(seconds * 2)
+}
+
+fn matches_fuel(host: &dyn ServerHost, fuel: Kind, stack: &ItemStack) -> bool {
+    // MachineFuel.test uses SlimefunUtils.isItemSimilar with lore enabled.
+    // This also recognizes a legacy radioactive fuel with no modern item ID.
+    if !matches!(fuel.id(), "BUCKET_OF_OIL" | "BUCKET_OF_FUEL") {
+        return fuel.matches_ingredient(host, stack);
+    }
+    // The two liquid heads have no lore. Require the original texture as well
+    // as Paper's display metadata, never a retitled head or a conflicting ID.
+    if fuel.matches(host, stack) {
+        return true;
+    }
+    if stack.item().id(host) != DEVICE {
+        return false;
+    }
+    let Some(parts) = stack.components().map(|patch| patch.as_nbt()) else {
+        return false;
+    };
+    if parts
+        .get(&"minecraft:custom_data".into())
+        .and_then(|data| data.get("PublicBukkitValues"))
+        .and_then(|data| data.get(crate::items::ID_KEY))
+        .is_some()
+    {
+        return false;
+    }
+    let Some(properties) = parts
+        .get(&"minecraft:profile".into())
+        .and_then(|profile| profile.get("properties"))
+    else {
+        return false;
+    };
+    let Some(template) = fuel.guide_stack(host, 1, crate::guide::Language::ENGLISH) else {
+        return false;
+    };
+    template
+        .components()
+        .and_then(|patch| patch.as_nbt().get(&"minecraft:profile".into()))
+        .and_then(|profile| profile.get("properties"))
+        == Some(properties)
+        && crate::network_runtime::paper_item_similar(host, stack, &template, true)
 }
 
 fn solid_fuel(host: &dyn Host, stack: &ItemStack) -> Option<u32> {
@@ -649,6 +693,8 @@ pub(crate) fn push(host: &dyn Host, machine: &mut Machine, stack: ItemStack) -> 
         let held = match slot(host, machine, index) {
             Some(held) if resource.matches(&held) => held.count(),
             Some(_) => continue,
+            // Keep an occupied Paper slot intact if its item is unavailable.
+            None if machine.slots.contains_key(&index) => continue,
             None => 0,
         };
         let amount = left.min(capacity.saturating_sub(held));
@@ -667,9 +713,10 @@ pub(crate) fn push(host: &dyn Host, machine: &mut Machine, stack: ItemStack) -> 
     stack.count() - left
 }
 
-fn refill(host: &dyn Host, tier: Tier, machine: &mut Machine) -> Option<()> {
+fn refill(host: &dyn ServerHost, tier: Tier, machine: &mut Machine) -> Option<()> {
     let stack = slot(host, machine, FUEL)?;
-    machine.fuel = fuel_ticks(host, tier, &stack)? as f32;
+    machine.fuel =
+        fuel_duration(host, tier, &stack, |fuel| matches_fuel(host, fuel, &stack))? as f32;
     replace_slot(host, machine, FUEL, stack.shrink(1))?;
     if tier == Tier::Liquid {
         let empty = Kind::Vanilla("minecraft:bucket").stack(host, 1)?;
@@ -2047,6 +2094,155 @@ mod tests {
             };
             assert_eq!(store.stack(&mut host, FUEL), expected);
         }
+    }
+
+    #[test]
+    fn android_tick_burns_verified_legacy_fuel_and_keeps_the_remaining_stack() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [DEVICE, "minecraft:bucket", "minecraft:lava_bucket"]
+                    .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let level = host.level.level();
+        host.level.block_entity(MINER_POS);
+        for (fuel, ticks, liquid) in [
+            (BUCKET_OF_OIL, 400, true),
+            (BUCKET_OF_FUEL, 1000, true),
+            (URANIUM, 5000, false),
+            (NEPTUNIUM, 2400, false),
+            (BOOSTED_URANIUM, 6000, false),
+        ] {
+            let android = if liquid {
+                "PROGRAMMABLE_ANDROID_2"
+            } else {
+                "PROGRAMMABLE_ANDROID_3"
+            };
+            let mut stack = fuel
+                .guide_stack(&host, 2, crate::guide::Language::ENGLISH)
+                .unwrap();
+            let mut legacy = stack.components().unwrap().as_nbt().clone();
+            legacy.remove(&"minecraft:custom_data".into());
+            for case in [
+                "legacy",
+                "renamed",
+                "foreign",
+                "name_only",
+                "model",
+                "mismatch",
+            ] {
+                let mut parts = legacy.clone();
+                match case {
+                    "renamed" => {
+                        parts.insert("minecraft:custom_name".into(), Tag::String("Other".into()));
+                    }
+                    "foreign" => {
+                        parts.insert(
+                            "minecraft:custom_data".into(),
+                            crate::items::paper_item_data("BATTERY"),
+                        );
+                    }
+                    "name_only" => {
+                        parts.remove(&"minecraft:lore".into());
+                        parts.remove(&"minecraft:profile".into());
+                    }
+                    "model" => {
+                        parts.insert("minecraft:custom_model_data".into(), Tag::Int(37));
+                    }
+                    "mismatch" => {
+                        if liquid {
+                            let other = URANIUM.stack(&host, 1).unwrap();
+                            let profile = other
+                                .components()
+                                .unwrap()
+                                .as_nbt()
+                                .get(&"minecraft:profile".into())
+                                .unwrap();
+                            parts.insert("minecraft:profile".into(), profile.clone());
+                        } else {
+                            parts.insert(
+                                "minecraft:lore".into(),
+                                Tag::List(vec![Tag::String("Other".into())]),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                stack.set_components(parts).unwrap();
+                let mut state = Machine::new(1, Facing::North);
+                state.script = Script::parse("START-WAIT-REPEAT").unwrap();
+                state.paused = false;
+                replace_slot(&host, &mut state, FUEL, Some(stack.clone())).unwrap();
+                assert!(save(&mut host, MINER_POS, state));
+                let step = |host: &mut FakeHost| {
+                    assert!(
+                        tick(
+                            host,
+                            level,
+                            MINER_POS,
+                            android,
+                            &Rolls::default(),
+                            android_mining::GeneratorMode::Keep,
+                            &Butchers::default(),
+                        )
+                        .is_none()
+                    );
+                    data(host, level, MINER_POS).unwrap()
+                };
+                let result = step(&mut host);
+                let valid = case == "legacy";
+                assert_eq!(result.index, 0);
+                assert_eq!(
+                    result.fuel,
+                    if valid { ticks as f32 } else { 0.0 },
+                    "{} {case}",
+                    fuel.id()
+                );
+                let remaining = if valid {
+                    stack.clone().shrink(1)
+                } else {
+                    Some(stack.clone())
+                };
+                assert_eq!(slot(&host, &result, FUEL), remaining);
+                let bucket = Kind::Vanilla("minecraft:bucket").stack(&host, 1);
+                assert_eq!(
+                    slot(&host, &result, 0),
+                    if liquid && valid { bucket } else { None }
+                );
+                if valid {
+                    let next = step(&mut host);
+                    assert_eq!((next.index, next.fuel), (1, (ticks - 1) as f32));
+                    assert_eq!(slot(&host, &next, FUEL), remaining);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn android_output_never_replaces_unreadable_saved_items() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:bucket").unwrap()])
+            .unwrap();
+        let bucket = Kind::Vanilla("minecraft:bucket").stack(&host, 1).unwrap();
+        let mut state = Machine::new(1, Facing::South);
+        let saved = Compound::from([
+            ("id".into(), Tag::String("addon:missing_fuel".into())),
+            ("count".into(), Tag::Int(3)),
+        ]);
+        state.slots.insert(0, saved.clone());
+        let mut reloaded = Machine::decode(&state.encode().unwrap()).unwrap();
+        assert_eq!(push(&host, &mut reloaded, bucket.clone()), 1);
+        assert_eq!(reloaded.slots[&0], saved);
+        assert_eq!(slot(&host, &reloaded, 1), Some(bucket.clone()));
+        for index in 1..FUEL {
+            reloaded.slots.insert(index, saved.clone());
+        }
+        assert_eq!(push(&host, &mut reloaded, bucket), 0);
+        assert!(reloaded.slots.values().all(|value| value == &saved));
     }
 
     #[test]
