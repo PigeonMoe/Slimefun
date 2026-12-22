@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::{guide::Guide, items::Kind};
+use mod_api::{
+    __private::{
+        game::{BackendMutRefOf, BackendRefOf, menu_ref},
+        parts_installation::block_key,
+    },
+    Backend, BackendMut, BackendMutRef, BackendRef, BlockKey, EntityRef, MenuClickedEvent, MenuRef,
+    MenuSlotBacking, PlayerDataRefusal, TransactionSeal,
+    prelude::{
+        BlockEntitiesHost, ConfigHost, EntitiesBackend, ItemsHost, KeysBackend, LevelsBackend,
+        LevelsClientBackend, MenusBackend, MenusClientBackend, MenusServerHost, ModStateHost,
+        ModStateServerHost, PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersHost,
+        PlayersServerHost,
+    },
+    testing::FakeHost,
+};
+use mod_api::{Host, Identifier, ItemKey};
+
+const PLAYER: u128 = 0x5428;
+const POS: Position = [23, 70, 8];
+const WINDOW: i32 = 12;
+
+// Cargo node attachments and player inventory share the same transaction.
+// Only the menu, registry and network-facing player methods are simulated.
+struct CargoHost {
+    game: FakeHost,
+    backing: Vec<MenuSlotPlace>,
+    generation: u64,
+    closed: bool,
+    ignore_write: bool,
+    replace_on_write: bool,
+}
+
+impl Host for CargoHost {
+    fn backend(&self) -> Option<BackendRef<'_>> {
+        Some(BackendRef::of(self))
+    }
+}
+impl ServerHost for CargoHost {
+    fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
+        Some(BackendMutRef::of(self))
+    }
+}
+impl Backend for CargoHost {}
+impl BackendMut for CargoHost {}
+mod_api::impl_host_areas!(
+    CargoHost,
+    except(block_entities, config, items, mod_state, players)
+);
+mod_api::impl_server_host_areas!(CargoHost, except(menus, mod_state, players));
+mod_api::impl_backend_areas!(CargoHost, except(entities, keys, levels, menus, players));
+mod_api::impl_backend_mut_areas!(CargoHost, except(players));
+
+impl ModStateHost for CargoHost {
+    fn attachments(&mut self) -> &mut dyn mod_api::AttachmentStore {
+        &mut self.game.attachments
+    }
+}
+impl ModStateServerHost for CargoHost {
+    fn transaction_open(&mut self) -> TransactionSeal {
+        self.game.transaction_open()
+    }
+    fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
+        self.game.transaction_close(seal, commit);
+    }
+    fn transaction_depth(&self, tx: &Transaction) -> Option<u32> {
+        self.game.transaction_depth(tx)
+    }
+}
+impl ConfigHost for CargoHost {
+    fn dimension(&self) -> &'static str {
+        "minecraft:overworld"
+    }
+}
+impl ItemsHost for CargoHost {
+    fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
+        self.game.item_key(id)
+    }
+    fn max_stack_size(&self, item: ItemKey) -> Option<u32> {
+        self.game.max_stack_size(item)
+    }
+    fn item_default_component(&self, item: ItemKey, component: &str) -> Option<Tag> {
+        self.game.item_default_component(item, component)
+    }
+}
+impl KeysBackend for CargoHost {
+    fn item_key_id(&self, key: ItemKey) -> String {
+        self.game.item_key_id(key)
+    }
+    fn block_key_id(&self, key: BlockKey) -> String {
+        assert_eq!(key, block_key(0));
+        "minecraft:player_wall_head".into()
+    }
+}
+impl LevelsClientBackend for CargoHost {}
+impl LevelsBackend for CargoHost {
+    fn level_in_place(&self, level: LevelRef) -> bool {
+        self.game.level_in_place(level)
+    }
+    fn level_block(&self, level: LevelRef, pos: Position) -> Option<BlockKey> {
+        (self.level_in_place(level) && pos == POS).then(|| block_key(0))
+    }
+}
+impl BlockEntitiesHost for CargoHost {
+    fn block_entity(&self, level: LevelRef, pos: Position) -> Option<BlockEntityRef> {
+        self.game.block_entity(level, pos)
+    }
+}
+impl EntitiesBackend for CargoHost {
+    fn entity_level(&self, _: EntityRef) -> Option<LevelRef> {
+        Some(self.game.level.level())
+    }
+}
+impl PlayersHost for CargoHost {
+    fn player(&self, uuid: u128) -> Option<PlayerRef> {
+        self.game.player(uuid)
+    }
+}
+impl PlayersServerHost for CargoHost {
+    fn player_frozen_handover(&self, uuid: u128) -> Option<u128> {
+        self.game.player_frozen_handover(uuid)
+    }
+}
+impl PlayersClientBackend for CargoHost {}
+impl PlayersBackend for CargoHost {
+    fn player_paper_persistent_value(&self, _: PlayerRef, _: &Identifier) -> Option<Tag> {
+        None
+    }
+    fn player_client_language(&self, _: PlayerRef) -> Option<String> {
+        Some("en_us".into())
+    }
+    fn player_persistent_data(&self, player: PlayerRef) -> Option<Compound> {
+        self.game.player_persistent_data(player)
+    }
+    fn player_inventory_slots(&self, player: PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
+        Some(
+            self.game
+                .players
+                .get(player.uuid())?
+                .slots
+                .iter()
+                .map(|(&slot, stack)| (if slot == -106 { 40 } else { slot as u32 }, stack.clone()))
+                .collect(),
+        )
+    }
+}
+impl PlayersBackendMut for CargoHost {
+    fn player_back_mod_menu_slots(
+        &mut self,
+        _: PlayerRef,
+        window: i32,
+        slots: Vec<MenuSlotPlace>,
+    ) -> Result<(), mod_api::MenuSlotBackRefusal> {
+        assert_eq!(window, WINDOW);
+        self.backing = slots;
+        Ok(())
+    }
+    fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, mod_api::TextFormError> {
+        Ok(true)
+    }
+    fn player_set_inventory_slot(
+        &mut self,
+        player: PlayerRef,
+        slot: u32,
+        stack: Option<ItemStack>,
+    ) -> Result<(), PlayerDataRefusal> {
+        assert!(self.game.transaction_current().is_some());
+        assert!(matches!(slot, 0..=35 | 40));
+        if self.ignore_write {
+            return Ok(());
+        }
+        let slot = if slot == 40 { -106 } else { slot as i32 };
+        let slots = &mut self.game.players.get_mut(player.uuid()).unwrap().slots;
+        match stack {
+            Some(stack) => slots.insert(slot, stack),
+            None => slots.remove(&slot),
+        };
+        if self.replace_on_write {
+            self.generation += 1;
+        }
+        Ok(())
+    }
+}
+impl MenusServerHost for CargoHost {
+    fn open_block_inventory_menu(
+        &mut self,
+        player: PlayerRef,
+        entity: BlockEntityRef,
+        rows: u8,
+        _: Text,
+        items: Vec<Option<ItemStack>>,
+        _: MenuReplace,
+    ) -> Result<Option<i32>, mod_api::StackWriteError> {
+        assert_eq!(
+            self.game.block_entity(self.game.level.level(), POS),
+            Some(entity)
+        );
+        assert_eq!(player.uuid(), PLAYER);
+        assert_eq!(items.len(), usize::from(rows) * 9);
+        self.closed = false;
+        Ok(Some(WINDOW))
+    }
+    fn menu(&self, uuid: u128, window: i32) -> Option<MenuRef> {
+        let player = self.player(uuid)?;
+        (!self.closed && window == WINDOW).then(|| menu_ref(player, window, self.generation))
+    }
+    fn close_menu(&mut self, uuid: u128) {
+        assert_eq!(uuid, PLAYER);
+        self.closed = true;
+    }
+}
+impl MenusClientBackend for CargoHost {}
+impl MenusBackend for CargoHost {
+    fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
+        Some(self.backing.len() + 36)
+    }
+    fn menu_slot_backing(&self, _: MenuRef, slot: usize) -> Option<MenuSlotBacking> {
+        Some(MenuSlotBacking::Place(self.backing.get(slot)?.clone()))
+    }
+}
+
+fn open(id: &str, unavailable: bool) -> (CargoHost, Mutex<Networks>) {
+    let mut game = FakeHost::new();
+    game.registries
+        .resolve_items(
+            [
+                "minecraft:stone",
+                "minecraft:dirt",
+                "minecraft:barrier",
+                "minecraft:paper",
+                "minecraft:player_head",
+                "minecraft:cyan_stained_glass_pane",
+            ]
+            .map(|item| Identifier::parse(item).unwrap()),
+        )
+        .unwrap();
+    let level = game.level.level();
+    game.level.block_entity(POS);
+    let mut networks = Networks::default();
+    let metadata = r#"
+frequency = "5"
+filter-type = "whitelist"
+filter-lore = "true"
+round-robin = "true"
+smart-fill = "true"
+"#
+    .parse()
+    .unwrap();
+    networks.bind_fixture_node(&mut game, level, POS, id, &metadata, true);
+    if unavailable {
+        let mut data = block_data(&mut game, level, POS).unwrap();
+        let cargo = data.cargo.as_mut().unwrap();
+        cargo.imported_paper = true;
+        let mut sample = Kind::Vanilla("minecraft:stone")
+            .stack(&game, 7)
+            .unwrap()
+            .to_nbt(&game)
+            .unwrap();
+        sample.insert("id".into(), Tag::String("addon:filter_sample".into()));
+        cargo.filters.insert(19, sample);
+        NETWORK_STATE
+            .set(&mut game.attachments, Holder::BlockEntity(POS), data)
+            .unwrap();
+    }
+    game.join(PLAYER, 13).persistent_data.insert(
+        "PlayerPersisted".into(),
+        Tag::compound([
+            ("slimefun:cargo_nodes", Tag::Byte(1)),
+            ("slimefun:advanced_output_node", Tag::Byte(1)),
+        ]),
+    );
+    let mut host = CargoHost {
+        game,
+        backing: Vec::new(),
+        generation: 1,
+        closed: true,
+        ignore_write: false,
+        replace_on_write: false,
+    };
+    let networks = Mutex::new(networks);
+    let player = host.player(PLAYER).unwrap();
+    assert!(use_node(
+        &networks,
+        &mut host,
+        player,
+        level,
+        POS,
+        "minecraft:overworld",
+        &Guide::default(),
+        false
+    ));
+    assert!(!host.closed);
+    (host, networks)
+}
+
+fn click(host: &mut CargoHost, networks: &Mutex<Networks>, window: i32, slot: usize, button: u8) {
+    menu_click(
+        networks,
+        &Guide::default(),
+        host,
+        &MenuClickedEvent {
+            uuid: PLAYER,
+            window,
+            slot: slot as _,
+            button: button as _,
+            mode: 2,
+        },
+    );
+}
+
+fn saved(host: &mut CargoHost) -> CargoSettings {
+    let level = host.game.level.level();
+    block_data(host, level, POS).unwrap().cargo.unwrap()
+}
+
+#[test]
+fn cargo_node_hotkeys_swap_live_samples_without_changing_filter_controls() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for id in ["CARGO_NODE_INPUT", "CARGO_NODE_OUTPUT_ADVANCED"] {
+        let (mut host, networks) = open(id, false);
+        assert_eq!(host.backing.len(), 54);
+        let before = saved(&mut host);
+        assert!(before.lore && !before.blacklist);
+        let mut sample = Kind::Vanilla("minecraft:stone").stack(&host, 8).unwrap();
+        sample
+            .set_components(Compound::from([(
+                "minecraft:custom_name".into(),
+                Tag::String("Shipment".into()),
+            )]))
+            .unwrap();
+        let dirt = Kind::Vanilla("minecraft:dirt").stack(&host, 5).unwrap();
+        host.game
+            .players
+            .get_mut(PLAYER)
+            .unwrap()
+            .slots
+            .extend([(8, sample.clone()), (-106, dirt.clone())]);
+        for slot in [2, 15, 16, 24, 25, 41, 42, 43] {
+            click(&mut host, &networks, WINDOW, slot, 8);
+            assert_eq!(saved(&mut host), before);
+            assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&8], sample);
+        }
+        for slot in FILTER_SLOTS {
+            click(&mut host, &networks, WINDOW, slot, 8);
+            let mut expected = before.clone();
+            expected.filters.insert(slot, sample.to_nbt(&host).unwrap());
+            assert_eq!(saved(&mut host), expected);
+            assert!(
+                !host
+                    .game
+                    .players
+                    .get(PLAYER)
+                    .unwrap()
+                    .slots
+                    .contains_key(&8)
+            );
+            click(&mut host, &networks, WINDOW, slot, 40);
+            expected.filters.insert(slot, dirt.to_nbt(&host).unwrap());
+            assert_eq!(saved(&mut host), expected);
+            assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&-106], sample);
+            click(&mut host, &networks, WINDOW, slot, 40);
+            click(&mut host, &networks, WINDOW, slot, 8);
+            assert_eq!(saved(&mut host), before);
+            assert_eq!(
+                host.game.players.get(PLAYER).unwrap().slots,
+                BTreeMap::from([(8, sample.clone()), (-106, dirt.clone())])
+            );
+        }
+        assert!(!host.closed);
+    }
+}
+
+#[test]
+fn cargo_node_hotkeys_use_the_correct_player_rows_for_both_inventory_sizes() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for (id, size) in [("CARGO_NODE_OUTPUT", 27), ("CARGO_NODE_INPUT", 54)] {
+        let (mut host, networks) = open(id, false);
+        assert_eq!(host.backing.len(), size);
+        let before = saved(&mut host);
+        let stone = Kind::Vanilla("minecraft:stone").stack(&host, 13).unwrap();
+        let dirt = Kind::Vanilla("minecraft:dirt").stack(&host, 2).unwrap();
+        host.game
+            .players
+            .get_mut(PLAYER)
+            .unwrap()
+            .slots
+            .extend([(9, stone.clone()), (8, dirt.clone())]);
+        click(&mut host, &networks, WINDOW, size, 8);
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&9], dirt);
+        click(&mut host, &networks, WINDOW, size + 35, 40);
+        assert_eq!(
+            host.game.players.get(PLAYER).unwrap().slots,
+            BTreeMap::from([(9, dirt), (-106, stone)])
+        );
+        let slots = host.game.players.get(PLAYER).unwrap().slots.clone();
+        for slot in [12, 13, 14, size + 36] {
+            click(&mut host, &networks, WINDOW, slot, 40);
+        }
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots, slots);
+        assert_eq!(saved(&mut host), before);
+        assert!(!host.closed);
+    }
+}
+
+#[test]
+fn cargo_swaps_preserve_unavailable_samples_and_abort_on_stale_or_failed_writes() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, networks) = open("CARGO_NODE_INPUT", true);
+    let sample = Kind::Vanilla("minecraft:stone").stack(&host, 3).unwrap();
+    host.game
+        .players
+        .get_mut(PLAYER)
+        .unwrap()
+        .slots
+        .insert(4, sample.clone());
+    let before = saved(&mut host);
+    assert_eq!(host.backing[19], MenuSlotPlace::Decoration);
+    let unchanged = |host: &mut CargoHost| {
+        assert_eq!(saved(host), before);
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&4], sample);
+    };
+    click(&mut host, &networks, WINDOW - 1, 20, 4);
+    click(&mut host, &networks, WINDOW, 19, 4);
+    unchanged(&mut host);
+    host.backing.swap(20, 21);
+    click(&mut host, &networks, WINDOW, 20, 4);
+    unchanged(&mut host);
+    host.backing.swap(20, 21);
+    host.game.frozen_player_handovers.insert(PLAYER, 17);
+    click(&mut host, &networks, WINDOW, 20, 4);
+    host.game.frozen_player_handovers.remove(&PLAYER);
+    unchanged(&mut host);
+    host.ignore_write = true;
+    click(&mut host, &networks, WINDOW, 20, 4);
+    unchanged(&mut host);
+    host.ignore_write = false;
+    host.replace_on_write = true;
+    click(&mut host, &networks, WINDOW, 20, 4);
+    assert_eq!(host.generation, 2);
+    unchanged(&mut host);
+    let (mut host, networks) = open("CARGO_NODE_INPUT", true);
+    host.game
+        .players
+        .get_mut(PLAYER)
+        .unwrap()
+        .slots
+        .insert(4, sample.clone());
+    click(&mut host, &networks, WINDOW, 20, 4);
+    let mut expected = before;
+    expected.filters.insert(20, sample.to_nbt(&host).unwrap());
+    assert_eq!(saved(&mut host), expected);
+    assert!(host.game.players.get(PLAYER).unwrap().slots.is_empty());
+}
+
+#[test]
+fn cargo_swaps_close_the_view_after_research_loss_or_node_replacement() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for replaced in [true, false] {
+        let (mut host, networks) = open("CARGO_NODE_INPUT", false);
+        let before = saved(&mut host);
+        let sample = Kind::Vanilla("minecraft:stone").stack(&host, 7).unwrap();
+        host.game
+            .players
+            .get_mut(PLAYER)
+            .unwrap()
+            .slots
+            .insert(4, sample.clone());
+        if replaced {
+            host.game.level.remove_block_entity(POS);
+            host.game.level.block_entity(POS);
+        } else {
+            host.game
+                .players
+                .get_mut(PLAYER)
+                .unwrap()
+                .persistent_data
+                .clear();
+        }
+        click(&mut host, &networks, WINDOW, 19, 4);
+        assert!(host.closed);
+        assert_eq!(saved(&mut host), before);
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&4], sample);
+    }
+}

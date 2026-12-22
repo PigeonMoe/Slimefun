@@ -123,6 +123,14 @@ impl Upload {
 
 const PAGE_SIZE: usize = 45;
 
+fn storage_place(entity: BlockEntityRef, slot: usize) -> MenuSlotPlace {
+    MenuSlotPlace::BlockEntityItems {
+        entity,
+        slot,
+        allow_insert: slot == FUEL,
+    }
+}
+
 fn script_return_slot(script: &Script) -> usize {
     let length = script.tokens().len();
     length - 1 + usize::from(length < MAX_LENGTH)
@@ -260,11 +268,7 @@ impl Menus {
         let mut backing = vec![MenuSlotPlace::Decoration; items.len()];
         if matches!(screen, Screen::Main) {
             for (slot, &menu) in PAPER_SLOTS.iter().enumerate() {
-                backing[menu] = MenuSlotPlace::BlockEntityItems {
-                    entity: anchor.entity,
-                    slot,
-                    allow_insert: slot == FUEL,
-                };
+                backing[menu] = storage_place(anchor.entity, slot);
             }
         }
         if let Ok(Some(window)) = host.open_block_inventory_menu(
@@ -316,9 +320,18 @@ impl Menus {
         else {
             return;
         };
-        let Some((slot, click)) = view.screen.click(event) else {
+        let swap = event.mode == 2
+            && matches!(event.button, 0..=8 | 40)
+            && matches!(view.screen, Screen::Main)
+            && ((54..90).contains(&event.slot)
+                || usize::try_from(event.slot).is_ok_and(|slot| PAPER_SLOTS.contains(&slot)));
+        let action = view.screen.click(event);
+        if !swap && action.is_none() {
             return;
-        };
+        }
+        // Permission listeners may close or replace a menu, including by
+        // reopening the same Android with the same numeric window id.
+        let swap_menu = swap.then(|| host.menu(event.uuid, event.window)).flatten();
         let Some(player) = host.player(event.uuid) else {
             return;
         };
@@ -342,6 +355,51 @@ impl Menus {
             host.close_menu(event.uuid);
             return;
         };
+        if swap {
+            let Some(menu) = swap_menu else {
+                return;
+            };
+            let current = |host: &mut dyn ServerHost, index: usize| {
+                let expected = mod_api::MenuSlotBacking::Place(storage_place(entity, index));
+                host.menu(event.uuid, event.window) == Some(menu)
+                    && menu.slot_backing(host, PAPER_SLOTS[index]) == Some(expected)
+                    && host.player(event.uuid) == Some(player)
+                    && player.entity().level(host) == Some(level)
+                    && host.block_entity(level, pos) == Some(entity)
+                    && network_runtime::android_at(host, level, pos) == Some(mode)
+                    && self
+                        .views
+                        .lock()
+                        .unwrap()
+                        .get(&event.uuid)
+                        .is_some_and(|live| {
+                            live.window == view.window
+                                && live.anchor.entity == entity
+                                && matches!(live.screen, Screen::Main)
+                        })
+            };
+            if menu.slot_count(host) != Some(90) || !current(host, FUEL) {
+                return;
+            }
+            if crate::menu_swap::quick_swap(host, event, 54, None, |host, _, slot, incoming| {
+                let index = PAPER_SLOTS
+                    .iter()
+                    .position(|&p| p == slot as usize)
+                    .ok_or(())?;
+                if !current(host, index) {
+                    return Err(());
+                }
+                android_machine::swap_menu_slot(host, level, pos, machine.owner, index, incoming)
+            }) && current(host, FUEL)
+                && let Some(latest) = android_machine::data(host, level, pos)
+                && latest.owner == machine.owner
+            {
+                let items = main_items(host, mode, &latest);
+                let _ = host.menu_set_items(event.uuid, event.window, items);
+            }
+            return;
+        }
+        let Some((slot, click)) = action else { return };
         if view.screen.stale_edit(slot, &view.saved, &machine.script) {
             tell(host, player, "The Android script changed in another menu.");
             return;
@@ -1076,6 +1134,10 @@ const SKINS: &[(&str, HeadTexture)] = &[
         },
     ),
 ];
+
+#[cfg(test)]
+#[path = "android_swap_tests.rs"]
+mod swap_tests;
 
 #[cfg(test)]
 mod tests {

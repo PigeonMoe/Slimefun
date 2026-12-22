@@ -199,6 +199,50 @@ pub(crate) fn menu_click(
         host.close_menu(event.uuid);
         return;
     };
+    if event.mode == 2 {
+        let Some(menu) = host.menu(event.uuid, event.window) else {
+            return;
+        };
+        let size = if node.filters_items() { 54 } else { 27 };
+        if session.filters_items != node.filters_items() || menu.slot_count(host) != Some(size + 36)
+        {
+            return;
+        }
+        // Both layouts support swaps in the player's inventory. Only the
+        // nine live sample slots in the larger layout accept a top swap.
+        crate::menu_swap::quick_swap(host, event, size as u32, None, |host, _, at, incoming| {
+            if !session.filters_items {
+                return Err(());
+            }
+            let at = at as usize;
+            let slot = FILTER_SLOTS.iter().position(|&raw| raw == at).ok_or(())?;
+            let expected = MenuSlotPlace::BlockEntityItems {
+                entity: block,
+                slot,
+                allow_insert: true,
+            };
+            if !matches!(menu.slot_backing(host, at), Some(mod_api::MenuSlotBacking::Place(place)) if place == expected)
+            {
+                return Err(());
+            }
+            let inventory = FilterInventory {
+                level,
+                pos,
+                entity: block,
+            };
+            let previous = inventory.stack(host, slot)?;
+            if let Some(stack) = &incoming
+                && stack.count() > crate::factory::max_stack(host, &ItemResource::of(stack))
+            {
+                return Err(());
+            }
+            inventory.store(host, slot, incoming.as_ref()).ok_or(())?;
+            Ok(previous)
+        });
+        // Like ordinary sample moves, keep Paper's current routing snapshot
+        // until AbstractCargoNode's close handler invalidates it.
+        return;
+    }
     let cargo = data
         .cargo
         .get_or_insert_with(|| CargoSettings::legacy(node.channel, node.passes_unfiltered));
@@ -807,6 +851,10 @@ fn view(host: &dyn ServerHost, node: &Node, cargo: &CargoSettings) -> Vec<Option
     }
     items
 }
+
+#[cfg(test)]
+#[path = "cargo_swap_tests.rs"]
+mod swap_tests;
 
 #[cfg(test)]
 mod paper_archive_tests {

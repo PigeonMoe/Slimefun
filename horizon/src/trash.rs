@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    AttachmentCodec, AttachmentType, BlockEntityRef, ComponentId, Compound, Hand, Holder, Host,
+    AttachmentCodec, AttachmentType, BlockEntityRef, Compound, Hand, Holder, Host,
     ITEMS, ItemPlace, ItemResource, ItemStack, LevelRef, MenuReplace, MenuSlotPlace, PlayerRef,
     Registrar, ResourceHandler, ServerHost, SoundSource, Tag, Text, Transaction,
 };
 use std::collections::BTreeMap;
+
+#[path = "trash_menu.rs"]
+mod menu;
+pub(crate) use menu::{clicked, closed, logout, stop};
 
 use crate::{
     items::{ALUMINUM_INGOT, HeadTexture, Kind, LEAD_INGOT, item},
@@ -14,7 +18,10 @@ use crate::{
     research,
 };
 
-use super::{Position, block_data, cargo_topology::item_key, read_stack};
+use super::{
+    Position, block_data,
+    cargo_topology::{item_key, read_filter},
+};
 
 const TEXTURE: HeadTexture = HeadTexture {
     profile: [-548511929, 1847409297, -1959609336, -25343845],
@@ -136,10 +143,7 @@ pub(crate) fn portable(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand)
     if check_research(host, player, PORTABLE_RESEARCH) {
         let mut title = Text::literal("Delete Items");
         title.style.color = Some("dark_red".into());
-        if matches!(
-            host.open_menu(player.uuid(), 3, title, vec![], MenuReplace::InPlace),
-            Ok(Some(_))
-        ) {
+        if menu::open_portable(host, player, title) {
             player.play_sound(
                 host,
                 "minecraft:block.anvil.land",
@@ -199,9 +203,12 @@ pub(super) fn open(host: &mut dyn ServerHost, player: PlayerRef, level: LevelRef
         Text::literal("Trash Can"),
         items,
         MenuReplace::InPlace,
-    ) && player.back_mod_menu_slots(host, window, places).is_err()
-    {
-        host.close_menu(player.uuid());
+    ) {
+        if player.back_mod_menu_slots(host, window, places).is_err() {
+            host.close_menu(player.uuid());
+        } else {
+            menu::track_block(host, player, window, backing);
+        }
     }
 }
 
@@ -210,6 +217,7 @@ pub(super) fn registered(host: &mut dyn ServerHost, level: LevelRef, pos: Positi
 }
 
 pub(super) fn register(registrar: &mut dyn Registrar) {
+    menu::register(registrar);
     for material in ["minecraft:player_head", "minecraft:player_wall_head"] {
         let key = registrar.block_key(material);
         registrar.block_capability_before_game(&ITEMS, &key, |level, _, side, _, entity, offer| {
@@ -284,6 +292,7 @@ fn import_slots(
     Ok(Some(data))
 }
 
+#[derive(Clone, Copy)]
 struct TrashInventory {
     level: LevelRef,
     pos: Position,
@@ -300,12 +309,17 @@ impl TrashInventory {
         CONTENTS.get(host, Holder::BlockEntity(self.pos)).ok()
     }
 
-    fn stack(&self, host: &mut dyn ServerHost, index: usize) -> Option<ItemStack> {
+    fn checked_slot(&self, host: &mut dyn ServerHost, index: usize) -> Option<Option<ItemStack>> {
         let data = self.data(host)?;
-        let Tag::Compound(stack) = data.get(&(*SLOTS.get(index)?).into())? else {
-            return None;
-        };
-        read_stack(stack, |id| item_key(host, id))
+        match data.get(&(*SLOTS.get(index)?).into()) {
+            None => Some(None),
+            Some(Tag::Compound(stack)) => read_filter(stack, |id| item_key(host, id)).map(Some),
+            Some(_) => None,
+        }
+    }
+
+    fn stack(&self, host: &mut dyn ServerHost, index: usize) -> Option<ItemStack> {
+        self.checked_slot(host, index).flatten()
     }
 
     fn write(
@@ -342,11 +356,7 @@ impl ResourceHandler<ItemResource> for TrashInventory {
         if slot >= SLOTS.len() {
             return 0;
         }
-        let max_stack = ComponentId::new("minecraft:max_stack_size").expect("built-in component");
-        match item.value(host, &max_stack) {
-            Some(Tag::Int(size @ 1..=99)) => size.min(64) as u32,
-            _ => host.max_stack_size(item.item()).unwrap_or(0).min(64),
-        }
+        crate::menu_swap::capacity(host, item)
     }
 
     fn insert(
@@ -357,7 +367,9 @@ impl ResourceHandler<ItemResource> for TrashInventory {
         item: &ItemResource,
         amount: u32,
     ) -> u32 {
-        let previous = self.stack(host, slot);
+        let Some(previous) = self.checked_slot(host, slot) else {
+            return 0;
+        };
         if previous
             .as_ref()
             .is_some_and(|stack| ItemResource::of(stack) != *item)
@@ -530,3 +542,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "trash_swap_tests.rs"]
+mod swap_tests;

@@ -2380,6 +2380,7 @@ impl Hooks for Slimefun {
         self.guide.logout(event.player);
         self.androids.logout(event.player);
         self.backpacks.logout(event.player);
+        network_runtime::trash::logout(host, event.player);
         self.magnets.stop(event.player);
         self.holograms.logout(event.player);
         self.transport.logout(event.player);
@@ -2518,7 +2519,10 @@ impl Hooks for Slimefun {
             host.close_menu(event.uuid);
             return;
         }
-        if self.backpacks.clicked(host, event) || self.universal.clicked(host, event) {
+        if self.backpacks.clicked(host, event)
+            || self.universal.clicked(host, event)
+            || network_runtime::trash::clicked(&self.guide, host, event)
+        {
             return;
         }
         self.guide.clicked(host, event);
@@ -2537,6 +2541,7 @@ impl Hooks for Slimefun {
         auto_crafter::closed(event);
         self.backpacks.closed(host, event);
         self.universal.closed(event);
+        network_runtime::trash::closed(host, event);
         factory::VIEWERS.closed(event);
         self.gps.close(event);
         self.androids.closed(event);
@@ -3056,6 +3061,7 @@ impl Hooks for Slimefun {
         self.cooler_feed.clear();
         self.bee_wings.clear();
         self.universal.clear();
+        network_runtime::trash::stop(host);
         self.gps.clear();
         self.guide.clear();
         self.androids.clear();

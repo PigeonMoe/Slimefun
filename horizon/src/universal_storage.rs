@@ -6,11 +6,12 @@ use std::{
 };
 
 use mod_api::{
-    AttachmentCodec, AttachmentType, ComponentId, Compound, ConfigFileError, ConfigPath, Holder,
+    AttachmentCodec, AttachmentType, Compound, ConfigFileError, ConfigPath, Holder,
     Host, HostTransaction, ItemResource, ItemStack, MenuClosedEvent, MenuReplace, MenuSlotPlace,
     PlaceProvider, PlayerRef, Registrar, ServerHost, Tag, Text, Transaction,
 };
 
+use crate::menu_swap::{capacity, extract_slot, insert_slot};
 use crate::storage::{decode_archived_slots, encoded_dimension, validate_inventory_preset};
 
 const PROVIDER: &str = "slimefun:universal_storage";
@@ -504,58 +505,6 @@ impl UniversalStorage {
         }
         Some((view, slot))
     }
-}
-
-fn capacity(host: &dyn Host, resource: &ItemResource) -> u32 {
-    let id = ComponentId::new("minecraft:max_stack_size").expect("built-in component");
-    match resource.value(host, &id) {
-        Some(Tag::Int(count @ 1..=99)) => (count as u32).min(64),
-        _ => host.max_stack_size(resource.item()).unwrap_or(0).min(64),
-    }
-}
-
-fn insert_slot(
-    host: &dyn Host,
-    slots: &mut BTreeMap<u32, ItemStack>,
-    slot: u32,
-    resource: &ItemResource,
-    amount: u32,
-) -> u32 {
-    let current = slots.get(&slot);
-    if current.is_some_and(|stack| !resource.matches(stack)) {
-        return 0;
-    }
-    let count = current.map_or(0, ItemStack::count);
-    let moved = capacity(host, resource).saturating_sub(count).min(amount);
-    if moved == 0 {
-        return 0;
-    }
-    let Some(stack) = resource.to_stack(count + moved) else {
-        return 0;
-    };
-    slots.insert(slot, stack);
-    moved
-}
-
-fn extract_slot(
-    slots: &mut BTreeMap<u32, ItemStack>,
-    slot: u32,
-    resource: &ItemResource,
-    amount: u32,
-) -> u32 {
-    let Some(stack) = slots.get_mut(&slot).filter(|stack| resource.matches(stack)) else {
-        return 0;
-    };
-    let moved = stack.count().min(amount);
-    if moved == 0 {
-        return 0;
-    }
-    if moved == stack.count() {
-        slots.remove(&slot);
-    } else if stack.set_count(stack.count() - moved).is_err() {
-        return 0;
-    }
-    moved
 }
 
 impl PlaceProvider for UniversalStorage {

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    HostTransaction, ItemResource, ItemStack, MenuClickedEvent, ServerHost, Transaction,
+    ComponentId, Host, HostTransaction, ItemResource, ItemStack, MenuClickedEvent, ServerHost, Tag,
+    Transaction,
 };
+use std::collections::BTreeMap;
 
 fn at(slots: &[(u32, ItemStack)], index: u32) -> Option<&ItemStack> {
     slots
@@ -94,4 +96,56 @@ pub(crate) fn quick_swap(
         Ok(())
     })
     .is_ok()
+}
+
+pub(crate) fn capacity(host: &dyn Host, resource: &ItemResource) -> u32 {
+    let id = ComponentId::new("minecraft:max_stack_size").expect("built-in component");
+    match resource.value(host, &id) {
+        Some(Tag::Int(count @ 1..=99)) => (count as u32).min(64),
+        _ => host.max_stack_size(resource.item()).unwrap_or(0).min(64),
+    }
+}
+
+pub(crate) fn insert_slot(
+    host: &dyn Host,
+    slots: &mut BTreeMap<u32, ItemStack>,
+    slot: u32,
+    resource: &ItemResource,
+    amount: u32,
+) -> u32 {
+    let current = slots.get(&slot);
+    if current.is_some_and(|stack| !resource.matches(stack)) {
+        return 0;
+    }
+    let count = current.map_or(0, ItemStack::count);
+    let moved = capacity(host, resource).saturating_sub(count).min(amount);
+    if moved == 0 {
+        return 0;
+    }
+    let Some(stack) = resource.to_stack(count + moved) else {
+        return 0;
+    };
+    slots.insert(slot, stack);
+    moved
+}
+
+pub(crate) fn extract_slot(
+    slots: &mut BTreeMap<u32, ItemStack>,
+    slot: u32,
+    resource: &ItemResource,
+    amount: u32,
+) -> u32 {
+    let Some(stack) = slots.get_mut(&slot).filter(|stack| resource.matches(stack)) else {
+        return 0;
+    };
+    let moved = stack.count().min(amount);
+    if moved == 0 {
+        return 0;
+    }
+    if moved == stack.count() {
+        slots.remove(&slot);
+    } else if stack.set_count(stack.count() - moved).is_err() {
+        return 0;
+    }
+    moved
 }
