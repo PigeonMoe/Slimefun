@@ -25,6 +25,54 @@ RESEARCH_SPEC.loader.exec_module(RESEARCH)
 
 
 class BlockStorageTest(unittest.TestCase):
+    def test_empty_paper_backpack_map_supersedes_fallback_but_missing_map_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "Players"
+            source.mkdir()
+            owner = "341da016-f646-4030-af46-6e652265fa34"
+            metadata_only = "ff5bf324-5cab-475d-acb4-f7ac7e870658"
+            (source / f"{metadata_only}.yml").write_text("researches: {}\n", encoding="utf-8")
+            for suffix, extra in (("paper", {}), ("sync", {"pm-snapshot-revision": 81})):
+                raw = yaml.safe_dump({**extra, "backpacks": {}})
+                (source / f"{owner}.yml").write_text(raw, encoding="utf-8")
+                players = IMPORT.collect_backpacks(root)
+                self.assertEqual(list(players), [owner.replace("-", "")])
+                output = root / suffix
+                IMPORT.publish(output, {}, players=players)
+                key = owner.replace("-", "")
+                record = tomllib.loads((output / "backpacks" / f"{key}.toml").read_text())
+                self.assertEqual(record, {
+                    "format": 1, "player": key, "paper_profile": raw, "backpacks": [],
+                })
+                self.assertEqual(tomllib.loads((output / "index.toml").read_text())["backpacks"], 0)
+
+    def test_ender_backpack_preserves_player_head_components_in_the_last_slot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "Players"
+            source.mkdir()
+            owner = "341da016-f646-4030-af46-6e652265fa34"
+            components = {
+                "minecraft:custom_data": '{PublicBukkitValues:{"slimefun:slimefun_item":"ENDER_BACKPACK"}}',
+                "minecraft:profile": '{properties:[{name:"textures",value:"YWJj"}]}',
+                "minecraft:custom_name": '{text:"末影背包",italic:0b}',
+            }
+            raw = yaml.safe_dump({"backpacks": {"2147483647": {"size": 54, "contents": {"53": {
+                "==": IMPORT.PAPER_ITEM_CLASS, "schema_version": 1,
+                "id": "minecraft:player_head", "DataVersion": 5013, "components": components,
+            }}}}})
+            (source / f"{owner}.yml").write_text(raw, encoding="utf-8")
+            output = root / "export"
+            IMPORT.publish(output, {}, players=IMPORT.collect_backpacks(root))
+            profile = tomllib.loads((output / "backpacks" / (owner.replace("-", "") + ".toml")).read_text())
+            self.assertEqual(profile["backpacks"], [{
+                "id": 2147483647, "size": 54, "inventory_slots": 1, "paper_items": [{
+                    "slot": 53, "id": "minecraft:player_head", "count": 1,
+                    "data_version": 5013, "components": components,
+                }],
+            }])
+
     def test_imports_paper_permission_nodes_and_custom_lore(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

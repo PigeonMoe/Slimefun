@@ -144,7 +144,7 @@ public final class PaperStorageExporter extends JavaPlugin {
                             boolean requirePreset = directory.equals("universal-inventories");
                             Files.writeString(to, normalize(Files.readString(from), requirePreset));
                         } else if (directory.equals("Players") && name.matches(
-                                "[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\\.yml")) {
+                                "([0-9a-fA-F]{32}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\\.yml")) {
                             Files.writeString(to, normalizePlayer(Files.readString(from)));
                         } else {
                             Files.copy(from, to);
@@ -184,7 +184,8 @@ public final class PaperStorageExporter extends JavaPlugin {
         Set<String> seen = new HashSet<>();
         for (var entry : backpacks.entrySet()) {
             String id = String.valueOf(entry.getKey());
-            if (!id.matches("0|[1-9][0-9]*") || !seen.add(id)
+            // Both PlayerProfile and SFP1 use a non-negative Java int.
+            if (!id.matches("0|[1-9][0-9]{0,9}") || Long.parseLong(id) > Integer.MAX_VALUE || !seen.add(id)
                     || !(entry.getValue() instanceof Map<?, ?> data)
                     || !(data.get("size") instanceof Integer size)
                     || size < 9 || size > 54 || size % 9 != 0) {

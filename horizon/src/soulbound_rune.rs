@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
     Compound, ExplosionCalculator, ExplosionInteraction, ExplosionSettings, Host, HostTransaction,
-    ItemEntityRef, ItemStack, ItemTossEvent, LevelRef, RandomSource, ScheduledTaskEvent,
+    ItemEntityRef, ItemStack, ItemTossEvent, LevelRef, PlayerRef, RandomSource, ScheduledTaskEvent,
     ServerHost, SoundSource, Tag, TaskId,
 };
 
@@ -84,12 +84,51 @@ impl Rune {
         }
     }
 
-    fn accepts(self, host: &dyn Host, item: ItemEntityRef, stack: &ItemStack) -> bool {
+    // Both Paper drop handlers call canUse once, before scheduling the search.
+    // A rejected toss is still an ordinary dropped item, never a pending ritual.
+    fn authorize_toss(
+        host: &mut dyn ServerHost,
+        owner: u128,
+        stack: &ItemStack,
+        guide: &Guide,
+    ) -> Option<(Self, PlayerRef)> {
+        let result = Self::for_toss(host, stack, |id| {
+            availability::use_denial(host.dimension(), id)
+        });
+        let kind = match result {
+            Ok(Some(kind)) => kind,
+            Ok(None) => return None,
+            Err(denied) => {
+                if let Some(player) = host.player(owner) {
+                    guide.tell_use_message(host, player, denied.message_key());
+                }
+                return None;
+            }
+        };
+        let player = host.player(owner)?;
+        let id = kind.kind().id();
+        if guide.refuses_item_permission(host, player, id)
+            || guide.refuses_item_research(host, player, id)
+        {
+            return None;
+        }
+        Some((kind, player))
+    }
+
+    fn accepts(
+        self,
+        host: &dyn Host,
+        stack: &ItemStack,
+        pickup_delay: impl FnOnce() -> Option<i32>,
+    ) -> bool {
         if self.kind().matches(host, stack) {
             return false;
         }
         match self {
-            Self::Soulbound => item.pickup_delay(host) == Some(0) && !is_bound(host, stack),
+            Self::Soulbound => {
+                pickup_delay().is_some_and(|delay| delay <= 0)
+                    && !bound_when(host, stack, availability::globally_enabled)
+            }
             Self::Enchantment => true,
         }
     }
@@ -105,35 +144,28 @@ enum Stage {
     },
 }
 
+impl Stage {
+    fn delay(&self) -> u32 {
+        match self {
+            Self::Search => 20,
+            Self::Bind { .. } => 10,
+        }
+    }
+}
+
 impl Rituals {
     pub(crate) fn tossed(&self, host: &mut dyn ServerHost, event: &ItemTossEvent, guide: &Guide) {
         let Some(stack) = event.item.stack(host) else {
             return;
         };
-        let kind = match Rune::for_toss(host, &stack, |id| {
-            availability::use_denial(host.dimension(), id)
-        }) {
-            Ok(Some(kind)) => kind,
-            Ok(None) => return,
-            Err(denied) => {
-                if let Some(player) = host.player(event.player) {
-                    denied.tell(host, player);
-                }
-                return;
-            }
-        };
-        let Some(player) = host.player(event.player) else {
+        let Some((kind, player)) = Rune::authorize_toss(host, event.player, &stack, guide) else {
             return;
         };
-        if guide.refuses_item_research(host, player, kind.kind().id()) {
-            return;
-        }
         let Some(level) = player.entity().level(host) else {
             return;
         };
         self.schedule(
             host,
-            20,
             Ritual {
                 level,
                 player: event.player,
@@ -144,8 +176,8 @@ impl Rituals {
         );
     }
 
-    fn schedule(&self, host: &mut dyn ServerHost, delay: u32, ritual: Ritual) {
-        if let Ok(id) = host.schedule_task(delay, 0) {
+    fn schedule(&self, host: &mut dyn ServerHost, ritual: Ritual) {
+        if let Ok(id) = host.schedule_task(ritual.stage.delay(), 0) {
             self.queue.lock().unwrap().pending.insert(id, ritual);
         }
     }
@@ -184,7 +216,7 @@ impl Rituals {
 
     fn advance(&self, host: &mut dyn ServerHost, ritual: Ritual, guide: &Guide) {
         if let Some(ritual) = ritual.advance(host, &self.rolls, guide) {
-            self.schedule(host, 10, ritual);
+            self.schedule(host, ritual);
         }
     }
 
@@ -382,7 +414,8 @@ fn nearby_item(
         .filter_map(|entity| host.item_entity(entity))
         .find_map(|item| {
             let stack = item.stack(host)?;
-            rune.accepts(host, item, &stack).then_some((item, stack))
+            rune.accepts(host, &stack, || item.pickup_delay(host))
+                .then_some((item, stack))
         })
 }
 
@@ -395,24 +428,42 @@ fn tell(host: &mut dyn ServerHost, player: u128, guide: &Guide, key: &str) {
 }
 
 pub(crate) fn is_bound(host: &dyn Host, stack: &ItemStack) -> bool {
-    crate::backpacks::keep_on_death(host, stack)
-        || crate::soulbound_gear::keeps_on_death(host, stack)
-        || has_saved_marker(stack)
+    bound_when(host, stack, |id| {
+        availability::use_denial(host.dimension(), id).is_none()
+    })
 }
 
-fn has_saved_marker(stack: &ItemStack) -> bool {
+// SlimefunUtils.isSoulbound(item, world) checks the rune's flag first,
+// then native Soulbound items, and finally legacy lore on other items.
+// The drop ritual calls the overload without a world. Death uses the
+// actual world's restrictions, not the dead player's permission or research.
+fn bound_when(host: &dyn Host, stack: &ItemStack, enabled: impl Fn(&str) -> bool) -> bool {
     let Some(components) = stack.components().map(|components| components.as_nbt()) else {
         return false;
     };
-    if matches!(
+    if has_flag(components) && enabled(ANCIENT_RUNE_SOULBOUND.id()) {
+        return true;
+    }
+    if let Some(id) = crate::items::item_id(stack)
+        && (crate::soulbound_gear::keeps_on_death(host, stack)
+            || (id == "BOUND_BACKPACK" && crate::backpacks::keep_on_death(host, stack)))
+    {
+        return enabled(&id);
+    }
+    has_lore(components)
+}
+
+fn has_flag(components: &Compound) -> bool {
+    matches!(
         components
             .get(&"minecraft:custom_data".into())
             .and_then(|custom| custom.get("PublicBukkitValues"))
             .and_then(|values| values.get(MARKER)),
         Some(Tag::Byte(_))
-    ) {
-        return true;
-    }
+    )
+}
+
+fn has_lore(components: &Compound) -> bool {
     let Some(Tag::List(lines)) = components.get(&"minecraft:lore".into()) else {
         return false;
     };
@@ -470,10 +521,10 @@ fn gray_literal(fields: &Compound, mut gray: bool, literal: &mut String, depth: 
 }
 
 fn mark(stack: &ItemStack) -> Option<ItemStack> {
-    if stack.count() != 1 || has_saved_marker(stack) {
+    let patch = stack.components().map(|components| components.as_nbt());
+    if stack.count() != 1 || patch.is_some_and(|data| has_flag(data) || has_lore(data)) {
         return None;
     }
-    let patch = stack.components().map(|components| components.as_nbt());
     let mut lore = match patch.and_then(|patch| patch.get(&"minecraft:lore".into())) {
         Some(Tag::List(lines)) => lines.clone(),
         None => Vec::new(),
@@ -582,7 +633,7 @@ mod tests {
         assert_eq!(bound.item(), item.item());
         assert_eq!(bound.damage(), item.damage());
         assert_eq!(bound.count(), item.count());
-        assert!(is_bound(&host, &bound));
+        assert!(bound_when(&host, &bound, availability::globally_enabled));
         let before = item.components().unwrap().as_nbt();
         let after = bound.components().unwrap().as_nbt();
         for field in ["minecraft:custom_name", "minecraft:enchantments"] {
@@ -630,14 +681,116 @@ mod tests {
         }
         let custom_data =
             |tag| Tag::compound([("PublicBukkitValues", Tag::compound([(MARKER, tag)]))]);
-        assert!(is_bound(
+        assert!(bound_when(
             &host,
-            &with("minecraft:custom_data", custom_data(Tag::Byte(0)))
+            &with("minecraft:custom_data", custom_data(Tag::Byte(0))),
+            availability::globally_enabled
         ));
         assert!(!is_bound(
             &host,
             &with("minecraft:custom_data", custom_data(Tag::Int(1)))
         ));
+    }
+
+    #[test]
+    fn only_soulbound_waits_for_the_signed_pickup_delay_and_skips_bound_targets() {
+        let mut host = FakeHost::new();
+        let item = plain_item(&mut host);
+        let bound = mark(&item).unwrap();
+        for delay in [None, Some(-1), Some(0), Some(1), Some(32767)] {
+            assert_eq!(
+                Rune::Soulbound.accepts(&host, &item, || delay),
+                matches!(delay, Some(-1 | 0))
+            );
+            assert!(!Rune::Soulbound.accepts(&host, &bound, || delay));
+        }
+        assert!(Rune::Enchantment.accepts(&host, &bound, || panic!("no pickup check")));
+    }
+
+    #[test]
+    fn death_checks_the_rune_and_native_items_separately_before_legacy_lore() {
+        use crate::soulbound_gear::SOULBOUND_PICKAXE;
+        let bag = crate::backpacks::MAGIC_CRAFTING
+            .iter()
+            .find(|recipe| recipe.output.kind.id() == "BOUND_BACKPACK")
+            .unwrap()
+            .output
+            .kind;
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [SOULBOUND_PICKAXE, bag].map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let flag = Compound::from([(
+            "minecraft:custom_data".into(),
+            Tag::compound([(
+                "PublicBukkitValues",
+                Tag::compound([(MARKER, Tag::Byte(0))]),
+            )]),
+        )]);
+        let lore = Compound::from([(
+            "minecraft:lore".into(),
+            Tag::List(vec![Tag::String("§7Soulbound".into())]),
+        )]);
+        let mut ordinary = Kind::Vanilla("minecraft:diamond_pickaxe")
+            .stack(&host, 1)
+            .unwrap();
+        ordinary.apply_components(&flag).unwrap();
+        let no_rune = |id: &str| id != ANCIENT_RUNE_SOULBOUND.id();
+        assert!(!bound_when(&host, &ordinary, no_rune));
+        assert!(bound_when(&host, &ordinary, availability::globally_enabled));
+        ordinary.apply_components(&lore).unwrap();
+        assert!(bound_when(&host, &ordinary, no_rune));
+        for kind in [SOULBOUND_PICKAXE, bag] {
+            let mut native = kind.stack(&host, 1).unwrap();
+            native.apply_components(&lore).unwrap();
+            assert!(bound_when(&host, &native, no_rune));
+            assert!(!bound_when(&host, &native, |id| id != kind.id()));
+            let marked = mark(&kind.stack(&host, 1).unwrap()).unwrap();
+            assert!(bound_when(&host, &marked, |id| id == ANCIENT_RUNE_SOULBOUND.id()));
+            assert!(!bound_when(&host, &marked, |_| false));
+        }
+    }
+
+    #[test]
+    fn both_runes_require_permission_at_toss_and_keep_the_twenty_then_ten_tick_ritual() {
+        use crate::item_permissions::tests::World;
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let guide = Guide::default();
+        let restricted: toml::Table = r#"
+            [item-permissions.ANCIENT_RUNE_SOULBOUND]
+            permission = "test.soulbound"
+            [item-permissions.ANCIENT_RUNE_ENCHANTMENT]
+            permission = "test.enchantment"
+        "#
+        .parse()
+        .unwrap();
+        guide.item_permissions.configure(&restricted);
+        let mut host = World::carrying(
+            &guide.item_permissions,
+            &[(0, ANCIENT_RUNE_SOULBOUND), (1, ANCIENT_RUNE_ENCHANTMENT)],
+            vec!["soulbound_rune", "enchantment_rune"],
+        );
+        for rune in [Rune::Soulbound, Rune::Enchantment] {
+            let stack = rune.kind().stack(&host, 3).unwrap();
+            assert!(Rune::authorize_toss(&mut host, 11, &stack, &guide).is_none());
+            guide.item_permissions.configure(&toml::Table::new());
+            let (allowed, _) = Rune::authorize_toss(&mut host, 11, &stack, &guide).unwrap();
+            assert!(allowed == rune);
+            assert_eq!(Stage::Search.delay(), 20);
+            guide.item_permissions.configure(&restricted);
+            let binding = Stage::Bind {
+                origin: [0.0; 3],
+                target: ItemEntityRef::new(mod_api::EntityRef::new(mod_api::WorldEpoch::new(1), 2)),
+                original: Kind::Vanilla("minecraft:firework_star")
+                    .stack(&host, 1)
+                    .unwrap(),
+                result: None,
+            };
+            assert_eq!(binding.delay(), 10);
+        }
     }
 
     #[test]

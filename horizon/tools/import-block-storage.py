@@ -679,7 +679,10 @@ def collect_backpacks(source, profiles=None):
         bags, issues, seen = {}, [], set()
         try:
             data = mapping(raw, file).get("backpacks")
-            if data is None or data == {}:
+            # PaperSyncedProfiles emits an explicit empty mapping for an
+            # authoritative profile with no bags. Omitting its TOML would
+            # allow an older SFP1 fallback to restore obsolete inventories.
+            if data is None:
                 continue
             if not isinstance(data, dict):
                 raise ValueError("backpacks must be a mapping.")
@@ -801,6 +804,8 @@ def render(records, universal=None, players=None, geo=None, geo_settings=None, a
                  f"paper_profile = {string(profile['paper_profile'])}", ""]
         if profile["issues"]:
             lines.append(f"paper_profile_issues = {string(profile['issues'])}")
+        if not profile["backpacks"]:
+            lines.append("backpacks = []")
         for bag_id, bag in sorted(profile["backpacks"].items()):
             lines.extend(("[[backpacks]]", f"id = {bag_id}", f"size = {bag['size']}",
                           *item_fields(bag), ""))

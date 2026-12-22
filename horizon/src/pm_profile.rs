@@ -523,7 +523,7 @@ pub(crate) fn capture_prepared(
             &data,
             (*profile).clone(),
             CaptureBags::Committed(generation),
-            |host, bytes| host.item_from_saved_gzip_nbt(bytes.to_vec()).is_some(),
+            |host, bytes| host.item_from_saved_gzip_nbt(bytes.to_vec()),
             |host, item| host.item_to_saved_gzip_nbt(item),
         );
     }
@@ -540,7 +540,7 @@ pub(crate) fn capture_prepared(
         &data,
         profile,
         CaptureBags::Legacy(paper.as_ref()),
-        |host, bytes| host.item_from_saved_gzip_nbt(bytes.to_vec()).is_some(),
+        |host, bytes| host.item_from_saved_gzip_nbt(bytes.to_vec()),
         |host, item| host.item_to_saved_gzip_nbt(item),
     )
 }
@@ -551,7 +551,7 @@ fn capture_state(
     data: &Compound,
     mut profile: Profile<'_>,
     bags: CaptureBags<'_>,
-    decode_item: impl Fn(&dyn ServerHost, &[u8]) -> bool,
+    decode_item: impl Fn(&dyn ServerHost, &[u8]) -> Option<ItemStack>,
     encode_item: impl Fn(&dyn ServerHost, &ItemStack) -> Option<Vec<u8>>,
 ) -> Result<Vec<u8>, String> {
     research::update_capture(data, &mut profile)?;
@@ -583,9 +583,10 @@ fn capture_state(
         for (slot, bytes) in slots.iter().enumerate() {
             if let Cow::Borrowed(bytes) = bytes
                 && !bytes.is_empty()
-                && !decode_item(host, bytes)
             {
-                return Err(format!("无法解码同步档案中背包 {id} 的第 {slot} 槽。"));
+                let item = decode_item(host, bytes)
+                    .ok_or_else(|| format!("无法解码同步档案中背包 {id} 的第 {slot} 槽。"))?;
+                backpacks::validate_imported_slot(host, id, slot, &item)?;
             }
         }
     }
@@ -935,7 +936,7 @@ mod tests {
             &data,
             restored,
             CaptureBags::Legacy(None),
-            |_, bytes| bytes == original_item.as_ref(),
+            |_, bytes| (bytes == original_item.as_ref()).then(|| diamond.clone()),
             |_, stack| (*stack == diamond).then(|| original_item.to_vec()),
         )
         .unwrap();
@@ -994,7 +995,7 @@ mod tests {
             &Compound::new(),
             baseline,
             CaptureBags::Committed(41),
-            |_, bytes| bytes == paper_item,
+            |_, bytes| (bytes == paper_item).then(|| diamond.clone()),
             |_, stack| (*stack == diamond).then(|| paper_item.clone()),
         )
         .unwrap();
@@ -1036,10 +1037,106 @@ mod tests {
             &Compound::new(),
             archived(),
             CaptureBags::Legacy(None),
-            |_, _| false,
+            |_, _| None,
             |_, _| unreachable!(),
         );
         assert!(invalid_bag.unwrap_err().contains("背包 14 的第 7 槽"));
+    }
+
+    #[test]
+    fn archived_bags_check_contents_before_transfer_without_rewriting_the_original_item() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                ["minecraft:player_head", "minecraft:shulker_box"]
+                    .map(|name| Identifier::parse(name).unwrap()),
+            )
+            .unwrap();
+        let capture = |host: &FakeHost, stack: &ItemStack| {
+            capture_state(
+                host,
+                OWNER,
+                &Compound::new(),
+                Profile::decode(OWNER, PAPER_PROFILE).unwrap(),
+                CaptureBags::Legacy(None),
+                |_, _| Some(stack.clone()),
+                |_, _| panic!("an unmodified archived stack must retain its exact bytes"),
+            )
+        };
+        let ender = crate::guide::command_item("ENDER_BACKPACK")
+            .unwrap()
+            .unwrap()
+            .stack(&host, 1)
+            .unwrap();
+        let bytes = capture(&host, &ender).unwrap();
+        let profile = Profile::decode(OWNER, &bytes).unwrap();
+        assert_eq!(
+            profile.backpacks,
+            Profile::decode(OWNER, PAPER_PROFILE).unwrap().backpacks
+        );
+        let accepted = stage_apply_with_decoder(&host, OWNER, &Compound::new(), &bytes, |_| {
+            Some(ender.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            Backpack::from_nbt(&host, &accepted.backpack_records[&14])
+                .unwrap()
+                .slots[&7],
+            ender
+        );
+        let nested = crate::guide::command_item("SMALL_BACKPACK")
+            .unwrap()
+            .unwrap()
+            .stack(&host, 1)
+            .unwrap();
+        let shulker = Kind::Vanilla("minecraft:shulker_box")
+            .stack(&host, 1)
+            .unwrap();
+        for item in [&nested, &shulker] {
+            assert!(
+                capture(&host, item)
+                    .unwrap_err()
+                    .contains("背包 14 的第 7 槽")
+            );
+        }
+        // An already emptied live bag must take precedence over the old slots.
+        remember_live_bag(&mut host, OWNER, 14, Compound::new());
+        let bytes = capture(&host, &nested).unwrap();
+        assert!(
+            Profile::decode(OWNER, &bytes).unwrap().backpacks[&14]
+                .iter()
+                .all(|s| s.is_empty())
+        );
+    }
+
+    #[test]
+    fn explicitly_empty_normalized_profile_never_restores_obsolete_archive_bags() {
+        let mut host = FakeHost::new();
+        let normalized = format!(
+            "format = 1\nplayer = '{OWNER:032x}'\npaper_profile = 'backpacks: {{}}'\nbackpacks = []\n"
+        ).parse().unwrap();
+        let capture = |host: &FakeHost| {
+            capture_state(
+                host,
+                OWNER,
+                &Compound::new(),
+                Profile::decode(OWNER, PAPER_PROFILE).unwrap(),
+                CaptureBags::Legacy(Some(&normalized)),
+                |_, _| panic!("an obsolete archive must not be consulted"),
+                |_, _| unreachable!(),
+            )
+            .unwrap()
+        };
+        assert!(
+            Profile::decode(OWNER, &capture(&host))
+                .unwrap()
+                .backpacks
+                .is_empty()
+        );
+        remember_live_bag(&mut host, OWNER, 4, Compound::new());
+        let bytes = capture(&host);
+        let current = Profile::decode(OWNER, &bytes).unwrap();
+        assert_eq!(current.backpacks.keys().copied().collect::<Vec<_>>(), [4]);
     }
 
     #[test]

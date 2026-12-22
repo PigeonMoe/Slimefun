@@ -45,7 +45,7 @@ pub(super) fn entries(host: &dyn Host, id: &str, registered: Option<&TagFuels>) 
         return android_inputs(host, android.tier())
             .into_iter()
             .map(|fuel| {
-                let seconds = android_machine::fuel_ticks(host, android.tier(), &fuel)?;
+                let seconds = android_machine::fuel_ticks(host, android.tier(), &fuel)? / 2;
                 with_lore(fuel, &[&format!("&8⇨ &7持续 {}", duration(seconds))])
             })
             .collect();
@@ -164,5 +164,24 @@ fn android_inputs(host: &dyn Host, tier: Tier) -> Vec<ItemStack> {
                 crate::heated_pressure::BOOSTED_URANIUM,
             ],
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_guide_shows_seconds_instead_of_slimefun_ticks() {
+        mod_api::__private::initialize().unwrap();
+        let mut host = mod_api::testing::FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:coal").unwrap()])
+            .unwrap();
+        let coal = Kind::Vanilla("minecraft:coal").stack(&host, 1).unwrap();
+        assert_eq!(
+            entries(&host, "PROGRAMMABLE_ANDROID", None),
+            vec![with_lore(coal, &["&8⇨ &7持续 8s"])]
+        );
     }
 }

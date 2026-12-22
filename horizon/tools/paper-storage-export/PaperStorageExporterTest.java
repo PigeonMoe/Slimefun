@@ -32,6 +32,22 @@ public final class PaperStorageExporterTest {
             Path menus = Files.createDirectory(source.resolve("stored-inventories"));
             Path blocks = Files.createDirectories(source.resolve("stored-blocks").resolve("world"));
             Path chunks = Files.createDirectory(source.resolve("stored-chunks"));
+            Path players = Files.createDirectory(source.resolve("Players"));
+            Path player = players.resolve("341da016f6464030af466e652265fa34.yml");
+            String withEnder = """
+                    backpacks:
+                      '2147483647':
+                        size: 54
+                        contents:
+                          '53':
+                            ==: org.bukkit.inventory.ItemStack
+                            schema_version: 1
+                            id: minecraft:player_head
+                            DataVersion: 5013
+                            components:
+                              minecraft:custom_data: '{PublicBukkitValues:{"slimefun:slimefun_item":"ENDER_BACKPACK"}}'
+                    """;
+            Files.writeString(player, withEnder);
             Path original = menus.resolve("world;1;72;-10.sfi");
             Files.writeString(original, MODERN);
             Files.writeString(blocks.resolve("0_-1.sfb"), "Paper metadata");
@@ -43,12 +59,16 @@ public final class PaperStorageExporterTest {
             if (!output.toRealPath().equals(exported)
                     || !MODERN.equals(Files.readString(output.resolve(source.relativize(original))))
                     || !MODERN.equals(Files.readString(original))
+                    || !withEnder.equals(Files.readString(output.resolve(source.relativize(player))))
                     || !oil.equals(Files.readString(output.resolve("stored-chunks/chunks.sfc")))
                     || Files.exists(output.resolve("world-environments.yml"))
                     || !"Paper metadata".equals(Files.readString(
                             output.resolve("stored-blocks/world/0_-1.sfb")))) {
                 throw new AssertionError("Snapshot export changed source or modern contents.");
             }
+            Files.writeString(player, withEnder.replace("2147483647", "2147483648"));
+            assertRefused(source, root.resolve("overflowing-backpack-id"));
+            Files.writeString(player, "backpacks: {}\n");
             Path withEnvironments = root.resolve("with-environments");
             PaperStorageExporter.exportSnapshot(source, withEnvironments, Map.of(
                     "resource world", World.Environment.NORMAL, "world_nether", World.Environment.NETHER,

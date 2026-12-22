@@ -476,32 +476,9 @@ impl ResourceHandler<ItemResource> for Store {
         resource: &ItemResource,
         amount: u32,
     ) -> u32 {
-        let capacity = self.capacity(host, index, resource);
-        if capacity == 0 {
-            return 0;
-        }
-        let Some(mut state) = data(host, self.level, self.position) else {
-            return 0;
-        };
-        let held = match slot(host, &state, index) {
-            Some(stack) if resource.matches(&stack) => stack.count(),
-            Some(_) => return 0,
-            None => 0,
-        };
-        let amount = amount.min(capacity.saturating_sub(held));
-        if amount == 0 {
-            return 0;
-        }
-        let Some(updated) = resource.to_stack(held + amount) else {
-            return 0;
-        };
-        if replace_slot(host, &mut state, index, Some(updated)).is_some()
-            && save(host, self.position, state)
-        {
-            amount
-        } else {
-            0
-        }
+        self.insert_matching(host, index, resource, amount, |_, held| {
+            resource.matches(held).then_some(u32::MAX)
+        })
     }
 
     fn extract(
@@ -534,6 +511,48 @@ impl ResourceHandler<ItemResource> for Store {
 }
 
 impl Store {
+    fn insert_matching(
+        &self,
+        host: &mut dyn ServerHost,
+        index: usize,
+        resource: &ItemResource,
+        amount: u32,
+        merge_limit: impl FnOnce(&dyn ServerHost, &ItemStack) -> Option<u32>,
+    ) -> u32 {
+        let mut capacity = self.capacity(host, index, resource);
+        if capacity == 0 {
+            return 0;
+        }
+        let Some(mut state) = data(host, self.level, self.position) else {
+            return 0;
+        };
+        let held = match slot(host, &state, index) {
+            Some(stack) => {
+                let Some(limit) = merge_limit(host, &stack) else {
+                    return 0;
+                };
+                capacity = capacity.min(limit);
+                stack.count()
+            }
+            None if !state.slots.contains_key(&index) => 0,
+            _ => return 0,
+        };
+        let amount = amount.min(capacity.saturating_sub(held));
+        if amount == 0 {
+            return 0;
+        }
+        let Some(updated) = resource.to_stack(held + amount) else {
+            return 0;
+        };
+        if replace_slot(host, &mut state, index, Some(updated)).is_some()
+            && save(host, self.position, state)
+        {
+            amount
+        } else {
+            0
+        }
+    }
+
     fn stack(&self, host: &mut dyn ServerHost, index: usize) -> Option<ItemStack> {
         if index >= self.size(host) {
             return None;
@@ -569,6 +588,12 @@ const NUCLEAR_FUELS: &[(Kind, u32)] =
     &[(URANIUM, 2500), (NEPTUNIUM, 1200), (BOOSTED_URANIUM, 3000)];
 
 pub(crate) fn fuel_ticks(host: &dyn Host, tier: Tier, stack: &ItemStack) -> Option<u32> {
+    // MachineFuel's constructor takes seconds, but consumeFuel stores Slimefun
+    // ticks. Persisted fuel is already in ticks, including imported Paper data.
+    fuel_seconds(host, tier, stack).map(|seconds| seconds * 2)
+}
+
+fn fuel_seconds(host: &dyn Host, tier: Tier, stack: &ItemStack) -> Option<u32> {
     let table = match tier {
         Tier::Solid => return solid_fuel(host, stack),
         Tier::Liquid => LIQUID_FUELS,
@@ -577,7 +602,7 @@ pub(crate) fn fuel_ticks(host: &dyn Host, tier: Tier, stack: &ItemStack) -> Opti
     table
         .iter()
         .find(|(fuel, _)| fuel.matches(host, stack))
-        .map(|(_, ticks)| *ticks)
+        .map(|(_, seconds)| *seconds)
 }
 
 fn solid_fuel(host: &dyn Host, stack: &ItemStack) -> Option<u32> {
@@ -588,7 +613,7 @@ fn solid_fuel(host: &dyn Host, stack: &ItemStack) -> Option<u32> {
         return None;
     }
     let id = stack.item().id(host);
-    let ticks = match id.as_str() {
+    let seconds = match id.as_str() {
         "minecraft:coal_block" => 80,
         "minecraft:blaze_rod" => 45,
         "minecraft:dried_kelp_block" => 70,
@@ -612,7 +637,7 @@ fn solid_fuel(host: &dyn Host, stack: &ItemStack) -> Option<u32> {
         }
         _ => return None,
     };
-    Some(ticks)
+    Some(seconds)
 }
 
 /// Insert as much of the output as Paper would accept, in menu order.
@@ -1014,13 +1039,31 @@ fn interface_fuel(host: &mut dyn ServerHost, level: LevelRef, to: Position, sour
         if !level.allow_inventory_transfer(host, source, to, &stack) {
             continue;
         }
-        let _ = host.transaction(|host, tx| {
-            let moved = store.insert(host, tx, FUEL, &resource, amount);
-            (input.extract(host, tx, index, &resource, moved) == moved)
-                .then_some(())
-                .ok_or(())
-        });
+        pull_fuel(host, &store, &input, index, &stack);
     }
+}
+
+fn pull_fuel(
+    host: &mut dyn ServerHost,
+    store: &Store,
+    input: &mod_api::Capability<dyn ResourceHandler<ItemResource>>,
+    index: usize,
+    incoming: &ItemStack,
+) -> u32 {
+    let resource = ItemResource::of(incoming);
+    host.transaction(|host, tx| {
+        // ProgrammableAndroid.insertFuel compares new fuel first, ignoring
+        // amount, and rebuilds the combined stack from the incoming metadata.
+        let moved = store.insert_matching(host, FUEL, &resource, incoming.count(), |host, held| {
+            crate::network_runtime::paper_item_similar(host, incoming, held, true)
+                .then(|| host.max_stack_size(incoming.item()))
+                .flatten()
+        });
+        (moved > 0 && input.extract(host, tx, index, &resource, moved) == moved)
+            .then_some(moved)
+            .ok_or(())
+    })
+    .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1823,6 +1866,101 @@ mod tests {
     }
 
     #[test]
+    fn coal_powers_sixteen_steps_and_refilling_does_not_advance_the_script() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:coal").unwrap()])
+            .unwrap();
+        let level = host.level.level();
+        host.level.block_entity(MINER_POS);
+        let mut state = Machine::new(1, Facing::North);
+        state.script = Script::parse("START-WAIT-REPEAT").unwrap();
+        state.paused = false;
+        let coal = Kind::Vanilla("minecraft:coal");
+        replace_slot(&host, &mut state, FUEL, coal.stack(&host, 2)).unwrap();
+        assert!(save(&mut host, MINER_POS, state));
+
+        // Each pass reloads the machine, so persisted steps must never be doubled.
+        for round in 0..=17 {
+            assert!(
+                tick(
+                    &mut host,
+                    level,
+                    MINER_POS,
+                    "PROGRAMMABLE_ANDROID",
+                    &Rolls::default(),
+                    android_mining::GeneratorMode::Keep,
+                    &Butchers::default(),
+                )
+                .is_none()
+            );
+            let state = data(&mut host, level, MINER_POS).unwrap();
+            let step = round % 17;
+            assert_eq!((state.index, state.fuel), (step % 2, (16 - step) as f32));
+            let expected = (round < 17).then(|| coal.stack(&host, 1).unwrap());
+            assert_eq!(slot(&host, &state, FUEL), expected);
+        }
+    }
+
+    #[test]
+    fn refuel_interface_merges_by_paper_identity_and_only_debits_committed_fuel() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse(DEVICE).unwrap()])
+            .unwrap();
+        let level = host.level.level();
+        host.level.block_entity(MINER_POS);
+        let store = Store {
+            level,
+            position: MINER_POS,
+            accessible: true,
+        };
+        let mut old = URANIUM.stack(&host, 60).unwrap();
+        old.apply_components(&Compound::from([(
+            "minecraft:lore".into(),
+            Tag::List(vec![Tag::String("Paper".into())]),
+        )]))
+        .unwrap();
+        for (resident, offered, stock, moved) in [
+            (None, URANIUM, 8, 8),
+            (Some(old.clone()), URANIUM, 8, 4),
+            (Some(old.clone()), NEPTUNIUM, 8, 0),
+            (URANIUM.stack(&host, 64), URANIUM, 8, 0),
+            // A stale source had only two items when four were provisionally inserted.
+            (Some(old), URANIUM, 2, 0),
+        ] {
+            let mut state = Machine::new(1, Facing::North);
+            replace_slot(&host, &mut state, FUEL, resident.clone()).unwrap();
+            assert!(save(&mut host, MINER_POS, state));
+            let incoming = offered.stack(&host, 8).unwrap();
+            let actual = offered.stack(&host, stock);
+            host.level
+                .block_entity(MINING_TARGET)
+                .with_items(1)
+                .items
+                .as_mut()
+                .unwrap()
+                .slots[0] = actual;
+            let source = level
+                .capability(&mut host, &ITEMS, MINING_TARGET, None)
+                .unwrap();
+            assert_eq!(pull_fuel(&mut host, &store, &source, 0, &incoming), moved);
+            assert_eq!(source.amount(&mut host, 0), stock - moved);
+            let expected = if moved == 0 {
+                resident
+            } else {
+                let original = resident.as_ref().map_or(0, ItemStack::count);
+                offered.stack(&host, original + moved)
+            };
+            assert_eq!(store.stack(&mut host, FUEL), expected);
+        }
+    }
+
+    #[test]
     fn liquid_and_nuclear_fuels_accept_only_their_paper_item_id_and_duration() {
         let mut host = mod_api::testing::FakeHost::new();
         host.registries
@@ -1841,7 +1979,7 @@ mod tests {
                 let stack = kind.stack(&host, 1).unwrap();
                 assert_eq!(
                     fuel_ticks(&host, tier, &stack),
-                    Some(duration),
+                    Some(duration * 2),
                     "{}",
                     kind.id()
                 );
@@ -1860,14 +1998,14 @@ mod tests {
             }
         }
         let coal = Kind::Vanilla("minecraft:coal").stack(&host, 1).unwrap();
-        assert_eq!(fuel_ticks(&host, Tier::Solid, &coal), Some(8));
+        assert_eq!(fuel_ticks(&host, Tier::Solid, &coal), Some(16));
         assert_eq!(fuel_ticks(&host, Tier::Liquid, &coal), None);
 
         let mut device = Machine::new(1, Facing::South);
         let lava = Kind::Vanilla("minecraft:lava_bucket").stack(&host, 1);
         replace_slot(&host, &mut device, FUEL, lava).unwrap();
         refill(&host, Tier::Liquid, &mut device).unwrap();
-        assert_eq!(device.fuel, 100.0);
+        assert_eq!(device.fuel, 200.0);
         assert!(slot(&host, &device, FUEL).is_none());
         assert!(
             Kind::Vanilla("minecraft:bucket").matches(&host, &slot(&host, &device, 0).unwrap())

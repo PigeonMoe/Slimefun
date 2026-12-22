@@ -1205,6 +1205,40 @@ fn placed_machine(id: &str, material: &str) -> Option<ElectricMachine> {
     ElectricMachine::for_item(id).filter(|machine| machine.accepts_carrier(material))
 }
 
+// HopperListener tests the source inventory, not the initiator. Check the
+// actual carrier before trusting an attachment from a replaced machine.
+pub(crate) fn blocks_hopper_input(
+    host: &dyn Host,
+    level: LevelRef,
+    source: Position,
+    destination: Position,
+) -> bool {
+    if !level
+        .block(host, source)
+        .is_some_and(|block| block.id(host) == "minecraft:hopper")
+    {
+        return false;
+    }
+    let Some(block) = level.block(host, destination) else {
+        return false;
+    };
+    let material = block.id(host);
+    if !matches!(material.as_str(), "minecraft:furnace" | "minecraft:smoker") {
+        return false;
+    }
+    network_runtime::saved_machine_id(host, level, destination)
+        .and_then(|id| placed_machine(&id, &material))
+        .is_some_and(|machine| {
+            matches!(
+                machine.family,
+                RecipeFamily::Furnace | RecipeFamily::OreGrinder | RecipeFamily::IngotPulverizer
+            ) || matches!(
+                machine.id,
+                "AUTO_BREWER" | "AUTO_DRIER" | "ELECTRIC_SMELTERY" | "ELECTRIC_SMELTERY_2"
+            )
+        })
+}
+
 fn installed_machine(
     host: &mut dyn ServerHost,
     level: LevelRef,

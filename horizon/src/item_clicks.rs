@@ -9,6 +9,18 @@ use mod_api::{
 
 use crate::{factory::experience_collector, items::item_id, medical::HEAVY_CREAM};
 
+// CauldronListener checks CAULDRON. Horizon handles the actual dye
+// removal on WATER_CAULDRON. Use the four entries in leather_armor.json.
+pub(crate) fn protects_armor_color(host: &dyn mod_api::Host, stack: &ItemStack) -> bool {
+    matches!(
+        stack.item().id(host).as_str(),
+        "minecraft:leather_helmet"
+            | "minecraft:leather_chestplate"
+            | "minecraft:leather_leggings"
+            | "minecraft:leather_boots"
+    ) && crate::guide::blocks_vanilla_station(stack)
+}
+
 // Paper's CraftBlockType.isInteractable checks for a useItemOn or
 // useWithoutItem override anywhere in the vanilla block's class hierarchy.
 // It does not depend on the held item, crouching, or whether a menu opens.

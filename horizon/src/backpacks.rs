@@ -391,6 +391,20 @@ fn allowed_contents(host: &dyn Host, stack: &ItemStack) -> bool {
     item_id(stack).is_none_or(|id| tier(&id).is_none() && id != RESTORED_BACKPACK.id())
 }
 
+pub(crate) fn validate_imported_slot(
+    host: &dyn Host,
+    number: u32,
+    slot: usize,
+    stack: &ItemStack,
+) -> Result<(), String> {
+    if !allowed_contents(host, stack) {
+        return Err(format!(
+            "背包 {number} 的第 {slot} 槽包含不可存入背包的物品。"
+        ));
+    }
+    Ok(())
+}
+
 fn append_literal(value: &Tag, output: &mut String, depth: u8) -> Option<()> {
     if depth >= 8 {
         return None;
@@ -994,6 +1008,11 @@ pub(crate) fn visit_snapshot_bags(
         }
         let size = archived_size(row).ok_or("存档中的背包容量无效。")?;
         let slots = decode_archived_slots(host, row, size)?;
+        // Transfer capture and profile-load edits can consume a normalized
+        // Paper bag before its first restore into the live attachment.
+        for (&slot, stack) in &slots {
+            validate_imported_slot(host, id, slot as usize, stack)?;
+        }
         visit(
             host,
             id,

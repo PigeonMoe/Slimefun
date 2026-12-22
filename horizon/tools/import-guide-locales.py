@@ -71,6 +71,7 @@ def main():
             command_pack["fortune-cookie"] = fortunes
         command_pack["actionbar.radiation"] = messages.get("actionbar", {}).get("radiation")
         command_pack["brewing_stand.not-working"] = messages.get("brewing_stand", {}).get("not-working")
+        command_pack["cauldron.no-discoloring"] = messages.get("cauldron", {}).get("no-discoloring")
         gps = messages.get("gps", {})
         command_pack["gps.deathpoint"] = gps.get("deathpoint")
         for key in ("new", "added", "max", "duplicate"):

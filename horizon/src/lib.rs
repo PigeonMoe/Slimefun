@@ -1051,6 +1051,7 @@ impl Hooks for Slimefun {
             [event.source, event.destination]
                 .into_iter()
                 .any(|pos| ancient_altar::is_pedestal(host, level, pos))
+                || factory::blocks_hopper_input(host, level, event.source, event.destination)
         }) {
             Flow::Cancel
         } else {
@@ -1731,6 +1732,19 @@ impl Hooks for Slimefun {
         {
             *event.use_item = TriState::False;
             self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
+        }
+        if *event.use_block != TriState::False
+            && *event.use_item != TriState::False
+            && matches!(clicked_material.as_deref(), Some("minecraft:cauldron" | "minecraft:water_cauldron"))
+            && let Some(held) = event.click.stack
+            && item_clicks::protects_armor_color(host, held)
+        {
+            self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
+            self.guide.tell_use_message(host, player, "cauldron.no-discoloring");
+            *event.use_block = TriState::False;
+            *event.use_item = TriState::False;
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
         }
         if *event.use_item != TriState::False
             && let Some(held) = event.click.stack
@@ -3225,6 +3239,8 @@ mod tests {
             "minecraft:iron_block", "minecraft:smooth_stone_slab", "minecraft:blast_furnace",
             "minecraft:chest", "minecraft:piston", "minecraft:diamond_block",
             "minecraft:player_head", "minecraft:player_wall_head",
+            "minecraft:hopper", "minecraft:furnace", "minecraft:smoker", "minecraft:dropper",
+            "minecraft:cauldron", "minecraft:water_cauldron", "minecraft:lava_cauldron",
         ];
         pub(super) const WORKBENCH: &[([i32; 3], &str)] = &[
             (POS, "minecraft:crafting_table"),
@@ -3538,6 +3554,8 @@ mod tests {
                 [
                     "minecraft:iron_ingot", "minecraft:gold_ingot",
                     "minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(),
+                    "minecraft:leather_boots", "minecraft:leather_chestplate",
+                    "minecraft:leather_helmet", "minecraft:leather_leggings",
                     items::OUTPUT_CHEST.material(), energy_gadgets::MULTIMETER.material(),
                     items::COPPER_WIRE.material(), medical::HEAVY_CREAM.material(),
                     factory::experience_collector::FLASK_OF_KNOWLEDGE.material(),
@@ -3638,6 +3656,95 @@ mod tests {
                 },
             );
             ((flow, result), (use_block, use_item))
+        }
+    }
+
+    #[test]
+    fn hopper_insertion_checks_machine_family_carrier_and_direction() {
+        use click_fixture::POS;
+        const SOURCE: [i32; 3] = [0, 65, 0];
+        const FURNACE: &[([i32; 3], &str)] = &[(SOURCE, "minecraft:hopper"), (POS, "minecraft:furnace")];
+        const SMOKER: &[([i32; 3], &str)] = &[(SOURCE, "minecraft:hopper"), (POS, "minecraft:smoker")];
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let slimefun = Slimefun::default();
+        let mut host = click_world();
+        host.game.level.block_entity(POS);
+        let transfer = |host: &click_fixture::Fixture, source, destination| {
+            slimefun.inventory_move_item(host, &mut mod_api::InventoryMoveItemEvent {
+                source, destination, item: "minecraft:iron_ingot", cancelled: false,
+            })
+        };
+        host.blocks = FURNACE;
+        assert_eq!(transfer(&host, SOURCE, POS), Flow::Continue);
+        for id in [
+            "ELECTRIC_FURNACE", "ELECTRIC_FURNACE_2", "ELECTRIC_FURNACE_3",
+            "ELECTRIC_ORE_GRINDER", "ELECTRIC_ORE_GRINDER_2", "ELECTRIC_ORE_GRINDER_3",
+            "ELECTRIC_INGOT_PULVERIZER", "ELECTRIC_SMELTERY", "ELECTRIC_SMELTERY_2",
+            "AUTO_DRIER", "AUTO_BREWER",
+        ] {
+            let smoker = matches!(id, "AUTO_BREWER" | "AUTO_DRIER");
+            host.saved_network = Some(mod_api::Compound::from([("id".into(), mod_api::Tag::String(id.into()))]));
+            host.blocks = if smoker { SMOKER } else { FURNACE };
+            assert_eq!(transfer(&host, SOURCE, POS), Flow::Cancel, "{id}");
+            assert_eq!(transfer(&host, POS, SOURCE), Flow::Continue, "{id}");
+            host.blocks = if smoker { FURNACE } else { SMOKER };
+            assert_eq!(transfer(&host, SOURCE, POS), Flow::Continue, "{id}");
+            host.blocks = if smoker {
+                &[(SOURCE, "minecraft:chest"), (POS, "minecraft:smoker")]
+            } else {
+                &[(SOURCE, "minecraft:dropper"), (POS, "minecraft:furnace")]
+            };
+            assert_eq!(transfer(&host, SOURCE, POS), Flow::Continue, "{id}");
+        }
+        host.blocks = FURNACE;
+        host.saved_network = Some(mod_api::Compound::from([("id".into(), mod_api::Tag::String("ENHANCED_FURNACE".into()))]));
+        assert_eq!(transfer(&host, SOURCE, POS), Flow::Continue);
+    }
+
+    #[test]
+    fn cauldron_protects_only_slimefun_leather_and_respects_prior_vetoes() {
+        use TriState::{Default, False};
+        use click_fixture::POS;
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let slimefun = Slimefun::default();
+        slimefun.guide.configure_languages(Some(&toml::from_str(
+            "language = 'zh-CN'\nauto-detect-language = false\nchat-prefix = '[SF] '"
+        ).unwrap()));
+        let mut host = click_world();
+        host.game.players.acting = Some(1);
+        host.game.players.get_mut(1).unwrap().persistent_data.insert(
+            "PlayerPersisted".into(),
+            mod_api::Tag::compound([("slimefun:glowstone_armor", mod_api::Tag::Byte(1))]),
+        );
+        for piece in [
+            armor_forge::GLOWSTONE_HELMET, armor_forge::GLOWSTONE_CHESTPLATE,
+            armor_forge::GLOWSTONE_LEGGINGS, armor_forge::GLOWSTONE_BOOTS,
+        ] {
+            let armor = piece.stack(&host, 1).unwrap();
+            let plain = items::Kind::Vanilla(piece.material()).stack(&host, 1).unwrap();
+            for hand in [Hand::Main, Hand::Off] {
+                for blocks in [&[(POS, "minecraft:cauldron")], &[(POS, "minecraft:water_cauldron")]] {
+                    host.blocks = blocks;
+                    assert_eq!(host.block_click(&slimefun, hand, Default, Default, false, Some(&armor)),
+                               ((Flow::Cancel, InteractionResult::Consume), (False, False)));
+                    let text = host.handler_messages.pop().unwrap().plain();
+                    assert!(text.starts_with("[SF] ") && text.contains("洗去 Slimefun 物品的颜色"), "{text}");
+                    for (block, item, cancelled, stack) in [
+                        (Default, Default, false, &plain), (Default, False, false, &armor),
+                        (False, Default, false, &armor), (Default, Default, true, &armor),
+                    ] {
+                        let ((flow, _), _) = host.block_click(&slimefun, hand, block, item, cancelled, Some(stack));
+                        assert_eq!(flow, Flow::Continue);
+                        assert!(host.handler_messages.is_empty());
+                    }
+                }
+                host.blocks = &[(POS, "minecraft:lava_cauldron")];
+                let ((flow, _), _) = host.block_click(&slimefun, hand, Default, Default, false, Some(&armor));
+                assert_eq!(flow, Flow::Continue);
+                assert!(host.handler_messages.is_empty());
+            }
         }
     }
 

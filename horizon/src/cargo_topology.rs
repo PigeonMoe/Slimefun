@@ -598,7 +598,12 @@ fn potion_type(stack: &ItemStack) -> Option<String> {
     Some(key.strip_prefix("minecraft:").unwrap_or(&key).to_owned())
 }
 
-fn similar(host: &dyn ServerHost, a: &ItemStack, b: &ItemStack, check_lore: bool) -> bool {
+pub(crate) fn similar(
+    host: &dyn ServerHost,
+    a: &ItemStack,
+    b: &ItemStack,
+    check_lore: bool,
+) -> bool {
     if a.item() != b.item() {
         return false;
     }

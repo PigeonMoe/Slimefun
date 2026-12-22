@@ -186,7 +186,9 @@ mod tests {
             generation: None,
             paper: BTreeMap::from([(3, true)]),
         };
-        let original = Bags::from([(3, vec![Value::Null; 9])]);
+        let ender = special::ENDER_BACKPACK.stack(&host, 1).unwrap();
+        let mut original = Bags::from([(3, vec![Value::Null; 9])]);
+        original.get_mut(&3).unwrap()[8] = item_action::stack_value(&host, &ender).unwrap();
         let mut edited = original.clone();
         edited.get_mut(&3).unwrap()[7] = json!({"id":"minecraft:diamond","count":2});
         edited.insert(4, vec![Value::Null; 18]);
@@ -199,10 +201,15 @@ mod tests {
             Backpack::from_nbt(&host, data).unwrap()
         };
         assert_eq!(saved(3).slots[&7].count(), 2);
+        assert_eq!(saved(3).slots[&8], ender);
         assert!(saved(3).paper);
         assert_eq!(saved(4).size, 18);
         assert!(!saved(4).paper);
         assert!(snapshot.stage(&mut host, &original, &Bags::new()).is_none());
+        let nested = SMALL_BACKPACK.stack(&host, 1).unwrap();
+        let mut invalid = edited.clone();
+        invalid.get_mut(&3).unwrap()[8] = item_action::stack_value(&host, &nested).unwrap();
+        assert!(snapshot.stage(&mut host, &original, &invalid).is_none());
         for (number, size) in [(3, 18), (4, 10), (5, 9)] {
             let mut invalid = original.clone();
             invalid.insert(number, vec![Value::Null; size]);

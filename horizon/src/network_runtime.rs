@@ -36,7 +36,9 @@ mod energy_store;
 mod cargo_menu;
 #[path = "cargo_topology.rs"]
 mod cargo_topology;
-pub(crate) use cargo_topology::{paper_model_data, paper_text, same_text as same_paper_text};
+pub(crate) use cargo_topology::{
+    paper_model_data, paper_text, same_text as same_paper_text, similar as paper_item_similar,
+};
 #[path = "network_discovery.rs"]
 mod network_discovery;
 #[path = "network_paper_order.rs"]
@@ -1506,23 +1508,28 @@ pub(crate) fn android_interface_at(
         && block_data(host, level, pos).is_some_and(|data| data.id == id)
 }
 
-pub(crate) fn saved_android_interface(
+pub(crate) fn saved_machine_id(
     host: &dyn mod_api::Host,
     level: LevelRef,
     pos: Position,
-) -> bool {
+) -> Option<String> {
     host.block_entity(level, pos)
         .and_then(|entity| {
             host.block_entity_saved_attachment(entity, NETWORK_STATE.namespace, NETWORK_STATE.name)
         })
         .as_ref()
         .and_then(saved_id)
-        .is_some_and(|id| {
-            matches!(
-                id.as_str(),
-                "ANDROID_INTERFACE_ITEMS" | "ANDROID_INTERFACE_FUEL"
-            )
-        })
+}
+
+pub(crate) fn saved_android_interface(
+    host: &dyn mod_api::Host,
+    level: LevelRef,
+    pos: Position,
+) -> bool {
+    matches!(
+        saved_machine_id(host, level, pos).as_deref(),
+        Some("ANDROID_INTERFACE_ITEMS" | "ANDROID_INTERFACE_FUEL")
+    )
 }
 
 pub(crate) fn plate_marker(

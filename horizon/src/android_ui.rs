@@ -34,6 +34,50 @@ enum Screen {
     Library { page: usize, rows: Vec<usize> },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Click {
+    Activate,
+    Delete,
+    Duplicate,
+    Vote(bool),
+}
+
+impl Screen {
+    fn click(&self, event: &MenuClickedEvent) -> Option<(usize, Click)> {
+        if !matches!(event.mode, 0 | 1) || !matches!(event.button, 0 | 1) {
+            return None;
+        }
+        let slot = usize::try_from(event.slot).ok()?;
+        if slot >= 54 || (matches!(self, Self::Main) && PAPER_SLOTS.contains(&slot)) {
+            return None;
+        }
+        let shift = event.mode == 1;
+        let right = event.button == 1;
+        // Paper only assigns special Shift actions to existing instructions
+        // and uploaded scripts. All navigation and picker buttons ignore it.
+        let click = match self {
+            Self::Script(script) if right && (1..script.tokens().len() - 1).contains(&slot) => {
+                if shift {
+                    Click::Duplicate
+                } else {
+                    Click::Delete
+                }
+            }
+            Self::Library { rows, .. } if slot < rows.len() => {
+                if shift {
+                    Click::Vote(!right)
+                } else if right {
+                    return None;
+                } else {
+                    Click::Activate
+                }
+            }
+            _ => Click::Activate,
+        };
+        Some((slot, click))
+    }
+}
+
 #[derive(Clone)]
 struct View {
     anchor: Anchor,
@@ -207,9 +251,6 @@ impl Menus {
     }
 
     pub fn clicked(&self, host: &mut dyn ServerHost, event: &MenuClickedEvent) {
-        if !matches!(event.mode, 0 | 1) || !matches!(event.button, 0 | 1) {
-            return;
-        }
         let Some(view) = self
             .views
             .lock()
@@ -218,6 +259,9 @@ impl Menus {
             .cloned()
             .filter(|view| view.window == event.window)
         else {
+            return;
+        };
+        let Some((slot, click)) = view.screen.click(event) else {
             return;
         };
         let Some(player) = host.player(event.uuid) else {
@@ -241,15 +285,10 @@ impl Menus {
             host.close_menu(event.uuid);
             return;
         };
-        let Ok(slot) = usize::try_from(event.slot) else {
-            return;
-        };
-        let shift = event.mode == 1;
-        let right = event.button == 1;
         let mut changed = false;
         let mut pause_notice = None;
         let next = match view.screen {
-            Screen::Main if !shift => match slot {
+            Screen::Main => match slot {
                 15 => {
                     machine.paused = false;
                     save_or_close(
@@ -281,7 +320,7 @@ impl Menus {
                 }
                 _ => return,
             },
-            Screen::Memory if !shift => match slot {
+            Screen::Memory => match slot {
                 1 => Screen::Script(machine.script.clone()),
                 3 => Screen::Script(Script::default()),
                 5 => library_screen(0),
@@ -295,16 +334,16 @@ impl Menus {
                     Screen::Main
                 } else if slot > last {
                     return;
-                } else if slot == last {
+                } else if click == Click::Activate {
                     Screen::Choices {
                         script,
                         index: slot,
                     }
-                } else if right {
-                    let edited = if shift {
-                        script.duplicate(slot)
-                    } else {
-                        script.edit(slot, None)
+                } else {
+                    let edited = match click {
+                        Click::Duplicate => script.duplicate(slot),
+                        Click::Delete => script.edit(slot, None),
+                        _ => return,
                     };
                     if edited.is_none() {
                         return;
@@ -312,16 +351,9 @@ impl Menus {
                     machine.script = script.clone();
                     changed = true;
                     Screen::Script(script)
-                } else if !shift {
-                    Screen::Choices {
-                        script,
-                        index: slot,
-                    }
-                } else {
-                    return;
                 }
             }
-            Screen::Choices { mut script, index } if !shift => {
+            Screen::Choices { mut script, index } => {
                 let instruction = if slot == 9 {
                     None
                 } else {
@@ -342,7 +374,7 @@ impl Menus {
             }
             Screen::Library { page, rows } => {
                 let next = match slot {
-                    46 | 50 if !shift => {
+                    46 | 50 => {
                         let entries = match self.library.load(host) {
                             Ok(entries) => entries,
                             Err(error) => {
@@ -358,7 +390,7 @@ impl Menus {
                         };
                         library_screen(next)
                     }
-                    48 if !shift => {
+                    48 => {
                         let entries = match self.library.load(host) {
                             Ok(entries) => entries,
                             Err(error) => {
@@ -386,17 +418,14 @@ impl Menus {
                         );
                         return;
                     }
-                    53 if !shift => Screen::Memory,
+                    53 => Screen::Memory,
                     _ => {
                         let Some(&id) = rows.get(slot) else {
                             return;
                         };
-                        if !shift && right {
-                            return;
-                        }
                         let result = self.library.update(host, |host, entries| {
-                            if shift {
-                                entries.rate(id, event.uuid, !right)?;
+                            if let Click::Vote(positive) = click {
+                                entries.rate(id, event.uuid, positive)?;
                                 Ok(Screen::Library { page, rows })
                             } else {
                                 if machine.script != view.saved {
@@ -424,7 +453,6 @@ impl Menus {
                 self.open(host, player, view.anchor, next);
                 return;
             }
-            _ => return,
         };
         if changed {
             if !matches!(next, Screen::Memory)
@@ -846,3 +874,83 @@ const SKINS: &[(&str, HeadTexture)] = &[
         },
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_activates_android_controls_and_leaves_inventory_slots_to_the_host() {
+        let script = Script::parse("START-WAIT-REPEAT").unwrap();
+        let choices = Screen::Choices {
+            script: script.clone(),
+            index: 1,
+        };
+        let library = Screen::Library {
+            page: 0,
+            rows: (0..PAGE_SIZE).collect(),
+        };
+        for mode in [0, 1] {
+            for button in [0, 1] {
+                let event = |slot| MenuClickedEvent {
+                    uuid: 1,
+                    window: 2,
+                    slot,
+                    button,
+                    mode,
+                };
+                for (screen, slots) in [
+                    (&Screen::Main, &[15, 16, 17][..]),
+                    (&Screen::Memory, &[1, 3, 5, 8]),
+                    (&Screen::Script(script.clone()), &[0, 2, 3]),
+                    (&choices, &[9, 10]),
+                    (&library, &[46, 48, 50, 53]),
+                ] {
+                    for &slot in slots {
+                        assert_eq!(
+                            screen.click(&event(slot)),
+                            Some((slot as usize, Click::Activate))
+                        );
+                    }
+                }
+                for slot in PAPER_SLOTS
+                    .map(|slot| slot as i32)
+                    .into_iter()
+                    .chain([-999, 54, 89])
+                {
+                    assert_eq!(Screen::Main.click(&event(slot)), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_existing_instructions_and_library_entries_have_special_shift_actions() {
+        let script = Screen::Script(Script::parse("START-WAIT-REPEAT").unwrap());
+        let library = Screen::Library {
+            page: 0,
+            rows: vec![17, 42],
+        };
+        for (mode, button, instruction, entry) in [
+            (0, 0, Some(Click::Activate), Some(Click::Activate)),
+            (1, 0, Some(Click::Activate), Some(Click::Vote(true))),
+            (0, 1, Some(Click::Delete), None),
+            (1, 1, Some(Click::Duplicate), Some(Click::Vote(false))),
+            (1, 2, None, None),
+            (2, 0, None, None),
+            (4, 1, None, None),
+            (5, 0, None, None),
+            (6, 0, None, None),
+        ] {
+            let event = MenuClickedEvent {
+                uuid: 1,
+                window: 2,
+                slot: 1,
+                button,
+                mode,
+            };
+            assert_eq!(script.click(&event), instruction.map(|click| (1, click)));
+            assert_eq!(library.click(&event), entry.map(|click| (1, click)));
+        }
+    }
+}
