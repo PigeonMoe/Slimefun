@@ -1680,7 +1680,12 @@ fn ritual_recipe(
         .chain(crate::soulbound_gear::ALTAR_RECIPES)
         .find(|recipe| {
             crate::availability::recipe_registered(tickers, recipe.output.kind)
-                && recipe.inputs[4].is_some_and(|kind| kind.matches_ingredient(host, catalyst))
+                && recipe.inputs[4].is_some_and(|kind| {
+                    // AncientAltarListener ignores the broken spawner's lore because
+                    // the drop names the actual mob in place of the template's <Type>.
+                    let check_lore = kind != crate::spawner_repair::BROKEN_SPAWNER;
+                    kind.matches_recipe_item(host, catalyst, check_lore)
+                })
                 && (0..8).any(|rotation| {
                     PEDESTAL_PATTERN.iter().enumerate().all(|(offset, &cell)| {
                         recipe.inputs[cell]
@@ -2104,6 +2109,126 @@ mod tests {
             .parse()
             .unwrap();
         assert!(paper_ingredient(&host, ANCIENT_PEDESTAL, &wrong).is_err());
+    }
+
+    fn old_spawner(host: &crate::hand_machine::craft_tests::CraftHost, line: Tag) -> ItemStack {
+        let mut stack = host.stock("minecraft:spawner", 1);
+        stack
+            .set_components(Compound::from([
+                (
+                    "minecraft:custom_name".into(),
+                    text("Broken Spawner", "red", false),
+                ),
+                (
+                    "minecraft:lore".into(),
+                    Tag::List(vec![
+                        line,
+                        text(
+                            "Fractured, must be repaired in an Ancient Altar",
+                            "red",
+                            false,
+                        ),
+                    ]),
+                ),
+            ]))
+            .unwrap();
+        stack
+    }
+
+    #[test]
+    fn altar_accepts_legacy_spawner_types_only_with_the_repair_ring() {
+        use crate::spawner_repair::{ALTAR, BROKEN_SPAWNER, REINFORCED_SPAWNER};
+
+        let host = crate::hand_machine::craft_tests::CraftHost::new("minecraft:oak_log", None);
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut ring =
+            PEDESTAL_PATTERN.map(|cell| ALTAR.inputs[cell].unwrap().stack(&host, 1).unwrap());
+        let old = old_spawner(&host, Tag::String("§7Type: §bCave Spider".into()));
+        assert!(!BROKEN_SPAWNER.matches_ingredient(&host, &old));
+        let tagged = BROKEN_SPAWNER.stack(&host, 1).unwrap();
+        for _ in 0..8 {
+            for catalyst in [&old, &tagged] {
+                let recipe = ritual_recipe(&host, catalyst, &ring).unwrap();
+                assert_eq!(recipe.output.kind, REINFORCED_SPAWNER);
+                assert_eq!(recipe.output.count, 1);
+            }
+            ring.rotate_left(1);
+        }
+        ring[0] = host.stock("minecraft:diamond", 1);
+        assert!(ritual_recipe(&host, &old, &ring).is_none());
+    }
+
+    #[test]
+    fn legacy_spawner_repair_keeps_the_species_from_mixed_nbt_lore() {
+        use crate::spawner_repair::{REINFORCED_SPAWNER, repair};
+
+        let host = crate::hand_machine::craft_tests::CraftHost::new("minecraft:oak_log", None);
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let line = Tag::String("§7Type: §bCave Spider".into());
+        for (line, expected) in [
+            (line.clone(), "minecraft:cave_spider"),
+            (Tag::compound([("", line)]), "minecraft:cave_spider"),
+            (Tag::String("Type: <Type>".into()), "minecraft:pig"),
+        ] {
+            let old = old_spawner(&host, line);
+            let repaired = repair(&host, &old).unwrap();
+            assert!(REINFORCED_SPAWNER.matches(&host, &repaired));
+            let saved = repaired.to_nbt(&host).unwrap();
+            let restored = ItemStack::from_nbt(&host, &saved).unwrap();
+            let parts = restored.components().unwrap().as_nbt();
+            assert_eq!(
+                parts
+                    .get(&"minecraft:block_entity_data".into())
+                    .and_then(|data| data.get("SpawnData"))
+                    .and_then(|spawn| spawn.get("entity"))
+                    .and_then(|entity| entity.get("id")),
+                Some(&Tag::String(expected.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_spawner_match_rejects_conflicting_identity_and_name_only_items() {
+        use crate::spawner_repair::ALTAR;
+
+        let host = crate::hand_machine::craft_tests::CraftHost::new("minecraft:oak_log", None);
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let ring = PEDESTAL_PATTERN.map(|cell| ALTAR.inputs[cell].unwrap().stack(&host, 1).unwrap());
+        let old = old_spawner(&host, Tag::String("Type: Zombie".into()));
+        let parts = old.components().unwrap().as_nbt();
+        let mut wrong = host.stock("minecraft:diamond", 1);
+        wrong.set_components(parts.clone()).unwrap();
+        assert!(ritual_recipe(&host, &wrong, &ring).is_none());
+        for (field, value) in [
+            ("minecraft:custom_name", text("Spawner", "red", false)),
+            ("minecraft:lore", Tag::List(vec![])),
+            ("minecraft:custom_model_data", Tag::Int(42)),
+            (
+                "minecraft:custom_data",
+                crate::items::paper_item_data("REINFORCED_SPAWNER"),
+            ),
+            (
+                "minecraft:custom_data",
+                Tag::compound([(
+                    "PublicBukkitValues",
+                    Tag::compound([(crate::items::ID_KEY, Tag::Int(1))]),
+                )]),
+            ),
+        ] {
+            let mut wrong = old.clone();
+            wrong
+                .apply_components(&Compound::from([(field.into(), value)]))
+                .unwrap();
+            assert!(ritual_recipe(&host, &wrong, &ring).is_none(), "{field}");
+        }
+        let mut renamed = host.stock("minecraft:spawner", 1);
+        renamed
+            .set_components(Compound::from([(
+                "minecraft:custom_name".into(),
+                text("Broken Spawner", "red", false),
+            )]))
+            .unwrap();
+        assert!(ritual_recipe(&host, &renamed, &ring).is_none());
     }
 
     #[test]

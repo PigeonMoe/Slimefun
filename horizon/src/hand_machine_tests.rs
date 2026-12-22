@@ -604,6 +604,13 @@ impl CraftHost {
                 }))
                 .chain(WASHER_DUSTS.iter().map(|kind| kind.material()))
                 .chain(
+                    crate::spawner_repair::ALTAR
+                        .inputs
+                        .into_iter()
+                        .flatten()
+                        .map(crate::items::Kind::material),
+                )
+                .chain(
                     crate::recipes::paper_smeltery_recipes()
                         .iter()
                         .flat_map(|recipe| {

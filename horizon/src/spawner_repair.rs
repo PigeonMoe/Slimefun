@@ -149,6 +149,7 @@ pub(crate) fn decorate(id: &str, components: &mut Compound) {
 }
 
 fn text_value(node: &Tag, literal: &mut String) {
+    let node = crate::network_runtime::unwrap_list_item(node);
     match node {
         Tag::String(value) => literal.push_str(&value.to_string_lossy()),
         Tag::List(nodes) => {
