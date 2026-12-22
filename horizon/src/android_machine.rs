@@ -607,13 +607,16 @@ fn fuel_duration(
     Some(seconds * 2)
 }
 
-fn matches_fuel(host: &dyn ServerHost, fuel: Kind, stack: &ItemStack) -> bool {
+pub(crate) fn matches_fuel(host: &dyn ServerHost, fuel: Kind, stack: &ItemStack) -> bool {
     // MachineFuel.test uses SlimefunUtils.isItemSimilar with lore enabled.
     // This also recognizes a legacy radioactive fuel with no modern item ID.
-    if !matches!(fuel.id(), "BUCKET_OF_OIL" | "BUCKET_OF_FUEL") {
+    if !matches!(
+        fuel.id(),
+        "BUCKET_OF_OIL" | "BUCKET_OF_FUEL" | "REACTOR_COLLANT_CELL" | "NETHER_ICE_COOLANT_CELL"
+    ) {
         return fuel.matches_ingredient(host, stack);
     }
-    // The two liquid heads have no lore. Require the original texture as well
+    // Liquid fuel and coolant heads have no lore. Require the original texture as well
     // as Paper's display metadata, never a retitled head or a conflicting ID.
     if fuel.matches(host, stack) {
         return true;

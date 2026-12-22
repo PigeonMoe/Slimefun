@@ -14,6 +14,7 @@ use super::{
     max_stack, paper_progress_item, place, save, stack_in, write_stack,
 };
 use crate::{
+    android_machine::matches_fuel,
     elemental_staves::LAVA_CRYSTAL,
     heated_pressure::{BOOSTED_URANIUM, NETHER_ICE_COOLANT_CELL, PLUTONIUM, URANIUM},
     hologram_projector::{colored_lore, plain_label},
@@ -178,6 +179,8 @@ fn port_storage(level: LevelRef, pos: Position) -> Storage {
 }
 
 pub(crate) fn coolant(host: &dyn Host, stack: &ItemStack) -> bool {
+    // ReactorAccessPort routes cargo by SlimefunItem identity. The reactor's
+    // own coolant and fuel checks below use isItemSimilar instead.
     [REACTOR_COLLANT_CELL, NETHER_ICE_COOLANT_CELL]
         .iter()
         .any(|item| item.matches(host, stack))
@@ -860,16 +863,14 @@ fn select_water(
 }
 
 fn next_fuel(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     data: &Compound,
     spec: &Reactor,
 ) -> Option<(usize, usize, ItemStack)> {
     spec.fuels.iter().enumerate().find_map(|(index, fuel)| {
         (0..OUTPUT).find_map(|slot| {
             let stack = stack_in(host, data, slot)?;
-            fuel.kind
-                .matches(host, &stack)
-                .then_some((index, slot, stack))
+            matches_fuel(host, fuel.kind, &stack).then_some((index, slot, stack))
         })
     })
 }
@@ -1418,7 +1419,7 @@ fn advance_cold(
         }
         let coolant = COOLANT_SLOTS.into_iter().find_map(|slot| {
             stack_in(host, &data, slot)
-                .filter(|stack| spec.coolant.matches(host, stack))
+                .filter(|stack| matches_fuel(host, spec.coolant, stack))
                 .map(|stack| (slot, stack))
         });
         let Some((slot, stack)) = coolant else {
@@ -1630,7 +1631,7 @@ pub(crate) fn poll(
         let data = data_at(host, storage).ok_or(())?;
         let coolant = COOLANT_SLOTS.into_iter().find_map(|slot| {
             stack_in(host, &data, slot)
-                .filter(|stack| spec.coolant.matches(host, stack))
+                .filter(|stack| matches_fuel(host, spec.coolant, stack))
                 .map(|stack| (slot, stack))
         });
         if let Some((slot, stack)) = coolant {
@@ -1683,7 +1684,7 @@ fn restock_candidate(
         if !spec
             .fuels
             .iter()
-            .any(|fuel| fuel.kind.matches(host, &stack))
+            .any(|fuel| matches_fuel(host, fuel.kind, &stack))
         {
             return None;
         }
@@ -1706,7 +1707,7 @@ fn restock_coolant(
     let data = data_at(host, port).ok_or(())?;
     for slot in COOLANT_SLOTS {
         if let Some(stack) =
-            stack_in(host, &data, slot).filter(|stack| coolant.matches(host, stack))
+            stack_in(host, &data, slot).filter(|stack| matches_fuel(host, coolant, stack))
         {
             move_stack(host, tx, port, reactor, slot, &COOLANT_SLOTS, &stack)?;
         }
@@ -1772,6 +1773,73 @@ mod tests {
         let rolls = Rolls::default();
         rolls.next_from(8, || Some(LegacyRandom::new(seed))).unwrap();
         rolls
+    }
+
+    #[test]
+    fn reactors_consume_only_verified_legacy_coolant_and_never_route_it_as_a_tagged_cell() {
+        for spec in [&NUCLEAR, &NETHER] {
+            let mut host = FakeHost::new();
+            host.registries
+                .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+                .unwrap();
+            let pos = [9, 64, 7];
+            let level = host.level.level();
+            host.level.block_entity(pos);
+            crate::network_runtime::Networks::default().bind_fixture_node(
+                &mut host,
+                level,
+                pos,
+                spec.item.id(),
+                &toml::Table::new(),
+                true,
+            );
+            let core = storage(level, pos, spec);
+            let mut cell = spec
+                .coolant
+                .guide_stack(&host, 2, crate::guide::Language::ENGLISH)
+                .unwrap();
+            assert!(coolant(&host, &cell));
+            let mut legacy = cell.components().unwrap().as_nbt().clone();
+            legacy.remove(&"minecraft:custom_data".into());
+            let mut no_profile = legacy.clone();
+            no_profile.remove(&"minecraft:profile".into());
+            let mut conflict = legacy.clone();
+            conflict.insert(
+                "minecraft:custom_data".into(),
+                crate::items::paper_item_data("BATTERY"),
+            );
+            cell.set_components(legacy).unwrap();
+            assert!(!coolant(&host, &cell));
+            let mut menu = Compound::new();
+            let mut invalid = Vec::new();
+            for (slot, parts) in [(3, no_profile), (4, conflict)] {
+                let mut stack = cell.clone();
+                stack.set_components(parts).unwrap();
+                assert!(write_stack(&host, &mut menu, slot, Some(stack.clone())));
+                invalid.push((slot, stack));
+            }
+            assert!(write_stack(&host, &mut menu, 5, Some(cell.clone())));
+            Operation {
+                fuel_index: 0,
+                progress: COOLANT_DURATION - 1,
+                missing_water: false,
+                pending_water: false,
+                last_cold_round: None,
+            }
+            .store(&mut menu);
+            assert!(save(&mut host, core, menu));
+            let result = host
+                .transaction(|state, _| advance_cold(state, level, pos, spec, 0, 1, 100, None))
+                .unwrap()
+                .unwrap();
+            assert!(!result.melt);
+            assert_eq!(result.energy, spec.generation);
+            let after = data_at(&mut host, core).unwrap();
+            for (slot, stack) in invalid {
+                assert_eq!(stack_in(&host, &after, slot), Some(stack));
+            }
+            assert_eq!(stack_in(&host, &after, 5), cell.shrink(1));
+        }
     }
 
     #[test]

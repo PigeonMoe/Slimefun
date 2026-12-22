@@ -303,6 +303,10 @@ SERVER_SETTINGS = {
     "options": {
         "chat-prefix": str, "language": str, "enable-translations": bool,
         "auto-detect-language": bool, "enable-armor-effects": bool,
+        # As in Paper, armor tasks multiply these seconds by 20 at runtime.
+        # SolarHelmetTask uses the same armor setting directly as a tick count.
+        "armor-update-interval": (1, JAVA_INT_MAX),
+        "rainbow-armor-update-interval": (1, JAVA_INT_MAX),
         "enable-radiation": bool,
         "radiation-update-interval": (1, JAVA_INT_MAX // TICKS_PER_SECOND - 1),
         "radiation-grace-period": (0, JAVA_INT_MAX),
@@ -335,22 +339,10 @@ def server_settings_fragment(config):
     }))
     lines.extend(setting_lines(settings, config, {"research-ranks": list}))
     sections = ["\n".join(lines)] if lines else []
-    armor = {}
-    maximum_armor_interval = JAVA_INT_MAX // TICKS_PER_SECOND
-    for key in ("armor-update-interval", "rainbow-armor-update-interval"):
-        if key in options:
-            interval = options[key]
-            if type(interval) is not int or not 1 <= interval <= maximum_armor_interval:
-                raise ValueError(f"{config}.options.{key} must be an integer in 1..{maximum_armor_interval}.")
-            armor[key] = interval * TICKS_PER_SECOND
     for section, fields in SERVER_SETTINGS.items():
         lines = list(setting_lines(settings_table(settings, section, config), f"{config}.{section}", fields))
-        if section == "options":
-            lines.extend(f"{key} = {interval}" for key, interval in armor.items())
         if lines:
             sections.append("\n".join((f"[{section}]", *lines)))
-    if "armor-update-interval" in armor:
-        sections.append(f'[solar-helmet]\narmor-update-interval = {options["armor-update-interval"]}')
     return "\n\n".join(sections) + "\n" if sections else None
 
 

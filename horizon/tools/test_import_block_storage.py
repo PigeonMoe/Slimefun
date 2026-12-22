@@ -393,6 +393,22 @@ another-addon:
                 "solar-helmet": data["SOLAR_HELMET"],
             })
 
+    def test_armor_intervals_reach_the_runtime_once_without_shadowing_the_solar_helmet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yml"
+            for options in [
+                {"armor-update-interval": 10, "rainbow-armor-update-interval": 3},
+                {"armor-update-interval": 1},
+                {"rainbow-armor-update-interval": 7},
+                {"armor-update-interval": 2147483647, "rainbow-armor-update-interval": 2147483647},
+            ]:
+                with self.subTest(options=options):
+                    config.write_text(yaml.safe_dump({"options": options}))
+                    fragment = IMPORT.server_settings_fragment(config)
+                    self.assertEqual(tomllib.loads(fragment), {"options": options})
+                    combined = tomllib.loads(fragment + "\n[solar-helmet]\ncharge-amount = 0.125\n")
+                    self.assertEqual(combined["solar-helmet"], {"charge-amount": 0.125})
+
     def test_server_config_fragments_keep_paper_clock_units_and_leave_sources_and_live_config_intact(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -444,12 +460,11 @@ another-addon:
                 "research-ranks": data["research-ranks"],
                 "options": {
                     "chat-prefix": "&a旧服", "language": "zh-CN", "enable-translations": True,
-                    "auto-detect-language": False, "armor-update-interval": 220,
-                    "rainbow-armor-update-interval": 140, "enable-radiation": True,
+                    "auto-detect-language": False, "armor-update-interval": 11,
+                    "rainbow-armor-update-interval": 7, "enable-radiation": True,
                     "radiation-update-interval": 3, "radiation-grace-period": 15,
                     "drop-excess-sf-give-items": True, "drop-block-creative": False,
                 },
-                "solar-helmet": {"armor-update-interval": 11},
                 "guide": data["guide"], "researches": data["researches"],
                 "URID": {"enable-tickers": False, "custom-ticker-delay": 18},
                 "networks": data["networks"], "talismans": data["talismans"],
@@ -489,7 +504,7 @@ another-addon:
             config = root / "paper.yml"
             for option, payload, diagnostic in (
                 ("--server-config", {"options": {"armor-update-interval": 0}}, "armor-update-interval"),
-                ("--server-config", {"options": {"armor-update-interval": 2147483647}}, "armor-update-interval"),
+                ("--server-config", {"options": {"armor-update-interval": 2147483648}}, "armor-update-interval"),
                 ("--server-config", {"networks": {"max-size": False}}, "networks.max-size"),
                 ("--server-config", {"guide": []}, "guide must be a mapping"),
                 ("--item-config", {"INDUSTRIAL_MINER": {"can-mine-deepslate-ores": "false"}},

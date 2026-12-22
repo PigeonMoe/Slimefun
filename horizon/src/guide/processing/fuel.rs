@@ -23,7 +23,7 @@ pub(super) fn entries(host: &dyn Host, id: &str, registered: Option<&TagFuels>) 
             .fuel_inputs(host, tags)
             .into_iter()
             .filter_map(|fuel| {
-                let ticks = generator.fuel(host, tags, &fuel)?.ticks;
+                let ticks = generator.preview_fuel(host, tags, &fuel)?.ticks;
                 Some(generator_lore(fuel, generator.production, ticks))
             })
             .collect();

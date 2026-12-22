@@ -5,7 +5,7 @@ use mod_api::{
 };
 
 use super::{
-    COOLANT_SLOTS, FUEL_SLOTS, OUTPUT, REACTOR_ACCESS_PORT, Reactor, Storage, plan_push,
+    COOLANT_SLOTS, FUEL_SLOTS, OUTPUT, REACTOR_ACCESS_PORT, Reactor, Storage, matches_fuel, plan_push,
     port_storage, restock_candidate, stack_in, write_stack,
 };
 use crate::{
@@ -99,7 +99,8 @@ impl<'a> LinkedPort<'a> {
     ) -> Result<(), ()> {
         for slot in COOLANT_SLOTS {
             if let Some(stack) =
-                stack_in(host, &self.inventory, slot).filter(|stack| coolant.matches(host, stack))
+                stack_in(host, &self.inventory, slot)
+                    .filter(|stack| matches_fuel(host, coolant, stack))
             {
                 self.move_stack(
                     host,
@@ -336,6 +337,74 @@ mod tests {
         operation.progress = progress;
         operation.store(&mut menu);
         assert!(save(host, storage, menu));
+    }
+
+    #[test]
+    fn legacy_access_port_supplies_radioactive_fuel_and_only_the_correct_coolant_once() {
+        for (kind, ticks) in [
+            (URANIUM, 2400),
+            (NEPTUNIUM, 1200),
+            (crate::heated_pressure::BOOSTED_URANIUM, 3000),
+        ] {
+            let mut host = setup();
+            let level = host.level.level();
+            let core = storage(level, CORE, &NUCLEAR);
+            let port = port_storage(level, PORT);
+            let legacy = |kind: Kind| {
+                let mut stack = kind
+                    .guide_stack(&host, 2, crate::guide::Language::ENGLISH)
+                    .unwrap();
+                let mut patch = stack.components().unwrap().as_nbt().clone();
+                patch.remove(&"minecraft:custom_data".into());
+                stack.set_components(patch).unwrap();
+                stack
+            };
+            let fuel = legacy(kind);
+            let coolant = legacy(REACTOR_COLLANT_CELL);
+            let wrong = legacy(crate::heated_pressure::NETHER_ICE_COOLANT_CELL);
+            let mut inventory = Compound::new();
+            for (slot, stack) in [(0, &fuel), (3, &wrong), (4, &coolant)] {
+                assert!(write_stack(
+                    &host,
+                    &mut inventory,
+                    slot,
+                    Some(stack.clone())
+                ));
+            }
+            assert!(save(&mut host, port, inventory));
+            let mut allow = |_: &dyn Host,
+                             from: &InventoryTransferEndpoint,
+                             to: &InventoryTransferEndpoint,
+                             _: &ItemStack| {
+                assert_eq!((from.position, to.position), (PORT, CORE));
+                Ok(true)
+            };
+            let mut poll = |host: &mut FakeHost, at| {
+                let mut linked = link(host, &mut allow);
+                round(host, at, &mut linked).unwrap()
+            };
+            assert_eq!(poll(&mut host, 149).energy, 0);
+            let stocked = data_at(&mut host, core).unwrap();
+            assert_eq!(stack_in(&host, &stocked, 0), Some(fuel.clone()));
+            assert_eq!(progress(&stocked, &NUCLEAR), None);
+            assert_eq!(poll(&mut host, 159).energy, 0);
+            let started = data_at(&mut host, core).unwrap();
+            assert_eq!(progress(&started, &NUCLEAR), Some((0, ticks)));
+            assert_eq!(stack_in(&host, &started, 0), fuel.shrink(1));
+            set_progress(&mut host, 49);
+            let cooled = poll(&mut host, 659);
+            assert_eq!(cooled.energy, 250);
+            assert!(!cooled.melt);
+            let after = data_at(&mut host, core).unwrap();
+            assert_eq!(progress(&after, &NUCLEAR), Some((50, ticks)));
+            assert_eq!(stack_in(&host, &after, 3), coolant.shrink(1));
+            let left = data_at(&mut host, port).unwrap();
+            assert_eq!(stack_in(&host, &left, 3), Some(wrong));
+            assert!(stack_in(&host, &left, 0).is_none());
+            assert!(stack_in(&host, &left, 4).is_none());
+            assert_eq!(poll(&mut host, 659).energy, 0);
+            assert_eq!(data_at(&mut host, core), Some(after));
+        }
     }
 
     #[test]

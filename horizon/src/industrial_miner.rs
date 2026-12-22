@@ -199,7 +199,10 @@ impl MinerChest {
             .find_map(|slot| {
                 let resource = self.handler.resource(host, slot)?;
                 let stack = resource.to_stack(1)?;
-                fuel_value(host, &stack, advanced).map(|fuel| (slot, resource, fuel))
+                let fuel = fuel_duration(host, &stack, advanced, |kind| {
+                    crate::android_machine::matches_fuel(host, kind, &stack)
+                })?;
+                Some((slot, resource, fuel))
             })
             .ok_or(Stopped::NoFuel)?;
         if self.handler.extract(host, tx, slot, &resource, 1) != 1 {
@@ -682,6 +685,15 @@ fn structure(host: &dyn Host, level: LevelRef, origin: Pos) -> Option<(bool, [Po
 }
 
 pub(crate) fn fuel_value(host: &dyn Host, stack: &ItemStack, advanced: bool) -> Option<u32> {
+    fuel_duration(host, stack, advanced, |kind| kind.matches(host, stack))
+}
+
+fn fuel_duration(
+    host: &dyn Host,
+    stack: &ItemStack,
+    advanced: bool,
+    matches: impl Fn(Kind) -> bool,
+) -> Option<u32> {
     let name = stack.item().id(host);
     let seconds = if advanced {
         [
@@ -690,7 +702,7 @@ pub(crate) fn fuel_value(host: &dyn Host, stack: &ItemStack, advanced: bool) -> 
             (BUCKET_OF_FUEL, 128),
         ]
         .into_iter()
-        .find_map(|(kind, value)| kind.matches(host, stack).then_some(value))
+        .find_map(|(kind, value)| matches(kind).then_some(value))
     } else if stack.components().is_some() || stack.damage_component().is_some() {
         // Basic MachineFuel entries are plain vanilla items, including the logs tag.
         None
@@ -976,6 +988,91 @@ mod tests {
                 Err(Stopped::PistonBlocked),
                 "{id} facing={facing:?} type={kind:?}"
             );
+        }
+    }
+
+    #[test]
+    fn advanced_miner_uses_verified_legacy_fuel_without_spending_it_on_a_refused_break() {
+        use mod_api::{
+            __private::{ModPhase, PhaseOwner},
+            testing::FakeHost,
+        };
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        for (fuel, ticks) in [(BUCKET_OF_OIL, 128), (BUCKET_OF_FUEL, 256)] {
+            let mut host = FakeHost::new();
+            let level = host.level.level();
+            let pos = [0, 65, 0];
+            let bucket = Kind::Vanilla("minecraft:bucket");
+            let ore = Kind::Vanilla("minecraft:iron_ore");
+            host.registries
+                .resolve_items(
+                    [fuel, bucket, ore, Kind::Vanilla("minecraft:lava_bucket")]
+                        .map(|kind| Identifier::parse(kind.material()).unwrap()),
+                )
+                .unwrap();
+            let product = ore.stack(&host, 1).unwrap();
+            let mut legacy = fuel
+                .guide_stack(&host, 2, crate::guide::Language::ENGLISH)
+                .unwrap();
+            let mut parts = legacy.components().unwrap().as_nbt().clone();
+            parts.remove(&"minecraft:custom_data".into());
+            legacy.set_components(parts.clone()).unwrap();
+            let mut foreign = legacy.clone();
+            let mut other = parts.clone();
+            other.insert(
+                "minecraft:custom_data".into(),
+                crate::items::paper_item_data("BATTERY"),
+            );
+            foreign.set_components(other).unwrap();
+            let mut named = legacy.clone();
+            parts.remove(&"minecraft:profile".into());
+            named.set_components(parts).unwrap();
+            let stored = &mut host
+                .level
+                .block_entity(pos)
+                .with_items(27)
+                .items
+                .as_mut()
+                .unwrap()
+                .slots;
+            stored[0] = Some(foreign);
+            stored[1] = Some(named);
+            stored[2] = Some(legacy.clone());
+            let mut expected = stored.clone();
+            let chest = MinerChest {
+                level,
+                pos,
+                handler: level.capability(&mut host, &ITEMS, pos, None).unwrap(),
+                slots: 0..27,
+            };
+            let snapshot = |host: &FakeHost| {
+                host.level
+                    .block_entity_at(pos)
+                    .unwrap()
+                    .items
+                    .as_ref()
+                    .unwrap()
+                    .slots
+                    .clone()
+            };
+            assert_eq!(chest.consume_fuel(&mut host, false), Err(Stopped::NoFuel));
+            assert_eq!(
+                chest.mine(&mut host, true, 0, &product, |_| Err(Stopped::Denied)),
+                Err(Stopped::Denied)
+            );
+            assert_eq!(snapshot(&host), expected);
+            assert_eq!(
+                chest.mine(&mut host, true, 0, &product, |_| Ok(())),
+                Ok(ticks - 1)
+            );
+            expected[2] = legacy.shrink(1);
+            expected[3] = bucket.stack(&host, 1);
+            expected[4] = Some(product);
+            assert_eq!(snapshot(&host), expected);
+            assert_eq!(chest.consume_fuel(&mut host, true), Ok(ticks));
+            assert_eq!(chest.consume_fuel(&mut host, true), Err(Stopped::NoFuel));
         }
     }
 

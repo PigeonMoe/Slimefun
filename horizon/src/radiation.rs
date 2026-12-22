@@ -195,8 +195,7 @@ impl Radiation {
             state.rules
         };
         let living = LivingRef::new(player.entity());
-        if player.is_fake(host) == Some(true)
-            || !living.health(host).is_some_and(|health| health > 0.0)
+        if !crate::armor_forge::active_wearer(host, player) || player.is_fake(host) == Some(true)
         {
             return;
         }

@@ -240,6 +240,9 @@ impl SolarHelmet {
             return;
         };
         for player in level.online_players(host).unwrap_or_default() {
+            if !crate::armor_forge::active_wearer(host, player) {
+                continue;
+            }
             let Some(slots) = player.inventory_slots(host) else {
                 continue;
             };

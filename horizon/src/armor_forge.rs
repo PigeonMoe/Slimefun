@@ -905,8 +905,8 @@ impl EquipmentSchedule {
             .map(|seconds| seconds * TICKS_PER_SECOND)
             .filter(|interval| tick.is_multiple_of(*interval))
             .map(|interval| {
-                // Paper advances the shared color index before visiting online players.
-                let index = (tick / interval + 1) % RAINBOW.len() as u64;
+                // AbstractArmorTask visits players before RainbowArmorTask advances its index.
+                let index = (tick / interval) % RAINBOW.len() as u64;
                 RAINBOW[index as usize]
             });
         Some(EquipmentSample {
@@ -1001,6 +1001,15 @@ pub(crate) fn gliding_impact(
     mod_api::Flow::Cancel
 }
 
+// AbstractArmorTask skips dead players and PlayerProfile.get refuses
+// callbacks while the proxy still owns an unsettled transfer.
+pub(crate) fn active_wearer(host: &dyn ServerHost, player: mod_api::PlayerRef) -> bool {
+    !crate::player_sync::blocked(host, player.uuid())
+        && LivingRef::new(player.entity())
+            .health(host)
+            .is_some_and(|health| health > 0.0)
+}
+
 pub(crate) fn tick_equipment(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -1014,6 +1023,9 @@ pub(crate) fn tick_equipment(
         return;
     };
     for player in level.online_players(host).unwrap_or_default() {
+        if !crate::armor_forge::active_wearer(host, player) {
+            continue;
+        }
         let living = LivingRef::new(player.entity());
         let Some(slots) = player.inventory_slots(host) else {
             continue;
@@ -1252,18 +1264,41 @@ mod tests {
         assert_eq!(
             runs,
             [
-                (0, true, Some(0xf9801d)),
-                (60, false, Some(0xfed83d)),
-                (120, false, Some(0x80c71f)),
-                (180, false, Some(0x3ab3da)),
+                (0, true, Some(0xb02e26)),
+                (60, false, Some(0xf9801d)),
+                (120, false, Some(0xfed83d)),
+                (180, false, Some(0x80c71f)),
                 (200, true, None),
-                (240, false, Some(0x8932b8)),
+                (240, false, Some(0x3ab3da)),
             ]
         );
         schedule.clear();
         assert!(schedule.sample().is_none());
         schedule.begin_tick();
-        assert_eq!(schedule.sample().unwrap().color, Some(0xf9801d));
+        assert_eq!(schedule.sample().unwrap().color, Some(0xb02e26));
+    }
+
+    #[test]
+    fn rainbow_wearers_share_all_seven_paper_colors_before_the_next_cycle() {
+        let options =
+            toml::from_str("armor-update-interval = 11\nrainbow-armor-update-interval = 7")
+                .unwrap();
+        let mut schedule = EquipmentSchedule {
+            options: ArmorOptions::read(Some(&options)),
+            ..Default::default()
+        };
+        let colors = [
+            0xb02e26, 0xf9801d, 0xfed83d, 0x80c71f, 0x3ab3da, 0x8932b8, 0xc74ebd,
+        ];
+        for tick in 0..=980 {
+            schedule.begin_tick();
+            let expected = (tick % 140 == 0).then(|| colors[(tick / 140) % 7]);
+            for _dimension in 0..2 {
+                let sample = schedule.sample().unwrap();
+                assert_eq!(sample.color, expected, "tick {tick}");
+                assert_eq!(sample.effects, tick % 220 == 0);
+            }
+        }
     }
 
     #[test]

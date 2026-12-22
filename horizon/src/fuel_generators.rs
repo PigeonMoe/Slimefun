@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use mod_api::{Host, Identifier, ItemStack};
+use mod_api::{Host, Identifier, ItemStack, ServerHost};
 
 use crate::{
     heated_pressure::{BUCKET_OF_OIL, MAGNESIUM_SALT},
@@ -402,9 +402,32 @@ impl Generator {
 
     pub(crate) fn fuel(
         self,
+        host: &dyn ServerHost,
+        tagged: &TagFuels,
+        stack: &ItemStack,
+    ) -> Option<Fuel> {
+        self.lookup_fuel(host, tagged, stack, |kind| {
+            crate::android_machine::matches_fuel(host, kind, stack)
+        })
+    }
+
+    // The guide only asks about the registered templates from fuel_inputs.
+    // It has no server inventory or legacy item metadata to resolve.
+    pub(crate) fn preview_fuel(
+        self,
         host: &dyn Host,
         tagged: &TagFuels,
         stack: &ItemStack,
+    ) -> Option<Fuel> {
+        self.lookup_fuel(host, tagged, stack, |kind| kind.matches(host, stack))
+    }
+
+    fn lookup_fuel(
+        self,
+        host: &dyn Host,
+        tagged: &TagFuels,
+        stack: &ItemStack,
+        matches_item: impl Fn(Kind) -> bool,
     ) -> Option<Fuel> {
         let vanilla = (stack.components().is_none() && stack.damage_component().is_none())
             .then(|| stack.item().id(host));
@@ -420,7 +443,7 @@ impl Generator {
                 .find_map(|(recipe, &(ingredient, seconds))| {
                     let matched = match ingredient {
                         FuelIngredient::Item(Kind::Vanilla(id)) => vanilla.as_deref() == Some(id),
-                        FuelIngredient::Item(kind) => kind.matches(host, stack),
+                        FuelIngredient::Item(kind) => matches_item(kind),
                         FuelIngredient::BlockTag(_) | FuelIngredient::ItemTag(_) => false,
                     };
                     matched.then_some(RegisteredFuel {
@@ -444,6 +467,101 @@ impl Generator {
 mod tests {
     use super::*;
     use mod_api::testing::FakeHost;
+
+    #[test]
+    fn old_paper_fuels_burn_once_for_their_registered_duration_and_return_only_liquid_buckets() {
+        use crate::{factory, network_runtime};
+        use mod_api::{Compound, HostTransaction, Tag};
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let cases = [
+            ("COMBUSTION_REACTOR", BUCKET_OF_OIL, 60, true),
+            ("COMBUSTION_REACTOR", BUCKET_OF_FUEL, 180, true),
+            ("MAGNESIUM_GENERATOR", MAGNESIUM_SALT, 40, false),
+            ("BIO_REACTOR", STRANGE_NETHER_GOO, 32, false),
+        ];
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                cases
+                    .iter()
+                    .map(|(_, kind, _, _)| kind.material())
+                    .chain(["minecraft:bucket"])
+                    .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        for (index, (machine, kind, ticks, bucket)) in cases.into_iter().enumerate() {
+            let spec = generator(machine).unwrap();
+            let tags = TagFuels::default();
+            let mut stack = kind
+                .guide_stack(&host, 2, crate::guide::Language::ENGLISH)
+                .unwrap_or_else(|| {
+                    panic!("unavailable legacy fixture for {machine} {}", kind.id())
+                });
+            let mut legacy = stack.components().unwrap().as_nbt().clone();
+            legacy.remove(&"minecraft:custom_data".into());
+            let mut partial = legacy.clone();
+            partial.remove(&"minecraft:profile".into());
+            partial.remove(&"minecraft:lore".into());
+            let mut foreign = legacy.clone();
+            foreign.insert(
+                "minecraft:custom_data".into(),
+                crate::items::paper_item_data("BATTERY"),
+            );
+            for invalid in [partial, foreign] {
+                stack.set_components(invalid).unwrap();
+                assert!(spec.fuel(&host, &tags, &stack).is_none());
+            }
+            stack.set_components(legacy).unwrap();
+            let level = host.level.level();
+            let pos = [index as i32, 64, 3];
+            host.level.set_block(pos, spec.item.material());
+            if spec.item.material() == "minecraft:player_head" {
+                host.level.block_entity(pos);
+            }
+            network_runtime::Networks::default().bind_fixture_node(
+                &mut host,
+                level,
+                pos,
+                machine,
+                &toml::Table::new(),
+                true,
+            );
+            let inventory =
+                Compound::from([("20".into(), Tag::Compound(stack.to_nbt(&host).unwrap()))]);
+            assert!(
+                network_runtime::save_fuel_inventory(&mut host, level, pos, machine, inventory),
+                "{machine}"
+            );
+            let poll = |host: &mut FakeHost, charge| {
+                host.transaction(|host, _| {
+                    factory::generate(host, level, pos, machine, charge, &tags)
+                        .map(|(amount, finished)| (amount, finished.is_some()))
+                })
+                .unwrap()
+            };
+            assert_eq!(poll(&mut host, 0), (0, false));
+            assert_eq!(poll(&mut host, spec.capacity), (0, false));
+            for _ in 0..ticks {
+                assert_eq!(poll(&mut host, 0), (spec.production, false), "{machine}");
+            }
+            assert_eq!(poll(&mut host, 0), (0, true));
+            let saved = network_runtime::fuel_menu_snapshot(&mut host, level, pos, machine)
+                .unwrap()
+                .inventory;
+            let slot = |key: &str| match saved.get(&key.into()) {
+                Some(Tag::Compound(data)) => Some(ItemStack::from_nbt(&host, data).unwrap()),
+                _ => None,
+            };
+            assert_eq!(slot("20"), stack.shrink(1));
+            assert_eq!(
+                slot("24"),
+                bucket.then(|| Kind::Vanilla("minecraft:bucket").stack(&host, 1).unwrap())
+            );
+            assert_eq!(slot("25"), None);
+        }
+    }
 
     #[test]
     fn first_registered_group_preserves_member_order_and_overlapping_duration() {

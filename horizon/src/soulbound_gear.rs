@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use mod_api::{Compound, Host, ItemStack, Tag};
+use mod_api::{Compound, Tag};
 
 use crate::{
     armor_forge::ELYTRA_SCALE,
@@ -195,11 +195,13 @@ pub(crate) const ALTAR_RECIPES: &[CraftingRecipe] = &[
     },
 ];
 
-pub(crate) fn keeps_on_death(host: &dyn Host, stack: &ItemStack) -> bool {
-    SOULBOUND_ELYTRA.matches(host, stack)
+// SlimefunUtils.isSoulbound resolves the registered item by PDC. A smithing
+// transform keeps that ID when changing a diamond base to netherite.
+pub(crate) fn keeps_on_death(id: &str) -> bool {
+    id == SOULBOUND_ELYTRA.id()
         || MAGIC_RECIPES
             .iter()
-            .any(|recipe| recipe.output.kind.matches(host, stack))
+            .any(|recipe| recipe.output.kind.id() == id)
 }
 
 pub(crate) fn decorate(id: &str, components: &mut Compound) {
@@ -214,34 +216,32 @@ pub(crate) fn decorate(id: &str, components: &mut Compound) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mod_api::{Identifier, testing::FakeHost};
+    use crate::{guide::Guide, item_permissions::tests::World, soulbound_rune::is_bound};
 
     #[test]
     fn original_gear_recipes_keep_only_real_soulbound_items() {
-        let mut host = FakeHost::new();
-        let registered = MAGIC_RECIPES
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let registered: Vec<_> = MAGIC_RECIPES
             .iter()
             .chain(ALTAR_RECIPES)
-            .map(|recipe| recipe.output.kind.material());
-        host.registries
-            .resolve_items(registered.map(|material| Identifier::parse(material).unwrap()))
-            .unwrap();
+            .enumerate()
+            .map(|(slot, recipe)| (slot as i32, recipe.output.kind))
+            .collect();
+        let host = World::carrying(&Guide::default().item_permissions, &registered, vec![]);
         for recipe in MAGIC_RECIPES {
             let item = recipe.output.kind;
             assert_eq!(recipe.inputs[4], Some(Kind::Vanilla(item.material())));
             assert_eq!([recipe.inputs[1], recipe.inputs[7]], [ESSENCE, ESSENCE]);
-            assert!(keeps_on_death(&host, &item.stack(&host, 1).unwrap()));
-            assert!(!keeps_on_death(
+            assert!(is_bound(&host, &item.stack(&host, 1).unwrap()));
+            assert!(!is_bound(
                 &host,
                 &Kind::Vanilla(item.material()).stack(&host, 1).unwrap()
             ));
         }
-        assert!(keeps_on_death(
-            &host,
-            &SOULBOUND_ELYTRA.stack(&host, 1).unwrap()
-        ));
+        assert!(is_bound(&host, &SOULBOUND_ELYTRA.stack(&host, 1).unwrap()));
         let infused = INFUSED_ELYTRA.stack(&host, 1).unwrap();
-        assert!(!keeps_on_death(&host, &infused));
+        assert!(!is_bound(&host, &infused));
         assert_eq!(
             infused
                 .components()

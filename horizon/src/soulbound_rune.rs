@@ -12,7 +12,7 @@ use crate::{
     availability,
     enchantment_rune::{self, ANCIENT_RUNE_ENCHANTMENT},
     guide::Guide,
-    items::{Kind, item, text},
+    items::{Kind, item, item_id, text},
     network_runtime::unwrap_list_item,
     random::Rolls,
     recipes::Research,
@@ -64,14 +64,21 @@ enum Rune {
 }
 
 impl Rune {
+    // SlimefunItem.isItem checks the saved item ID, including on custom
+    // carriers. Use the same identity at toss, target search and commit.
+    fn from_stack(stack: &ItemStack) -> Option<Self> {
+        let id = item_id(stack)?;
+        [Self::Soulbound, Self::Enchantment]
+            .into_iter()
+            .find(|rune| rune.kind().id() == id)
+    }
+
     fn for_toss(
-        host: &dyn Host,
+        _host: &dyn Host,
         stack: &ItemStack,
         denial: impl FnOnce(&str) -> Option<availability::Denied>,
     ) -> Result<Option<Self>, availability::Denied> {
-        let rune = [Self::Soulbound, Self::Enchantment]
-            .into_iter()
-            .find(|rune| rune.kind().matches(host, stack));
+        let rune = Self::from_stack(stack);
         match rune.and_then(|kind| denial(kind.kind().id())) {
             Some(denied) => Err(denied),
             None => Ok(rune),
@@ -122,7 +129,7 @@ impl Rune {
         stack: &ItemStack,
         pickup_delay: impl FnOnce() -> Option<i32>,
     ) -> bool {
-        if self.kind().matches(host, stack) {
+        if Self::from_stack(stack) == Some(self) {
             return false;
         }
         match self {
@@ -318,7 +325,7 @@ impl Ritual {
             && self
                 .rune
                 .stack(host)
-                .is_some_and(|stack| self.kind.kind().matches(host, &stack))
+                .is_some_and(|stack| Rune::from_stack(&stack) == Some(self.kind))
     }
 
     fn has_inputs(&self, host: &dyn Host, target: ItemEntityRef, original: &ItemStack) -> bool {
@@ -460,8 +467,8 @@ fn bound_when(host: &dyn Host, stack: &ItemStack, enabled: impl Fn(&str) -> bool
     if has_flag(components) && enabled(ANCIENT_RUNE_SOULBOUND.id()) {
         return true;
     }
-    if let Some(id) = crate::items::item_id(stack)
-        && (crate::soulbound_gear::keeps_on_death(host, stack)
+    if let Some(id) = item_id(stack)
+        && (crate::soulbound_gear::keeps_on_death(&id)
             || (id == "BOUND_BACKPACK" && crate::backpacks::keep_on_death(host, stack)))
     {
         return enabled(&id);
@@ -749,6 +756,134 @@ mod tests {
             assert!(!Rune::Soulbound.accepts(&host, &bound, || delay));
         }
         assert!(Rune::Enchantment.accepts(&host, &bound, || panic!("no pickup check")));
+    }
+
+    #[test]
+    fn netherite_smithing_preserves_native_soulbinding_in_death_slots_and_rune_search() {
+        use crate::{item_permissions::tests::World, soulbound_gear::*};
+        use mod_api::{Flow, Hooks, PlayerKeepDeathItemEvent, PlayerRecipeResultEvent};
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let upgrades = [
+            (SOULBOUND_SWORD, "minecraft:netherite_sword", 0),
+            (SOULBOUND_PICKAXE, "minecraft:netherite_pickaxe", 40),
+            (SOULBOUND_AXE, "minecraft:netherite_axe", 8),
+            (SOULBOUND_SHOVEL, "minecraft:netherite_shovel", 9),
+            (SOULBOUND_HOE, "minecraft:netherite_hoe", 35),
+            (SOULBOUND_BOOTS, "minecraft:netherite_boots", 36),
+            (SOULBOUND_LEGGINGS, "minecraft:netherite_leggings", 37),
+            (SOULBOUND_CHESTPLATE, "minecraft:netherite_chestplate", 38),
+            (SOULBOUND_HELMET, "minecraft:netherite_helmet", 39),
+        ];
+        let template = Kind::Vanilla("minecraft:netherite_upgrade_smithing_template");
+        let ingot = Kind::Vanilla("minecraft:netherite_ingot");
+        let slots: Vec<_> = upgrades
+            .iter()
+            .flat_map(|&(base, result, _)| [base, Kind::Vanilla(result)])
+            .chain([template, ingot])
+            .enumerate()
+            .map(|(i, kind)| (i as i32, kind))
+            .collect();
+        let plugin = crate::Slimefun::default();
+        let host = World::carrying(&plugin.guide.item_permissions, &slots, vec![]);
+        for (base, result, slot) in upgrades {
+            let mut diamond = base.stack(&host, 1).unwrap();
+            diamond.set_damage(53);
+            let mut netherite = Kind::Vanilla(result).stack(&host, 1).unwrap();
+            assert!(!is_bound(&host, &netherite));
+            netherite
+                .apply_components(diamond.components().unwrap().as_nbt())
+                .unwrap();
+            netherite.set_damage(diamond.damage());
+            let inputs = [
+                template.stack(&host, 1),
+                Some(diamond),
+                ingot.stack(&host, 1),
+            ];
+            assert!(matches!(
+                plugin.player_recipe_result(
+                    &host,
+                    &mut PlayerRecipeResultEvent {
+                        player: Some(11),
+                        menu: "minecraft:smithing",
+                        inputs: &inputs,
+                        result: &netherite,
+                        cancelled: false,
+                    }
+                ),
+                Flow::Continue
+            ));
+            assert!(
+                matches!(
+                    plugin.player_keep_death_item(
+                        &host,
+                        &mut PlayerKeepDeathItemEvent {
+                            player: 11,
+                            slot,
+                            stack: &netherite,
+                            cancelled: false,
+                        }
+                    ),
+                    Flow::Cancel
+                ),
+                "lost {result} from slot {slot}"
+            );
+            assert!(!Rune::Soulbound.accepts(&host, &netherite, || Some(0)));
+            assert!(!bound_when(&host, &netherite, |id| id != base.id()));
+            assert!(bound_when(&host, &netherite, |id| id == base.id()));
+        }
+    }
+
+    #[test]
+    fn upgraded_native_gear_cannot_bypass_a_disabled_world_with_old_soulbound_lore() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:netherite_pickaxe").unwrap()])
+            .unwrap();
+        let mut stack = Kind::Vanilla("minecraft:netherite_pickaxe")
+            .stack(&host, 1)
+            .unwrap();
+        stack
+            .apply_components(&Compound::from([
+                (
+                    "minecraft:custom_data".into(),
+                    crate::items::paper_item_data("SOULBOUND_PICKAXE"),
+                ),
+                (
+                    "minecraft:lore".into(),
+                    Tag::List(vec![text("Soulbound", "gray", false)]),
+                ),
+            ]))
+            .unwrap();
+        assert!(!bound_when(&host, &stack, |id| id != "SOULBOUND_PICKAXE"));
+        assert!(bound_when(&host, &stack, |id| id == "SOULBOUND_PICKAXE"));
+    }
+
+    #[test]
+    fn a_custom_rune_carrier_uses_its_paper_id_for_permissions_and_cannot_bind_itself() {
+        let mut host = FakeHost::new();
+        let plain = plain_item(&mut host);
+        for rune in [Rune::Soulbound, Rune::Enchantment] {
+            let mut stack = plain.clone();
+            stack
+                .apply_components(&Compound::from([(
+                    "minecraft:custom_data".into(),
+                    crate::items::paper_item_data(rune.kind().id()),
+                )]))
+                .unwrap();
+            assert!(matches!(
+                Rune::for_toss(&host, &stack, |id| {
+                    assert_eq!(id, rune.kind().id());
+                    Some(availability::Denied::World)
+                }),
+                Err(availability::Denied::World)
+            ));
+            assert!(
+                matches!(Rune::for_toss(&host, &stack, |_| None), Ok(Some(actual)) if actual == rune)
+            );
+            assert!(!rune.accepts(&host, &stack, || Some(0)));
+            assert!(rune.accepts(&host, &plain, || Some(0)));
+        }
     }
 
     #[test]
