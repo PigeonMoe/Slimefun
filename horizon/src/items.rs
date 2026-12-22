@@ -8,6 +8,24 @@ pub(crate) fn paper_item_data(id: &str) -> Tag {
     Tag::compound([("PublicBukkitValues", Tag::compound([(ID_KEY, string(id))]))])
 }
 
+// Damageable.getDamage includes the material's prototype. Explicit zero
+// and removal must both override it. Do not truncate invalid numeric tags.
+pub(crate) fn effective_damage(host: &dyn Host, resource: &ItemResource) -> Option<u32> {
+    match resource.value(host, &ComponentId::new("minecraft:damage")?) {
+        None => Some(0),
+        Some(Tag::Byte(value)) => u32::try_from(value).ok(),
+        Some(Tag::Short(value)) => u32::try_from(value).ok(),
+        Some(Tag::Int(value)) => u32::try_from(value).ok(),
+        Some(Tag::Long(value)) => u32::try_from(value).ok(),
+        Some(Tag::Double(bits)) => {
+            let value = f64::from_bits(bits);
+            (value.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&value))
+                .then_some(value as u32)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn stack_limit(host: &dyn Host, stack: &ItemStack) -> u32 {
     let resource = ItemResource::of(stack);
     let key = ComponentId::new("minecraft:max_stack_size").expect("built-in item component");

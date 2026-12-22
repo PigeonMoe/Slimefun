@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    Compound, ConfigPath, Hand, HostTransaction, ItemPlace, ItemResource, ItemStack, LevelRef,
+    Compound, ConfigPath, Hand, HostTransaction, ItemPlace, ItemStack, LevelRef,
     PlayerRef, ServerHost, SoundSource, Tag, Text,
 };
 
@@ -216,18 +216,20 @@ fn set_held_anchor(
     dimension: &str,
     pos: [i32; 3],
 ) -> bool {
-    let count = expected.count();
-    let original = ItemResource::of(&expected);
-    let Some(updated) = set_anchor(expected, dimension, pos) else {
+    let Some(updated) = set_anchor(expected.clone(), dimension, pos) else {
         return false;
     };
+    // Paper sets the metadata on the clicked stack. Exchanging a creative
+    // player's hand would leave it untouched and give a second, anchored item.
     host.transaction(|host, tx| {
-        if hand.resource(host).as_ref() != Some(&original)
-            || hand.exchange(host, tx, &ItemResource::of(&updated), count) != count
-        {
-            return Err(());
-        }
-        Ok(())
+        let mut matched = false;
+        let edited = hand.edit(host, tx, |live| {
+            if live == &expected {
+                live.copy_component_from(&updated, CUSTOM_DATA);
+                matched = true;
+            }
+        });
+        (matched && edited).then_some(()).ok_or(())
     })
     .is_ok()
 }

@@ -169,16 +169,24 @@ fn take_drink(
     id: BackpackId,
     select: impl FnOnce(&mut dyn ServerHost, u32, &ItemStack) -> Option<ItemStack>,
 ) -> Result<Option<Vec<ActiveEffect>>, String> {
+    let Some(before) = live_bag(host, id, SIZE)? else {
+        return Ok(None);
+    };
+    let Some((slot, stack)) = first_named_potion(host, &before.slots) else {
+        return Ok(None);
+    };
+    let Some(drink) = select(host, slot, stack) else {
+        return Ok(None);
+    };
+    // Paper's listener edits a live Inventory. A mod handling the feed event
+    // may have moved the drink or changed other slots in the same cooler.
     host.transaction(|host, tx| {
         let Some(mut bag) = live_bag(host, id, SIZE)? else {
             return Ok::<_, String>(None);
         };
-        let Some((slot, stack)) = first_named_potion(host, &bag.slots) else {
+        if bag.slots.get(&slot) != Some(stack) {
             return Ok(None);
-        };
-        let Some(drink) = select(host, slot, stack) else {
-            return Ok(None);
-        };
+        }
         let effects = custom_effects(host, &drink);
         // This is an inventory slot removal in Paper, including stacks saved
         // before the item restrictions were added. No bottle is returned.
@@ -219,7 +227,12 @@ fn drink(host: &mut dyn ServerHost, pending: &PendingDrink) -> Result<bool, Stri
         return Ok(false);
     }
     let effects = take_drink(host, pending.id, |host, slot, stack| {
-        selected_drink(host, pending, slot, stack)
+        let drink = selected_drink(host, pending, slot, stack)?;
+        (host.player(player.uuid()) == Some(player)
+            && accessible_generation(host, player.uuid(), pending.id.owner)
+                == Ok(pending.generation)
+            && living.health(host).is_some_and(|health| health > 0.0))
+        .then_some(drink)
     })?;
     if let Some(effects) = effects {
         for effect in effects {
@@ -380,6 +393,71 @@ mod tests {
             saved.slots,
             BTreeMap::from([(0, unnamed), (1, splash), (8, golden)])
         );
+    }
+
+    #[test]
+    fn cooler_feed_preserves_listener_edits_and_never_consumes_a_replaced_slot() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = fixture();
+        let id = BackpackId {
+            owner: 17,
+            number: 2,
+        };
+        let named = |label: &str| {
+            let mut potion = Kind::Vanilla("minecraft:potion").stack(&host, 1).unwrap();
+            potion
+                .set_components(Compound::from([(
+                    "minecraft:custom_name".into(),
+                    Tag::String(label.into()),
+                )]))
+                .unwrap();
+            potion
+        };
+        let original = named("Apple");
+        let replacement = named("Orange");
+        let record = Backpack {
+            size: SIZE,
+            slots: BTreeMap::from([(3, original.clone())]),
+            paper: true,
+        }
+        .to_nbt(&host)
+        .unwrap();
+        host.transaction(|host, tx| GlobalBackpacks.save(host, tx, id, record))
+            .unwrap();
+
+        // A listener replaces the selected drink. Its replacement must survive
+        // and the player must not receive the original's effects for free.
+        let replace = |host: &mut dyn ServerHost, slot: u32, stack: ItemStack| {
+            host.transaction(|host, tx| {
+                let mut current = live_bag(host, id, SIZE)?.unwrap();
+                current.slots.insert(slot, stack);
+                let data = current.to_nbt(host)?;
+                GlobalBackpacks.save(host, tx, id, data)
+            })
+            .unwrap();
+        };
+        let result = take_drink(&mut host, id, |host, slot, drink| {
+            assert_eq!((slot, drink), (3, &original));
+            replace(host, slot, replacement.clone());
+            Some(drink.clone())
+        });
+        assert_eq!(result, Ok(None));
+        assert_eq!(
+            live_bag(&mut host, id, SIZE).unwrap().unwrap().slots[&3],
+            replacement
+        );
+
+        // A change to a different slot must survive a successful consumption.
+        let result = take_drink(&mut host, id, |host, slot, drink| {
+            assert_eq!((slot, drink), (3, &replacement));
+            replace(host, 8, original.clone());
+            Some(drink.clone())
+        });
+        assert!(result.unwrap().is_some());
+        let bag = live_bag(&mut host, id, SIZE).unwrap().unwrap();
+        assert_eq!(bag.slots, BTreeMap::from([(8, original)]));
+        assert!(bag.paper);
     }
 
     #[test]

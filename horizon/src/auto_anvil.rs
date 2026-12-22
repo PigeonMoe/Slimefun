@@ -198,20 +198,7 @@ pub(crate) fn next(
         // Damageable.getDamage reads the effective damage, including the
         // prototype value unless this stack explicitly removed it.
         let resource = ItemResource::of(item);
-        let damage = match resource.value(host, &damage_id) {
-            Some(Tag::Byte(value)) => u32::try_from(value).ok()?,
-            Some(Tag::Short(value)) => u32::try_from(value).ok()?,
-            Some(Tag::Int(value)) => u32::try_from(value).ok()?,
-            Some(Tag::Long(value)) => u32::try_from(value).ok()?,
-            Some(Tag::Double(bits)) => {
-                let value = f64::from_bits(bits);
-                if value.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&value) {
-                    return None;
-                }
-                value as u32
-            }
-            _ => continue,
-        };
+        let damage = crate::items::effective_damage(host, &resource)?;
         if damage == 0 {
             continue;
         }

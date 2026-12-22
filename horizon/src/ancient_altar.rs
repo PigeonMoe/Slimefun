@@ -731,10 +731,12 @@ pub(crate) fn restore_drops(
     };
     let Some(kind) = id(&marker) else { return };
     shell.restore(level, event, kind);
-    if let Some(Tag::Compound(item)) = marker.get(&"item".into())
+    // A spawn listener can replace the single offering with a validated stack.
+    // Paper drops that entire stack when the pedestal is broken.
+    if kind == ANCIENT_PEDESTAL
+        && let Some(Tag::Compound(item)) = marker.get(&"item".into())
         && let Some(stack) =
             crate::network_runtime::read_stack(item, |id| level.item_key_by_name(id))
-        && stack.count() == 1
     {
         let pos = [event.pos.x, event.pos.y, event.pos.z].map(|axis| f64::from(axis) + 0.5);
         event
@@ -759,9 +761,9 @@ fn sound(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, id: &str, volume:
 }
 
 fn drop_item(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, stack: ItemStack) -> bool {
-    let [x, y, z] = pos.map(|axis| f64::from(axis) + 0.5);
+    let [x, y, z] = pos.map(f64::from);
     level
-        .spawn_item(host, x, y + 0.5, z, stack, 10)
+        .spawn_item(host, x, y + 1.0, z, stack, 10)
         .is_ok_and(|item| item.is_some())
 }
 
@@ -784,35 +786,24 @@ fn use_pedestal(
     let slot = "item".into();
     if marker.contains_key(&slot) {
         let item = ingredient(host, &marker).ok_or("The saved pedestal item is damaged.")?;
-        let resource = ItemResource::of(&item);
         host.transaction(|host, tx| {
-            let mut remaining = item.count();
-            for occupied in [true, false] {
-                for slot in 0..36 {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let at = ItemPlace::PlayerSlot {
-                        player: player.uuid(),
-                        slot,
-                    };
-                    if at.stack(host).is_some() == occupied {
-                        remaining -= at.insert(host, tx, &resource, remaining);
-                    }
-                }
+            if host.player_frozen_handover(player.uuid()).is_some() {
+                return Err("The player's inventory is unavailable.");
             }
-            if remaining != 0
-                && !resource
-                    .to_stack(remaining)
-                    .is_some_and(|item| drop_item(host, level, pos, item))
-            {
-                return Err("The pedestal could not return its item.");
-            }
+            // PlayerSlot.insert spills excess at the player and reports it as
+            // accepted. Only request what really fits in each storage slot.
+            let inserted =
+                crate::item_clicks::insert_storage(host, tx, player, &item, item.count());
             marker.remove(&slot);
             marker.remove(&"projection_id".into());
             DEVICE
                 .set(host, Holder::BlockEntity(pos), marker)
                 .map_err(|_| "The pedestal inventory is unavailable.")?;
+            if let Some(rest) = item.shrink(inserted)
+                && !drop_item(host, level, pos, rest)
+            {
+                return Err("The pedestal could not return its item.");
+            }
             Ok(())
         })?;
         let _ = player.play_sound(
@@ -1793,6 +1784,159 @@ mod tests {
             assert!(output.matches(&host, &reward));
             assert_eq!(reward.count(), 1);
         }
+    }
+
+    #[test]
+    fn pedestal_pickup_merges_storage_before_dropping_only_overflow_and_rolls_back_refusal() {
+        use crate::hand_machine::craft_tests::CraftHost;
+        use mod_api::prelude::PlayersHost;
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let guide = crate::guide::Guide::default();
+        let pos = [-13, 71, 8];
+        let holder = Holder::BlockEntity(pos);
+        for mode in [GameMode::Creative, GameMode::Survival] {
+            let mut host = CraftHost::new("minecraft:oak_log", None);
+            host.game_mode = mode;
+            let player = host.player(1).unwrap();
+            let level = host.active_level;
+            host.game.level.block_entity(pos);
+            let mut offering = host.stock("minecraft:diamond", 3);
+            offering
+                .set_components(Compound::from([
+                    ("minecraft:max_stack_size".into(), Tag::Int(4)),
+                    (
+                        "minecraft:custom_name".into(),
+                        Tag::String("Keepsake".into()),
+                    ),
+                ]))
+                .unwrap();
+            let marker = Compound::from([
+                ("id".into(), Tag::String(ANCIENT_PEDESTAL.id().into())),
+                (
+                    "item".into(),
+                    Tag::Compound(offering.to_nbt(&host).unwrap()),
+                ),
+                ("projection_id".into(), Tag::String("redirect".into())),
+            ]);
+            DEVICE
+                .set(&mut host.game.attachments, holder, marker.clone())
+                .unwrap();
+            let filler = host.stock("minecraft:oak_log", 64);
+            let plain = host.stock("minecraft:diamond", 1);
+            let slots = &mut host.game.players.get_mut(1).unwrap().slots;
+            for index in 0..36 {
+                slots.insert(index, filler.clone());
+            }
+            slots.insert(1, plain);
+            slots.insert(30, offering.clone());
+            slots.insert(-106, offering.clone());
+            let mut expected = slots.clone();
+            let take = |host: &mut CraftHost| {
+                let marker = DEVICE
+                    .get_existing(&mut host.game.attachments, holder)
+                    .unwrap()
+                    .unwrap();
+                use_pedestal(&guide, host, player, level, pos, marker, false)
+            };
+            host.reject_entity = true;
+            assert!(take(&mut host).is_err());
+            host.reject_entity = false;
+            host.game.frozen_player_handovers.insert(1, 42);
+            assert!(take(&mut host).is_err());
+            host.game.frozen_player_handovers.clear();
+            assert!(host.drops.is_empty());
+            assert_eq!(host.game.players.get(1).unwrap().slots, expected);
+            assert_eq!(
+                DEVICE
+                    .get_existing(&mut host.game.attachments, holder)
+                    .unwrap(),
+                Some(marker)
+            );
+
+            if mode == GameMode::Survival {
+                host.game.players.get_mut(1).unwrap().slots.remove(&2);
+                expected.insert(2, offering.clone().shrink(1).unwrap());
+            }
+            take(&mut host).unwrap();
+            expected.get_mut(&30).unwrap().set_count(4).unwrap();
+            assert_eq!(host.game.players.get(1).unwrap().slots, expected);
+            let saved = DEVICE
+                .get_existing(&mut host.game.attachments, holder)
+                .unwrap()
+                .unwrap();
+            assert!(!saved.contains_key(&"item".into()));
+            assert!(!saved.contains_key(&"projection_id".into()));
+            take(&mut host).unwrap();
+            if mode == GameMode::Creative {
+                assert_eq!(
+                    host.drops,
+                    [([-13.0, 72.0, 8.0], offering.shrink(1).unwrap(), 10)]
+                );
+            } else {
+                assert!(host.drops.is_empty());
+            }
+            assert!(host.game.players.get(1).unwrap().given.is_empty());
+            assert_eq!(host.game.players.get(1).unwrap().slots, expected);
+        }
+    }
+
+    #[test]
+    fn breaking_a_pedestal_returns_the_full_listener_edited_stack_without_a_creative_shell() {
+        use mod_api::{
+            __private::{game::block_entity_ref, parts_installation::block_key},
+            BlockEntityRef, BlockPos, BlockStateRecord, ItemKey, LevelDimension,
+        };
+
+        struct Pedestal(ItemKey, Compound);
+        impl LevelHost for Pedestal {
+            fn item_key_by_name(&self, id: &str) -> Option<ItemKey> {
+                (id == "minecraft:diamond").then_some(self.0)
+            }
+            fn block_entity_saved_attachment(
+                &self,
+                _: BlockEntityRef,
+                namespace: &str,
+                name: &str,
+            ) -> Option<Compound> {
+                (namespace == DEVICE.namespace && name == DEVICE.name).then(|| self.1.clone())
+            }
+        }
+
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:diamond").unwrap()])
+            .unwrap();
+        let mut edited = Kind::Vanilla("minecraft:diamond").stack(&host, 3).unwrap();
+        edited
+            .set_components(Compound::from([(
+                "minecraft:custom_name".into(),
+                Tag::String("Offering".into()),
+            )]))
+            .unwrap();
+        let marker = Compound::from([
+            ("id".into(), Tag::String(ANCIENT_PEDESTAL.id().into())),
+            ("item".into(), Tag::Compound(edited.to_nbt(&host).unwrap())),
+        ]);
+        let level = Pedestal(edited.item(), marker);
+        let position = [3, 67, 7];
+        let mut drops = Vec::new();
+        let mut event = BlockDropsEvent {
+            dimension: LevelDimension::Overworld,
+            pos: BlockPos::new(3, 67, 7),
+            state: BlockStateRecord::new(block_key(0), 0).into(),
+            breaker: Some(1),
+            breaker_entity: None,
+            block_entity: Some(block_entity_ref(host.level.level(), position, 1)),
+            tool: None,
+            drops: &mut drops,
+            experience: 0,
+            cancelled: false,
+        };
+        restore_drops(&level, &mut event, crate::block_drops::Shell::Omit);
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].stack, edited);
     }
 
     #[test]

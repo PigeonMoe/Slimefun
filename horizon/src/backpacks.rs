@@ -1149,7 +1149,7 @@ fn initialize_held(
     reserved: Option<u32>,
 ) -> Result<(BackpackId, u32), String> {
     host.transaction(|host, tx| {
-        let mut stack = place
+        let stack = place
             .stack(host)
             .ok_or("The backpack left the player's hand.")?;
         let (binding, size) = backpack_item(host, &stack)?;
@@ -1157,9 +1157,13 @@ fn initialize_held(
             return Err("The held backpack already has an ID.".into());
         }
         let id = create_record(host, tx, owner, size, reserved)?;
-        assign_item_id(&mut stack, id)?;
-        let changed = place.exchange(host, tx, &ItemResource::of(&stack), 1);
-        if changed != 1 {
+        // BackpackListener.setBackpackId changes only the held item's lore.
+        // Exchanging it would leave the blank shell in a creative player's hand.
+        let mut assigned = false;
+        if !place.edit(host, tx, |live| {
+            assigned = *live == stack && assign_item_id(live, id).is_ok();
+        }) || !assigned
+        {
             return Err("Could not bind the backpack in the player's hand.".into());
         }
         let current = place
@@ -1836,10 +1840,21 @@ impl BackpackMenus {
                 )
                 .map_err(|_| "Could not open the backpack menu.")?;
             let Some(window) = window else { return Ok(()) };
+            // Closing the previous menu runs listeners before HeldItem captures
+            // the hand. Never attach a replacement backpack to the old ID.
+            let still_held = place.stack(host).is_some_and(|current| {
+                current.item() == stack.item()
+                    && current.count() == 1
+                    && item_id(&current).as_ref() == Some(&item)
+                    && binding(&current) == Ok(Binding::Named(id))
+            });
             let slots = (0..size as usize)
                 .map(|slot| MenuSlotPlace::HeldItem { hand, slot })
                 .collect();
-            if player.back_mod_menu_slots(host, window, slots).is_err() {
+            if !still_held
+                || accessible_generation(host, player.uuid(), id.owner) != Ok(generation)
+                || player.back_mod_menu_slots(host, window, slots).is_err()
+            {
                 host.close_menu(player.uuid());
                 return Err("The held backpack could not be bound to its menu.".into());
             }

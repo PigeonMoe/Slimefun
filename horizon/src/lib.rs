@@ -3415,11 +3415,11 @@ mod tests {
             ([-1, 64, 0], "minecraft:diamond_block"),
             ([1, 64, 0], "minecraft:diamond_block"),
         ];
-        pub(super) struct Fixture {
-            pub(super) game: FakeHost,
+        pub(crate) struct Fixture {
+            pub(crate) game: FakeHost,
             pub(super) level: LevelRef,
             pub(super) blocks: &'static [([i32; 3], &'static str)],
-            pub(super) mode: Option<GameMode>,
+            pub(crate) mode: Option<GameMode>,
             pub(super) crouching: bool,
             pub(super) shift_key: Option<bool>,
             pub(super) veto: bool,
@@ -3433,6 +3433,8 @@ mod tests {
             pub(super) handler_messages: Vec<Text>,
             pub(super) xp_levels: i32,
             pub(super) fills: usize,
+            pub(crate) breaks: usize,
+            pub(crate) tasks: u64,
             pub(super) next_window: Option<i32>,
             pub(super) active_window: Option<i32>,
             pub(super) mode_on_open: Option<GameMode>,
@@ -3583,6 +3585,10 @@ mod tests {
             }
         }
         impl ItemsHost for Fixture {
+            fn max_damage(&self, item: ItemKey) -> Option<u32> {
+                self.game.max_damage(item)
+            }
+
             fn item_default_component(&self, item: ItemKey, id: &str) -> Option<mod_api::Tag> {
                 self.game.item_default_component(item, id)
             }
@@ -3707,6 +3713,15 @@ mod tests {
             }
         }
         impl ModStateServerHost for Fixture {
+            fn schedule_task(
+                &mut self,
+                _: u32,
+                _: u64,
+            ) -> Result<mod_api::TaskId, mod_api::ScheduleError> {
+                self.tasks += 1;
+                Ok(mod_api::TaskId(self.tasks))
+            }
+
             fn transaction_open(&mut self) -> mod_api::TransactionSeal {
                 self.game.transaction_open()
             }
@@ -3806,6 +3821,9 @@ mod tests {
             fn player_play_sound(
                 &mut self, _: PlayerRef, sound: &str, _: mod_api::SoundSource, _: f32, _: f32,
             ) -> bool {
+                if sound == "minecraft:entity.item.break" {
+                    self.breaks += 1;
+                }
                 if sound == "minecraft:entity.experience_orb.pickup" {
                     self.fills += 1;
                 }
@@ -3819,13 +3837,13 @@ mod tests {
         }
     }
 
-    fn click_world() -> click_fixture::Fixture {
+    pub(super) fn click_world() -> click_fixture::Fixture {
         use mod_api::{Identifier, testing::FakeHost};
         let mut game = FakeHost::new();
         game.registries
             .resolve_items(
                 [
-                    "minecraft:iron_ingot", "minecraft:gold_ingot",
+                    "minecraft:iron_ingot", "minecraft:gold_ingot", "minecraft:diamond_pickaxe",
                     "minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(),
                     "minecraft:gray_stained_glass_pane", "minecraft:player_head",
                     geology::GPS_MARKER_TOOL.material(), geology::PORTABLE_GEO_SCANNER.material(),
@@ -3871,6 +3889,8 @@ mod tests {
             handler_messages: Vec::new(),
             xp_levels: 2,
             fills: 0,
+            breaks: 0,
+            tasks: 0,
             next_window: None,
             active_window: None,
             mode_on_open: None,
@@ -3883,6 +3903,7 @@ mod tests {
     mod machine_dialogs;
     mod gps_journeys;
     mod machine_interactions;
+    mod tool_interactions;
     mod paper_recipes;
 
     impl click_fixture::Fixture {

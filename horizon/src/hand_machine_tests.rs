@@ -34,7 +34,7 @@ const SECOND: [i32; 3] = [5, 63, 9];
 const SAW_CHEST: [i32; 3] = [5, 64, 9];
 
 pub(crate) struct CraftHost {
-    game: FakeHost,
+    pub(crate) game: FakeHost,
     response: Option<Value>,
     calls: Vec<(Value, Value, u32)>,
     spawn_calls: Vec<(Value, Value)>,
@@ -57,7 +57,7 @@ pub(crate) struct CraftHost {
     tasks: Vec<(u32, TaskId)>,
     sounds: Vec<String>,
     messages: Vec<Text>,
-    game_mode: GameMode,
+    pub(crate) game_mode: GameMode,
     permission_queries: std::cell::Cell<usize>,
     random: LegacyRandom,
 }
@@ -128,6 +128,18 @@ mod_api::impl_backend_areas!(
 );
 mod_api::impl_backend_mut_areas!(CraftHost, except(items, levels, players));
 impl PlayersBackendMut for CraftHost {
+    fn player_play_sound(
+        &mut self,
+        _: PlayerRef,
+        sound: &str,
+        _: SoundSource,
+        _: f32,
+        _: f32,
+    ) -> bool {
+        self.sounds.push(sound.into());
+        true
+    }
+
     fn player_tell(&mut self, _: PlayerRef, message: Text) -> Result<bool, TextFormError> {
         self.messages.push(message);
         Ok(true)
@@ -430,6 +442,16 @@ impl ItemsBackendMut for CraftHost {
 
     fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
         ItemsBackendMut::game_stack(&mut self.game, place)
+    }
+
+    fn game_insert(
+        &mut self,
+        place: &ItemPlace,
+        resource: &ItemResource,
+        amount: u32,
+        tx: &Transaction,
+    ) -> Result<u32, StackWriteError> {
+        self.game.game_insert(place, resource, amount, tx)
     }
 
     fn game_extract(

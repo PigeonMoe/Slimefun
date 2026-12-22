@@ -162,13 +162,6 @@ fn damage(
     hand: Hand,
     stack: &ItemStack,
 ) -> Option<()> {
-    let place = ItemPlace::PlayerHand {
-        player: player.uuid(),
-        hand,
-    };
-    if place.stack(host).as_ref() != Some(stack) {
-        return None;
-    }
     let slot = match hand {
         Hand::Main => player.selected_slot(host)? as u32,
         Hand::Off => 40,
@@ -180,8 +173,16 @@ fn damage(
     } else {
         Some(used_staff(split.taken?, uses.wrapping_sub(1))?)
     };
+    if split.remainder.is_none() {
+        return player.set_inventory_slot(host, slot, worn).ok();
+    }
+    player
+        .set_inventory_slot(host, slot, split.remainder)
+        .ok()?;
+    let Some(mut worn) = worn else {
+        return Some(());
+    };
     let before = player.inventory_slots(host)?;
-    let away = player.entity().position(host)?;
     let maximum = match stack
         .components()
         .and_then(|patch| patch.as_nbt().get(&"minecraft:max_stack_size".into()))
@@ -189,50 +190,24 @@ fn damage(
         Some(Tag::Int(size)) => u32::try_from(*size).ok()?,
         _ => host.max_stack_size(stack.item())?,
     };
-    let overflow = host
-        .transaction(|host, _| {
-            if split.remainder.is_none() {
-                player.set_inventory_slot(host, slot, worn)?;
-                return Ok::<_, mod_api::PlayerDataRefusal>(None);
-            }
-            player.set_inventory_slot(host, slot, split.remainder)?;
-            let Some(mut worn) = worn else {
-                return Ok(None);
-            };
-            // Bukkit's storage inventory merges into its first compatible partial stack,
-            // then puts the separate worn item in its first empty slot.
-            if let Some((slot, existing)) = before
-                .iter()
-                .filter(|(cell, existing)| {
-                    *cell < 36 && existing.count() < maximum && existing.is_stackable_with(&worn)
-                })
-                .min_by_key(|(cell, _)| *cell)
-            {
-                worn.set_count(existing.count() + 1)
-                    .expect("one valid additional item");
-                player.set_inventory_slot(host, *slot, Some(worn))?;
-                return Ok(None);
-            }
-            if let Some(slot) = (0..36).find(|cell| before.iter().all(|(used, _)| used != cell)) {
-                player.set_inventory_slot(host, slot, Some(worn))?;
-                return Ok(None);
-            }
-            Ok(Some(worn))
+    // Bukkit's storage inventory merges into its first compatible partial stack,
+    // then puts the separate worn item in its first empty slot.
+    if let Some((slot, existing)) = before
+        .iter()
+        .filter(|(cell, existing)| {
+            *cell < 36 && existing.count() < maximum && existing.is_stackable_with(&worn)
         })
-        .ok()?;
-    if let Some(left) = overflow {
-        let [x, y, z] = natural_drop_position(host, level, away);
-        let _ = level.spawn_item(host, x, y, z, left, 10);
+        .min_by_key(|(cell, _)| *cell)
+    {
+        worn.set_count(existing.count() + 1).ok()?;
+        return player.set_inventory_slot(host, *slot, Some(worn)).ok();
     }
-    if uses == 1 {
-        let _ = player.play_sound(
-            host,
-            "minecraft:entity.item.break",
-            SoundSource::Players,
-            1.0,
-            1.0,
-        );
+    if let Some(slot) = (0..36).find(|cell| before.iter().all(|(used, _)| used != cell)) {
+        return player.set_inventory_slot(host, slot, Some(worn)).ok();
     }
+    let away = player.entity().position(host)?;
+    let [x, y, z] = natural_drop_position(host, level, away);
+    level.spawn_item(host, x, y, z, worn, 10).ok()??;
     Some(())
 }
 
@@ -295,13 +270,38 @@ pub(crate) fn use_held(
         let _ = player.tell(host, colored_label("&c你不能在这里攻击其他玩家!"));
         return Some(false);
     }
-    // The Bukkit strike is naturally attributed even for a player who cast it.
-    let _ = level.strike_lightning(host, target.map(f64::from), false);
-    if !shears {
+    // LimitedUseItem wears out even in creative. Stage the real hand write
+    // and the split item's return before requesting an irreversible strike.
+    let cast = host.transaction(|host, _| {
+        let place = ItemPlace::PlayerHand {
+            player: player.uuid(),
+            hand,
+        };
+        if place.stack(host).as_ref() != Some(stack) {
+            return Err(());
+        }
+        if !shears {
+            damage(host, player, level, hand, stack).ok_or(())?;
+        }
+        // The Bukkit strike is naturally attributed even for a player who cast it.
+        level
+            .strike_lightning(host, target.map(f64::from), false)
+            .then_some(())
+            .ok_or(())
+    });
+    if cast.is_ok() && !shears {
         if mode != GameMode::Creative {
             let _ = player.set_food_level(host, food - 4);
         }
-        damage(host, player, level, hand, stack);
+        if remaining(stack) == 1 {
+            let _ = player.play_sound(
+                host,
+                "minecraft:entity.item.break",
+                SoundSource::Players,
+                1.0,
+                1.0,
+            );
+        }
     }
     Some(true)
 }

@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
-    BlockDropsEvent, BlockState, BreakBlockEvent, ComponentId, Compound, Flow, GameMode, Hand,
-    Host, HostTransaction, ItemDrop, ItemKey, ItemPlace, ItemResource, ItemStack, LevelRef,
+    BlockDropsEvent, BlockState, BreakBlockEvent, Compound, Flow, GameMode, Hand,
+    Host, ItemDrop, ItemKey, ItemPlace, ItemStack, LevelRef,
     PlayerDestroyedBlockEvent, PlayerRef, ScheduledTaskEvent, ServerHost, SoundSource, Tag, TaskId,
     Text,
 };
@@ -13,6 +13,7 @@ use crate::{
     elemental_staves::LAVA_CRYSTAL,
     items::{FERROSILICON, item, item_id, text},
     network_runtime,
+    ore_tools::{Wear, apply_wear, roll_wear, tool_slot},
     random::Rolls,
     recipes::{CraftingRecipe, Research, Stack},
     research,
@@ -221,7 +222,7 @@ struct Pending {
 #[derive(Default)]
 pub(crate) struct SmeltersPickaxes {
     pending: Mutex<Pending>,
-    worn_out: Mutex<BTreeMap<TaskId, (PlayerRef, ItemStack)>>,
+    worn_out: Mutex<BTreeMap<TaskId, (PlayerRef, ItemPlace, ItemStack)>>,
 }
 
 fn held_pickaxe(host: &mut dyn ServerHost, player: PlayerRef) -> Option<ItemStack> {
@@ -344,41 +345,24 @@ impl SmeltersPickaxes {
         creative: bool,
         rolls: &Rolls,
     ) {
-        let unbreaking = enchantment(host, tool, "minecraft:unbreaking");
-        if unbreaking > 0 && rolls.next(host, level, unbreaking.saturating_add(1)) != Some(0) {
-            return;
-        }
-        let Some(unbreakable) = ComponentId::new("minecraft:unbreakable") else {
+        let Some(wear) = roll_wear(host, level, tool, rolls) else {
             return;
         };
-        if ItemResource::of(tool).value(host, &unbreakable).is_some() {
-            return;
-        }
-        let Some(max) = host.max_damage(tool.item()).filter(|max| *max != 0) else {
+        let Some(slot) = tool_slot(host, player, Hand::Main) else {
             return;
         };
-        let damage = tool.damage();
-        if damage >= max {
-            if creative {
-                break_tool(host, player, tool);
-            } else if let Ok(task) = host.schedule_task(0, 0) {
-                // The game's harvest and XP calculation still needs the original tool now.
+        if !creative && matches!(wear, Wear::Break) {
+            // Harvest and XP calculation still need the tool. Pin the original
+            // slot so switching to an identical pick cannot break the new one.
+            if let Ok(task) = host.schedule_task(0, 0) {
                 self.worn_out
                     .lock()
                     .unwrap()
-                    .insert(task, (player, tool.clone()));
+                    .insert(task, (player, slot, tool.clone()));
             }
             return;
         }
-        let held = ItemPlace::PlayerHand {
-            player: player.uuid(),
-            hand: Hand::Main,
-        };
-        let _ = host.transaction(|host, tx| {
-            held.edit(host, tx, |stack| stack.set_damage(damage + 1))
-                .then_some(())
-                .ok_or(())
-        });
+        let _ = apply_wear(host, player, &slot, tool, wear, SoundSource::Players);
     }
 
     pub(crate) fn drop_items(&self, event: &mut BlockDropsEvent<'_>) {
@@ -420,10 +404,17 @@ impl SmeltersPickaxes {
             return;
         }
         let entry = self.worn_out.lock().unwrap().remove(&event.id);
-        if let Some((player, tool)) = entry
+        if let Some((player, slot, tool)) = entry
             && host.player(player.uuid()) == Some(player)
         {
-            break_tool(host, player, &tool);
+            let _ = apply_wear(
+                host,
+                player,
+                &slot,
+                &tool,
+                Wear::Break,
+                SoundSource::Players,
+            );
         }
     }
 
@@ -437,24 +428,60 @@ impl SmeltersPickaxes {
     }
 }
 
-fn break_tool(host: &mut dyn ServerHost, player: PlayerRef, tool: &ItemStack) {
-    if crate::item_clicks::consume_one(host, player, Hand::Main, tool) {
-        let _ = player.play_sound(
-            host,
-            "minecraft:entity.item.break",
-            SoundSource::Players,
-            1.0,
-            1.0,
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::items::Kind;
     use mod_api::{Identifier, Ingredient, Recipe, testing::FakeHost};
     use std::sync::Arc;
+
+    #[test]
+    fn delayed_smelter_break_stays_in_the_original_slot_when_a_matching_tool_is_selected() {
+        use mod_api::prelude::PlayersHost;
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for replace in [false, true] {
+            let mut host = crate::tests::click_world();
+            let tasks = SmeltersPickaxes::default();
+            let player = host.player(1).unwrap();
+            let level = host.game.level.level();
+            host.game.registries.item_component(
+                SMELTERS_PICKAXE.material(),
+                "minecraft:max_damage",
+                Tag::Int(1561),
+            );
+            let mut tool = SMELTERS_PICKAXE.stack(&host, 1).unwrap();
+            tool.set_damage(1561);
+            let data = host.game.players.get_mut(1).unwrap();
+            data.selected_slot = 5;
+            data.slots.insert(5, tool.clone());
+            data.slots.insert(6, tool.clone());
+            tasks.extra_wear(&mut host, player, level, &tool, false, &Rolls::default());
+            assert_eq!(host.tasks, 1);
+            let data = host.game.players.get_mut(1).unwrap();
+            assert_eq!(data.slots[&5], tool);
+            data.selected_slot = 6;
+            let mut newer = tool.clone();
+            newer.set_damage(9);
+            if replace {
+                data.slots.insert(5, newer.clone());
+            }
+            for _ in 0..2 {
+                tasks.due(
+                    &mut host,
+                    &ScheduledTaskEvent {
+                        id: TaskId(1),
+                        owner: "slimefun",
+                        token: 0,
+                    },
+                );
+            }
+            let slots = &host.game.players.get(1).unwrap().slots;
+            assert_eq!(slots[&6], tool);
+            assert_eq!(slots.get(&5), replace.then_some(&newer));
+            assert_eq!(host.breaks, usize::from(!replace));
+        }
+    }
 
     #[test]
     fn exact_paper_recipe_and_eligible_ore_families() {

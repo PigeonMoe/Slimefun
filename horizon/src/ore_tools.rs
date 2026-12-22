@@ -514,6 +514,98 @@ fn direction(at: [f64; 3], destination: Position, existing_yaw: f32) -> [f32; 2]
     [yaw, -vertical.atan2(horizontal).to_degrees() as f32]
 }
 
+pub(super) enum Wear {
+    Damage(u32),
+    Break,
+}
+
+pub(super) fn roll_wear(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    tool: &ItemStack,
+    rolls: &Rolls,
+) -> Option<Wear> {
+    let unbreaking = enchantment(host, tool, "minecraft:unbreaking");
+    if unbreaking != 0 && rolls.next(host, level, unbreaking.saturating_add(1)) != Some(0) {
+        return None;
+    }
+    let resource = ItemResource::of(tool);
+    if resource
+        .value(host, &ComponentId::new("minecraft:unbreakable")?)
+        .is_some()
+    {
+        return None;
+    }
+    // Paper compares against Material.getMaxDurability before adding wear.
+    let maximum = host.max_damage(tool.item()).filter(|&max| max != 0)?;
+    let damage = crate::items::effective_damage(host, &resource)?;
+    Some(if damage >= maximum {
+        Wear::Break
+    } else {
+        Wear::Damage(damage + 1)
+    })
+}
+
+pub(super) fn tool_slot(host: &dyn Host, player: PlayerRef, hand: Hand) -> Option<ItemPlace> {
+    let slot = match hand {
+        Hand::Main => i32::try_from(player.selected_slot(host)?)
+            .ok()
+            .filter(|n| (0..9).contains(n))?,
+        Hand::Off => -106,
+    };
+    Some(ItemPlace::PlayerSlot {
+        player: player.uuid(),
+        slot,
+    })
+}
+
+pub(super) fn apply_wear(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    slot: &ItemPlace,
+    tool: &ItemStack,
+    wear: Wear,
+    sound: SoundSource,
+) -> Option<ItemStack> {
+    // DamageableItem.setAmount(0) removes the actual stack, even in creative.
+    // PlayerHand.extract would report success without taking the item there.
+    let result = host.transaction(|host, tx| {
+        if slot.stack(host).as_ref() != Some(tool) {
+            return Err(());
+        }
+        match wear {
+            Wear::Break => {
+                let count = tool.count();
+                if slot.extract(host, tx, &ItemResource::of(tool), count) != count {
+                    return Err(());
+                }
+                Ok(None)
+            }
+            Wear::Damage(damage) => {
+                let mut updated = None;
+                if !slot.edit(host, tx, |live| {
+                    if live == tool {
+                        live.set_damage(damage);
+                        updated = Some(live.clone());
+                    }
+                }) || updated.is_none()
+                {
+                    return Err(());
+                }
+                Ok(updated)
+            }
+        }
+    });
+    match result {
+        Err(()) => Some(tool.clone()),
+        Ok(Some(tool)) => Some(tool),
+        Ok(None) => {
+            let _ = player.play_sound(host, "minecraft:entity.item.break", sound, 1.0, 1.0);
+            None
+        }
+    }
+}
+
 pub(crate) fn paper_tool_wear(
     host: &mut dyn ServerHost,
     player: PlayerRef,
@@ -522,47 +614,11 @@ pub(crate) fn paper_tool_wear(
     tool: &ItemStack,
     rolls: &Rolls,
 ) -> Option<ItemStack> {
-    let unbreaking = enchantment(host, tool, "minecraft:unbreaking");
-    if unbreaking != 0 && rolls.next(host, level, unbreaking + 1) != Some(0) {
-        return Some(tool.clone());
-    }
-    if ComponentId::new("minecraft:unbreakable")
-        .is_some_and(|id| ItemResource::of(tool).value(host, &id).is_some())
-    {
-        return Some(tool.clone());
-    }
-    let Some(maximum) = host.max_damage(tool.item()).filter(|&max| max != 0) else {
+    let Some(wear) = roll_wear(host, level, tool, rolls) else {
         return Some(tool.clone());
     };
-    let old = ItemResource::of(tool);
-    let held = hand(player, used_hand);
-    if tool.damage() >= maximum {
-        if crate::item_clicks::consume_one(host, player, used_hand, tool) {
-            let _ = player.play_sound(
-                host,
-                "minecraft:entity.item.break",
-                SoundSource::Master,
-                1.0,
-                1.0,
-            );
-            return None;
-        }
-        return Some(tool.clone());
-    }
-    let damage = tool.damage() + 1;
-    let mut tool = tool.clone();
-    let written: Result<(), ()> = host.transaction(|host, tx| {
-        if held.resource(host).as_ref() != Some(&old) {
-            return Err(());
-        }
-        held.edit(host, tx, |stack| stack.set_damage(damage))
-            .then_some(())
-            .ok_or(())
-    });
-    if written.is_ok() {
-        tool.set_damage(damage);
-    }
-    Some(tool)
+    let slot = tool_slot(host, player, used_hand)?;
+    apply_wear(host, player, &slot, tool, wear, SoundSource::Master)
 }
 
 #[cfg(test)]
