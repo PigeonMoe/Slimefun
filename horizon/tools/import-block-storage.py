@@ -559,7 +559,8 @@ def availability_fragment(item_config, world_settings, mappings, environments=No
                 continue
             flags = [
                 f"{flag} = {boolean_setting(data[flag], f'{item_config}: {item}.{flag}')}"
-                for flag in ("enabled", "hide-in-guide", "allow-enchanting", "allow-disenchanting")
+                for flag in ("enabled", "hide-in-guide", "can-be-used-in-workbenches",
+                             "allow-enchanting", "allow-disenchanting")
                 if flag in data
             ]
             if flags:

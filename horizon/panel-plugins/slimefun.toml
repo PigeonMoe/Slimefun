@@ -6,6 +6,11 @@ id = "status"
 label = "查看状态"
 command = "slimefun status"
 
+[[actions]]
+id = "versions"
+label = "查看版本与附属插件"
+command = "slimefun versions"
+
 [config]
 file = "config/slimefun-server.toml"
 world_override = true

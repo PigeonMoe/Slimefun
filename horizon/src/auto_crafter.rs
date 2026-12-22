@@ -894,32 +894,52 @@ fn chosen_key<'a>(saved: &'a Selection, candidate: Option<&'a Pages>) -> Option<
     candidate.map(Pages::active).or(saved.recipe.as_deref())
 }
 
+fn check_recipe_book(
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    sample: &ItemStack,
+) -> Result<(), &'static str> {
+    match host.game_rule("minecraft:limited_crafting") {
+        Ok(mod_api::GameRuleValue::Bool(false)) => Ok(()),
+        Ok(mod_api::GameRuleValue::Bool(true)) => {
+            if crate::guide::knows_vanilla_recipes(host, player, sample) {
+                Ok(())
+            } else {
+                Err("Unlock all recipes for this item in your recipe book first.")
+            }
+        }
+        _ => Err("The server's limited crafting rule could not be read."),
+    }
+}
+
 fn check_candidate(
+    guide: &Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     recipe: &RecipeView<'_>,
 ) -> Result<(), &'static str> {
-    match recipe {
-        RecipeView::Slimefun(recipe)
-            if crate::availability::use_paper_item_denial(
-                host.dimension(),
-                crate::availability::paper_id(recipe.output.kind),
-            )
-            .is_some() =>
-        {
-            Err("This item is unavailable for a new Auto-Crafter selection.")
-        }
-        RecipeView::Slimefun(recipe)
-            if !recipe.research.id.is_empty()
-                && !research::can_use(host, player, recipe.research) =>
-        {
-            Err("Unlock this recipe in your Slimefun research before selecting it.")
-        }
-        _ => Ok(()),
+    let recipe = match recipe {
+        RecipeView::Vanilla(recipe) => return check_recipe_book(host, player, &recipe.output()),
+        RecipeView::Slimefun(recipe) => recipe,
+    };
+    let id = crate::availability::paper_id(recipe.output.kind);
+    if crate::availability::falls_back_to_vanilla(id) {
+        return Ok(());
     }
+    if crate::availability::use_denial(host.dimension(), id).is_some() {
+        return Err("This item is unavailable for a new Auto-Crafter selection.");
+    }
+    if guide.item_permissions.denial(host, player, id).is_some() {
+        return Err("You do not have permission to select this Auto-Crafter recipe.");
+    }
+    if !recipe.research.id.is_empty() && !research::can_use(host, player, recipe.research) {
+        return Err("Unlock this recipe in your Slimefun research before selecting it.");
+    }
+    Ok(())
 }
 
 fn present(
+    guide: &Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
@@ -927,15 +947,15 @@ fn present(
     variant: Variant,
     saved: Selection,
     candidate: Option<Pages>,
-    language: Language,
 ) -> Result<(), &'static str> {
     let selected = chosen_key(&saved, candidate.as_ref())
         .ok_or("Sneak and right-click with the item to set an Auto-Crafter recipe.")?;
     let recipe = selected_recipe(host, variant, selected)
         .ok_or("The selected Auto-Crafter recipe is unavailable.")?;
-    if candidate.is_some() {
-        check_candidate(host, player, &recipe)?;
+    if candidate.is_some() && variant != Variant::Vanilla {
+        check_candidate(guide, host, player, &recipe)?;
     }
+    let language = guide.player_language(host, player);
     let body = host
         .block_entity(level, pos)
         .ok_or("The Auto-Crafter is no longer loaded.")?;
@@ -1014,9 +1034,10 @@ pub(crate) fn use_at(
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
-    pos: Pos,
+    click: &mod_api::BlockClick<'_>,
     use_item: bool,
 ) -> bool {
+    let pos = click.pos;
     let Some(id) = network_runtime::factory_identity(host, level, pos) else {
         return false;
     };
@@ -1025,12 +1046,38 @@ pub(crate) fn use_at(
     };
     let dimension = host.dimension();
     if guide.refuses_item_use(host, player, dimension, &id) {
-        return true;
+        // Only an authorized Auto-Crafter supersedes the normal item handler.
+        return false;
     }
-    let language = guide.player_language(host, player);
+    let sneaking = player.entity().is_shift_key_down(host) == Some(true);
+    // Paper #2957: ordinary multimeter use still measures the energy buffer.
+    // Sneaking with the meter selects its own enhanced workbench recipe.
+    if !sneaking
+        && click
+            .stack
+            .is_some_and(|item| crate::energy_gadgets::MULTIMETER.matches(host, item))
+    {
+        return false;
+    }
     let activate = |host: &mut dyn ServerHost| {
         if !research::can_use(host, player, &RESEARCH) {
             return Err("Unlock the Auto-Crafter with /sf research auto_crafting.");
+        }
+        let sample = if sneaking && use_item {
+            ItemPlace::PlayerHand {
+                player: player.uuid(),
+                hand: Hand::Main,
+            }
+            .stack(host)
+        } else {
+            None
+        };
+        // Check the whole matching result set before narrowing it to crafting
+        // pages. On an ordinary click Paper checks the held item too.
+        if variant == Variant::Vanilla
+            && let Some(item) = sample.as_ref().or(click.stack)
+        {
+            check_recipe_book(host, player, item)?;
         }
         if inventory(host, level, pos).is_none() {
             return Err(
@@ -1038,20 +1085,15 @@ pub(crate) fn use_at(
             );
         }
         let selected = read(host, pos)?.unwrap_or_default();
-        let candidate = if player.entity().is_shift_key_down(host) == Some(true) {
-            let place = ItemPlace::PlayerHand {
-                player: player.uuid(),
-                hand: Hand::Main,
-            };
-            let item = use_item
-                .then(|| place.stack(host))
-                .flatten()
-                .ok_or("Hold the desired crafting result to select its recipe.")?;
+        let candidate = if sneaking {
+            let item = sample.ok_or("Hold the desired crafting result to select its recipe.")?;
             Some(candidates(host, variant, &item)?)
         } else {
             None
         };
-        present(host, player, level, pos, variant, selected, candidate, language)
+        present(
+            guide, host, player, level, pos, variant, selected, candidate,
+        )
     };
     if let Err(message) = activate(host) {
         tell(host, player, message);
@@ -1059,7 +1101,7 @@ pub(crate) fn use_at(
     true
 }
 
-pub(crate) fn clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent) {
+pub(crate) fn clicked(guide: &Guide, host: &mut dyn ServerHost, event: &MenuClickedEvent) {
     let Ok(slot) = usize::try_from(event.slot) else {
         return;
     };
@@ -1078,16 +1120,16 @@ pub(crate) fn clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent) {
     };
     if player.entity().level(host) != Some(viewer.level)
         || host.block_entity(viewer.level, viewer.pos) != Some(viewer.body)
-        || network_runtime::factory_identity(host, viewer.level, viewer.pos)
-            .as_deref()
-            .and_then(Variant::from_item)
-            != Some(viewer.variant)
+        || !network_runtime::factory_identity(host, viewer.level, viewer.pos).is_some_and(|id| {
+            Variant::from_item(&id) == Some(viewer.variant)
+                && !guide.refuses_activation(host, player, &id)
+        })
         || !research::can_use(host, player, &RESEARCH)
     {
         host.close_menu(event.uuid);
         return;
     }
-    let result = apply_click(host, player, viewer, slot, event.button);
+    let result = apply_click(guide, host, player, viewer, slot, event.button);
     if let Err(message) = result {
         host.close_menu(event.uuid);
         tell(host, player, message);
@@ -1095,6 +1137,7 @@ pub(crate) fn clicked(host: &mut dyn ServerHost, event: &MenuClickedEvent) {
 }
 
 fn apply_click(
+    guide: &Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     mut viewer: Viewer,
@@ -1121,11 +1164,12 @@ fn apply_click(
         let selected = candidate.active();
         let recipe = selected_recipe(host, viewer.variant, selected)
             .ok_or("The selected Auto-Crafter recipe is unavailable.")?;
-        check_candidate(host, player, &recipe)?;
+        check_candidate(guide, host, player, &recipe)?;
         saved.recipe = Some(selected.to_owned());
         store(host, viewer.pos, saved.clone())?;
         tell(host, player, "The Auto-Crafter recipe was set.");
         return present(
+            guide,
             host,
             player,
             viewer.level,
@@ -1133,7 +1177,6 @@ fn apply_click(
             viewer.variant,
             saved,
             None,
-            viewer.language,
         );
     }
     let message = if button == 1 {
@@ -1211,6 +1254,151 @@ pub(crate) fn refresh(host: &mut dyn ServerHost, level: LevelRef) {
 mod tests {
     use super::*;
     use mod_api::{HostTransaction, Identifier, testing::FakeHost};
+
+    #[test]
+    fn a_recipe_permission_revoked_while_previewing_stops_confirmation() {
+        use crate::item_permissions::tests::World;
+        use mod_api::prelude::PlayersHost;
+
+        let guide = Guide::default();
+        let mut host = World::carrying(
+            &guide.item_permissions,
+            &[],
+            vec!["auto_crafting", "multimeter"],
+        );
+        let player = host.player(11).unwrap();
+        let selected = RecipeView::Slimefun(recipe("MULTIMETER").unwrap());
+        assert!(check_candidate(&guide, &mut host, player, &selected).is_ok());
+        let config = r#"
+            [item-permissions.MULTIMETER]
+            permission = "slimefun.test.meter"
+        "#
+        .parse()
+        .unwrap();
+        guide.item_permissions.configure(&config);
+        assert!(
+            check_candidate(&guide, &mut host, player, &selected)
+                .unwrap_err()
+                .contains("permission")
+        );
+        guide.item_permissions.configure(&toml::Table::new());
+        assert!(check_candidate(&guide, &mut host, player, &selected).is_ok());
+        let mut locked = World::carrying(&guide.item_permissions, &[], vec!["auto_crafting"]);
+        assert!(
+            check_candidate(&guide, &mut locked, player, &selected)
+                .unwrap_err()
+                .contains("research")
+        );
+    }
+
+    #[test]
+    fn limited_crafting_requires_every_similar_result_across_recipe_types() {
+        use mod_api::{
+            __private::game::BackendRefOf,
+            Backend, BackendRef, GameRuleReadError, GameRuleValue, Recipe,
+            prelude::{
+                ConfigServerHost, PlayersBackend, PlayersClientBackend, PlayersHost, RecipesHost,
+            },
+        };
+        use std::sync::Arc;
+
+        struct Book {
+            recipes: Vec<Recipe>,
+            limited: bool,
+            discovered: Vec<&'static str>,
+        }
+        impl Host for Book {
+            fn backend(&self) -> Option<BackendRef<'_>> {
+                Some(BackendRef::of(self))
+            }
+        }
+        impl ServerHost for Book {}
+        impl Backend for Book {}
+        impl PlayersClientBackend for Book {}
+        mod_api::impl_host_areas!(Book, except(recipes));
+        mod_api::impl_server_host_areas!(Book, except(config));
+        mod_api::impl_backend_areas!(Book, except(players));
+        impl ConfigServerHost for Book {
+            fn game_rule(&self, id: &str) -> Result<GameRuleValue, GameRuleReadError> {
+                assert_eq!(id, "minecraft:limited_crafting");
+                Ok(GameRuleValue::Bool(self.limited))
+            }
+        }
+        impl PlayersBackend for Book {
+            fn player_has_discovered_recipe(
+                &self,
+                player: PlayerRef,
+                recipe: &str,
+            ) -> Option<bool> {
+                assert!(self.limited);
+                (player.uuid() == 42).then(|| self.discovered.contains(&recipe))
+            }
+        }
+        impl RecipesHost for Book {
+            fn recipes_of_type(&self, kind: &str) -> Arc<[Recipe]> {
+                assert!(
+                    self.limited,
+                    "ordinary crafting must not scan the recipe table"
+                );
+                self.recipes
+                    .iter()
+                    .filter(|r| r.kind == kind)
+                    .cloned()
+                    .collect()
+            }
+        }
+
+        let mut game = FakeHost::new();
+        game.registries
+            .resolve_items([Identifier::parse("minecraft:stone_bricks").unwrap()])
+            .unwrap();
+        game.join(42, 1);
+        game.join(43, 2);
+        let player = game.player(42).unwrap();
+        let stale = game.player(43).unwrap();
+        let bricks = Kind::Vanilla("minecraft:stone_bricks");
+        let held = bricks.stack(&game, 24).unwrap();
+        let mut renamed = bricks.stack(&game, 1).unwrap();
+        renamed
+            .set_components(Compound::from([(
+                "minecraft:custom_name".into(),
+                Tag::String("Custom".into()),
+            )]))
+            .unwrap();
+        let make = |id, kind, result| {
+            let mut r = Recipe::new(id, kind, Arc::new(serde_json::json!({})));
+            r.results.push(result);
+            r
+        };
+        let mut host = Book {
+            recipes: vec![
+                make(
+                    "demo:craft",
+                    "minecraft:crafting",
+                    bricks.stack(&game, 4).unwrap(),
+                ),
+                make(
+                    "demo:cut",
+                    "minecraft:stonecutting",
+                    bricks.stack(&game, 1).unwrap(),
+                ),
+                make("demo:custom", "minecraft:crafting", renamed.clone()),
+            ],
+            limited: false,
+            discovered: vec!["demo:craft"],
+        };
+        assert!(check_recipe_book(&host, player, &held).is_ok());
+        host.limited = true;
+        assert!(check_recipe_book(&host, player, &held).is_err());
+        host.discovered.push("demo:cut");
+        assert!(check_recipe_book(&host, player, &held).is_ok());
+        assert!(check_recipe_book(&host, player, &renamed).is_err());
+        assert!(check_recipe_book(&host, stale, &held).is_err());
+        host.discovered.clear();
+        assert!(check_recipe_book(&host, player, &held).is_err());
+        host.recipes.clear();
+        assert!(check_recipe_book(&host, player, &held).is_ok());
+    }
 
     #[test]
     fn paper_skull_pdc_keeps_byte_presence_and_rejects_a_wrong_type() {

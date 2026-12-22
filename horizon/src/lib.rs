@@ -1600,21 +1600,23 @@ impl Hooks for Slimefun {
             return Flow::Continue;
         };
         let target_level = player.entity().level(host);
+        let mut clicked_id = None;
+        let mut clicked_material = None;
         if !event
             .click
             .stack
             .is_some_and(|held| debug_fish::DEBUG_FISH.matches(host, held))
         {
-            let block = target_level
+            clicked_material = target_level
                 .and_then(|level| level.block(host, event.click.pos))
                 .map(|block| block.id(host));
-            let clicked_id = target_level
+            clicked_id = target_level
                 .and_then(|level| block_events::placed_id(host, level, event.click.pos));
             let prior = |value| if event.cancelled { TriState::False } else { value };
             let (item, block) = block_events::block_click(
                 host,
                 event.click,
-                block.as_deref(),
+                clicked_material.as_deref(),
                 clicked_id,
                 prior(*event.use_item),
                 prior(*event.use_block),
@@ -1640,6 +1642,39 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
+        // SlimefunGuideListener runs at LOWEST, then AutoCrafterListener
+        // (#2896) and AncientAltarListener can reserve the click before the
+        // held item's own handler. Components still work as recipe samples
+        // and pedestal offerings even when they cannot be placed in the world.
+        if *event.use_item != TriState::False
+            && let Some(held) = event.click.stack
+            && self.guide.right_click(host, player, event.click.hand, held)
+        {
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
+        }
+        if let Some(id) = clicked_id
+            && *event.use_block != TriState::False
+            && event.click.hand == Hand::Main
+            && matches!(player.game_mode(host), Some(GameMode::Survival | GameMode::Creative))
+            && let Some(level) = target_level
+        {
+            let use_item = *event.use_item != TriState::False;
+            let handled = if auto_crafter::is_machine(id) {
+                auto_crafter::use_at(&self.guide, host, player, level, event.click, use_item)
+            } else if ancient_altar::paper_device(id).is_some() {
+                ancient_altar::use_at(&self.guide, host, player, level, event.click.pos, use_item)
+            } else {
+                false
+            };
+            if handled {
+                if let Some(held) = event.click.stack {
+                    self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
+                }
+                *event.cancellation_result = InteractionResult::Consume;
+                return Flow::Cancel;
+            }
+        }
         if *event.use_item != TriState::False
             && let Some(held) = event.click.stack
             && self.guide.refuses_stack_use(host, player, held)
@@ -1655,6 +1690,27 @@ impl Hooks for Slimefun {
             // held item can be used, its material can still place normally.
             *event.use_item = TriState::False;
             self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
+        }
+        if *event.use_item != TriState::False
+            && let Some(held) = event.click.stack
+            && items::unplaceable_component(host, held)
+        {
+            self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
+            *event.use_item = TriState::False;
+            *event.use_block = TriState::False;
+            *event.cancellation_result = InteractionResult::Fail;
+            return Flow::Cancel;
+        }
+        if *event.use_item != TriState::False
+            && let Some(held) = event.click.stack
+            && let Some(material) = clicked_material.as_deref()
+            && item_clicks::cancel_flask_or_cream_use(host, player, event.click.hand, held, Some(material))
+        {
+            self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
+            *event.use_item = TriState::False;
+            *event.use_block = TriState::False;
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
         }
         if *event.use_item != TriState::False
             && let Some(stack) = event.click.stack
@@ -1714,12 +1770,7 @@ impl Hooks for Slimefun {
                 return Flow::Cancel;
             }
             self.climbing.use_on(host, player, event, &self.rolls, &self.guide);
-            if self.guide.right_click(host, player, event.click.hand, held) {
-                *event.cancellation_result = InteractionResult::Consume;
-                return Flow::Cancel;
-            }
             if jet_boots::STEEL_THRUSTER.matches(host, held)
-                || jetpack::CHAIN.matches(host, held)
                 || player.entity().level(host).is_some_and(|level| {
                     self.spawners.prevents_egg_use(host, level, event.click.pos, held)
                 })
@@ -1783,28 +1834,6 @@ impl Hooks for Slimefun {
             && refuses_placed_use(&self.guide, host, player, level, event.click.pos, dimension)
         {
             *event.cancellation_result = InteractionResult::Fail;
-            return Flow::Cancel;
-        }
-        if *event.use_block != TriState::False
-            && event.click.hand == Hand::Main
-            && let Some(level) = player.entity().level(host)
-            && (auto_crafter::use_at(
-                &self.guide,
-                host,
-                player,
-                level,
-                event.click.pos,
-                *event.use_item != TriState::False,
-            ) || ancient_altar::use_at(
-                &self.guide,
-                host,
-                player,
-                level,
-                event.click.pos,
-                *event.use_item != TriState::False,
-            ))
-        {
-            *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
         if *event.use_item != TriState::False
@@ -1973,8 +2002,8 @@ impl Hooks for Slimefun {
             || self.grapple.use_held(host, player, event.click.hand, event.click.stack)
             || self.ore_tools.seek(host, player, event.click.hand, event.click.stack, &self.rolls)
             || jet_boots::STEEL_THRUSTER.matches(host, event.click.stack)
-            || jetpack::CHAIN.matches(host, event.click.stack)
-            || medical::HEAVY_CREAM.matches(host, event.click.stack)
+            || items::unplaceable_component(host, event.click.stack)
+            || item_clicks::cancel_flask_or_cream_use(host, player, event.click.hand, event.click.stack, None)
             || medical::use_supply(host, player, event.click.hand, event.click.stack)
             || magic_eye::use_held(host, player, event.click.stack)
             || knowledge_tome::use_held(
@@ -2006,8 +2035,7 @@ impl Hooks for Slimefun {
                 || self
                     .transport
                     .use_portable(&self.networks, host, player, event.click.hand)
-                || geology::held_scanner_item(host, player, event.click.hand).is_some()
-                || factory::experience_collector::use_flask(host, player, event.click.hand))
+                || geology::held_scanner_item(host, player, event.click.hand).is_some())
         {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
@@ -2272,7 +2300,7 @@ impl Hooks for Slimefun {
             return;
         }
         self.guide.clicked(host, event);
-        auto_crafter::clicked(host, event);
+        auto_crafter::clicked(&self.guide, host, event);
         factory::VIEWERS.clicked(&self.guide, host, event);
         self.gps.click(&self.networks, host, event);
         self.holograms.clicked(host, event);
@@ -3140,6 +3168,7 @@ mod tests {
             "minecraft:crafting_table", "minecraft:dispenser", "minecraft:stonecutter",
             "minecraft:iron_block", "minecraft:smooth_stone_slab", "minecraft:blast_furnace",
             "minecraft:chest", "minecraft:piston", "minecraft:diamond_block",
+            "minecraft:player_head",
         ];
         const WORKBENCH: &[([i32; 3], &str)] = &[
             (POS, "minecraft:crafting_table"),
@@ -3171,6 +3200,8 @@ mod tests {
             block_events: Vec<(String, serde_json::Value)>,
             marked_output: bool,
             handler_messages: Vec<Text>,
+            xp_levels: i32,
+            fills: usize,
         }
 
         impl Host for Fixture {
@@ -3231,6 +3262,12 @@ mod tests {
             fn player_persistent_data(&self, player: PlayerRef) -> Option<mod_api::Compound> {
                 PlayersBackend::player_persistent_data(&self.game, player)
             }
+
+            fn player_experience(&self, _: PlayerRef) -> Option<mod_api::PlayerExperience> {
+                Some(mod_api::__private::built::PlayerExperience {
+                    level: self.xp_levels, progress: 0.0, total: 0,
+                }.into())
+            }
         }
         impl ItemsHost for Fixture {
             fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
@@ -3240,6 +3277,20 @@ mod tests {
         impl ItemsBackendMut for Fixture {
             fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
                 ItemsBackendMut::game_stack(&mut self.game, place)
+            }
+
+            fn game_insert(
+                &mut self, place: &ItemPlace, resource: &mod_api::ItemResource,
+                amount: u32, tx: &mod_api::Transaction,
+            ) -> Result<u32, mod_api::StackWriteError> {
+                self.game.game_insert(place, resource, amount, tx)
+            }
+
+            fn game_extract(
+                &mut self, place: &ItemPlace, resource: &mod_api::ItemResource,
+                amount: u32, tx: &mod_api::Transaction,
+            ) -> Result<u32, mod_api::StackWriteError> {
+                self.game.game_extract(place, resource, amount, tx)
             }
         }
         impl EntitiesBackend for Fixture {
@@ -3299,6 +3350,18 @@ mod tests {
             }
         }
         impl ModStateServerHost for Fixture {
+            fn transaction_open(&mut self) -> mod_api::TransactionSeal {
+                self.game.transaction_open()
+            }
+
+            fn transaction_close(&mut self, seal: &mod_api::TransactionSeal, commit: bool) {
+                self.game.transaction_close(seal, commit);
+            }
+
+            fn transaction_current(&self) -> Option<mod_api::Transaction> {
+                self.game.transaction_current()
+            }
+
             fn edit_mod_action(&mut self, topic: &str, context: &str, result: &str) -> Option<String> {
                 assert_eq!(topic, "slimefun:player_right_click");
                 self.click_events.push((serde_json::from_str(context).unwrap(), serde_json::from_str(result).unwrap()));
@@ -3322,6 +3385,20 @@ mod tests {
             }
         }
         impl PlayersBackendMut for Fixture {
+            fn player_set_experience_levels(&mut self, _: PlayerRef, level: i32) -> bool {
+                self.xp_levels = level;
+                true
+            }
+
+            fn player_play_sound(
+                &mut self, _: PlayerRef, sound: &str, _: mod_api::SoundSource, _: f32, _: f32,
+            ) -> bool {
+                if sound == "minecraft:entity.experience_orb.pickup" {
+                    self.fills += 1;
+                }
+                true
+            }
+
             fn player_tell(&mut self, _: PlayerRef, text: Text) -> Result<bool, TextFormError> {
                 self.handler_messages.push(text);
                 Ok(true)
@@ -3333,7 +3410,13 @@ mod tests {
         let mut game = FakeHost::new();
         game.registries
             .resolve_items(
-                ["minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(), items::OUTPUT_CHEST.material()]
+                [
+                    "minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(),
+                    items::OUTPUT_CHEST.material(), energy_gadgets::MULTIMETER.material(),
+                    items::COPPER_WIRE.material(), medical::HEAVY_CREAM.material(),
+                    factory::experience_collector::FLASK_OF_KNOWLEDGE.material(),
+                    factory::experience_collector::FILLED_FLASK_OF_KNOWLEDGE.material(),
+                ]
                     .map(|id| Identifier::parse(id).unwrap()),
             )
             .unwrap();
@@ -3342,6 +3425,12 @@ mod tests {
             mod_api::Tag::compound([
                 (format!("slimefun:{}", zombie_pills::RESEARCH.id).as_str(), mod_api::Tag::Byte(1)),
                 (format!("slimefun:{}", recipes::CHEST_RESEARCH.id).as_str(), mod_api::Tag::Byte(1)),
+                ("slimefun:auto_crafting", mod_api::Tag::Byte(1)),
+                ("slimefun:multimeter", mod_api::Tag::Byte(1)),
+                ("slimefun:copper_wire", mod_api::Tag::Byte(1)),
+                ("slimefun:ancient_altar", mod_api::Tag::Byte(1)),
+                ("slimefun:ingredients_and_cheese", mod_api::Tag::Byte(1)),
+                ("slimefun:flask_of_knowledge", mod_api::Tag::Byte(1)),
             ]),
         );
         let slimefun = Slimefun::default();
@@ -3357,6 +3446,8 @@ mod tests {
             block_events: Vec::new(),
             marked_output: false,
             handler_messages: Vec::new(),
+            xp_levels: 2,
+            fills: 0,
         };
         let click = |host: &mut Fixture, hand, mut use_block, mut use_item, cancelled, stack| {
             let click = BlockClick::from(mod_api::__private::built::BlockClick {
@@ -3567,6 +3658,156 @@ mod tests {
         host.marked_output = false;
         let level = host.level;
         assert_eq!(block_events::placed_id(&mut host, level, POS), None);
+
+        // Copper wire cannot turn into tripwire or open the clicked chest.
+        // A prior cancellation or a denied item action remains authoritative.
+        host.click_reply = None;
+        let wire = items::COPPER_WIRE.stack(&host, 8).unwrap();
+        for hand in [Hand::Main, Hand::Off] {
+            assert_eq!(click(&mut host, hand, TriState::Default, TriState::Default, true, Some(&wire)),
+                (Flow::Continue, InteractionResult::Fail));
+            assert_eq!(click(&mut host, hand, TriState::Default, TriState::False, false, Some(&wire)),
+                (Flow::Continue, InteractionResult::Pass));
+            assert_eq!(click(&mut host, hand, TriState::Default, TriState::Default, false, Some(&wire)),
+                (Flow::Cancel, InteractionResult::Fail));
+            assert!(slimefun.item_clicks.consume_fallthrough(&host, 1, hand, &wire));
+        }
+        let air = mod_api::ItemClick::from(mod_api::__private::built::ItemClick {
+            side: LogicalSide::Server, dimension: LevelDimension::Overworld, pos: POS,
+            hand: Hand::Main, stack: &wire, player: 1, player_entity_id: 1,
+        });
+        let mut result = InteractionResult::Pass;
+        let flow = slimefun.right_click_item(HostSide::Server(&mut host), &mut RightClickItemEvent {
+            click: &air, cancellation_result: &mut result, cancelled: false,
+        });
+        assert_eq!((flow, result), (Flow::Cancel, InteractionResult::Consume));
+
+        // Heavy Cream allows opening the chest, but cannot be thrown like
+        // a regular snowball against a solid block or in the air.
+        let use_air = |host: &mut Fixture, hand, stack: &ItemStack| {
+            let air = mod_api::ItemClick::from(mod_api::__private::built::ItemClick {
+                side: LogicalSide::Server, dimension: LevelDimension::Overworld, pos: POS,
+                hand, stack, player: 1, player_entity_id: 1,
+            });
+            let mut result = InteractionResult::Pass;
+            let flow = slimefun.right_click_item(HostSide::Server(host), &mut RightClickItemEvent {
+                click: &air, cancellation_result: &mut result, cancelled: false,
+            });
+            (flow, result)
+        };
+        let cream = medical::HEAVY_CREAM.stack(&host, 1).unwrap();
+        let consume = (Flow::Cancel, InteractionResult::Consume);
+        let pass = (Flow::Continue, InteractionResult::Pass);
+        let default = TriState::Default;
+        host.crouching = false;
+        assert_eq!(click(&mut host, Hand::Main, default, default, false, Some(&cream)), pass);
+        assert_eq!(use_air(&mut host, Hand::Main, &cream), consume);
+        host.blocks = &[(POS, "minecraft:iron_block")];
+        assert_eq!(click(&mut host, Hand::Off, default, default, false, Some(&cream)), consume);
+
+        // An empty flask always cancels its click. A chest, prior denial or
+        // a predicted second packet must never consume a level or a bottle.
+        use factory::experience_collector::{FILLED_FLASK_OF_KNOWLEDGE, FLASK_OF_KNOWLEDGE};
+        let flask = FLASK_OF_KNOWLEDGE.stack(&host, 3).unwrap();
+        host.game.players.get_mut(1).unwrap().slots.insert(-106, flask.clone());
+        assert_eq!(click(&mut host, Hand::Off, default, TriState::False, false, Some(&flask)), pass);
+        assert_eq!(use_air(&mut host, Hand::Off, &flask), (Flow::Cancel, InteractionResult::Pass));
+        host.blocks = &[(POS, "minecraft:chest")];
+        host.crouching = true;
+        assert_eq!(click(&mut host, Hand::Off, default, default, false, Some(&flask)), consume);
+        assert_eq!(use_air(&mut host, Hand::Off, &flask), consume);
+        assert_eq!((host.xp_levels, host.fills), (2, 0));
+        assert_eq!(host.game.players.get(1).unwrap().slots.get(&-106), Some(&flask));
+
+        host.blocks = &[(POS, "minecraft:iron_block")];
+        assert_eq!(click(&mut host, Hand::Off, default, default, false, Some(&flask)), consume);
+        let remaining = FLASK_OF_KNOWLEDGE.stack(&host, 2).unwrap();
+        assert_eq!((host.xp_levels, host.fills), (1, 1));
+        assert_eq!(host.game.players.get(1).unwrap().slots.get(&-106), Some(&remaining));
+        assert_eq!(use_air(&mut host, Hand::Off, &remaining), consume);
+        assert_eq!((host.xp_levels, host.fills), (1, 1));
+        assert_eq!(use_air(&mut host, Hand::Off, &remaining), consume);
+        assert_eq!((host.xp_levels, host.fills), (0, 2));
+        let last = FLASK_OF_KNOWLEDGE.stack(&host, 1).unwrap();
+        assert_eq!(use_air(&mut host, Hand::Off, &last), consume);
+        assert_eq!((host.xp_levels, host.fills), (0, 2));
+        let slots = &host.game.players.get(1).unwrap().slots;
+        assert_eq!(slots.get(&-106), Some(&last));
+        assert_eq!(slots.values().filter(|s| FILLED_FLASK_OF_KNOWLEDGE.matches(&host, s))
+            .map(ItemStack::count).sum::<u32>(), 2);
+        host.game.players.get_mut(1).unwrap().slots.clear();
+
+        // The pills would normally fail a block click. A marked Auto-Crafter
+        // handles them first, including the missing-storage case, and suppresses
+        // the follow-up air packet. A denied use-block or off-hand click does not.
+        use mod_api::{Attachments, Compound, Tag};
+        host.blocks = &[(POS, "minecraft:player_head")];
+        host.game.attachments = Attachments::from_nbt(Compound::from([(
+            "slimefun".into(),
+            Tag::compound([("network_state", Tag::compound([("value", Tag::compound([
+                ("id", Tag::String("ENHANCED_AUTO_CRAFTER".into())),
+                ("charge", Tag::Int(12)),
+            ]))]))]),
+        )]));
+        assert_eq!(block_events::placed_id(&mut host, level, POS), Some("ENHANCED_AUTO_CRAFTER"));
+        host.crouching = true;
+        host.handler_messages.clear();
+        for (hand, block) in [(Hand::Off, TriState::Default), (Hand::Main, TriState::False)] {
+            assert_eq!(click(&mut host, hand, block, TriState::Default, false, Some(&pills)),
+                (Flow::Cancel, InteractionResult::Fail));
+        }
+        assert!(host.handler_messages.is_empty());
+        assert_eq!(click(&mut host, Hand::Main, TriState::Default, TriState::Default, false, Some(&pills)),
+            (Flow::Cancel, InteractionResult::Consume));
+        assert!(host.handler_messages.pop().unwrap().plain().contains("above a chest"));
+        assert!(slimefun.item_clicks.consume_fallthrough(&host, 1, Hand::Main, &pills));
+        assert!(!slimefun.item_clicks.consume_fallthrough(&host, 1, Hand::Main, &pills));
+
+        // A normal click only inspects the machine. Paper never tries to
+        // activate (or print a permission denial for) the held item here.
+        host.crouching = false;
+        slimefun.guide.item_permissions.configure(&r#"
+            [item-permissions.MAGICAL_ZOMBIE_PILLS]
+            permission = "test.pills"
+        "#.parse().unwrap());
+        assert_eq!(click(&mut host, Hand::Main, TriState::Default, TriState::Default, false, Some(&pills)),
+            (Flow::Cancel, InteractionResult::Consume));
+        assert_eq!(host.handler_messages.len(), 1);
+        assert!(host.handler_messages[0].plain().contains("above a chest"));
+        slimefun.guide.item_permissions.configure(&toml::Table::new());
+
+        let meter = energy_gadgets::MULTIMETER.stack(&host, 1).unwrap();
+        for crouching in [false, true] {
+            host.crouching = crouching;
+            host.handler_messages.clear();
+            assert_eq!(click(&mut host, Hand::Main, TriState::Default, TriState::Default, false, Some(&meter)),
+                (Flow::Cancel, InteractionResult::Consume));
+            if crouching {
+                assert_eq!(host.handler_messages.len(), 1);
+                assert!(host.handler_messages[0].plain().contains("above a chest"));
+            } else {
+                assert_eq!(host.handler_messages.len(), 3);
+                assert!(host.handler_messages[1].plain().contains("12 J"));
+            }
+        }
+        host.game.players.get_mut(1).unwrap().slots.insert(0, wire.clone());
+        host.handler_messages.clear();
+        assert_eq!(click(&mut host, Hand::Main, TriState::Default, TriState::Default, false, Some(&wire)),
+            (Flow::Cancel, InteractionResult::Consume));
+        assert!(host.handler_messages.pop().unwrap().plain().contains("above a chest"));
+
+        host.blocks = &[(POS, "minecraft:dispenser")];
+        host.game.attachments = Attachments::from_nbt(Compound::from([(
+            "slimefun".into(),
+            Tag::compound([("ancient_altar_device", Tag::compound([("value", Tag::compound([
+                ("id", Tag::String("ANCIENT_PEDESTAL".into())),
+            ]))]))]),
+        )]));
+        assert_eq!(block_events::placed_id(&mut host, level, POS), Some("ANCIENT_PEDESTAL"));
+        assert_eq!(click(&mut host, Hand::Main, TriState::Default, TriState::Default, false, Some(&wire)),
+            (Flow::Cancel, InteractionResult::Consume));
+        assert!(host.handler_messages.pop().unwrap().plain().contains("Pedestal is obstructed"));
+        assert_eq!(host.game.players.get(1).unwrap().slots.get(&0), Some(&wire));
     }
 
     #[test]

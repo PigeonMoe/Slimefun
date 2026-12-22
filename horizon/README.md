@@ -1,12 +1,12 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.34` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.35` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
 
 ## 安装
 
 1. 使用同一构建产出的 `slimefun.hmod` 和 `horizon-wasm-std.wasm`，核对交付目录中的 `SHA256SUMS`。使用下方锁定的 PigeonMoe Horizon 引擎，将配套的 `horizon-wasm-std.wasm` 放在游戏引擎可执行文件旁。
 2. 将 `slimefun.hmod` 放进服务端游戏目录的 `horizon-mods/`，在该游戏目录的 `horizon-mods.txt` 添加 `mod.slimefun:true`，然后重启。
-3. 如使用 PigeonMoe Horizon Panel，将 [slimefun.toml](panel-plugins/slimefun.toml) 放进服务端实例目录的 `panel-plugins/`。启用面板后，该条目调用固定的 `slimefun status` 查询命令。
+3. 如使用 PigeonMoe Horizon Panel，将 [slimefun.toml](panel-plugins/slimefun.toml) 放进服务端实例目录的 `panel-plugins/`。启用面板后，可在插件页查看运行状态与已加载的附属插件。两个按钮分别调用 `slimefun status` 和 `slimefun versions`。
 
 ## 游戏内
 
@@ -361,9 +361,11 @@ slots = [0, 8, 17]
 
 货运余量优先退回原槽。原槽被占用时，原版容器先合并物品和组件均一致的堆叠，再使用空槽。最终无法退回的余量默认在输入容器上方掉落。将 `[networks]` 的 `delete-excess-items` 设为 `true` 可销毁这部分余量。
 
+主手右键自动合成器时优先操作机器，避免手持物品的右键效果抢先触发。正常站立时用万用表仍可测量电量。打开选方菜单和确认配方时均检查设备及配方权限，撤权后不能通过已经打开的菜单更换配方。
+
 增强型自动合成器和合成马达可在增强工作台制作。把机器放在箱子、陷阱箱、木桶或潜影盒上方并接电。在主手拿着已解锁的增强工作台产物，潜行右键机器并确认配方。普通右键查看配方，从底部按钮暂停、恢复或删除选择。自动合成器启动前需要同一容器至少有一个空位，扣除材料后先放入产物，再将能放下的空瓶或桶放回容器。放不下的空瓶或桶会被丢弃。产物放不下或区域保护拦截时保留材料和电量。增强型每次成功消耗 16 J，最多储存 256 J。用 `restore-network` 或 `restore-chunk` 激活旧 Paper 头颅，可同时恢复其已选配方与暂停状态。重新导入会保留当前选择。
 
-原版自动合成器使用原版工作台的有序和无序配方，包含数据包中同类的配方。手持产物潜行右键后可用底部翻页玻璃板切换同一产物的不同配方。机器从服务端配方表选取配方。启用 `minecraft:limited_crafting` 时，玩家的配方书和手动合成仍遵循原版规则。旧 Paper 头颅中的命名空间配方 ID 可用同一存档命令恢复。
+原版自动合成器使用原版工作台的有序和无序配方，包含数据包中同类的配方。手持产物潜行右键后可用底部翻页玻璃板切换同一产物的不同配方。机器从服务端配方表选取配方。启用 `minecraft:limited_crafting` 时，只有配方书已解锁该产物的所有匹配配方，才能选择这个产物。旧 Paper 头颅中的命名空间配方 ID 可用同一存档命令恢复。
 
 将铁砧放在朝上的发射器上方。解锁 `armor_forge` 和对应装备研究后，把材料按原配方放入发射器，右键铁砧。装备在三秒后进入输出箱或发射器。锻台有 Paper 的 56 条装备配方，锁链装备保留原版物品。已解锁的萤石盔甲、夜视镜、防护服、黏液及蜜蜂装备中有被动药水效果的部件按 Paper 默认周期生效，彩虹盔甲按原色序变色。
 
@@ -421,6 +423,8 @@ Horizon 附属插件可在 `mod_action_pre` 中监听 `slimefun:android_mine`。
 所有原版 Slimefun Android 均可从内存核心浏览、上传和下载服务器共享的脚本。下载会替换当前脚本。列表支持翻页、下载计数及每账号单次评分，普通脚本也会出现在其他 Android 类别的共享库里。若迁移了 Paper，通过 `python3 horizon/tools/import-android-scripts.py <Paper 的 plugins/Slimefun/scripts> <Horizon 世界>/horizon-mod-data/slimefun/android-scripts-import.toml` 导入原脚本名称、作者、下载量和评分。导入脚本会出现在对应设备的列表里。首次改动共享库时，Horizon 将导入内容及改动保存至 `android-scripts.toml`。转换脚本使用 PyYAML。
 
 急救研究解锁布料、罐头和五种医疗用品。布条回复两颗心，绷带回复四颗心，两者也能熄灭玩家身上的火。夹板回复两颗心。维生素和药剂回复四颗心、灭火、解除辐射与八种指定负面效果。用牛奶制作浓奶油会在增强工作台留下空桶。药剂使用浓奶油配制，按住使用键饮用后留下玻璃瓶。
+
+解锁 `flask_of_knowledge` 后，手持知识之瓶对空气或普通方块右键，可消耗 1 级经验装满一瓶。对箱子等可交互方块右键时，空瓶会拦下本次操作且不扣经验。手持浓奶油时仍能开箱，对空气右键也不会把它当雪球投出。
 
 元素法杖及风、水、火三种变体在魔法工作台制作。风杖沿视线推进，需至少两格饥饿。水杖可熄灭玩家身上的火，火杖拥有火焰附加 V 并且无法通过自动去附魔机拆出。服务器配置的 `[wind-staff]` 下可设 `power`，默认 4。
 
@@ -502,6 +506,18 @@ CARGO_NODE_OUTPUT_ADVANCED = false
 
 导入 Paper 配置时，可给 `horizon/tools/import-block-storage.py` 附加 `--item-config <Paper 的 Items.yml>` 和 `--world-settings <Paper 的 world-settings 目录>`。自定义世界使用相同的 `--map-world` 参数。将生成的 `settings-item-availability.toml` 按同名键合并到 `slimefun-server.toml` 后重启。片段内的顶层键应放在第一个表头之前。
 
+逐物品的 `can-be-used-in-workbenches` 会随 `--item-config` 一起导出。修改 `slimefun-server.toml` 后重启。该设置用于原版合成的输入和成品、锻造台的附加材料以及原版自动合成器的原料，不影响未带工艺标记的同材质原版物品。下面的配置允许电池作为原料，禁止使用默认可参与合成的 4K 金锭。
+
+```toml
+[item-settings.BATTERY]
+can-be-used-in-workbenches = true
+
+[item-settings.GOLD_4K]
+can-be-used-in-workbenches = false
+```
+
+全局禁用物品后，旧背包里带标记的物品按注册时的默认规则处理。例如禁用电池不会让它变成可供原版合成的玩家头。已移除的附属插件留下的未知物品 ID 不会阻止原版配方。
+
 Paper 的逐物品权限可用 `--permission-config <Paper 的 permissions.yml>` 导出。将 `settings-item-permissions.toml` 合并到 `slimefun-server.toml` 并重启。也可以直接配置，例如
 
 ```toml
@@ -515,6 +531,10 @@ lore = ["&4你没有权限使用此物品"]
 已接入手持物品交互、受支持的放置物品和设备、部分手动合成输出，以及生存指南分类和配方材料。分类拒绝图标使用权限配置的描述。搜索保留原版搜索行为。部分自动加工、酿造台、原版配方结果和库存移动路径仍待逐项核对。
 
 ### 装备与战斗权限
+
+从 `dev.35` 起，图鉴在配方页标明受限材料。未研究的材料会提示解锁分类，缺少物品权限时优先显示拒绝说明。原版物品即使与工艺物品同名也不会套用其限制。
+
+电池、电磁铁、电动马达、冷却单元等 23 种工艺组件不能用作普通方块。识别同时核对材料与工艺标记，普通铁轨、线和玩家头仍然可以正常使用。通过自动合成器选择配方、向古代祭坛放入材料等专用交互仍可使用。
 
 `dev.34` 把物品权限、世界开关和研究条件应用到了下列场景。修改物品权限或世界配置后请重启服务器。运行中由权限服务授予或撤销的节点会在后续检查时生效。
 

@@ -39,6 +39,7 @@ impl Denied {
 struct Rules {
     disabled_items: BTreeSet<String>,
     hidden_in_guide: BTreeSet<String>,
+    workbenches: BTreeMap<String, bool>,
     worlds: BTreeMap<String, World>,
 }
 
@@ -70,6 +71,17 @@ impl Rules {
                 value.get("hide-in-guide").and_then(toml::Value::as_bool) == Some(true)
             })
             .map(|(id, _)| id.clone())
+            .collect();
+        let workbenches = item_settings
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| id.as_str() != "FILLED_FLASK_OF_KNOWLEDGE")
+            .filter_map(|(id, value)| {
+                Some((
+                    id.clone(),
+                    value.get("can-be-used-in-workbenches")?.as_bool()?,
+                ))
+            })
             .collect();
         let worlds = table
             .get("worlds")
@@ -107,6 +119,7 @@ impl Rules {
         Self {
             disabled_items,
             hidden_in_guide,
+            workbenches,
             worlds,
         }
     }
@@ -145,6 +158,31 @@ pub(crate) fn globally_enabled(id: &str) -> bool {
 
 pub(crate) fn hidden_in_guide(id: &str) -> bool {
     RULES.read().unwrap().hidden_in_guide.contains(id)
+}
+
+pub(crate) fn usable_in_workbench(id: &str) -> bool {
+    // Paper resolves PDC through the registry, so stale addon IDs are plain items.
+    if !crate::guide::has_stock_item_id(id) {
+        return true;
+    }
+    // register() records the ID before checking enabled/tickers. Disabled
+    // items keep their declared default and never load the config override.
+    let rules = RULES.read().unwrap();
+    if Tickers::current().allows(id)
+        && !rules.disabled_items.contains(id)
+        && let Some(allowed) = rules.workbenches.get(id)
+    {
+        return *allowed;
+    }
+    vanilla_fallback(id)
+        || matches!(
+            id,
+            "SYNTHETIC_SAPPHIRE"
+                | "SYNTHETIC_DIAMOND"
+                | "SYNTHETIC_EMERALD"
+                | "GOLD_4K"
+                | "SYNTHETIC_SHULKER_SHELL"
+        )
 }
 
 pub(crate) fn world_enabled(dimension: &str) -> bool {
@@ -229,6 +267,119 @@ pub(crate) fn output_denial(dimension: &str, output: Kind) -> Option<Denied> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workbench_overrides_apply_to_crafting_and_smithing_without_changing_plain_items() {
+        use crate::items::{BATTERY, GOLD_4K};
+        use mod_api::{Flow, Hooks, Identifier, PlayerRecipeResultEvent, testing::FakeHost};
+        // Config is global in a running server. Keep the reload out of other tests.
+        const CHILD: &str = "SLIMEFUN_WORKBENCH_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "availability::tests::workbench_overrides_apply_to_crafting_and_smithing_without_changing_plain_items"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && log.contains("1 passed"),
+                "{log}{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let plugin = crate::Slimefun::default();
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [BATTERY, GOLD_4K].map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let battery = BATTERY.stack(&host, 1).unwrap();
+        let gold = GOLD_4K.stack(&host, 1).unwrap();
+        let plain = Kind::Vanilla(GOLD_4K.material()).stack(&host, 1).unwrap();
+        let allowed = |menu, inputs: &[Option<ItemStack>], result: &ItemStack| {
+            matches!(
+                plugin.player_recipe_result(
+                    &host,
+                    &mut PlayerRecipeResultEvent {
+                        player: None,
+                        menu,
+                        inputs,
+                        result,
+                        cancelled: false,
+                    }
+                ),
+                Flow::Continue
+            )
+        };
+        let craft = |item: &ItemStack| {
+            allowed(
+                "minecraft:crafting",
+                &[Some(item.clone()), None, None, None],
+                &plain,
+            )
+        };
+        assert!(!craft(&battery));
+        assert!(craft(&gold));
+        assert!(usable_in_workbench("ELYTRA"));
+        configure(
+            &r#"
+            [item-settings.BATTERY]
+            can-be-used-in-workbenches = true
+            [item-settings.GOLD_4K]
+            can-be-used-in-workbenches = false
+            [item-settings.FILLED_FLASK_OF_KNOWLEDGE]
+            can-be-used-in-workbenches = true
+            [item-settings.ELYTRA]
+            can-be-used-in-workbenches = false
+        "#
+            .parse()
+            .unwrap(),
+        );
+        assert!(craft(&battery));
+        assert!(!craft(&gold));
+        assert!(craft(&plain));
+        assert!(!allowed(
+            "minecraft:crafting",
+            &[Some(plain.clone()), None, None, None],
+            &gold
+        ));
+        assert!(!allowed(
+            "minecraft:smithing",
+            &[None, None, Some(gold.clone())],
+            &plain
+        ));
+        assert!(allowed(
+            "minecraft:smithing",
+            &[None, Some(gold.clone()), Some(battery.clone())],
+            &plain
+        ));
+        assert!(!usable_in_workbench("FILLED_FLASK_OF_KNOWLEDGE"));
+        assert!(!usable_in_workbench("ELYTRA"));
+        assert!(usable_in_workbench("REMOVED_ADDON_BATTERY"));
+        configure(
+            &r#"
+            [item-settings.BATTERY]
+            enabled = false
+            can-be-used-in-workbenches = true
+            [item-settings.GOLD_4K]
+            enabled = false
+            can-be-used-in-workbenches = false
+            [item-settings.ELYTRA]
+            enabled = false
+            can-be-used-in-workbenches = false
+        "#
+            .parse()
+            .unwrap(),
+        );
+        assert!(!craft(&battery));
+        assert!(craft(&gold));
+        assert!(usable_in_workbench("ELYTRA"));
+        configure(&toml::Table::new());
+        assert!(!craft(&battery));
+        assert!(craft(&gold));
+    }
 
     #[test]
     fn paper_item_world_and_ticker_policies_are_independent() {

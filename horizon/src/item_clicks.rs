@@ -3,10 +3,65 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
-    Hand, HostTransaction, ItemKey, ItemPlace, ItemResource, ItemStack, PlayerRef, ServerHost,
+    GameMode, Hand, HostTransaction, ItemKey, ItemPlace, ItemResource, ItemStack, PlayerRef,
+    ServerHost,
 };
 
-use crate::items::item_id;
+use crate::{factory::experience_collector, items::item_id, medical::HEAVY_CREAM};
+
+// Paper's CraftBlockType.isInteractable checks for a useItemOn or
+// useWithoutItem override anywhere in the vanilla block's class hierarchy.
+// It does not depend on the held item, crouching, or whether a menu opens.
+fn paper_interactable(material: &str) -> bool {
+    let Some(name) = material.strip_prefix("minecraft:") else {
+        return false;
+    };
+    matches!(name,
+        "anvil" | "chipped_anvil" | "damaged_anvil" | "barrel" | "beacon" | "bee_nest"
+        | "beehive" | "bell" | "blast_furnace" | "brewing_stand" | "cake" | "campfire"
+        | "candle" | "candle_cake" | "cartography_table" | "cauldron" | "chain_command_block"
+        | "chest" | "chiseled_bookshelf" | "command_block" | "comparator" | "composter"
+        | "crafter" | "crafting_table" | "daylight_detector" | "decorated_pot"
+        | "deepslate_redstone_ore" | "dispenser" | "dragon_egg" | "dropper"
+        | "enchanting_table" | "ender_chest" | "flower_pot" | "furnace" | "grindstone"
+        | "hopper" | "jigsaw" | "jukebox" | "lava_cauldron" | "lectern" | "lever" | "light"
+        | "loom" | "note_block" | "powder_snow_cauldron" | "pumpkin" | "redstone_ore"
+        | "redstone_wire" | "repeater" | "repeating_command_block" | "respawn_anchor"
+        | "smithing_table" | "smoker" | "soul_campfire" | "stonecutter" | "structure_block"
+        | "sweet_berry_bush" | "test_block" | "test_instance_block" | "tnt" | "trapped_chest"
+        | "vault" | "water_cauldron" | "cave_vines" | "cave_vines_plant"
+    ) || name.starts_with("potted_")
+        || [
+            "_bed", "_button", "_candle", "_candle_cake", "_door", "_fence", "_fence_gate",
+            "_shelf", "_sign", "_trapdoor", "copper_chest", "copper_golem_statue", "shulker_box",
+        ].iter().any(|suffix| name.ends_with(suffix))
+}
+
+// KnowledgeFlask cancels even on a chest (without filling); HeavyCream
+// leaves the chest alone. Both check the material before the block is used.
+pub(crate) fn cancel_flask_or_cream_use(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    held: &ItemStack,
+    clicked: Option<&str>,
+) -> bool {
+    if HEAVY_CREAM.matches(host, held) {
+        return !clicked.is_some_and(paper_interactable);
+    }
+    if !experience_collector::FLASK_OF_KNOWLEDGE.matches(host, held) {
+        return false;
+    }
+    if !clicked.is_some_and(paper_interactable)
+        && matches!(
+            player.game_mode(host),
+            Some(GameMode::Survival | GameMode::Adventure | GameMode::Creative)
+        )
+    {
+        experience_collector::fill_flask(host, player, hand);
+    }
+    true
+}
 
 // A stock client also sends its air-use packet when its own block
 // prediction passes. That packet can follow the first across server ticks.
@@ -101,6 +156,45 @@ mod tests {
     use super::*;
     use crate::medical::{BANDAGE, RAG};
     use mod_api::{Identifier, testing::FakeHost};
+
+    #[test]
+    fn flask_and_cream_check_block_use_handlers_even_without_a_menu() {
+        for name in [
+            "chest", "waxed_weathered_copper_chest", "redstone_ore", "water_cauldron",
+            "oak_wall_hanging_sign", "potted_bamboo", "iron_door", "red_candle_cake",
+            "chiseled_bookshelf", "oak_shelf", "light", "vault", "nether_brick_fence",
+        ] {
+            assert!(paper_interactable(&format!("minecraft:{name}")), "{name}");
+        }
+        for name in [
+            "stone", "bookshelf", "iron_block", "player_head", "stone_pressure_plate",
+            "carved_pumpkin", "tripwire", "piston", "glass",
+        ] {
+            assert!(!paper_interactable(&format!("minecraft:{name}")), "{name}");
+        }
+        assert!(!paper_interactable("other:chest"));
+    }
+
+    #[test]
+    fn vanilla_snowballs_and_bottles_keep_their_normal_uses() {
+        use mod_api::prelude::PlayersHost;
+
+        let mut host = FakeHost::new();
+        let materials = ["minecraft:glass_bottle", "minecraft:snowball"];
+        host.registries
+            .resolve_items(materials.map(|id| Identifier::parse(id).unwrap()))
+            .unwrap();
+        host.join(1, 1);
+        let player = host.player(1).unwrap();
+        for material in materials {
+            let stack = crate::items::Kind::Vanilla(material).stack(&host, 1).unwrap();
+            for clicked in [None, Some("minecraft:stone"), Some("minecraft:chest")] {
+                assert!(!cancel_flask_or_cream_use(
+                    &mut host, player, Hand::Main, &stack, clicked
+                ));
+            }
+        }
+    }
 
     #[test]
     fn right_click_consumption_removes_exactly_one_identical_item_from_the_clicked_hand() {

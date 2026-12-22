@@ -155,7 +155,7 @@ pub(super) fn find(host: &dyn Host, id: &str) -> Option<Arc<VanillaRecipe>> {
 }
 
 pub(super) fn candidates(host: &dyn Host, sample: &ItemStack) -> Vec<String> {
-    // Paper reads the server recipe registry without using the player's recipe book.
+    // Limited crafting gates the entire selection, not individual pages.
     choices(recipes(host).values(), sample)
 }
 

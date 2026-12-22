@@ -38,6 +38,18 @@ pub(crate) use learning::launch_random_fireworks;
 pub(crate) use locale::{Language, localize_item_components};
 pub(crate) use locale::research_name;
 
+/// The Paper auto-crafter asks the same recipe snapshot as the guide. Even a
+/// matching cooking or stonecutting recipe must be known before selection.
+pub(crate) fn knows_vanilla_recipes(
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    sample: &ItemStack,
+) -> bool {
+    vanilla::recipes_for(host, &ItemResource::of(sample))
+        .iter()
+        .all(|entry| player.has_discovered_recipe(host, &entry.recipe.id) == Some(true))
+}
+
 const DEFAULT_CHAT_PREFIX: &str = "&a&lSlimefun 5&7> ";
 
 const DASHBOARD_STYLE: &str = "pigeonmoe:life_skills_menu";
@@ -1163,6 +1175,15 @@ impl<'a> Availability<'a> {
     }
 }
 
+// Paper resolves the Slimefun ID on the actual ingredient stack. A vanilla
+// stack (e.g. an elytra) must not inherit a same-named guide entry's gates.
+fn ingredient_entry(kind: Kind) -> Option<&'static Entry> {
+    match kind {
+        Kind::Slimefun(item) => lookup(item.id),
+        Kind::Vanilla(_) | Kind::Potion(_) => None,
+    }
+}
+
 fn screen_permission_denials(
     rules: &crate::item_permissions::ItemPermissions,
     host: &dyn ServerHost,
@@ -1178,14 +1199,14 @@ fn screen_permission_denials(
         Page::Group(group, page) if !cheat => {
             let entries = group_entries(group).filter(|entry| availability.lists(entry)).collect::<Vec<_>>();
             let page = (*page).min(entries.len().div_ceil(DISCOVERY_SLOTS).max(1));
-            entries.into_iter().skip((page - 1) * DISCOVERY_SLOTS).take(DISCOVERY_SLOTS).collect()
+            entries.into_iter().skip((page - 1) * DISCOVERY_SLOTS).take(DISCOVERY_SLOTS)
+                .filter(|entry| availability.allows(entry)).collect()
         }
         Page::Recipe(entry) | Page::ProcessingRecipes(entry, _) => entry.ingredients.into_iter()
-            .flatten().filter_map(|stack| lookup(stack.kind.id())).collect(),
+            .flatten().filter_map(|stack| ingredient_entry(stack.kind)).collect(),
         _ => return BTreeMap::new(),
     };
     entries.into_iter()
-        .filter(|entry| availability.allows(entry))
         .map(|entry| entry.id)
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -1330,30 +1351,28 @@ fn render(
                 .zip(entry.ingredients)
                 .enumerate()
             {
-                let linked = input
-                    .and_then(|stack| lookup(stack.kind.id()))
-                    .filter(visible_entry);
-                if let Some(blocked) = linked.filter(|entry| {
+                let linked = input.and_then(|stack| ingredient_entry(stack.kind));
+                let denied = linked.is_some_and(|entry| {
                     availability.denied_items.is_some_and(|items| items.contains_key(entry.id))
+                });
+                if let Some(blocked) = linked.filter(|entry| {
+                    denied || !availability.allows(entry) || !unlocked(saved, entry)
                 }) {
+                    let hint = if denied {
+                        language.command_message("no-permission").to_owned()
+                    } else {
+                        let group = catalog::group_for_item(blocked.id)
+                            .map(|group| language.category(group.key, group.name))
+                            .unwrap_or_default();
+                        language.message("unlock-in").replace("%group%", group)
+                    };
                     menu.set(
                         slot,
                         icon(host, "minecraft:barrier", &entry_name(blocked, language), &[
                             &format!("&4&l{}", language.message("locked")),
                             "",
-                            language.command_message("no-permission"),
+                            &hint,
                         ]),
-                        None,
-                    );
-                } else if let Some(locked) = linked.filter(|entry| !unlocked(saved, entry)) {
-                    menu.set(
-                        slot,
-                        icon(
-                            host,
-                            "minecraft:barrier",
-                            &entry_name(locked, language),
-                            &[&format!("&4&l{}", language.message("locked"))],
-                        ),
                         None,
                     );
                 } else {
@@ -3234,6 +3253,76 @@ mod tests {
             .count(),
             0
         );
+    }
+
+    #[test]
+    fn recipe_ingredients_show_their_unlock_group_or_permission_barrier() {
+        let mut host = FakeHost::new();
+        let base = lookup("ELECTRIC_FURNACE").unwrap();
+        let page = Page::Recipe(lookup("ELECTRIC_FURNACE_2").unwrap());
+        host.registries
+            .resolve_items(
+                ["minecraft:barrier", base.item.kind.material()]
+                    .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let saved = Compound::from([(
+            "PlayerPersisted".into(),
+            Tag::compound([("slimefun:electric_furnaces", Tag::Byte(1))]),
+        )]);
+        let slot = INGREDIENT_SLOTS[4];
+        let allowed = render(&host, Some(&saved), &page, 1, false, available(), false);
+        assert!(
+            matches!(&allowed.actions[slot], Some(Action::Push(Page::Recipe(e))) if e.id == base.id)
+        );
+        assert!(ingredient_entry(Kind::Vanilla("minecraft:elytra")).is_none());
+        assert!(ingredient_entry(Kind::Potion("minecraft:water")).is_none());
+        let denied = BTreeMap::from([(
+            base.id,
+            crate::item_permissions::BlockedItem {
+                lore: Arc::from([]),
+            },
+        )]);
+        for language in [Language::CHINESE, Language::ENGLISH] {
+            let group = language.category("electricity", "能源与电力");
+            let hint = language.message("unlock-in").replace("%group%", group);
+            assert!(!group.is_empty() && hint.contains(group));
+            let settings = Availability {
+                language,
+                ..available()
+            };
+            let disabled = Availability {
+                tickers: Tickers::disabled(),
+                ..settings
+            };
+            let restricted = Availability {
+                denied_items: Some(&denied),
+                ..disabled
+            };
+            for (data, rules, notice) in [
+                (None, settings, hint.as_str()),
+                (Some(&saved), disabled, hint.as_str()),
+                (
+                    Some(&saved),
+                    restricted,
+                    language.command_message("no-permission"),
+                ),
+            ] {
+                let menu = render(&host, data, &page, 1, false, rules, false);
+                assert!(menu.actions[slot].is_none());
+                let stack = menu.slots[slot].as_ref().unwrap();
+                assert_eq!(stack.item().id(&host), "minecraft:barrier");
+                let parts = stack.components().unwrap().as_nbt();
+                assert_eq!(
+                    parts.get(&"minecraft:lore".into()),
+                    Some(&Tag::List(vec![
+                        colored_lore(&format!("&4&l{}", language.message("locked"))),
+                        colored_lore(""),
+                        colored_lore(notice),
+                    ]))
+                );
+            }
+        }
     }
 
     #[test]

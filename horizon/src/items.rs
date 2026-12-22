@@ -550,17 +550,47 @@ pub(crate) fn item_id(stack: &ItemStack) -> Option<String> {
     }
 }
 
+// SlimefunItemSetup registers 20 UnplaceableBlocks plus InfusedMagnet and
+// two CoolantCells inheriting the same handler. Several share carriers with
+// placeable machines. CAN and REACTOR_COLLANT_CELL are the original PDC IDs.
+const UNPLACEABLE_COMPONENTS: [Kind; 23] = [
+    crate::talismans::MAGICAL_GLASS,
+    ADVANCED_CIRCUIT_BOARD,
+    BATTERY,
+    CARBON,
+    COMPRESSED_CARBON,
+    CARBON_CHUNK,
+    crate::jetpack::CHAIN,
+    SOLAR_PANEL,
+    crate::elemental_staves::LAVA_CRYSTAL,
+    crate::food_machines::CAN,
+    MAGNET,
+    crate::infused::INFUSED_MAGNET,
+    crate::backpacks::NECROTIC_SKULL,
+    ELECTRO_MAGNET,
+    ELECTRIC_MOTOR,
+    HEATING_COIL,
+    COPPER_WIRE,
+    crate::thermal_machines::COOLING_UNIT,
+    crate::network_recipes::ANDROID_MEMORY_CORE,
+    crate::thermal_machines::REACTOR_COLLANT_CELL,
+    crate::heated_pressure::NETHER_ICE_COOLANT_CELL,
+    crate::network_recipes::CARGO_MOTOR,
+    crate::auto_crafter::CRAFTING_MOTOR,
+];
+
+pub(crate) fn unplaceable_component(host: &dyn Host, stack: &ItemStack) -> bool {
+    let Some(id) = item_id(stack) else {
+        return false;
+    };
+    UNPLACEABLE_COMPONENTS
+        .iter()
+        .find(|kind| kind.id() == id)
+        .is_some_and(|kind| kind.matches(host, stack))
+}
+
 pub(crate) fn usable_in_workbench(stack: &ItemStack) -> bool {
-    item_id(stack).is_none_or(|id| {
-        !crate::availability::visible(crate::ticker_policy::Tickers::current(), None, &id) || matches!(
-            id.as_str(),
-            "SYNTHETIC_SAPPHIRE"
-                | "SYNTHETIC_DIAMOND"
-                | "SYNTHETIC_EMERALD"
-                | "GOLD_4K"
-                | "SYNTHETIC_SHULKER_SHELL"
-        )
-    })
+    item_id(stack).is_none_or(|id| crate::availability::usable_in_workbench(&id))
 }
 
 fn string(value: &str) -> Tag {
@@ -805,6 +835,38 @@ item!(
 mod tests {
     use super::*;
     use mod_api::testing::FakeHost;
+
+    #[test]
+    fn unplaceable_components_require_the_paper_identity_and_its_actual_material() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [
+                    "minecraft:player_head",
+                    "minecraft:powered_rail",
+                    "minecraft:string",
+                    "minecraft:daylight_detector",
+                    "minecraft:glass_pane",
+                    "minecraft:stick",
+                ]
+                .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        for kind in UNPLACEABLE_COMPONENTS {
+            let component = kind.stack(&host, 3).unwrap();
+            assert!(unplaceable_component(&host, &component), "{}", kind.id());
+            let plain = Kind::Vanilla(kind.material()).stack(&host, 3).unwrap();
+            assert!(!unplaceable_component(&host, &plain));
+            let mut forged = Kind::Vanilla("minecraft:stick").stack(&host, 1).unwrap();
+            kind.decorate(&mut forged);
+            assert_eq!(item_id(&forged).as_deref(), Some(kind.id()));
+            assert!(!unplaceable_component(&host, &forged));
+        }
+        for machine in [SOLAR_GENERATOR, SMALL_CAPACITOR, crate::auto_crafter::ENHANCED_AUTO_CRAFTER] {
+            let stack = machine.stack(&host, 1).unwrap();
+            assert!(!unplaceable_component(&host, &stack));
+        }
+    }
 
     #[test]
     fn lump_matching_uses_material_and_paper_item_id() {

@@ -166,7 +166,7 @@ fn bottles_for(previous: i32) -> u32 {
     (previous.max(0) as u32).div_ceil(10)
 }
 
-pub(crate) fn use_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand) -> bool {
+pub(crate) fn fill_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand) {
     let held = ItemPlace::PlayerHand {
         player: player.uuid(),
         hand,
@@ -175,23 +175,23 @@ pub(crate) fn use_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand
         .stack(host)
         .filter(|stack| FLASK_OF_KNOWLEDGE.matches(host, stack))
     else {
-        return false;
+        return;
     };
     if !research::can_use(host, player, &FLASK_RESEARCH) {
         let _ = player.tell(
             host,
             Text::literal("Unlock this research with /sf research flask_of_knowledge."),
         );
-        return true;
+        return;
     }
     let Some(experience) = player
         .experience(host)
         .filter(|experience| experience.level > 0)
     else {
-        return true;
+        return;
     };
     let Some(filled) = FILLED_FLASK_OF_KNOWLEDGE.stack(host, 1) else {
-        return true;
+        return;
     };
     let inserted = host.transaction(|host, tx| {
         let resource = ItemResource::of(&filled);
@@ -229,7 +229,6 @@ pub(crate) fn use_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand
             0.5,
         );
     }
-    true
 }
 
 #[cfg(test)]

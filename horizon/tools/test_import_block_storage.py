@@ -72,6 +72,17 @@ class BlockStorageTest(unittest.TestCase):
             self.assertEqual(records[player], {"slimefun:energy_connectors"})
             self.assertEqual(unknown, {269, 99999})
 
+    def test_workbench_switch_preserves_explicit_false_and_rejects_string_booleans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            items = Path(tmp) / "Items.yml"
+            key = "can-be-used-in-workbenches"
+            items.write_text(f"BATTERY:\n  {key}: true\nGOLD_4K:\n  {key}: false\n", encoding="utf-8")
+            result = tomllib.loads(IMPORT.availability_fragment(items, None, IMPORT.WORLDS))
+            self.assertEqual(result, {"item-settings": {"BATTERY": {key: True}, "GOLD_4K": {key: False}}})
+            items.write_text(f"BATTERY:\n  {key}: 'false'\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "BATTERY[.]can-be-used-in-workbenches"):
+                IMPORT.availability_fragment(items, None, IMPORT.WORLDS)
+
     def test_imports_paper_item_and_world_switches_under_distinct_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

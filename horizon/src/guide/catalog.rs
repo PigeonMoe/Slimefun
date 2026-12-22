@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::LazyLock,
 };
 
@@ -307,10 +307,16 @@ fn listed_stock_item(id: &str) -> bool {
     crate::rainbow::item(id).is_some() || is_stock_id(id)
 }
 
+static STOCK_GROUPS: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| stock_items().map(|item| (item.id, item.group)).collect());
+
 pub(crate) fn is_stock_id(id: &str) -> bool {
-    static STOCK_IDS: LazyLock<HashSet<&'static str>> =
-        LazyLock::new(|| stock_items().map(|item| item.id).collect());
-    STOCK_IDS.contains(id)
+    STOCK_GROUPS.contains_key(id)
+}
+
+pub(super) fn group_for_item(id: &str) -> Option<&'static Group> {
+    let key = *STOCK_GROUPS.get(id)?;
+    GROUPS.iter().find(|group| group.key == key)
 }
 
 struct StockItem {
