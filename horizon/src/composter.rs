@@ -160,6 +160,7 @@ impl Composters {
 
     pub(crate) fn use_at(
         &self,
+        guide: &crate::guide::Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         level: LevelRef,
@@ -173,7 +174,7 @@ impl Composters {
             return true;
         }
         if !research::can_use(host, player, &RESEARCH) {
-            research_hint(host, player);
+            guide.tell_missing_research(host, player, COMPOSTER.id());
             return true;
         }
         // Use the actual player and marked cauldron for land authorization.
@@ -201,10 +202,7 @@ impl Composters {
                 .or_else(|| host.block_state_id("minecraft:hay_block"))?;
             Some((input, count, product.stack(host, 1)?, effect))
         }) else {
-            let _ = player.tell(
-                host,
-                Text::literal("Hold a full Composter recipe in your main hand."),
-            );
+            guide.tell_use_message(host, player, "machines.wrong-item");
             return true;
         };
         let [x, y, z] = anchor;

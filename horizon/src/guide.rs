@@ -318,6 +318,18 @@ enum Page {
     Search(Arc<str>),
 }
 
+impl Page {
+    // Keep the first search title as typed. Paper's GuideHistory stores the
+    // normalized term and only the machine, while vanilla recipes keep their index.
+    fn prepare_history(&mut self) {
+        match self {
+            Self::ProcessingRecipes(entry, _) => *self = Self::Recipe(*entry),
+            Self::Search(query) => *query = search_term(query).into(),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Presentation {
     Book,
@@ -561,6 +573,20 @@ impl Guide {
         lookup(id).is_some_and(|entry| entry.id == id && self.refuses_research(host, player, entry))
     }
 
+    pub(crate) fn tell_missing_research(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        id: &str,
+    ) {
+        let language = self.player_language(host, player);
+        let name = lookup(id).map(|entry| entry_name(entry, language));
+        let message = language
+            .command_message("not-researched")
+            .replace("%item%", name.as_deref().unwrap_or(id));
+        let _ = player.tell(host, self.prefixed_message(&message));
+    }
+
     fn refuses_research(&self, host: &mut dyn ServerHost, player: PlayerRef, entry: &Entry) -> bool {
         let Some(topic) = entry.research.filter(|topic| research::policy::registered(topic.id)) else {
             return false;
@@ -570,10 +596,7 @@ impl Guide {
             return false;
         }
         if saved.is_some() {
-            let language = self.player_language(host, player);
-            let name = entry_name(entry, language);
-            let message = language.command_message("not-researched").replace("%item%", &name);
-            let _ = player.tell(host, colored_label(&format!("{}{message}", self.chat_prefix())));
+            self.tell_missing_research(host, player, entry.id);
         }
         true
     }
@@ -631,7 +654,7 @@ impl Guide {
     }
 
     pub(crate) fn tick(&self, host: &mut dyn ServerHost, player: PlayerRef) {
-        if let Some((path, presentation)) = self.learning.tick(host, player, |host, player| self.player_language(host, player)) {
+        if let Some((path, presentation)) = self.learning.tick(host, player, self) {
             self.show(host, player, path, presentation);
         }
         let update = self.readers.lock().unwrap().get_mut(&player.uuid())
@@ -919,12 +942,8 @@ impl Guide {
             host.open_menu(player.uuid(), rows, title, menu.slots, MenuReplace::CloseFirst)
         {
             let settings = matches!(page, Page::Info | Page::Languages);
-            // Paper pages through a machine's processing list in place. Only
-            // the machine enters history, while vanilla recipes keep their index.
-            if let Some(current) = path.last_mut()
-                && let Page::ProcessingRecipes(entry, _) = current
-            {
-                *current = Page::Recipe(*entry);
+            if let Some(current) = path.last_mut() {
+                current.prepare_history();
             }
             let len = path.iter().rposition(|page| !matches!(page, Page::Info | Page::Languages))
                 .map_or(0, |index| index + 1);
@@ -1023,10 +1042,9 @@ impl Guide {
                     return;
                 }
                 if !learned(host, player, topic)
-                    && {
-                        let language = self.player_language(host, player);
-                        !self.learning.start(host, player, topic, item, &path, presentation, language, &self.chat_prefix())
-                    }
+                    && !self
+                        .learning
+                        .start(host, player, topic, item, &path, presentation, self)
                 {
                     return;
                 }
@@ -1036,13 +1054,10 @@ impl Guide {
             }
             Action::SelectLanguage(selected) => {
                 let settings = *self.languages.lock().unwrap();
-                if !settings.enabled || !locale::select(host, player, settings, selected) {
+                let Some(notice) = locale::select(host, player, settings, selected) else {
                     return;
-                }
-                let language = settings.player(host, player);
-                let name = selected.map_or_else(|| language.default_name(), |selected| language.name(selected));
-                let notice = language.message("languages.updated").replace("%lang%", name);
-                let _ = player.tell(host, colored_label(&notice));
+                };
+                let _ = player.tell(host, self.prefixed_message(&notice));
                 path.pop();
             }
             Action::EnterCheat => path = vec![Page::Cheat],
@@ -1082,7 +1097,7 @@ impl Guide {
                 host.close_menu(event.uuid);
                 self.prompt(event.uuid, ChatInput::Search(SearchPrompt { path, presentation }));
                 let prompt = self.player_language(host, player).message("search.message");
-                let _ = player.tell(host, colored_label(prompt));
+                let _ = player.tell(host, self.prefixed_message(prompt));
                 return;
             }
             Action::Link(url) => {
@@ -1553,13 +1568,17 @@ fn search_title(query: &str, language: Language) -> Text {
     colored_label(&title)
 }
 
+fn search_term(query: &str) -> String {
+    strip_colors(&query.to_lowercase())
+}
+
 fn search_matches(
     query: &str,
     month: i32,
     show_hidden: bool,
     availability: Availability<'_>,
 ) -> impl Iterator<Item = (&'static Group, &'static Entry)> {
-    let query = strip_colors(query).to_lowercase();
+    let query = search_term(query);
     search_entries()
         .filter(move |(group, _, _, _)| show_hidden || group.in_season(month))
         .filter(move |(_, _, _, entry)| availability.lists(entry))
@@ -2649,7 +2668,9 @@ mod tests {
         let Some(Action::Replace(Page::VanillaRecipe(item, index))) = &menu.actions[34] else {
             panic!("next cooking recipe must replace this history page");
         };
-        let page = Page::VanillaRecipe(item.clone(), *index);
+        let mut page = Page::VanillaRecipe(item.clone(), *index);
+        page.prepare_history();
+        assert!(matches!(page, Page::VanillaRecipe(_, 1)));
         let mut next = render(&host, None, &page, 1, false, shell, false);
         paint_vanilla_recipe(&host, &mut next, item, &recipes, *index, Language::CHINESE);
         assert_eq!((next.rows(), next.slots.len(), next.actions.len()), (4, 36, 36));
@@ -3520,9 +3541,22 @@ mod tests {
 
     #[test]
     fn the_search_window_uses_papers_template_white_query_and_length_limit() {
-        let title = search_title("§bCoal", Language::CHINESE);
+        let mut page = Page::Search("§bCoal".into());
+        let Page::Search(query) = &page else {
+            unreachable!()
+        };
+        let title = search_title(query, Language::CHINESE);
         assert_eq!(title, colored_label("正在搜索: &fCoal"));
         assert_eq!(title.children[1].style.color.as_deref(), Some("white"));
+        page.prepare_history();
+        let Page::Search(query) = &page else {
+            panic!("expected the stored search term")
+        };
+        assert_eq!(&**query, "coal");
+        assert_eq!(
+            search_title(query, Language::CHINESE),
+            colored_label("正在搜索: &fcoal")
+        );
         assert_eq!(
             search_title("0123456789012345678", Language::CHINESE),
             colored_label("正在搜索: &f0123456789012345678"),

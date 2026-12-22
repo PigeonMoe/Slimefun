@@ -57,6 +57,7 @@ impl HandMachine {
         delayed_crafts: &DelayedCrafts,
         rolls: &Rolls,
         weights: &Weights,
+        guide: &crate::guide::Guide,
     ) {
         let id = self.paper_id();
         let required = match self {
@@ -64,17 +65,11 @@ impl HandMachine {
             Self::AutomatedPan { .. } => &AUTOMATED_PANNING_MACHINE,
         };
         if let Some(denied) = crate::availability::use_denial(host.dimension(), id) {
-            denied.tell(host, player);
+            guide.tell_use_message(host, player, denied.message_key());
             return;
         }
         if !research::can_use(host, player, required) {
-            let _ = player.tell(
-                host,
-                Text::literal(format!(
-                    "Unlock this research with /sf research {}.",
-                    required.id
-                )),
-            );
+            guide.tell_missing_research(host, player, id);
             return;
         }
 
@@ -83,7 +78,7 @@ impl HandMachine {
             hand: Hand::Main,
         };
         let Some(input) = hand.stack(host) else {
-            wrong_item(host, player);
+            guide.tell_use_message(host, player, "machines.wrong-item");
             return;
         };
         let material = input.item().id(host);
@@ -94,7 +89,7 @@ impl HandMachine {
         let result = match self {
             Self::TableSaw => {
                 let Some(output) = saw_result(host, &material) else {
-                    wrong_item(host, player);
+                    guide.tell_use_message(host, player, "machines.wrong-item");
                     return;
                 };
                 let Some(Some(output)) =
@@ -118,7 +113,7 @@ impl HandMachine {
                     .iter()
                     .find_map(|pan| pan.target_sound(&material).map(|sound| (pan, sound)))
                 else {
-                    wrong_item(host, player);
+                    guide.tell_use_message(host, player, "machines.wrong-item");
                     return;
                 };
                 let Ok(output) =
@@ -149,13 +144,6 @@ impl HandMachine {
             let _ = level.play_sound(host, sound, at, SoundSource::Blocks, 1.0, 1.0);
         }
     }
-}
-
-fn wrong_item(host: &mut dyn ServerHost, player: PlayerRef) {
-    let _ = player.tell(
-        host,
-        Text::literal("Hold a valid input item in your main hand."),
-    );
 }
 
 fn in_tag(host: &dyn Host, material: &str, tag: &str) -> bool {

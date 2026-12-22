@@ -125,8 +125,8 @@ pub(crate) fn chop(
                 if let Some((item, _)) = sapling.filter(|_| !plant)
                     && let Some(stack) = Kind::Vanilla(item).stack(host, 1)
                 {
-                    let [x, y, z] = log.map(f64::from);
-                    let _ = level.spawn_item(host, x + 0.5, y + 0.5, z + 0.5, stack, 10);
+                    let [x, y, z] = crate::random::natural_drop_position(host, level, log);
+                    let _ = level.spawn_item(host, x, y, z, stack, 10);
                 }
             }
         }

@@ -517,17 +517,26 @@ pub(super) fn select(
     player: mod_api::PlayerRef,
     settings: Settings,
     language: Option<Language>,
-) -> bool {
+) -> Option<String> {
+    if !settings.enabled {
+        return None;
+    }
     // Paper notifies before updating the selection. Clearing a choice reports
     // the configured server default, even if client detection resolves differently.
     let previous = settings.player(host, player);
     super::events::language_change(
         host, player, previous.code, language.unwrap_or(settings.default).code,
     );
-    let Some(mut data) = player.persistent_data(host) else {
-        return false;
-    };
-    remember(&mut data, language) && player.set_persistent_data(host, data).is_ok()
+    let mut data = player.persistent_data(host)?;
+    if !remember(&mut data, language) {
+        return None;
+    }
+    player.set_persistent_data(host, data).ok()?;
+    // PlayerLanguageOption captures the default button label in the old
+    // language. The confirmation itself uses the newly resolved language.
+    let active = settings.player(host, player);
+    let name = language.map_or_else(|| previous.default_name(), |choice| active.name(choice));
+    Some(active.message("languages.updated").replace("%lang%", name))
 }
 
 fn organic_base(id: &str) -> Option<&'static str> {

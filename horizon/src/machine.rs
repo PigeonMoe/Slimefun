@@ -158,7 +158,9 @@ pub(crate) enum Refusal {
     Disabled,
     DeniedItem(crate::availability::Denied),
     MissingPermission,
-    MissingRecipe,
+    EmptyGrid,
+    InvalidPattern,
+    UnknownMaterial,
     MissingResearch(&'static str),
     NoOutputSpace,
     Backpack(String),
@@ -307,7 +309,7 @@ impl Machine {
             host, player, dispenser, clicked, delayed_crafts, settings, rolls, &guide.item_permissions,
         );
 
-        let message = match outcome {
+        let key = match outcome {
             Ok(())
                 if matches!(
                     self,
@@ -327,7 +329,9 @@ impl Machine {
                             || (rolls
                                 .next(host, dispenser.level, 100)
                                 .is_some_and(|roll| roll < settings.fire_breaking_chance)
-                                && !crate::ignition_chamber::retain_fire(host, player, dispenser))
+                                && !crate::ignition_chamber::retain_fire(
+                                    host, player, dispenser, guide,
+                                ))
                         {
                             exhaust_fire(host, dispenser.level, heat);
                         }
@@ -356,27 +360,33 @@ impl Machine {
                 return;
             }
             Err(Refusal::Cancelled) => return,
-            Err(Refusal::Locked) => "The dispenser is locked.".to_owned(),
-            Err(Refusal::Disabled) => "The machine output is disabled in this world.".to_owned(),
-            Err(Refusal::DeniedItem(denied)) => {
-                guide.tell_use_message(host, player, denied.message_key());
-                return;
-            }
-            Err(Refusal::MissingPermission) => {
-                guide.tell_use_message(host, player, "no-permission");
-                return;
-            }
-            Err(Refusal::MissingRecipe) => {
-                "No matching Slimefun recipe in the dispenser.".to_owned()
-            }
             Err(Refusal::MissingResearch(id)) => {
-                format!("Unlock this research with /sf research {id}.")
+                return guide.tell_missing_research(host, player, id);
             }
-            Err(Refusal::NoOutputSpace) => "The dispenser has no room for the output.".to_owned(),
-            Err(Refusal::Backpack(message)) => message,
-            Err(Refusal::Unavailable) => "Slimefun could not change this dispenser.".to_owned(),
+            Err(Refusal::DeniedItem(denied)) => denied.message_key(),
+            Err(Refusal::MissingPermission) => "no-permission",
+            Err(Refusal::EmptyGrid) => "machines.inventory-empty",
+            Err(Refusal::InvalidPattern) => "machines.pattern-not-found",
+            Err(Refusal::UnknownMaterial) => "machines.unknown-material",
+            Err(Refusal::NoOutputSpace) => "machines.full-inventory",
+            Err(Refusal::Disabled) => "disabled-in-world",
+            Err(Refusal::Locked) => {
+                let _ = player.tell(host, Text::literal("The dispenser is locked."));
+                return;
+            }
+            Err(Refusal::Backpack(message)) => {
+                let _ = player.tell(host, Text::literal(message));
+                return;
+            }
+            Err(Refusal::Unavailable) => {
+                let _ = player.tell(
+                    host,
+                    Text::literal("Slimefun could not change this dispenser."),
+                );
+                return;
+            }
         };
-        let _ = player.tell(host, Text::literal(message));
+        guide.tell_use_message(host, player, key);
     }
 
     fn process(
@@ -406,7 +416,7 @@ impl Machine {
         if let Some(research) = required
             && !research::can_use(host, player, research)
         {
-            return Err(Refusal::MissingResearch(research.id));
+            return Err(Refusal::MissingResearch(self.paper_id()));
         }
         let holder = host
             .block_entity(dispenser.level, dispenser.position)
@@ -476,7 +486,7 @@ impl Machine {
                             if let Some(research) = output_research(output.kind)
                                 && !research::can_use(host, player, research)
                             {
-                                return Err(Refusal::MissingResearch(research.id));
+                                return Err(Refusal::MissingResearch(output.kind.id()));
                             }
                         }
                         let consumption = if matches!(self, Self::Grinding) {
@@ -519,7 +529,7 @@ impl Machine {
                             .and_then(|result| Production::for_stack(self, player, &result));
                         return Ok(());
                     }
-                    Err(Refusal::MissingRecipe)
+                    Err(Refusal::UnknownMaterial)
                 }
                 Self::Washing => {
                     for item in slots.iter().flatten() {
@@ -614,7 +624,7 @@ impl Machine {
                         }
                         return Ok(());
                     }
-                    Err(Refusal::MissingRecipe)
+                    Err(Refusal::UnknownMaterial)
                 }
                 Self::Smelting { makeshift, .. } => {
                     let recipe = paper_smeltery_recipes()
@@ -622,7 +632,7 @@ impl Machine {
                         .copied()
                         .filter(|recipe| !makeshift || makeshift_recipe(recipe))
                         .find(|recipe| recipe.enabled() && matches_smelting_inputs(host, &slots, recipe))
-                        .ok_or(Refusal::MissingRecipe)?;
+                        .ok_or(Refusal::UnknownMaterial)?;
                     let original = recipe
                         .output
                         .kind
@@ -654,7 +664,7 @@ impl Machine {
                     if let Some(research) = output_research(recipe.output.kind)
                         && !research::can_use(host, player, research)
                     {
-                        return Err(Refusal::MissingResearch(research.id));
+                        return Err(Refusal::MissingResearch(recipe.output.kind.id()));
                     }
                     let (destination, destination_slots) = dispenser
                         .paper_output_inventory(host, &original, true)
@@ -692,7 +702,14 @@ impl Machine {
                         }
                         _ => crafting().find(matches_inputs),
                     }
-                    .ok_or(Refusal::MissingRecipe)?;
+                    .ok_or_else(|| {
+                        // Report the grid that failed to match, before any callback can change it.
+                        if slots.iter().all(Option::is_none) {
+                            Refusal::EmptyGrid
+                        } else {
+                            Refusal::InvalidPattern
+                        }
+                    })?;
                     let original = recipe
                         .output
                         .kind
@@ -730,7 +747,7 @@ impl Machine {
                         && !recipe.research.id.is_empty()
                         && !research::can_use(host, player, recipe.research)
                     {
-                        return Err(Refusal::MissingResearch(recipe.research.id));
+                        return Err(Refusal::MissingResearch(recipe.output.kind.id()));
                     }
                     if !matches!(self, Self::ArmorCrafting) {
                         backpacks::check_workbench(host, player, &slots)

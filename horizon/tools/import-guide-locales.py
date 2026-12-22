@@ -118,6 +118,9 @@ def main():
             outcomes = messages.get("messages", {}).get(item, {})
             for key in keys_to_import:
                 command_pack[f"{item}.{key}"] = outcomes.get(key)
+        for key in ("inventory-empty", "pattern-not-found", "unknown-material", "wrong-item",
+                    "full-inventory", "ignition-chamber-no-flint"):
+            command_pack[f"machines.{key}"] = messages.get("machines", {}).get(key)
         for machine, keys_to_import in [
             ("TELEPORTER", ("teleporting", "teleported", "cancelled")),
             ("GPS_CONTROL_PANEL", ("title", "transmitters", "waypoints")),

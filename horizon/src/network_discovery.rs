@@ -209,7 +209,11 @@ impl Discovery {
                     graph.advance(&self.topology, root, family, budget, self.world_uuid);
                     members.extend(graph.members.iter().copied().filter(|pos| {
                         active.get(pos).is_some_and(|(node, _)| {
-                            *pos == root || (!node.regulator() && claimed_members.insert(*pos))
+                            // Each Paper CargoNet owns its own input/output sets. A terminal
+                            // within range of two managers does not join their networks.
+                            *pos == root
+                                || (family == Network::Cargo && !node.relays())
+                                || (!node.regulator() && claimed_members.insert(*pos))
                         })
                     }));
                 }
@@ -322,17 +326,24 @@ impl Discovery {
     }
 
     pub(super) fn invalidate_cargo_configuration(&mut self, pos: Position, block: BlockEntityRef) {
-        // A menu update targets the first registered CargoNet connected to this position.
-        let Some(root) = self.cargo_order.iter().copied()
-            .find(|root| self.graphs[root].seen.contains(&pos)) else {
-            return;
-        };
-        let graph = self.graphs.get_mut(&root).expect("registered cargo network");
-        if graph.cargo_targets.get(&pos).is_some_and(|(holder, _)| *holder == block) {
-            graph.cargo_targets.remove(&pos);
-        }
-        if graph.cargo_filters.get(&pos).is_some_and(|(cached, _, _)| *cached == block) {
-            graph.cargo_filters.remove(&pos);
+        // A shared terminal has one physical menu. Do not leave a second manager
+        // routing through stale rules, or invalidate a replacement block's menu.
+        for root in &self.cargo_order {
+            let graph = self.graphs.get_mut(root).expect("registered cargo network");
+            if graph
+                .cargo_targets
+                .get(&pos)
+                .is_some_and(|(holder, _)| *holder == block)
+            {
+                graph.cargo_targets.remove(&pos);
+            }
+            if graph
+                .cargo_filters
+                .get(&pos)
+                .is_some_and(|(cached, _, _)| *cached == block)
+            {
+                graph.cargo_filters.remove(&pos);
+            }
         }
     }
 

@@ -2123,6 +2123,146 @@ mod tests {
         host.level.block_entity(pos).items.as_mut().unwrap().slots[0] = Some(stack);
     }
 
+    fn overlapping_cargo_routes<'a>(
+        host: &mut FakeHost,
+        networks: &'a Mutex<Networks>,
+        shared_input: bool,
+    ) -> [(Terminal<'a>, [Option<Terminal<'a>>; 1]); 2] {
+        let dimension = "minecraft:overworld";
+        let level = host.level.level();
+        let device = |id| imported(id, &toml::Table::new()).unwrap().0;
+        let manager = device("CARGO_MANAGER");
+        let input = device("CARGO_NODE_INPUT");
+        let output = device("CARGO_NODE_OUTPUT_ADVANCED");
+        let (middle, side) = if shared_input {
+            (&input, &output)
+        } else {
+            (&output, &input)
+        };
+        // The two managers are out of each other's range. Each sees the same
+        // terminal six blocks away and its own terminal one block above it.
+        let active = BTreeMap::from([
+            ([0, 70, 0], (&manager, 0)),
+            ([12, 70, 0], (&manager, 0)),
+            ([6, 70, 0], (middle, 0)),
+            ([0, 71, 0], (side, 0)),
+            ([12, 71, 0], (side, 0)),
+        ]);
+        let mut state = networks.lock().unwrap();
+        let graph = state.discoveries.entry(dimension.into()).or_default();
+        let groups = graph.discover(&active, 200, |_| true);
+        assert_eq!(groups.len(), 2);
+        [0, 1].map(|index| {
+            let (root, _, members) = &groups[index];
+            let mut attach = |order| {
+                let positions = graph.ordered_members(*root, order, members);
+                assert_eq!(positions.len(), 1);
+                let pos = positions[0];
+                let inventory = [pos[0], pos[1], 1];
+                host.level.block_entity(pos);
+                host.level.block_entity(inventory).with_items(1);
+                Terminal {
+                    pos,
+                    inventory,
+                    kind: InventoryKind::Chest,
+                    options: CargoSettings::legacy(0, true),
+                    filter: Some(FilterSource {
+                        networks,
+                        network: (dimension, *root),
+                        block: host.block_entity(level, pos).unwrap(),
+                    }),
+                }
+            };
+            (
+                attach(Order::CargoInput),
+                [Some(attach(Order::CargoOutput))],
+            )
+        })
+    }
+
+    #[test]
+    fn both_managers_deliver_to_a_shared_output_and_refresh_its_filter() {
+        let (mut host, stone, _, _) = round_robin_fixture();
+        let level = host.level.level();
+        let networks = Mutex::new(Networks::default());
+        let mut routes = overlapping_cargo_routes(&mut host, &networks, false);
+        for (input, outputs) in &mut routes {
+            stock_cargo_slot(
+                &mut host,
+                input.inventory,
+                ItemStack::new(stone, 5).unwrap(),
+            );
+            assert_eq!(
+                route(&mut host, level, input, outputs, 0, |_, _, _, _| true),
+                Some(0)
+            );
+            assert_eq!(cargo_test_count(&host, input.inventory), 0);
+            // A live edit flips the empty blacklist to an empty whitelist.
+            outputs[0].as_mut().unwrap().options.blacklist = false;
+        }
+        let shared = routes[0].1[0].as_ref().unwrap();
+        assert_eq!(cargo_test_count(&host, shared.inventory), 10);
+        let filter = shared.filter.as_ref().unwrap();
+        networks.lock().unwrap().invalidate_cargo_configuration(
+            filter.network.0,
+            shared.pos,
+            filter.block,
+        );
+        for (input, outputs) in &routes {
+            stock_cargo_slot(&mut host, input.inventory, ItemStack::of(stone));
+            assert_eq!(
+                route(&mut host, level, input, outputs, 0, |_, _, _, _| {
+                    panic!("both networks must apply the new whitelist before transfer")
+                }),
+                None
+            );
+            assert_eq!(cargo_test_count(&host, input.inventory), 1);
+        }
+        assert_eq!(cargo_test_count(&host, shared.inventory), 10);
+    }
+
+    #[test]
+    fn shared_cargo_input_checks_each_transfer_and_only_spends_the_live_remainder() {
+        let (mut host, stone, _, _) = round_robin_fixture();
+        let level = host.level.level();
+        let networks = Mutex::new(Networks::default());
+        let [(first, left), (second, right)] = overlapping_cargo_routes(&mut host, &networks, true);
+        assert_eq!(first.inventory, second.inventory);
+        let a = left[0].as_ref().unwrap().inventory;
+        let b = right[0].as_ref().unwrap().inventory;
+        stock_cargo_slot(
+            &mut host,
+            first.inventory,
+            ItemStack::new(stone, 12).unwrap(),
+        );
+        stock_cargo_slot(&mut host, a, ItemStack::new(stone, 60).unwrap());
+        let counts =
+            |host: &FakeHost| [first.inventory, a, b].map(|pos| cargo_test_count(host, pos));
+        assert_eq!(
+            route(&mut host, level, &first, &left, 0, |_, _, _, _| true),
+            None
+        );
+        assert_eq!(counts(&host), [8, 64, 0]);
+        let mut checks = 0;
+        for allowed in [false, true] {
+            let next = route(
+                &mut host,
+                level,
+                &second,
+                &right,
+                0,
+                |_, from, to, stack| {
+                    checks += 1;
+                    assert_eq!((from, to, stack.count()), (second.inventory, b, 8));
+                    allowed
+                },
+            );
+            assert_eq!(next, allowed.then_some(0));
+            assert_eq!(counts(&host), if allowed { [0, 64, 8] } else { [8, 64, 0] });
+        }
+        assert_eq!(checks, 2);
+    }
+
     #[test]
     fn cargo_limits_merges_by_material_but_delivers_the_whole_remainder_to_an_empty_slot() {
         let pearl = "minecraft:ender_pearl";

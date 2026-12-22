@@ -172,9 +172,18 @@ mod tests {
             Tag::compound([("slimefun:language", Tag::String("en".into()))]),
         )]);
         player.set_persistent_data(&mut host.game, data).unwrap();
-        for preference in [Some(Language::CHINESE), None] {
-            assert!(locale::select(&mut host, player, settings, preference));
-        }
+        assert_eq!(
+            locale::select(&mut host, player, settings, Some(Language::CHINESE)).as_deref(),
+            Some("&a成功修改语言为: &b简体中文 (中国)"),
+        );
+        assert_eq!(
+            locale::select(&mut host, player, settings, None).as_deref(),
+            Some("&aYour language was successfully set to: &b服务器默认语言"),
+        );
+        let disabled = Settings::from_config(Some(
+            &toml::from_str("enable-translations = false").unwrap(),
+        ));
+        assert!(locale::select(&mut host, player, disabled, Some(Language::CHINESE)).is_none());
         assert_eq!(host.events.len(), 2);
         for ((topic, payload), (from, to)) in
             host.events.iter().zip([("en", "zh-CN"), ("zh-CN", "en")])

@@ -243,6 +243,7 @@ impl Crucibles {
 
     pub(crate) fn use_at(
         &self,
+        guide: &crate::guide::Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         level: LevelRef,
@@ -256,11 +257,7 @@ impl Crucibles {
             return true;
         }
         if !research::can_use(host, player, &BASIC_CRUCIBLE) {
-            tell(
-                host,
-                player,
-                "Unlock the Crucible with /sf research crucible.",
-            );
+            guide.tell_missing_research(host, player, CRUCIBLE.id());
             return true;
         }
 
@@ -283,20 +280,11 @@ impl Crucibles {
             player: player.uuid(),
             slot: slot as i32,
         }));
-        let Some(input) = place.stack(host) else {
-            tell(
-                host,
-                player,
-                "Hold a full Crucible recipe in the main hand.",
-            );
-            return true;
-        };
-        let Some((liquid, count)) = catalyst(host, &input) else {
-            tell(
-                host,
-                player,
-                "Hold a full Crucible recipe in the main hand.",
-            );
+        let Some((input, liquid, count)) = place.stack(host).and_then(|input| {
+            let (liquid, count) = catalyst(host, &input)?;
+            Some((input, liquid, count))
+        }) else {
+            guide.tell_use_message(host, player, "machines.wrong-item");
             return true;
         };
         let payment = Payment {

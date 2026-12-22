@@ -2,7 +2,7 @@
 
 use mod_api::{
     ComponentId, Host, HostTransaction, Identifier, ItemPlace, ItemResource, ItemStack, PlayerRef,
-    ServerHost, SoundSource, Tag, Text,
+    ServerHost, SoundSource, Tag,
 };
 
 use crate::{items::text, machine::Dispenser, network_runtime::ignition_chamber_at};
@@ -24,6 +24,7 @@ pub(crate) fn retain_fire(
     host: &mut dyn ServerHost,
     player: PlayerRef,
     dispenser: Dispenser,
+    guide: &crate::guide::Guide,
 ) -> bool {
     let level = dispenser.level;
     let Some(position) =
@@ -52,10 +53,7 @@ pub(crate) fn retain_fire(
         Some((ItemPlace::Strict(Box::new(place)), stack))
     });
     let Some((place, original)) = tool else {
-        let _ = player.tell(
-            host,
-            Text::literal("Ignition Chamber is missing Flint and Steel."),
-        );
+        guide.tell_use_message(host, player, "machines.ignition-chamber-no-flint");
         return false;
     };
     if !level.allow_inventory_transfer(host, position, dispenser.position, &original)

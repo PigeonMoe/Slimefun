@@ -722,14 +722,42 @@ fn solid_fuel(host: &dyn Host, stack: &ItemStack) -> Option<u32> {
     Some(seconds)
 }
 
+// DirtyChestMenu.pushItem compares displayed names and lore and grows the
+// resident stack. An imported Paper component may encode the same text another
+// way. Still require exact identity for custom data, contents and other payloads.
+fn output_matches(host: &dyn ServerHost, incoming: &ItemStack, held: &ItemStack) -> bool {
+    if incoming.is_stackable_with(held) {
+        return true;
+    }
+    if incoming.item() != held.item() || incoming.damage_component() != held.damage_component() {
+        return false;
+    }
+    let (Some(a), Some(b)) = (incoming.components(), held.components()) else {
+        return false;
+    };
+    let (a, b) = (a.as_nbt(), b.as_nbt());
+    a.len() == b.len()
+        && a.iter().all(|(key, value)| {
+            b.get(key).is_some_and(|other| {
+                value == other
+                    || matches!(
+                        key.to_string().as_deref(),
+                        Ok("minecraft:custom_name" | "minecraft:lore")
+                    )
+            })
+        })
+        && crate::output_chest::paper_can_stack(host, incoming, held)
+}
+
 /// Insert as much of the output as Paper would accept, in menu order.
-pub(crate) fn push(host: &dyn Host, machine: &mut Machine, stack: ItemStack) -> u32 {
+pub(crate) fn push(host: &dyn ServerHost, machine: &mut Machine, stack: ItemStack) -> u32 {
     let resource = ItemResource::of(&stack);
     let capacity = crate::factory::max_stack(host, &resource);
     let mut left = stack.count();
     for index in 0..FUEL {
-        let held = match slot(host, machine, index) {
-            Some(held) if resource.matches(&held) => held.count(),
+        let resident = slot(host, machine, index);
+        let held = match resident.as_ref() {
+            Some(held) if output_matches(host, &stack, held) => held.count(),
             Some(_) => continue,
             // Keep an occupied Paper slot intact if its item is unavailable.
             None if machine.slots.contains_key(&index) => continue,
@@ -739,7 +767,8 @@ pub(crate) fn push(host: &dyn Host, machine: &mut Machine, stack: ItemStack) -> 
         if amount == 0 {
             continue;
         }
-        if let Some(updated) = resource.to_stack(held + amount)
+        let mut updated = resident.unwrap_or_else(|| stack.clone());
+        if updated.set_count(held + amount).is_ok()
             && replace_slot(host, machine, index, Some(updated)).is_some()
         {
             left -= amount;
@@ -1161,10 +1190,11 @@ mod tests {
         },
         AttachmentStore, Backend, BackendMut, BackendMutRef, BackendRef, BlockEntityRef, BlockKey,
         BlockStateError, BlockStateRecord, DimensionKey, EntityRef, ItemKey, ItemPlace,
-        LegacyRandom, LevelWriteError, StackWriteError, TransactionSeal,
+        LegacyRandom, LevelWriteError, StackWriteError, TagKey, Tags, TransactionSeal,
         prelude::{
             BlockEntitiesHost, BlockStatesBackend, BlockStatesHost, ItemsHost, ItemsServerHost,
             KeysBackend, LevelsBackend, LevelsBackendMut, ModStateHost, ModStateServerHost,
+            TagsHost,
         },
         testing::FakeHost,
     };
@@ -1194,6 +1224,7 @@ mod tests {
         allowed: bool,
         veto: bool,
         generator: bool,
+        soil: Option<BlockKey>,
         change_during_harvest: bool,
         farm: Option<FarmFixture>,
         trace: RefCell<Vec<&'static str>>,
@@ -1215,7 +1246,7 @@ mod tests {
     impl BackendMut for AndroidHost {}
     mod_api::impl_host_areas!(
         AndroidHost,
-        except(block_entities, block_states, items, mod_state)
+        except(block_entities, block_states, items, mod_state, tags)
     );
     mod_api::impl_server_host_areas!(AndroidHost, except(items, mod_state));
     mod_api::impl_backend_areas!(AndroidHost, except(block_states, keys, levels));
@@ -1248,7 +1279,29 @@ mod tests {
 
     impl BlockStatesHost for AndroidHost {
         fn block_state_id(&self, id: &str) -> Option<BlockState> {
-            (id == "minecraft:air").then(|| BlockStateRecord::new(block_key(0), 0).into())
+            let block = match id {
+                "minecraft:air" => 0,
+                "minecraft:oak_sapling" => 10,
+                _ => return None,
+            };
+            Some(BlockStateRecord::new(block_key(block), 0).into())
+        }
+    }
+
+    impl TagsHost for AndroidHost {
+        fn tags(&self) -> &dyn Tags {
+            self
+        }
+    }
+
+    impl Tags for AndroidHost {
+        fn key(&self, id: &Identifier) -> Option<TagKey> {
+            self.game.tags().key(id)
+        }
+
+        fn blocks(&self, tag: TagKey) -> Option<Vec<BlockKey>> {
+            (self.game.tags().name(tag)?.to_string() == "minecraft:logs")
+                .then(|| vec![block_key(8)])
         }
     }
 
@@ -1326,6 +1379,12 @@ mod tests {
                 "minecraft:player_head".into()
             } else if block == block_key(7) {
                 "minecraft:spawner".into()
+            } else if block == block_key(8) {
+                "minecraft:oak_log".into()
+            } else if block == block_key(9) {
+                "minecraft:dirt".into()
+            } else if block == block_key(10) {
+                "minecraft:oak_sapling".into()
             } else if block == block_key(2) {
                 "minecraft:wheat".into()
             } else {
@@ -1371,6 +1430,11 @@ mod tests {
             if self.change_during_harvest && self.game.transaction_current().is_some() {
                 return None;
             }
+            if let Some(soil) = self.soil
+                && offset(self.target_at, [0, -1, 0]) == Some(pos)
+            {
+                return Some(BlockStateRecord::new(soil, 0).into());
+            }
             (pos == self.target_at).then_some(self.target)
         }
 
@@ -1400,6 +1464,34 @@ mod tests {
     }
 
     impl LevelsBackendMut for AndroidHost {
+        fn level_set_random(&mut self, _: LevelRef, _: LegacyRandom) -> bool {
+            self.trace.get_mut().push("scatter");
+            true
+        }
+
+        fn level_spawn_item(
+            &mut self,
+            level: LevelRef,
+            x: f64,
+            y: f64,
+            z: f64,
+            stack: ItemStack,
+            delay: u32,
+        ) -> Result<Option<EntityRef>, StackWriteError> {
+            assert!(self.game.transaction_current().is_none());
+            assert_eq!(self.target.block(), block_key(0));
+            assert_eq!(
+                Some(stack),
+                Kind::Vanilla("minecraft:oak_sapling").stack(self, 1)
+            );
+            assert_eq!(delay, 10);
+            let [a, b, c] = self.target_at.map(f64::from);
+            assert!((x - a).abs() <= 0.25 && (z - c).abs() <= 0.25);
+            assert!((y + 0.125 - b).abs() <= 0.25);
+            self.trace.get_mut().push("sapling");
+            Ok(Some(EntityRef::new(level.epoch(), 2)))
+        }
+
         fn level_block_drops(
             &mut self,
             _: LevelRef,
@@ -1438,6 +1530,9 @@ mod tests {
             if self.farm.is_some() {
                 self.trace.get_mut().push("replant");
                 assert_eq!((state.block(), state.ordinal()), (self.target.block(), 0));
+            } else if self.soil == Some(block_key(9)) {
+                self.trace.get_mut().push("plant");
+                assert_eq!(state.block(), block_key(10));
             } else {
                 self.trace.get_mut().push("break");
                 assert_eq!(state.block(), block_key(0));
@@ -1562,6 +1657,8 @@ mod tests {
                     "minecraft:cobblestone",
                     "minecraft:player_head",
                     "minecraft:spawner",
+                    "minecraft:oak_log",
+                    "minecraft:oak_sapling",
                 ]
                 .map(|id| Identifier::parse(id).unwrap()),
             )
@@ -1574,6 +1671,7 @@ mod tests {
             allowed,
             veto,
             generator: false,
+            soil: None,
             change_during_harvest: false,
             farm: None,
             trace: RefCell::new(Vec::new()),
@@ -1584,6 +1682,58 @@ mod tests {
         state.script = Script::parse(&format!("START-{instruction}-REPEAT")).unwrap();
         assert!(save(&mut host, MINER_POS, state));
         host
+    }
+
+    #[test]
+    fn woodcutter_replants_or_drops_one_natural_sapling_only_after_cutting() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (soil, allowed, stale, result, expected) in [
+            (9, true, false, 10, &["protection", "plant"][..]),
+            (
+                1,
+                true,
+                false,
+                0,
+                &["protection", "break", "scatter", "sapling"][..],
+            ),
+            (1, false, false, 8, &["protection"][..]),
+            (1, true, true, 8, &["protection"][..]),
+        ] {
+            let mut host = miner("CHOP_TREE", false, allowed, false);
+            host.target = BlockStateRecord::new(block_key(8), 0).into();
+            host.soil = Some(block_key(soil));
+            host.change_during_harvest = stale;
+            let level = host.game.level.level();
+            // The instruction repeats until it no longer sees wood.
+            for step in 1..=2 {
+                assert!(
+                    tick(
+                        &mut host,
+                        level,
+                        MINER_POS,
+                        "PROGRAMMABLE_ANDROID_WOODCUTTER",
+                        &Rolls::default(),
+                        android_mining::GeneratorMode::Keep,
+                        &Butchers::default(),
+                    )
+                    .is_none()
+                );
+                let state = data(&mut host, level, MINER_POS).unwrap();
+                assert_eq!(state.index, step - 1);
+                assert_eq!(state.fuel, (3 - step) as f32);
+                assert_eq!(host.target.block(), block_key(result));
+                assert_eq!(&*host.trace.borrow(), expected);
+                if result == 8 {
+                    assert!(state.slots.is_empty());
+                    break;
+                }
+                assert_eq!(
+                    slot(&host, &state, 0),
+                    Kind::Vanilla("minecraft:oak_log").stack(&host, 1)
+                );
+            }
+        }
     }
 
     #[test]
@@ -1849,6 +1999,7 @@ mod tests {
             allowed: true,
             veto: false,
             generator: false,
+            soil: None,
             change_during_harvest: false,
             farm: Some(FarmFixture {
                 reply,
@@ -2017,6 +2168,66 @@ mod tests {
                 (false, _) => &["protection", "event", "replant", "effect"][..],
             };
             assert_eq!(&*host.trace.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn farmer_merges_paper_text_into_the_last_available_space_without_rewriting_saved_data() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for variant in ["equivalent", "name", "lore", "payload"] {
+            let mut host = farmer("FARM_EXOTIC_DOWN", 2, 7, FarmReply::Keep);
+            let mut held = replacement(&host, 63);
+            held.apply_components(&Compound::from([
+                (
+                    "minecraft:custom_name".into(),
+                    Tag::String("Harvest".into()),
+                ),
+                (
+                    "minecraft:lore".into(),
+                    Tag::List(vec![Tag::String("Spring".into())]),
+                ),
+            ]))
+            .unwrap();
+            let mut drop = replacement(&host, 1);
+            let text = |value: &str| Tag::compound([("text", Tag::String(value.into()))]);
+            let name = if variant == "name" { "Gem" } else { "Harvest" };
+            let lore = if variant == "lore" {
+                "Summer"
+            } else {
+                "Spring"
+            };
+            drop.apply_components(&Compound::from([
+                ("minecraft:custom_name".into(), text(name)),
+                ("minecraft:lore".into(), Tag::List(vec![text(lore)])),
+            ]))
+            .unwrap();
+            if variant == "payload" {
+                drop.apply_components(&Compound::from([(
+                    "minecraft:custom_data".into(),
+                    crate::items::paper_item_data("BATTERY"),
+                )]))
+                .unwrap();
+            }
+            assert!(!drop.is_stackable_with(&held));
+            host.farm.as_mut().unwrap().reply =
+                FarmReply::Replace(crate::item_action::stack_value(&host, &drop).unwrap());
+            let level = host.game.level.level();
+            let mut state = data(&mut host, level, MINER_POS).unwrap();
+            replace_slot(&host, &mut state, 0, Some(held.clone())).unwrap();
+            for index in 1..FUEL {
+                let full = Kind::Vanilla("minecraft:wheat").stack(&host, 64);
+                replace_slot(&host, &mut state, index, full).unwrap();
+            }
+            assert!(save(&mut host, MINER_POS, state));
+            let result = tick_farmer(&mut host, ADVANCED_FARMER);
+            if variant == "equivalent" {
+                held.grow(1).unwrap();
+                assert_eq!(host.target.ordinal(), 0);
+            } else {
+                assert_eq!(host.target.ordinal(), 7, "{variant}");
+            }
+            assert_eq!(slot(&host, &result, 0), Some(held), "{variant}");
         }
     }
 

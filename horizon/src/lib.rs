@@ -272,7 +272,16 @@ impl Slimefun {
                 host, player, level, machine.paper_id(), pos, face,
             ) && !self.guide.refuses_item_use(host, player, dimension, machine.paper_id()) {
                 let weights = self.settings.lock().unwrap().pan_weights;
-                machine.activate(host, player, level, pos, &self.delayed_crafts, &self.rolls, &weights);
+                machine.activate(
+                    host,
+                    player,
+                    level,
+                    pos,
+                    &self.delayed_crafts,
+                    &self.rolls,
+                    &weights,
+                    &self.guide,
+                );
             }
             return true;
         }
@@ -2103,12 +2112,14 @@ impl Hooks for Slimefun {
             return Flow::Continue;
         }
         if self.composters.use_at(
+            &self.guide,
             host,
             player,
             level,
             event.click.pos,
             *event.use_item != TriState::False,
         ) || self.crucibles.use_at(
+            &self.guide,
             host,
             player,
             level,

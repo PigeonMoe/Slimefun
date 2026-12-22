@@ -836,6 +836,7 @@ impl CraftHost {
             &delayed,
             &Rolls::default(),
             &weights,
+            &crate::guide::Guide::default(),
         );
         delayed
     }
@@ -1127,6 +1128,81 @@ fn shaped_recipes() -> [(Machine, CraftingRecipe); 3] {
 }
 
 #[test]
+fn multiblock_feedback_distinguishes_an_empty_grid_bad_pattern_and_unknown_material() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let guide = crate::guide::Guide::default();
+    let options = toml::Value::Table("chat-prefix = '&b[研] '".parse().unwrap());
+    guide.configure_languages(Some(&options));
+    let check = |machine, filled, expected: &str| {
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        host.saved_research()
+            .insert("slimefun:language".into(), Tag::String("zh-CN".into()));
+        let mut slots = vec![None; 9];
+        if filled {
+            // A nonempty final slot must count even when the first eight slots are empty.
+            slots[8] = Some(host.stock("minecraft:diamond", 2));
+        }
+        host.dispenser(CAULDRON, slots.clone());
+        host.activate_dispenser_with_guide(machine, Settings::default(), &guide);
+        let notice = host
+            .messages
+            .first()
+            .expect("feedback for unmatched input")
+            .plain();
+        assert!(
+            notice.starts_with("[研] ") && notice.contains(expected),
+            "{notice}"
+        );
+        assert_eq!(host.messages.len(), 1);
+        assert_eq!(host.slots(CAULDRON), slots);
+        assert!(host.calls.is_empty() && host.drops.is_empty() && host.tasks.is_empty());
+    };
+    for (machine, _) in shaped_recipes() {
+        check(machine, false, "你成功制造了一台多方块结构的机器");
+        check(machine, true, "这不是正确的合成配方");
+    }
+    for machine in [
+        Machine::Crushing,
+        Machine::Compressing,
+        Machine::Grinding,
+        Machine::Pressing,
+        Machine::Washing,
+        Machine::Juicing,
+        Machine::Smelting {
+            heat: AT,
+            makeshift: false,
+        },
+        Machine::Smelting {
+            heat: AT,
+            makeshift: true,
+        },
+    ] {
+        check(machine, false, "我无法识别在发射器里的物品");
+    }
+}
+
+#[test]
+fn wrong_table_saw_and_panner_ingredients_leave_the_hand_unchanged() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for machine in [
+        HandMachine::TableSaw,
+        HandMachine::AutomatedPan { cauldron: CAULDRON },
+    ] {
+        let mut host = CraftHost::new("minecraft:diamond", None);
+        let before = host.game.players.get(1).unwrap().slots.clone();
+        host.activate(machine, 0);
+        assert_eq!(host.messages.len(), 1);
+        assert!(
+            host.messages[0]
+                .plain()
+                .contains("Item you right clicked me with")
+        );
+        assert_eq!(host.game.players.get(1).unwrap().slots, before);
+        assert!(host.calls.is_empty() && host.drops.is_empty() && host.tasks.is_empty());
+    }
+}
+
+#[test]
 fn multiblock_craft_workbenches_edit_the_template_then_gate_original_and_route_replacement() {
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     let (edited, components) = replacement(3);
@@ -1329,6 +1405,9 @@ fn multiblock_craft_ore_crusher_checks_the_original_results_research_after_the_e
     assert_eq!(host.slots(CAULDRON), slots);
     assert_eq!(host.slots(FIRST), [None]);
     assert_eq!(host.messages.len(), 1);
+    let notice = host.messages[0].plain();
+    assert!(notice.contains("You will need to unlock"), "{notice}");
+    assert!(!notice.contains("%item%"));
     assert!(host.sounds.is_empty() && host.tasks.is_empty() && host.drops.is_empty());
 }
 
@@ -1406,6 +1485,13 @@ fn multiblock_craft_dispensers_report_an_original_capacity_refusal_after_the_eve
         host.activate_dispenser(Machine::Grinding);
         assert_eq!(host.calls.len(), events);
         assert_eq!(host.messages.len(), messages);
+        if !locked && messages > 0 {
+            assert!(
+                host.messages[0]
+                    .plain()
+                    .contains("my inventory is too full")
+            );
+        }
         assert_eq!(host.slots(CAULDRON), slots);
         assert_eq!(host.slots(FIRST), [room_for_replacement]);
         assert!(host.drops.is_empty() && host.tasks.is_empty() && host.sounds.is_empty());
