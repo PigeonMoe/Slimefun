@@ -155,40 +155,44 @@ fn used_staff(mut stack: ItemStack, uses: i32) -> Option<ItemStack> {
     Some(stack)
 }
 
-fn damage(
-    host: &mut dyn ServerHost,
-    player: PlayerRef,
-    level: LevelRef,
-    hand: Hand,
-    stack: &ItemStack,
-) -> Option<()> {
-    let slot = match hand {
-        Hand::Main => player.selected_slot(host)? as u32,
-        Hand::Off => 40,
-    };
+struct Wear {
+    replacement: Option<ItemStack>,
+    split: Option<SplitReturn>,
+}
+
+// LimitedUseItem wears out even in creative. A single worn staff replaces
+// the clicked stack, whereas a split staff needs a separate destination.
+fn wear(host: &dyn Host, player: PlayerRef, stack: &ItemStack) -> Option<Wear> {
     let uses = remaining(stack);
-    let split = stack.clone().split(1);
-    let worn = if uses == 1 {
-        None
-    } else {
-        Some(used_staff(split.taken?, uses.wrapping_sub(1))?)
+    let one = stack.clone().split(1);
+    let mut wear = Wear {
+        replacement: one.remainder,
+        split: None,
     };
-    if split.remainder.is_none() {
-        return player.set_inventory_slot(host, slot, worn).ok();
+    if uses != 1 {
+        let worn = used_staff(one.taken?, uses.wrapping_sub(1))?;
+        if wear.replacement.is_none() {
+            wear.replacement = Some(worn);
+        } else {
+            wear.split = Some(split_return(host, player, worn)?);
+        }
     }
-    player
-        .set_inventory_slot(host, slot, split.remainder)
-        .ok()?;
-    let Some(mut worn) = worn else {
-        return Some(());
-    };
+    Some(wear)
+}
+
+enum SplitReturn {
+    Storage(u32, ItemStack),
+    Overflow(ItemStack, Vec<(u32, ItemStack)>),
+}
+
+fn split_return(host: &dyn Host, player: PlayerRef, mut worn: ItemStack) -> Option<SplitReturn> {
     let before = player.inventory_slots(host)?;
-    let maximum = match stack
+    let maximum = match worn
         .components()
         .and_then(|patch| patch.as_nbt().get(&"minecraft:max_stack_size".into()))
     {
         Some(Tag::Int(size)) => u32::try_from(*size).ok()?,
-        _ => host.max_stack_size(stack.item())?,
+        _ => host.max_stack_size(worn.item())?,
     };
     // Bukkit's storage inventory merges into its first compatible partial stack,
     // then puts the separate worn item in its first empty slot.
@@ -200,15 +204,19 @@ fn damage(
         .min_by_key(|(cell, _)| *cell)
     {
         worn.set_count(existing.count() + 1).ok()?;
-        return player.set_inventory_slot(host, *slot, Some(worn)).ok();
+        return Some(SplitReturn::Storage(*slot, worn));
     }
     if let Some(slot) = (0..36).find(|cell| before.iter().all(|(used, _)| used != cell)) {
-        return player.set_inventory_slot(host, slot, Some(worn)).ok();
+        return Some(SplitReturn::Storage(slot, worn));
     }
-    let away = player.entity().position(host)?;
-    let [x, y, z] = natural_drop_position(host, level, away);
-    level.spawn_item(host, x, y, z, worn, 10).ok()??;
-    Some(())
+    Some(SplitReturn::Overflow(worn, before))
+}
+
+fn clicked_slot(host: &dyn Host, player: PlayerRef, hand: Hand) -> Option<u32> {
+    match hand {
+        Hand::Main => u32::try_from(player.selected_slot(host)?).ok(),
+        Hand::Off => Some(40),
+    }
 }
 
 fn targeted_block(host: &dyn Host, player: PlayerRef, level: LevelRef) -> Option<[i32; 3]> {
@@ -270,18 +278,64 @@ pub(crate) fn use_held(
         let _ = player.tell(host, colored_label("&c你不能在这里攻击其他玩家!"));
         return Some(false);
     }
-    // LimitedUseItem wears out even in creative. Stage the real hand write
-    // and the split item's return before requesting an irreversible strike.
-    let cast = host.transaction(|host, _| {
-        let place = ItemPlace::PlayerHand {
-            player: player.uuid(),
-            hand,
+    let place = ItemPlace::PlayerHand {
+        player: player.uuid(),
+        hand,
+    };
+    if place.stack(host).as_ref() != Some(stack) {
+        return Some(true);
+    }
+    let Some(slot) = clicked_slot(host, player, hand) else {
+        return Some(true);
+    };
+    let plan = if shears {
+        None
+    } else {
+        let Some(plan) = wear(host, player, stack) else {
+            return Some(true);
         };
-        if place.stack(host).as_ref() != Some(stack) {
+        Some(plan)
+    };
+    let split = plan.as_ref().and_then(|wear| wear.split.as_ref());
+
+    // A spawn in a transaction only reserves a handle. Wait for the actual
+    // entity-join verdict before charging the player or calling lightning.
+    let drop = if let Some(SplitReturn::Overflow(worn, _)) = split {
+        let Some(at) = player.entity().position(host) else {
+            return Some(true);
+        };
+        let at = natural_drop_position(host, level, at);
+        let Some(drop) = crate::item_spawn::confirmed_return(host, level, at, worn.clone()) else {
+            return Some(true);
+        };
+        Some(drop)
+    } else {
+        None
+    };
+    let cast = host.transaction(|host, _| {
+        // Join listeners can change the player's hand, storage, or food.
+        if place.stack(host).as_ref() != Some(stack)
+            || clicked_slot(host, player, hand) != Some(slot)
+            || player.level(host) != Some(level)
+            || player.game_mode(host) != Some(mode)
+            || player.food(host).map(|food| food.level) != Some(food)
+        {
             return Err(());
         }
-        if !shears {
-            damage(host, player, level, hand, stack).ok_or(())?;
+        if let Some(SplitReturn::Overflow(_, before)) = split
+            && player.inventory_slots(host).as_ref() != Some(before)
+        {
+            return Err(());
+        }
+        if let Some(wear) = &plan {
+            player
+                .set_inventory_slot(host, slot, wear.replacement.clone())
+                .map_err(|_| ())?;
+            if let Some(SplitReturn::Storage(cell, worn)) = split {
+                player
+                    .set_inventory_slot(host, *cell, Some(worn.clone()))
+                    .map_err(|_| ())?;
+            }
         }
         // The Bukkit strike is naturally attributed even for a player who cast it.
         level
@@ -289,7 +343,13 @@ pub(crate) fn use_held(
             .then_some(())
             .ok_or(())
     });
-    if cast.is_ok() && !shears {
+    if cast.is_err() {
+        if let Some(drop) = drop {
+            let _ = drop.discard(host);
+        }
+        return Some(true);
+    }
+    if !shears {
         if mode != GameMode::Creative {
             let _ = player.set_food_level(host, food - 4);
         }

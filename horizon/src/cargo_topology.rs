@@ -609,15 +609,24 @@ pub(crate) fn similar(
     if a.item() != b.item() {
         return false;
     }
-    let has_meta =
-        |stack: &ItemStack| stack.components().is_some() || stack.damage_component().is_some();
-    let template = match (item_id(a), item_id(b)) {
-        // Two bags of the same tier match even when their live ownership lore differs.
-        (Some(a), Some(b)) => return a == b,
+    let ids = (item_id(a), item_id(b));
+    // Two bags of the same tier match even when their live ownership lore differs.
+    if let (Some(left), Some(right)) = &ids {
+        return left == right;
+    }
+    // Paper's hasItemMeta checks the effective item. An explicit copy of a
+    // default component in a saved stack must not bypass a plain-item filter
+    // or let a shipment with real custom data merge into that plain stack.
+    let plain_a = ids.0.is_none() && crate::auto_crafter::plain_ingredient(host, a);
+    let plain_b = ids.1.is_none() && crate::auto_crafter::plain_ingredient(host, b);
+    if plain_a || plain_b {
+        return plain_a && plain_b;
+    }
+    let template = match ids {
         // SlimefunUtils.isItemSimilar compares a vanilla subject with the registered
         // template of the second argument (filter sample or shipment). In particular,
         // renaming a shipment must not merge it into ordinary items of that name.
-        (None, Some(id)) if has_meta(a) => match crate::guide::command_item(&id) {
+        (None, Some(id)) => match crate::guide::command_item(&id) {
             Some(Ok(kind @ crate::items::Kind::Slimefun(_))) => {
                 let Some(template) = kind.guide_stack(host, 1, crate::guide::Language::ENGLISH)
                 else {
@@ -641,8 +650,7 @@ pub(crate) fn similar(
         (None, None) => true,
         _ => false,
     };
-    has_meta(a) == has_meta(b)
-        && same_name
+    same_name
         && paper_model_data(a) == paper_model_data(b)
         && (!check_lore || same_lore(host, a, b))
         && (potion_type(a) == potion_type(b)
@@ -1581,6 +1589,15 @@ fn move_to_first(
             {
                 continue;
             }
+            // An in-place source has not yet been withdrawn. A partial delivery
+            // must not debit a changed stack just because it still covers the
+            // smaller amount the destination can accept.
+            if let Some((source, slot, _)) = &in_place
+                && (source.amount(host, *slot) != stack.count()
+                    || source.resource(host, *slot).as_ref() != Some(&source_resource))
+            {
+                return Err(());
+            }
             // A transfer listener may have changed the space we just measured.
             if !vacated
                 && (destination.amount(host, slot) != existing
@@ -1596,8 +1613,7 @@ fn move_to_first(
                 }
                 // This slot aliases the source, including opposite halves of a double chest.
                 // Withdraw and replace it in the same transaction before trying another output.
-                if source.amount(host, source_slot) != amount
-                    || source.extract(host, tx, source_slot, &source_resource, amount) != amount
+                if source.extract(host, tx, source_slot, &source_resource, amount) != amount
                     || destination.insert(host, tx, slot, &source_resource, amount) != amount
                 {
                     return Err(());
@@ -2226,6 +2242,55 @@ mod tests {
         assert_eq!(cursor, None);
         assert_eq!(cargo_test_slot(&host, target), Some(&held));
         assert_eq!(cargo_test_slot(&host, source.inventory), Some(&shipment));
+    }
+
+    #[test]
+    fn cargo_rejects_stale_partial_debits_from_a_restricted_source() {
+        let (mut host, item, input, outputs) = round_robin_fixture();
+        let level = host.level.level();
+        let first = outputs[0].as_ref().unwrap().inventory;
+        let second = outputs[1].as_ref().unwrap().inventory;
+        let shipment = ItemStack::new(item, 3).unwrap();
+        let resource = ItemResource::of(&shipment);
+        stock_cargo_slot(&mut host, input.inventory, shipment.clone());
+        // No safe whole-stack write-back, as with an extraction-only slot.
+        host.level
+            .block_entity(input.inventory)
+            .items
+            .as_mut()
+            .unwrap()
+            .limit = 1;
+        stock_cargo_slot(&mut host, first, ItemStack::new(item, 63).unwrap());
+        let cursor = route(
+            &mut host,
+            level,
+            &input,
+            &outputs[..1],
+            0,
+            |host, from, to, offer| {
+                assert_eq!((from, to, offer), (input.inventory, first, &shipment));
+                let source = level.capability(host, &ITEMS, from, None).unwrap();
+                let taken = host
+                    .transaction(|host, tx| Ok::<_, ()>(source.extract(host, tx, 0, &resource, 1)));
+                assert_eq!(taken, Ok(1));
+                true
+            },
+        );
+        assert_eq!(cursor, None);
+        assert_eq!(cargo_test_slot(&host, input.inventory), Some(&shipment));
+        assert_eq!(cargo_test_count(&host, first), 63);
+
+        // The next output legitimately receives the two remaining items.
+        let mut offers = Vec::new();
+        let cursor = route(&mut host, level, &input, &outputs, 0, |_, _, to, stack| {
+            offers.push((to, stack.count()));
+            true
+        });
+        assert_eq!(offers, [(first, 3), (second, 2)]);
+        assert_eq!(cursor, Some(2));
+        assert_eq!(cargo_test_count(&host, input.inventory), 0);
+        assert_eq!(cargo_test_count(&host, first), 64);
+        assert_eq!(cargo_test_count(&host, second), 2);
     }
 
     #[test]
@@ -3039,6 +3104,70 @@ mod tests {
     }
 
     #[test]
+    fn restored_cargo_filters_treat_explicit_default_components_as_plain_items() {
+        let (mut host, item, _, _) = round_robin_fixture();
+        let limit = "minecraft:max_stack_size";
+        host.registries
+            .item_component("minecraft:stone", limit, Tag::Int(64));
+        let plain = ItemStack::of(item);
+        let mut saved = plain.clone();
+        saved
+            .set_components(Compound::from([(limit.into(), Tag::Int(64))]))
+            .unwrap();
+        let mut custom = plain.clone();
+        custom
+            .set_components(Compound::from([(limit.into(), Tag::Int(16))]))
+            .unwrap();
+        let mut filter = restored_filter(&host, &saved);
+        for blacklist in [false, true] {
+            filter.blacklist = blacklist;
+            assert_eq!(filter.accepts(&host, &plain), !blacklist);
+            assert_eq!(filter.accepts(&host, &saved), !blacklist);
+            assert_eq!(filter.accepts(&host, &custom), blacklist);
+        }
+        assert!(restored_filter(&host, &plain).accepts(&host, &saved));
+    }
+
+    #[test]
+    fn cargo_does_not_erase_custom_data_when_a_plain_partial_has_default_components() {
+        let (mut host, item, input, outputs) = round_robin_fixture();
+        let level = host.level.level();
+        let first = outputs[0].as_ref().unwrap().inventory;
+        let second = outputs[1].as_ref().unwrap().inventory;
+        let limit = "minecraft:max_stack_size";
+        host.registries
+            .item_component("minecraft:stone", limit, Tag::Int(64));
+        let mut resident = ItemStack::new(item, 60).unwrap();
+        resident
+            .set_components(Compound::from([(limit.into(), Tag::Int(64))]))
+            .unwrap();
+        let mut shipment = ItemStack::new(item, 4).unwrap();
+        shipment
+            .set_components(Compound::from([(
+                "minecraft:custom_data".into(),
+                Tag::compound([("batch", Tag::Int(51))]),
+            )]))
+            .unwrap();
+        stock_cargo_slot(&mut host, input.inventory, shipment.clone());
+        stock_cargo_slot(&mut host, first, resident.clone());
+        assert_eq!(
+            route(&mut host, level, &input, &outputs[..1], 0, |_, _, _, _| {
+                true
+            }),
+            None
+        );
+        assert_eq!(cargo_test_slot(&host, input.inventory), Some(&shipment));
+        assert_eq!(cargo_test_slot(&host, first), Some(&resident));
+        assert_eq!(
+            route(&mut host, level, &input, &outputs, 0, |_, _, _, _| true),
+            Some(2)
+        );
+        assert_eq!(cargo_test_slot(&host, input.inventory), None);
+        assert_eq!(cargo_test_slot(&host, first), Some(&resident));
+        assert_eq!(cargo_test_slot(&host, second), Some(&shipment));
+    }
+
+    #[test]
     fn cargo_compares_vanilla_subjects_with_the_registered_sample_after_reload() {
         use crate::items::{TIN_DUST, text};
 
@@ -3329,6 +3458,9 @@ mod tests {
         impl ItemsHost for TestServer {
             fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
                 self.game.item_key(id)
+            }
+            fn item_default_component(&self, item: ItemKey, component: &str) -> Option<Tag> {
+                self.game.item_default_component(item, component)
             }
         }
         impl ConfigServerHost for TestServer {
@@ -3648,8 +3780,7 @@ mod tests {
             assert_eq!(slot(&host, target), full);
         }
 
-        // A stale offer is allowed to attempt the insert, then the insufficient
-        // matching source causes the enclosing transaction to restore both sides.
+        // An offer made before the partial shipment cannot draw from the remainder.
         let partly_empty = ItemResource::of(&held).to_stack(58).unwrap();
         put(&mut host, target, partly_empty.clone());
         assert_eq!(deliver(&mut host, &input, &incoming), 0);

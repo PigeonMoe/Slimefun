@@ -760,11 +760,28 @@ fn sound(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, id: &str, volume:
     );
 }
 
-fn drop_item(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, stack: ItemStack) -> bool {
-    let [x, y, z] = pos.map(f64::from);
-    level
-        .spawn_item(host, x, y + 1.0, z, stack, 10)
-        .is_ok_and(|item| item.is_some())
+// Preview storage without allowing PlayerSlot.insert to spill items at the
+// player's feet. Recheck the actual insertion after the join callbacks.
+fn pedestal_overflow(host: &mut dyn ServerHost, player: PlayerRef, item: &ItemStack) -> u32 {
+    let resource = ItemResource::of(item);
+    let limit = crate::items::stack_limit(host, item);
+    let mut left = item.count();
+    for slot in 0..36 {
+        let place = ItemPlace::PlayerSlot {
+            player: player.uuid(),
+            slot,
+        };
+        let space = match place.stack(host) {
+            None => limit,
+            Some(other) if resource.matches(&other) => limit.saturating_sub(other.count()),
+            _ => 0,
+        };
+        left = left.saturating_sub(space);
+        if left == 0 {
+            break;
+        }
+    }
+    left
 }
 
 fn hand(player: PlayerRef) -> ItemPlace {
@@ -786,26 +803,54 @@ fn use_pedestal(
     let slot = "item".into();
     if marker.contains_key(&slot) {
         let item = ingredient(host, &marker).ok_or("The saved pedestal item is damaged.")?;
-        host.transaction(|host, tx| {
-            if host.player_frozen_handover(player.uuid()).is_some() {
-                return Err("The player's inventory is unavailable.");
+        if host.player_frozen_handover(player.uuid()).is_some() {
+            return Err("The player's inventory is unavailable.");
+        }
+        let overflow = pedestal_overflow(host, player, &item);
+        let expected = item.count() - overflow;
+        let spawned = if let Some(rest) = item.clone().shrink(expected) {
+            let [x, y, z] = pos.map(f64::from);
+            Some(
+                crate::item_spawn::confirmed_return(host, level, [x, y + 1.0, z], rest)
+                    .ok_or("The pedestal could not return its item.")?,
+            )
+        } else {
+            None
+        };
+        let taken = host.transaction(|host, tx| {
+            if spawned.is_some()
+                && locked(&dimension_rituals(&rituals(host)?, host.dimension())?, pos)?
+            {
+                return Err("This Ancient Altar or Pedestal is in use.");
             }
-            // PlayerSlot.insert spills excess at the player and reports it as
-            // accepted. Only request what really fits in each storage slot.
+            if host.player_frozen_handover(player.uuid()).is_some()
+                || host.player(player.uuid()) != Some(player)
+                || DEVICE
+                    .get_existing(host, Holder::BlockEntity(pos))
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    != Some(&marker)
+            {
+                return Err("The pedestal or player is unavailable.");
+            }
             let inserted =
                 crate::item_clicks::insert_storage(host, tx, player, &item, item.count());
+            if inserted != expected {
+                return Err("The player's inventory changed.");
+            }
             marker.remove(&slot);
             marker.remove(&"projection_id".into());
             DEVICE
                 .set(host, Holder::BlockEntity(pos), marker)
-                .map_err(|_| "The pedestal inventory is unavailable.")?;
-            if let Some(rest) = item.shrink(inserted)
-                && !drop_item(host, level, pos, rest)
-            {
-                return Err("The pedestal could not return its item.");
+                .map_err(|_| "The pedestal inventory is unavailable.")
+        });
+        if let Err(error) = taken {
+            if let Some(entity) = spawned {
+                let _ = entity.discard(host);
             }
-            Ok(())
-        })?;
+            return Err(error);
+        }
         let _ = player.play_sound(
             host,
             "minecraft:entity.item.pickup",
@@ -1415,29 +1460,51 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef) {
         if ritual.due > now || !level.is_loaded(host, ritual.altar) {
             continue;
         }
-        let Ok(mut all) = rituals(host) else { return };
-        let Ok(mut active) = dimension_rituals(&all, &dimension) else {
-            return;
+        let dimension_key = dimension.as_str().into();
+        let expected = Tag::Compound(value);
+        // Craft and spawn listeners can synchronously change any ritual. Write
+        // only this entry, and only if it is still the one we advanced.
+        let save = |host: &mut dyn ServerHost, next: Option<Ritual>| {
+            let mut all = rituals(host).map_err(|_| ())?;
+            let Some(Tag::Compound(active)) = all.get_mut(&dimension_key) else {
+                return Err(());
+            };
+            if active.get(&key) != Some(&expected) {
+                return Err(());
+            }
+            match next {
+                Some(next) => active.insert(key.clone(), Tag::Compound(next.into_nbt())),
+                None => active.remove(&key),
+            };
+            if active.is_empty() {
+                all.remove(&dimension_key);
+            }
+            RITUALS.set(host, Holder::Server, all).map_err(|_| ())
         };
-        if active.get(&key) != Some(&Tag::Compound(value)) {
-            continue;
-        }
-        let _ = host
-            .transaction(|host, _| {
+        if ritual.stage == FINISH_STAGE {
+            // A transactional spawn is only a reservation until the root
+            // commits. Obtain the join decision before releasing the locks.
+            let Ok(latest) = rituals(host) else { return };
+            if !matches!(latest.get(&dimension_key), Some(Tag::Compound(rows)) if rows.get(&key) == Some(&expected))
+            {
+                continue;
+            }
+            let Ok((next, effect)) = advance(host, level, ritual, now) else {
+                continue;
+            };
+            if save(host, next).is_ok() {
+                effect.play(host, level);
+            } else if let Effect::Finish(_, spawned) = effect {
+                let _ = spawned.discard(host);
+            }
+        } else {
+            let _ = host.transaction(|host, _| {
                 let (next, effect) = advance(host, level, ritual, now)?;
-                match next {
-                    Some(next) => active.insert(key, Tag::Compound(next.into_nbt())),
-                    None => active.remove(&key),
-                };
-                if active.is_empty() {
-                    all.remove(&dimension.as_str().into());
-                } else {
-                    all.insert(dimension.as_str().into(), Tag::Compound(active));
-                }
-                RITUALS.set(host, Holder::Server, all).map_err(|_| ())?;
+                save(host, next)?;
                 Ok::<_, ()>(effect)
             })
             .map(|effect| effect.play(host, level));
+        }
     }
 }
 
@@ -1446,7 +1513,7 @@ enum Effect {
     Stage(Pos, i32),
     Consume(Pos, Pos, i32),
     Abort(Pos),
-    Finish(Pos),
+    Finish(Pos, mod_api::EntityRef),
 }
 
 impl Effect {
@@ -1473,7 +1540,7 @@ impl Effect {
                 1.0,
                 1.0,
             ),
-            Self::Finish(pos) => {
+            Self::Finish(pos, _) => {
                 ritual_particles(host, level, pos, FINISH_STAGE);
                 sound(
                     host,
@@ -1560,13 +1627,12 @@ fn advance(
             stack = edited;
         }
         let [x, y, z] = altar.map(f64::from);
-        let [x, y, z] =
+        let position =
             crate::random::natural_drop_position(host, level, [x + 0.5, y + 0.8, z + 0.5]);
-        if level
-            .spawn_item(host, x, y, z, stack.clone(), 10)
-            .is_ok_and(|entity| entity.is_some())
+        if let Some(spawned) =
+            crate::item_spawn::confirmed_return(host, level, position, stack.clone())
         {
-            return Ok((None, Effect::Finish(altar)));
+            return Ok((None, Effect::Finish(altar, spawned)));
         }
         // Preserve an approved result if delivery cannot happen this tick.
         ritual.finish_approved = true;
@@ -1784,6 +1850,75 @@ mod tests {
             assert!(output.matches(&host, &reward));
             assert_eq!(reward.count(), 1);
         }
+    }
+
+    #[test]
+    fn pedestal_overflow_keeps_the_offering_on_delayed_veto_or_inventory_change() {
+        use crate::hand_machine::craft_tests::CraftHost;
+        use mod_api::prelude::PlayersHost;
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let guide = crate::guide::Guide::default();
+        let pos = pedestals([22, 71, -18]).unwrap()[0];
+        let holder = Holder::BlockEntity(pos);
+        let player = host.player(1).unwrap();
+        let level = host.active_level;
+        host.game.level.block_entity(pos);
+        let offering = host.stock("minecraft:diamond", 2);
+        let marker = Compound::from([
+            ("id".into(), Tag::String(ANCIENT_PEDESTAL.id().into())),
+            (
+                "item".into(),
+                Tag::Compound(offering.to_nbt(&host).unwrap()),
+            ),
+        ]);
+        DEVICE
+            .set(&mut host.game.attachments, holder, marker.clone())
+            .unwrap();
+        let filler = host.stock("minecraft:oak_log", 64);
+        let slots = &mut host.game.players.get_mut(1).unwrap().slots;
+        for index in 0..36 {
+            slots.insert(index, filler.clone());
+        }
+        let take = |host: &mut dyn ServerHost| {
+            use_pedestal(&guide, host, player, level, pos, marker.clone(), false)
+        };
+        host.reject_at_commit = true;
+        assert!(take(&mut host).is_err());
+        host.reject_at_commit = false;
+        assert!(host.transaction(|host, _| take(host)).is_err());
+        host.spawn_callback = Some(|host| {
+            let active = finishing_ritual(host, 800);
+            RITUALS
+                .set(&mut host.game.attachments, Holder::Server, active)
+                .unwrap();
+        });
+        assert!(take(&mut host).is_err());
+        assert!(host.drops.is_empty());
+        RITUALS
+            .set(&mut host.game.attachments, Holder::Server, Compound::new())
+            .unwrap();
+        host.spawn_callback = Some(|host| {
+            host.game.players.get_mut(1).unwrap().slots.remove(&6);
+        });
+        assert!(take(&mut host).is_err());
+        assert!(host.drops.is_empty());
+        assert!(!host.game.players.get(1).unwrap().slots.contains_key(&6));
+        assert_eq!(
+            DEVICE
+                .get_existing(&mut host.game.attachments, holder)
+                .unwrap(),
+            Some(marker.clone())
+        );
+        take(&mut host).unwrap();
+        assert_eq!(
+            host.game.players.get(1).unwrap().slots.get(&6),
+            Some(&offering)
+        );
+        assert!(host.drops.is_empty());
+        assert!(take(&mut host).is_err());
     }
 
     #[test]
@@ -2095,6 +2230,94 @@ mod tests {
         assert_eq!(projection.get(&"item".into()), Some(&Tag::Compound(item)));
     }
 
+    fn finishing_ritual(host: &crate::hand_machine::craft_tests::CraftHost, due: i64) -> Compound {
+        let ritual = Ritual {
+            altar: [22, 71, -18],
+            creator: Some(42),
+            finish_approved: false,
+            due,
+            stage: FINISH_STAGE,
+            step_delay: DEFAULT_STEP_DELAY,
+            ring: std::array::from_fn(|_| Compound::new()),
+            output: host.stock("minecraft:oak_log", 1).to_nbt(host).unwrap(),
+        };
+        Compound::from([(
+            "minecraft:overworld".into(),
+            Tag::compound([("22,71,-18", Tag::Compound(ritual.into_nbt()))]),
+        )])
+    }
+
+    #[test]
+    fn altar_tick_keeps_the_approved_result_until_the_item_passes_join() {
+        use crate::hand_machine::craft_tests::CraftHost;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let level = host.active_level;
+        let saved = finishing_ritual(&host, 601);
+        RITUALS
+            .set(&mut host.game.attachments, Holder::Server, saved)
+            .unwrap();
+        host.auxiliary_response = Some(Some(
+            serde_json::json!({"id":"minecraft:diamond","count":2}).to_string(),
+        ));
+        host.tick_time = Some(601);
+        host.reject_at_commit = true;
+        tick(&mut host, level);
+        assert!(host.drops.is_empty());
+        let all = rituals(&mut host).unwrap();
+        let active = dimension_rituals(&all, "minecraft:overworld").unwrap();
+        assert!(locked(&active, [22, 71, -18]).unwrap());
+        let Some(Tag::Compound(record)) = active.get(&"22,71,-18".into()) else {
+            panic!("join refusal must preserve the edited ritual result");
+        };
+        let pending = Ritual::from_nbt(record).unwrap();
+        assert!(pending.finish_approved);
+        assert_eq!(pending.due, 602);
+        let diamonds = host.stock("minecraft:diamond", 2);
+        assert_eq!(pending.output, diamonds.to_nbt(&host).unwrap());
+
+        host.reject_at_commit = false;
+        host.auxiliary_response = Some(None);
+        tick(&mut host, level);
+        assert!(host.drops.is_empty(), "do not retry before the due tick");
+        for now in [602, 603] {
+            host.tick_time = Some(now);
+            tick(&mut host, level);
+        }
+        assert!(rituals(&mut host).unwrap().is_empty());
+        assert_eq!(host.auxiliary_actions.len(), 1);
+        assert_eq!(host.drops.len(), 1);
+        assert_eq!(host.drops[0].1, diamonds);
+        assert_eq!(host.drops[0].2, 10);
+    }
+
+    #[test]
+    fn altar_tick_retracts_only_its_drop_if_join_replaces_the_ritual() {
+        use crate::hand_machine::craft_tests::CraftHost;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let level = host.active_level;
+        let saved = finishing_ritual(&host, 601);
+        RITUALS
+            .set(&mut host.game.attachments, Holder::Server, saved)
+            .unwrap();
+        host.tick_time = Some(601);
+        let existing = ([2.0, 64.0, 3.0], host.stock("minecraft:diamond", 1), 10);
+        host.drops.push(existing.clone());
+        host.spawn_callback = Some(|host| {
+            let replacement = finishing_ritual(host, 800);
+            RITUALS
+                .set(&mut host.game.attachments, Holder::Server, replacement)
+                .unwrap();
+        });
+        tick(&mut host, level);
+        assert!(host.spawn_callback.is_none());
+        assert_eq!(rituals(&mut host).unwrap(), finishing_ritual(&host, 800));
+        assert_eq!(host.drops, [existing]);
+    }
+
     #[test]
     fn altar_completion_cancels_quietly_or_retries_an_approved_output_without_dispatching_again() {
         use crate::hand_machine::craft_tests::CraftHost;
@@ -2143,7 +2366,7 @@ mod tests {
         host.auxiliary_response = Some(None);
         assert!(matches!(
             advance(&mut host, level, pending, 601),
-            Ok((None, Effect::Finish([22, 71, -18])))
+            Ok((None, Effect::Finish([22, 71, -18], ..)))
         ));
         assert_eq!(host.auxiliary_actions.len(), 2);
         assert_eq!(host.drops.len(), 1);

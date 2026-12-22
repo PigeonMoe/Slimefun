@@ -44,6 +44,10 @@ pub(crate) struct CraftHost {
     pub(crate) auxiliary_actions: Vec<(String, Value, Value)>,
     pub(crate) notifications: Vec<(String, Value)>,
     pub(crate) reject_entity: bool,
+    pub(crate) reject_at_commit: bool,
+    pub(crate) spawn_callback: Option<fn(&mut CraftHost)>,
+    pub(crate) tick_time: Option<i64>,
+    spawn_attempts: usize,
     pub(crate) active_level: LevelRef,
     pub(crate) level_loaded: bool,
     chests: Vec<[i32; 3]>,
@@ -126,7 +130,14 @@ mod_api::impl_backend_areas!(
     CraftHost,
     except(block_entities, items, keys, levels, players)
 );
-mod_api::impl_backend_mut_areas!(CraftHost, except(items, levels, players));
+mod_api::impl_backend_mut_areas!(CraftHost, except(entities, items, levels, players));
+impl mod_api::prelude::EntitiesBackendMut for CraftHost {
+    fn entity_discard(&mut self, entity: EntityRef) -> bool {
+        assert!(self.game.transaction_current().is_none());
+        assert_eq!(entity, EntityRef::new(self.active_level.epoch(), 2));
+        self.drops.pop().is_some()
+    }
+}
 impl PlayersBackendMut for CraftHost {
     fn player_play_sound(
         &mut self,
@@ -343,7 +354,7 @@ impl LevelsBackend for CraftHost {
     }
 
     fn level_game_time(&self, _: LevelRef) -> Option<i64> {
-        None
+        self.tick_time
     }
 
     fn level_random(&self, _: LevelRef) -> Option<LegacyRandom> {
@@ -379,8 +390,19 @@ impl LevelsBackendMut for CraftHost {
         delay: u32,
     ) -> Result<Option<EntityRef>, StackWriteError> {
         assert_eq!(level, self.active_level);
+        self.spawn_attempts += 1;
         if self.reject_entity {
             return Ok(None);
+        }
+        if self.reject_at_commit {
+            return Ok(self
+                .game
+                .transaction_current()
+                .is_some()
+                .then(|| EntityRef::new(level.epoch(), 2)));
+        }
+        if let Some(callback) = self.spawn_callback.take() {
+            callback(self);
         }
         self.drops.push(([x, y, z], stack, delay));
         Ok(Some(EntityRef::new(level.epoch(), 2)))
@@ -527,6 +549,10 @@ impl ModStateServerHost for CraftHost {
         self.game.transaction_close(seal, commit);
     }
 
+    fn transaction_lifecycle(&self) -> mod_api::TransactionLifecycle {
+        self.game.transaction_lifecycle()
+    }
+
     fn transaction_current(&self) -> Option<Transaction> {
         self.game.transaction_current()
     }
@@ -660,6 +686,10 @@ impl CraftHost {
             auxiliary_actions: Vec::new(),
             notifications: Vec::new(),
             reject_entity: false,
+            reject_at_commit: false,
+            spawn_callback: None,
+            tick_time: None,
+            spawn_attempts: 0,
             active_level,
             level_loaded: true,
             chests: Vec::new(),
@@ -1524,6 +1554,143 @@ fn item_spawn_edits_dimension_position_and_stack_then_drops_once_at_destination(
         [(expected, host.stock("minecraft:diamond", 2), 10)]
     );
     assert_eq!(host.spawn_calls.len(), 1);
+}
+
+fn queue_diamond(host: &mut CraftHost) {
+    let source = host.game.level.level();
+    let saved = host.active_level;
+    host.active_level = source;
+    host.spawn_response = Some(
+        json!({
+            "dimension": "minecraft:the_nether", "position": AT,
+            "item": {"id":"minecraft:diamond", "count":2}
+        })
+        .to_string(),
+    );
+    let item = host.stock("minecraft:oak_log", 1);
+    crate::item_spawn::drop_item(
+        host,
+        source,
+        AT,
+        item,
+        crate::item_spawn::Reason::CargoOverflow,
+        None,
+    )
+    .unwrap();
+    host.active_level = saved;
+}
+
+#[test]
+fn queued_drops_survive_refusal_and_reload_without_replaying_edits() {
+    use crate::item_spawn::tick;
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for deferred in [false, true] {
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        queue_diamond(&mut host);
+        let destination = host.nether();
+        host.active_level = destination;
+        host.level_loaded = true;
+        host.reject_entity = !deferred;
+        host.reject_at_commit = deferred;
+        host.tick_time = Some(12);
+        tick(&mut host, destination);
+        assert!(host.drops.is_empty());
+        assert_eq!(host.spawn_attempts, 1);
+        host.game.attachments = mod_api::Attachments::from_nbt(host.game.attachments.to_nbt());
+        host.reject_entity = false;
+        host.reject_at_commit = false;
+        host.cancel_spawn = true;
+        host.tick_time = Some(13);
+        tick(&mut host, destination);
+        assert_eq!(host.spawn_attempts, 1);
+        host.tick_time = Some(20);
+        tick(&mut host, destination);
+        host.game.attachments = mod_api::Attachments::from_nbt(host.game.attachments.to_nbt());
+        host.tick_time = Some(40);
+        tick(&mut host, destination);
+        assert_eq!(
+            host.drops,
+            [(AT.map(f64::from), host.stock("minecraft:diamond", 2), 10)]
+        );
+        assert_eq!(host.spawn_attempts, 2);
+        assert_eq!(host.spawn_calls.len(), 1);
+    }
+}
+
+#[test]
+fn queued_drops_preserve_same_world_appends_during_join() {
+    use crate::item_spawn::tick;
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let mut host = CraftHost::new("minecraft:oak_log", None);
+    queue_diamond(&mut host);
+    let destination = host.nether();
+    host.active_level = destination;
+    host.level_loaded = true;
+    host.spawn_callback = Some(queue_diamond);
+    tick(&mut host, destination);
+    assert_eq!(host.drops.len(), 1);
+    host.game.attachments = mod_api::Attachments::from_nbt(host.game.attachments.to_nbt());
+    tick(&mut host, destination);
+    tick(&mut host, destination);
+    assert_eq!(host.drops.len(), 2);
+    assert_eq!(host.drops[0], host.drops[1]);
+    assert_eq!(host.spawn_calls.len(), 2);
+}
+
+#[test]
+fn queued_drops_keep_unresolved_stacks_without_blocking_later_rows() {
+    use crate::item_spawn::tick;
+    fn rows(data: &mut Compound) -> &mut Vec<Tag> {
+        let Tag::List(rows) = data
+            .get_mut(&"slimefun".into())
+            .unwrap()
+            .get_mut("item_spawn_pending")
+            .unwrap()
+            .get_mut("value")
+            .unwrap()
+            .get_mut("minecraft:the_nether")
+            .unwrap()
+        else {
+            panic!("missing queue")
+        };
+        rows
+    }
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let mut host = CraftHost::new("minecraft:oak_log", None);
+    queue_diamond(&mut host);
+    let destination = host.nether();
+    host.active_level = destination;
+    let mut saved = host.game.attachments.to_nbt();
+    let mut unknown = rows(&mut saved)[0].clone();
+    *unknown.get_mut("item").unwrap().get_mut("id").unwrap() = Tag::String("other:missing".into());
+    rows(&mut saved).insert(0, unknown.clone());
+    host.game.attachments = mod_api::Attachments::from_nbt(saved);
+    tick(&mut host, destination);
+    tick(&mut host, destination);
+    assert_eq!(host.drops.len(), 1);
+    assert_eq!(
+        rows(&mut host.game.attachments.to_nbt()).as_slice(),
+        [unknown]
+    );
+}
+
+#[test]
+fn queued_drops_wait_until_the_outer_transaction_closes() {
+    use crate::item_spawn::tick;
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let mut host = CraftHost::new("minecraft:oak_log", None);
+    queue_diamond(&mut host);
+    let destination = host.nether();
+    host.active_level = destination;
+    host.level_loaded = true;
+    host.transaction(|host, _| {
+        tick(host, destination);
+        Ok::<_, ()>(())
+    })
+    .unwrap();
+    assert_eq!(host.spawn_attempts, 0);
+    tick(&mut host, destination);
+    assert_eq!(host.drops.len(), 1);
 }
 
 #[test]

@@ -392,6 +392,13 @@ mod tests {
         fn item_key(&self, id: &Identifier) -> Option<mod_api::ItemKey> {
             self.identity.item_key(id)
         }
+        fn item_default_component(
+            &self,
+            item: mod_api::ItemKey,
+            component: &str,
+        ) -> Option<mod_api::Tag> {
+            self.identity.item_default_component(item, component)
+        }
     }
 
     impl KeysBackend for AnvilHost {

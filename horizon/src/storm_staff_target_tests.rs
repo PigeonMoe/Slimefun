@@ -6,8 +6,9 @@ use mod_api::{
     BackendMutRef, BackendRef, BlockKey, EntityRef, Identifier, ModEntry, PlayerDataRefusal,
     PlayerFood, Registrar, RegistrationContext, Text, TextFormError, TransactionSeal,
     prelude::{
-        EntitiesBackend, ItemsBackendMut, ItemsHost, KeysBackend, LevelsBackend, LevelsBackendMut,
-        ModStateServerHost, PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersHost,
+        EntitiesBackend, EntitiesBackendMut, ItemsBackendMut, ItemsHost, KeysBackend,
+        LevelsBackend, LevelsBackendMut, ModStateServerHost, PlayersBackend, PlayersBackendMut,
+        PlayersClientBackend, PlayersHost,
     },
     testing::{FakeHost, FakeJournal},
 };
@@ -32,6 +33,16 @@ impl mod_api::Hooks for Blocks {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Join {
+    Invalid,
+    Veto,
+    Admit,
+    ChangeHand,
+    ChangeStorage,
+    ChangeFood,
+}
+
 struct CastHost {
     game: FakeHost,
     air: BlockKey,
@@ -44,6 +55,11 @@ struct CastHost {
     veto_strike: bool,
     breaks: usize,
     drop_attempts: usize,
+    join: Join,
+    deferred: Option<(EntityRef, ItemStack)>,
+    live: Option<(EntityRef, ItemStack)>,
+    discarded: usize,
+    root_closing: bool,
     food: i32,
     allowed: bool,
     queries: std::cell::RefCell<Vec<[i32; 3]>>,
@@ -64,7 +80,7 @@ impl ServerHost for CastHost {
 mod_api::impl_host_areas!(CastHost, except(items));
 mod_api::impl_server_host_areas!(CastHost, except(mod_state));
 mod_api::impl_backend_areas!(CastHost, except(entities, keys, levels, players));
-mod_api::impl_backend_mut_areas!(CastHost, except(items, levels, players));
+mod_api::impl_backend_mut_areas!(CastHost, except(entities, items, levels, players));
 impl mod_api::Backend for CastHost {}
 impl mod_api::BackendMut for CastHost {}
 impl PlayersClientBackend for CastHost {}
@@ -208,19 +224,57 @@ impl ItemsBackendMut for CastHost {
         self.slots.get(&slot).cloned()
     }
 }
+impl CastHost {
+    fn join_drop(&mut self, entity: EntityRef, stack: ItemStack) -> Option<EntityRef> {
+        match self.join {
+            Join::Invalid | Join::Veto => return None,
+            Join::Admit => (),
+            Join::ChangeHand => {
+                self.slots.remove(&0);
+            }
+            Join::ChangeStorage => {
+                self.slots.remove(&7);
+            }
+            Join::ChangeFood => self.food = 1,
+        }
+        assert!(self.live.replace((entity, stack)).is_none());
+        Some(entity)
+    }
+}
+
+impl EntitiesBackendMut for CastHost {
+    fn entity_discard(&mut self, entity: EntityRef) -> bool {
+        assert_eq!(self.journal.depth(), 0);
+        assert_eq!(self.live.take().unwrap().0, entity);
+        self.discarded += 1;
+        true
+    }
+}
+
 impl LevelsBackendMut for CastHost {
     fn level_spawn_item(
         &mut self,
-        _: LevelRef,
-        _: f64,
-        _: f64,
-        _: f64,
+        level: LevelRef,
+        x: f64,
+        y: f64,
+        z: f64,
         stack: ItemStack,
         delay: u32,
     ) -> Result<Option<EntityRef>, mod_api::StackWriteError> {
         self.drop_attempts += 1;
+        assert_eq!([x, y, z], [3.5, 63.875, 6.5]);
         assert_eq!((stack.count(), remaining(&stack), delay), (1, 7, 10));
-        Ok(None)
+        if matches!(self.join, Join::Invalid) {
+            return Ok(None);
+        }
+        let entity = EntityRef::new(level.epoch(), 90 + self.drop_attempts as u32);
+        // Like Horizon, a transaction returns a reserved handle even when
+        // the eventual entity_join_level listener will reject this item.
+        if self.journal.depth() != 0 {
+            self.deferred = Some((entity, stack));
+            return Ok(Some(entity));
+        }
+        Ok(self.join_drop(entity, stack))
     }
     fn level_strike_lightning(&mut self, _: LevelRef, at: [f64; 3], visual_only: bool) -> bool {
         assert!(!visual_only);
@@ -232,12 +286,26 @@ impl LevelsBackendMut for CastHost {
     }
 }
 impl ModStateServerHost for CastHost {
+    fn transaction_lifecycle(&self) -> mod_api::TransactionLifecycle {
+        if self.root_closing {
+            mod_api::TransactionLifecycle::RootClosing
+        } else if self.journal.depth() > 0 {
+            mod_api::TransactionLifecycle::Open
+        } else {
+            mod_api::TransactionLifecycle::None
+        }
+    }
     fn transaction_open(&mut self) -> TransactionSeal {
         self.journal.open(self.slots.clone())
     }
     fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
         if let Some(slots) = self.journal.close(seal, commit) {
             self.slots = slots;
+            self.deferred = None;
+        } else if self.journal.depth() == 0
+            && let Some((entity, stack)) = self.deferred.take()
+        {
+            let _ = self.join_drop(entity, stack);
         }
     }
 }
@@ -270,6 +338,11 @@ fn fixture() -> (CastHost, PlayerRef, ItemStack) {
         veto_strike: false,
         breaks: 0,
         drop_attempts: 0,
+        join: Join::Invalid,
+        deferred: None,
+        live: None,
+        discarded: 0,
+        root_closing: false,
         food: 20,
         allowed: true,
         queries: Default::default(),
@@ -350,17 +423,99 @@ fn vetoed_storm_strike_preserves_the_last_use_and_break_sound_until_success() {
     assert!(host.slots.is_empty());
 }
 
-#[test]
-fn a_full_inventory_keeps_the_storm_staff_if_the_worn_drop_is_refused() {
+fn full_inventory(join: Join) -> (CastHost, PlayerRef, ItemStack) {
     let (mut host, player, staff) = fixture();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
-    let pair = STAFF_ELEMENTAL_STORM.stack(&host, 2).unwrap();
+    let mut pair = staff.clone();
+    pair.set_count(2).unwrap();
     host.slots = (0..36).map(|slot| (slot, staff.clone())).collect();
     host.slots.insert(0, pair.clone());
+    host.join = join;
+    (host, player, pair)
+}
+
+#[test]
+fn a_full_inventory_keeps_the_storm_staff_if_the_worn_drop_is_refused() {
+    let (mut host, player, pair) = full_inventory(Join::Invalid);
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     let initial = host.slots.clone();
     assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
     assert_eq!(host.drop_attempts, 1);
     assert_eq!(host.slots, initial);
     assert!(host.strikes.is_empty());
     assert_eq!(host.food, 20);
+}
+
+#[test]
+fn storm_staff_requires_real_join_admission_before_spending_a_full_inventory_pair() {
+    let (mut host, player, pair) = full_inventory(Join::Veto);
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let initial = host.slots.clone();
+    assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(host.drop_attempts, 1);
+    assert_eq!(host.slots, initial);
+    assert!(host.live.is_none() && host.deferred.is_none() && host.strikes.is_empty());
+    assert_eq!((host.discarded, host.food), (0, 20));
+
+    host.join = Join::Admit;
+    assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(host.strikes, [TARGET.map(f64::from)]);
+    assert_eq!((host.food, host.drop_attempts, host.discarded), (16, 2, 0));
+    let fresh = STAFF_ELEMENTAL_STORM.stack(&host, 1).unwrap();
+    assert_eq!(host.slots[&0], fresh);
+    assert_eq!(host.live.unwrap().1, used_staff(fresh, 7).unwrap());
+}
+
+#[test]
+fn storm_staff_discards_only_the_admitted_split_after_a_veto_or_join_side_effect() {
+    let (mut host, player, pair) = full_inventory(Join::Admit);
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let initial = host.slots.clone();
+    for (join, veto, refused) in [
+        (Join::Admit, true, None),
+        (Join::Admit, false, Some(0)),
+        (Join::ChangeFood, false, None),
+        (Join::ChangeStorage, false, None),
+        (Join::ChangeHand, false, None),
+    ] {
+        host.join = join;
+        host.veto_strike = veto;
+        host.refused_slot = refused;
+        host.slots = initial.clone();
+        host.food = 20;
+        assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+        let mut expected = initial.clone();
+        if matches!(join, Join::ChangeHand) {
+            expected.remove(&0);
+        }
+        if matches!(join, Join::ChangeStorage) {
+            expected.remove(&7);
+        }
+        assert_eq!(host.slots, expected);
+        assert_eq!(
+            host.food,
+            if matches!(join, Join::ChangeFood) {
+                1
+            } else {
+                20
+            }
+        );
+        assert!(host.live.is_none() && host.deferred.is_none() && host.strikes.is_empty());
+        assert_eq!(host.discarded, host.drop_attempts);
+    }
+    assert_eq!(host.discarded, 5);
+}
+
+#[test]
+fn storm_staff_never_reserves_overflow_inside_an_outer_or_closing_transaction() {
+    let (mut host, player, pair) = full_inventory(Join::Admit);
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let initial = host.slots.clone();
+    let outer = host.transaction_open();
+    assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+    host.transaction_close(&outer, true);
+    host.root_closing = true;
+    assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(host.slots, initial);
+    assert!(host.strikes.is_empty() && host.deferred.is_none() && host.live.is_none());
+    assert_eq!((host.food, host.drop_attempts), (20, 0));
 }
