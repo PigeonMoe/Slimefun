@@ -282,7 +282,25 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 
 玩家可在指南设置中选择语言，选择会随玩家存档保存。选中服务器默认语言会清除个人选择。默认英文并自动读取客户端语言。服主可在 `[options]` 设置 `language = "zh-CN"`，并通过 `auto-detect-language = false` 统一默认显示。指南翻译保留原有物品名称和说明，已存物品的组件会继续随存档保存。
 
-旧预览曾使用 26.3 客户端验证部分离线联机功能。26.4.1 候选版仅做后台构建和测试。玩家使用能连接目标服务器的客户端即可，无需安装 Slimefun。当前未验证旧版客户端跨协议连接。
+玩家使用能连接目标服务器的客户端即可，无需安装 Slimefun。当前未验证旧版客户端跨协议连接。
+
+### 26.4.1 隔离服验收
+
+在 macOS arm64 上使用引擎 `56aab962b`、Slimefun `0.1.0-dev.58`、PurtmarsArea `2.1.1-horizon.33` 和 PigeonAuth `0.1.5` 启动了仅监听本机的临时服。协议 779 自动化客户端完成了以下检查。真人客户端、正版账号改名和公网访问仍待验证。
+
+- 临时离线玩家先注册再登录。登录前未收到游戏阶段和背包数据。首登获赠一本生存指南，重连后没有重复发放。主动执行 `/sf guide` 获得的第二本指南也能随背包保存。
+- 首登和重连后均能右键打开 54 格中文指南。检查了设置、搜索按钮和光标，关闭菜单后仍能执行 `/sf stats` 和 `/pa help`。普通玩家执行 `/sf versions` 会被拒绝。
+- 用单独的临时管理员解锁并打开便携垃圾桶。双击从背包和菜单收集三堆石头（11、3、7），原槽清空，光标共 21 个。生存模式中键无法复制，创造模式复制的 64 个能放到另一格，原堆仍有 21 个。
+
+从插件仓库根目录使用配套引擎的 `Horizon` 分支和已准备的 26.4.1 资源复跑世界测试。下列命令运行 Rust 测试，独立于上述客户端联机验收。省略 `--resources` 时读取 `HORIZON_TEST_RESOURCES`。追加 `--list-only` 只列出计划。
+
+```sh
+python3 horizon/tools/check-worlds.py --engine ../horizon --suite pearls --resources ../horizon/.local/horizon-client/26.4.1
+python3 horizon/tools/check-worlds.py --engine ../horizon --suite plugins --resources ../horizon/.local/horizon-client/26.4.1
+python3 horizon/tools/check-worlds.py --engine ../horizon --suite regions --resources ../horizon/.local/horizon-client/26.4.1
+```
+
+`pearls` 覆盖五项跨区和跨维度珍珠测试。`plugins` 读取引擎的三组插件清单、菜单丢弃和存档乘客传送清单。`regions` 还会运行区域交接和本机协议测试。测试使用临时目录，退出后清理世界，Cargo 编译缓存按本机配置保留。
 
 ## 构建与检查
 
