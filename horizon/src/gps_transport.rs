@@ -826,8 +826,18 @@ fn time_steps(complexity: u32, source: [f64; 3], dimension: &str, destination: &
     } else {
         150_000_000
     };
-    let speed = 50_000 + u128::from(complexity).pow(2);
-    (4 * u128::from(squared) / speed).clamp(1, 40) as u32
+    // TeleportationManager.getTeleportationTime computes the speed as a Java
+    // int. Three powered tier-four transmitters can already wrap the square
+    // back to a small positive speed. Negative speeds give the minimum time.
+    let Ok(complexity) = i32::try_from(complexity) else {
+        // The Horizon network also accepts saturated totals outside Java's range.
+        return 1;
+    };
+    let speed = complexity.wrapping_mul(complexity).wrapping_add(50_000);
+    if speed <= 0 {
+        return 1;
+    }
+    (4 * squared / speed as u32).clamp(1, 40)
 }
 
 fn stays_near(host: &dyn Host, player: PlayerRef, level: LevelRef, source: [f64; 3]) -> bool {
@@ -977,6 +987,30 @@ mod tests {
     use super::*;
     use crate::item_permissions::tests::World;
     use mod_api::prelude::PlayersHost;
+
+    impl Transport {
+        // The journey fixture supplies a powered network's total without
+        // installing and ticking an energy grid.
+        pub(crate) fn open_test_network(
+            &self,
+            guide: &Guide,
+            host: &mut dyn ServerHost,
+            player: PlayerRef,
+            complexity: u32,
+        ) {
+            let level = player.entity().level(host).unwrap();
+            self.open(
+                guide,
+                host,
+                player,
+                level,
+                player.uuid(),
+                [0, 63, 0],
+                None,
+                complexity,
+            );
+        }
+    }
 
     #[test]
     fn existing_teleporter_menu_or_journey_never_charges_either_hand_again() {
@@ -1166,6 +1200,24 @@ mod tests {
         );
         assert_eq!(
             time_steps(600, source, "minecraft:the_nether", &destination),
+            40
+        );
+        // The square wraps negative first, then crosses zero. The distance
+        // cap and the integer division apply separately in each dimension.
+        assert_eq!(
+            time_steps(46_341, source, "minecraft:the_nether", &destination),
+            1
+        );
+        assert_eq!(
+            time_steps(65_536, source, "minecraft:the_nether", &destination),
+            40
+        );
+        assert_eq!(
+            time_steps(65_540, source, &destination.dimension, &destination),
+            6
+        );
+        assert_eq!(
+            time_steps(65_540, source, "minecraft:the_nether", &destination),
             40
         );
         destination.position = [30.0, 0.0, 0.0];

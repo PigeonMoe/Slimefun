@@ -373,6 +373,50 @@ fn admin_teleport_uses_target_profile_and_finishes_only_on_confirmed_arrival() {
 }
 
 #[test]
+fn three_high_altitude_transmitters_keep_papers_estimate_and_integer_progress() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let transmitter = crate::geology::transmitter("GPS_TRANSMITTER_4").unwrap();
+    // Paper shows half the interval count in seconds but advances by
+    // floor(100 / intervals) percent every ten ticks, including at 40.
+    for (y, estimate, increment, arrival_tick) in [
+        (309, "20.0s", "2%", 500),
+        (310, "8.0s", "6%", 170),
+        (319, "1.0s", "50%", 20),
+    ] {
+        let (plugin, mut host) = setup();
+        point(&host, 1, NETHER);
+        let player = host.player(1).unwrap();
+        host.next_window = Some(4);
+        plugin.transport.open_test_network(
+            &plugin.guide,
+            &mut host,
+            player,
+            3 * transmitter.strength(y),
+        );
+        let item = host.gps.items[19].as_ref().unwrap();
+        let data = item.components().unwrap().as_nbt();
+        let Some(Tag::List(lines)) = data.get(&"minecraft:lore".into()) else {
+            panic!("missing destination tooltip")
+        };
+        assert!(paper_text(&lines[5]).unwrap().ends_with(estimate), "Y={y}");
+        plugin.menu_clicked(&mut host, &mut click(4, 19, 0, 0));
+        host.gps.result = Some(Ok(PlayerTeleportStatus::Queued));
+        tick(&plugin, &mut host, 10);
+        assert_eq!(host.gps.subtitles[1].plain(), increment, "Y={y}");
+        for now in (20..arrival_tick).step_by(10) {
+            tick(&plugin, &mut host, now);
+        }
+        assert!(host.gps.moves.is_empty());
+        tick(&plugin, &mut host, arrival_tick);
+        assert_eq!(
+            host.gps.moves,
+            [(NETHER.into(), [7.25, 65.0, 29.5], [73.0, -10.0])]
+        );
+    }
+}
+
+#[test]
 fn queued_cross_world_timeout_allows_retry_and_ignores_late_arrival() {
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);

@@ -1567,10 +1567,10 @@ impl BackpackInventory {
         &self,
         host: &mut dyn ServerHost,
         tx: &Transaction,
+        mut bag: Backpack,
         slot: u32,
         incoming: Option<ItemStack>,
     ) -> Result<Option<ItemStack>, ()> {
-        let mut bag = self.read(host).ok_or(())?;
         if slot >= bag.size {
             return Err(());
         }
@@ -1795,6 +1795,7 @@ impl BackpackMenus {
             );
             return true;
         }
+        let mut stale = false;
         let changed = if event.mode == 4 {
             // BackpackListener checks getCurrentItem() for both inventories
             // on DROP / CONTROL_DROP, including legacy items in a cooler.
@@ -1817,10 +1818,34 @@ impl BackpackMenus {
                 event,
                 inventory.size,
                 Some(locked),
-                |host, tx, slot, stack| inventory.swap(host, tx, slot, stack),
+                |host, tx, slot, stack| {
+                    let at = slot as usize;
+                    let expected = MenuSlotPlace::HeldItem { hand, slot: at };
+                    if menu.slot_backing(host, at)
+                        != Some(mod_api::MenuSlotBacking::Place(expected))
+                    {
+                        return Err(());
+                    }
+                    // A cooler feed can change the live slot between mirror updates.
+                    // Never exchange an unseen replacement or put back a consumed drink.
+                    let shown = menu.slot(host, at).ok_or(())?;
+                    let bag = inventory.read(host).ok_or(())?;
+                    if bag.slots.get(&slot) != shown.as_ref() {
+                        stale = true;
+                        return Err(());
+                    }
+                    if (shown.is_some() && menu.slot_gives(host, at) != Some(true))
+                        || stack.as_ref().is_some_and(|incoming| {
+                            menu.slot_holds(host, at, incoming).unwrap_or(0) < incoming.count()
+                        })
+                    {
+                        return Err(());
+                    }
+                    inventory.swap(host, tx, bag, slot, stack)
+                },
             )
         };
-        if changed
+        if (changed || stale)
             && host.menu(event.uuid, event.window) == Some(menu)
             && let Some(mut bag) = inventory.read(host)
         {

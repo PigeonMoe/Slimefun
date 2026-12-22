@@ -8,7 +8,8 @@ use mod_api::{
 use crate::{
     elemental_staves::{STAFF_ELEMENTAL_WATER, STAFF_ELEMENTAL_WIND},
     enchantment_rune::ANCIENT_RUNE_LIGHTNING,
-    hologram_projector::{colored_label, colored_lore},
+    guide::Guide,
+    hologram_projector::colored_lore,
     items::{ENDER_LUMP_3, Kind, item, item_id},
     random::natural_drop_position,
     recipes::{CraftingRecipe, Research, Stack},
@@ -250,6 +251,7 @@ pub(crate) fn use_held(
     player: PlayerRef,
     hand: Hand,
     stack: &ItemStack,
+    guide: &Guide,
 ) -> Option<bool> {
     let material = stack.item().id(host);
     let shears = material == "minecraft:shears"
@@ -262,12 +264,12 @@ pub(crate) fn use_held(
         return Some(false);
     }
     if !research::can_use(host, player, &RESEARCH) {
-        let _ = player.tell(host, colored_label("&c请先研究雷之法杖。"));
+        guide.tell_missing_research(host, player, STAFF_ELEMENTAL_STORM.id());
         return Some(true);
     }
     let food = player.food(host)?.level;
     if food < 4 && mode != GameMode::Creative {
-        let _ = player.tell(host, colored_label("&c你太饿了, 先吃点东西再试试吧!"));
+        guide.tell_use_message(host, player, "hungry");
         return Some(false);
     }
     let level = player.level(host)?;
@@ -275,7 +277,7 @@ pub(crate) fn use_held(
         return Some(false);
     };
     if !level.allow_player_attack_at(host, player, target) {
-        let _ = player.tell(host, colored_label("&c你不能在这里攻击其他玩家!"));
+        guide.tell_use_message(host, player, "no-pvp");
         return Some(false);
     }
     let place = ItemPlace::PlayerHand {

@@ -376,7 +376,11 @@ impl Slimefun {
             Mode::Crafter => portable_crafter::open(host, player),
             Mode::Eye => magic_eye::shoot(host, player),
             Mode::Wind => elemental_staves::use_wind(
-                host, player, || self.settings.lock().unwrap().wind_power, false,
+                host,
+                player,
+                &self.guide,
+                || self.settings.lock().unwrap().wind_power,
+                false,
             ),
             Mode::Grapple if block.is_none() => {
                 self.grapple.launch(host, player, hand, &charged);
@@ -2013,7 +2017,7 @@ impl Hooks for Slimefun {
                 *event.cancellation_result = InteractionResult::Consume;
                 return Flow::Cancel;
             }
-            if let Some(cancel) = storm_staff::use_held(host, player, event.click.hand, held) {
+            if let Some(cancel) = storm_staff::use_held(host, player, event.click.hand, held, &self.guide) {
                 self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
                 if cancel {
                     *event.cancellation_result = InteractionResult::Consume;
@@ -2022,7 +2026,7 @@ impl Hooks for Slimefun {
             }
             if self.teleposition_scroll.use_held(host, player, held)
                 || snacks::use_sugar(host, player, event.click.hand, held, Some(event.click.pos))
-                || elemental_staves::use_staff(host, player, held, || {
+                || elemental_staves::use_staff(host, player, held, &self.guide, || {
                     self.settings.lock().unwrap().wind_power
                 })
             {
@@ -2232,8 +2236,14 @@ impl Hooks for Slimefun {
             )
             || self.teleposition_scroll.use_held(host, player, event.click.stack)
             || snacks::use_sugar(host, player, event.click.hand, event.click.stack, None)
-            || storm_staff::use_held(host, player, event.click.hand, event.click.stack) == Some(true)
-            || elemental_staves::use_staff(host, player, event.click.stack, || {
+            || storm_staff::use_held(
+                host,
+                player,
+                event.click.hand,
+                event.click.stack,
+                &self.guide,
+            ) == Some(true)
+            || elemental_staves::use_staff(host, player, event.click.stack, &self.guide, || {
                 self.settings.lock().unwrap().wind_power
             })
         {

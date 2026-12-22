@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use mod_api::{Compound, GameMode, ItemStack, PlayerRef, ServerHost, SoundSource, Tag, Text};
+use mod_api::{Compound, GameMode, ItemStack, PlayerRef, ServerHost, SoundSource, Tag};
 
 use crate::{
     ancient_altar::ANCIENT_RUNE_FIRE,
+    guide::Guide,
     items::{
         ENDER_LUMP_3, HeadTexture, Kind, MAGIC_LUMP_1, MAGIC_LUMP_2, MAGIC_LUMP_3, item, item_id,
         text,
@@ -261,6 +262,7 @@ pub(crate) fn use_staff(
     host: &mut dyn ServerHost,
     player: PlayerRef,
     stack: &ItemStack,
+    guide: &Guide,
     power: impl FnOnce() -> u32,
 ) -> bool {
     let (kind, research) = match item_id(stack).as_deref() {
@@ -277,30 +279,23 @@ pub(crate) fn use_staff(
         return false;
     };
     if !research::can_use(host, player, research) {
-        let _ = player.tell(
-            host,
-            Text::literal(format!(
-                "Unlock {} with /sf research {}.",
-                research.name, research.id
-            )),
-        );
+        guide.tell_missing_research(host, player, kind.id());
         return true;
     }
-    let entity = player.entity();
     if kind == STAFF_ELEMENTAL_WATER {
-        let _ = entity.set_remaining_fire_ticks(host, 0);
-        let mut text = Text::literal("You have extinguished yourself");
-        text.style.color = Some("gray".into());
-        let _ = player.tell(host, text);
+        if player.entity().set_remaining_fire_ticks(host, 0) {
+            guide.tell_use_message(host, player, "fire-extinguish");
+        }
         return true;
     }
-    use_wind(host, player, power, mode != GameMode::Creative);
+    use_wind(host, player, guide, power, mode != GameMode::Creative);
     true
 }
 
 pub(crate) fn use_wind(
     host: &mut dyn ServerHost,
     player: PlayerRef,
+    guide: &Guide,
     power: impl FnOnce() -> u32,
     spend_food: bool,
 ) {
@@ -309,9 +304,7 @@ pub(crate) fn use_wind(
         return;
     };
     let Some(cost) = wind_cost(food.level, !spend_food) else {
-        let mut text = Text::literal("You are too hungry to do that!");
-        text.style.color = Some("red".into());
-        let _ = player.tell(host, text);
+        guide.tell_use_message(host, player, "hungry");
         return;
     };
     let Some(view) = entity.view_vector(host) else {
@@ -464,11 +457,11 @@ mod tests {
         let mut host = crate::stomper::tests::Landing::new();
         let player = host.player(1).unwrap();
         host.allow_motion = false;
-        use_wind(&mut host, player, || 5, true);
+        use_wind(&mut host, player, &Guide::default(), || 5, true);
         assert!(host.velocities.is_empty());
         assert_eq!(host.food, 10);
         host.allow_motion = true;
-        use_wind(&mut host, player, || 5, true);
+        use_wind(&mut host, player, &Guide::default(), || 5, true);
         assert_eq!(host.velocities, [(1, [0.0, 3.0, 4.0])]);
         assert_eq!(host.food, 8);
     }

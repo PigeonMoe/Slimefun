@@ -65,6 +65,7 @@ def main():
                                      "only-players", "researching-is-disabled", "no-tome-yourself",
                                      "radiation", "multimeter", "diet-cookie", "bee-suit-slow-fall",
                                      "piglin-barter", "no-iron-golem-heal", "not-enough-xp",
+                                     "fire-extinguish", "hungry", "no-pvp",
                                      "give-research", "invalid-research", "not-online", "usage", "unknown-player",
                                      "give-item", "given-item", "invalid-amount", "invalid-item")}
         fortunes = messages.get("messages", {}).get("fortune-cookie")

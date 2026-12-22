@@ -24,6 +24,8 @@ struct MenuHost {
     closed: bool,
     hand: Option<Hand>,
     shown: Vec<Option<ItemStack>>,
+    denied_pickup: Option<usize>,
+    slot_limit: Option<(usize, u32)>,
     ignored_write: Option<u32>,
     cursor: Option<ItemStack>,
     cursor_frames: Vec<Option<ItemStack>>,
@@ -266,7 +268,14 @@ impl mod_api::prelude::MenusBackend for MenuHost {
         (self.menu(menu.fields().player.uuid(), 42) == Some(menu)).then(|| self.cursor.clone())
     }
     fn menu_slot_gives(&self, _: mod_api::MenuRef, slot: usize) -> Option<bool> {
-        Some(slot < self.shown.len() + 36)
+        Some(slot < self.shown.len() + 36 && self.denied_pickup != Some(slot))
+    }
+    fn menu_slot_holds(&self, _: mod_api::MenuRef, slot: usize, _: &ItemStack) -> Option<u32> {
+        (slot < self.shown.len() + 36).then(|| {
+            self.slot_limit
+                .filter(|(restricted, _)| *restricted == slot)
+                .map_or(64, |(_, limit)| limit)
+        })
     }
     fn menu_slot(&self, menu: mod_api::MenuRef, slot: usize) -> Option<Option<ItemStack>> {
         if let Some(stack) = self.shown.get(slot) {
@@ -445,6 +454,8 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
         closed: false,
         hand: None,
         shown: Vec::new(),
+        denied_pickup: None,
+        slot_limit: None,
         ignored_write: None,
         cursor: None,
         cursor_frames: Vec::new(),
@@ -892,6 +903,79 @@ fn cooler_throw_keys_require_juice_in_both_rows_but_swap_still_removes_legacy_it
         assert_eq!(player.slots[&9], before[&9]);
         assert_eq!(player.slots[&3].count(), 11);
         assert!(!player.slots.contains_key(&8));
+        BackpackMenus.logout(id.owner);
+    });
+}
+
+#[test]
+fn backpack_offhand_swap_respects_pickup_veto_and_the_whole_incoming_stack_limit() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(SMALL_BACKPACK, Hand::Main, 9);
+        let diamonds = Kind::Vanilla("minecraft:diamond").stack(&host, 4).unwrap();
+        let player = host.game.players.get_mut(id.owner).unwrap();
+        player.creative = false;
+        player.slots.insert(-106, diamonds.clone());
+        let before = player.slots.clone();
+        let saved = load_bag(&mut host, id).unwrap().unwrap();
+        for (veto, limit) in [(Some(8), 64), (None, 3)] {
+            host.denied_pickup = veto;
+            host.slot_limit = Some((8, limit));
+            menu_key(&mut host, id, 8, 2, 40);
+            assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
+            assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), saved);
+            assert_eq!(host.shown[8].as_ref(), saved.slots.get(&8));
+        }
+        host.slot_limit = Some((8, 4));
+        menu_key(&mut host, id, 8, 2, 40);
+        assert_eq!(
+            host.game.players.get(id.owner).unwrap().slots[&-106],
+            saved.slots[&8]
+        );
+        assert_eq!(host.shown[8].as_ref(), Some(&diamonds));
+        assert_eq!(
+            load_bag(&mut host, id).unwrap().unwrap().slots[&8],
+            diamonds
+        );
+        BackpackMenus.logout(id.owner);
+    });
+}
+
+#[test]
+fn cooler_number_key_refreshes_replaced_then_consumed_drinks_before_retrying() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(COOLER, Hand::Off, 27);
+        let juice = crate::items::GOLDEN_APPLE_JUICE.stack(&host, 1).unwrap();
+        let eggnog = crate::items::CHRISTMAS_EGG_NOG.stack(&host, 1).unwrap();
+        let player = host.game.players.get_mut(id.owner).unwrap();
+        player.creative = false;
+        player.slots.insert(4, juice.clone());
+        let before = player.slots.clone();
+        let mut saved = load_bag(&mut host, id).unwrap().unwrap();
+        // A listener replaced an old Paper item, then auto-feeding consumed
+        // the drink. The menu mirror is one update behind in both cases.
+        for live in [Some(eggnog), None] {
+            saved.slots = live.clone().map(|item| (26, item)).into_iter().collect();
+            let record = saved.to_nbt(&host).unwrap();
+            host.transaction(|host, tx| GlobalBackpacks.save(host, tx, id, record))
+                .unwrap();
+            menu_key(&mut host, id, 26, 2, 4);
+            assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
+            assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), saved);
+            assert_eq!(host.shown[26], live);
+            assert!(host.cursor_frames.is_empty());
+        }
+        menu_key(&mut host, id, 26, 2, 4);
+        assert!(
+            !host
+                .game
+                .players
+                .get(id.owner)
+                .unwrap()
+                .slots
+                .contains_key(&4)
+        );
+        assert_eq!(host.shown[26].as_ref(), Some(&juice));
+        assert_eq!(load_bag(&mut host, id).unwrap().unwrap().slots[&26], juice);
         BackpackMenus.logout(id.owner);
     });
 }

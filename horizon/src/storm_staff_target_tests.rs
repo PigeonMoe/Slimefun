@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+use crate::{elemental_staves, hologram_projector::colored_label};
 use mod_api::{
     __private::game::{BackendMutRefOf, BackendRefOf},
     BackendMutRef, BackendRef, BlockKey, EntityRef, Identifier, ModEntry, PlayerDataRefusal,
@@ -64,7 +65,9 @@ struct CastHost {
     allowed: bool,
     queries: std::cell::RefCell<Vec<[i32; 3]>>,
     strikes: Vec<[f64; 3]>,
-    messages: usize,
+    language: &'static str,
+    fire_ticks: Option<i32>,
+    messages: Vec<Text>,
 }
 
 impl Host for CastHost {
@@ -169,7 +172,12 @@ impl PlayersBackend for CastHost {
     fn player_persistent_data(&self, _: PlayerRef) -> Option<Compound> {
         Some(Compound::from([(
             "PlayerPersisted".into(),
-            Tag::compound([("slimefun:storm_staff", Tag::Byte(1))]),
+            Tag::compound([
+                ("slimefun:storm_staff", Tag::Byte(1)),
+                ("slimefun:wind_staff", Tag::Byte(1)),
+                ("slimefun:water_staff", Tag::Byte(1)),
+                ("slimefun:language", Tag::String(self.language.into())),
+            ]),
         )]))
     }
 }
@@ -206,8 +214,8 @@ impl PlayersBackendMut for CastHost {
         self.breaks += 1;
         true
     }
-    fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, TextFormError> {
-        self.messages += 1;
+    fn player_tell(&mut self, _: PlayerRef, text: Text) -> Result<bool, TextFormError> {
+        self.messages.push(text);
         Ok(true)
     }
 }
@@ -243,6 +251,15 @@ impl CastHost {
 }
 
 impl EntitiesBackendMut for CastHost {
+    fn entity_set_remaining_fire_ticks(&mut self, entity: EntityRef, ticks: i32) -> bool {
+        assert_eq!(entity, self.player.entity());
+        let Some(current) = self.fire_ticks.as_mut() else {
+            return false;
+        };
+        *current = ticks;
+        true
+    }
+
     fn entity_discard(&mut self, entity: EntityRef) -> bool {
         assert_eq!(self.journal.depth(), 0);
         assert_eq!(self.live.take().unwrap().0, entity);
@@ -347,9 +364,94 @@ fn fixture() -> (CastHost, PlayerRef, ItemStack) {
         allowed: true,
         queries: Default::default(),
         strikes: Vec::new(),
-        messages: 0,
+        language: "en",
+        fire_ticks: Some(40),
+        messages: Vec::new(),
     };
     (host, player, staff)
+}
+
+fn cast(host: &mut CastHost, player: PlayerRef, hand: Hand, stack: &ItemStack) -> Option<bool> {
+    use_held(host, player, hand, stack, &Guide::default())
+}
+
+fn staff_guide() -> Guide {
+    let guide = Guide::default();
+    let options = toml::from_str::<toml::Value>("chat-prefix = '&6SF &7> '").unwrap();
+    guide.configure_languages(Some(&options));
+    guide
+}
+
+#[test]
+fn water_staff_confirms_extinguishing_in_the_player_language_only_after_success() {
+    let (mut host, player, _) = fixture();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let guide = staff_guide();
+    let water = STAFF_ELEMENTAL_WATER.stack(&host, 1).unwrap();
+    host.slots.insert(0, water.clone());
+    host.language = "zh-CN";
+    assert!(elemental_staves::use_staff(
+        &mut host,
+        player,
+        &water,
+        &guide,
+        || unreachable!()
+    ));
+    assert_eq!(host.fire_ticks, Some(0));
+    assert_eq!(
+        host.messages,
+        [colored_label("&6SF &7> &7你灭掉了身上的火")]
+    );
+
+    host.fire_ticks = None;
+    assert!(elemental_staves::use_staff(
+        &mut host,
+        player,
+        &water,
+        &guide,
+        || unreachable!()
+    ));
+    assert_eq!(host.messages.len(), 1);
+    assert_eq!(host.slots[&0], water);
+    assert_eq!(host.food, 20);
+}
+
+#[test]
+fn hungry_staves_and_wind_multi_tool_share_the_paper_message_without_spending_food() {
+    let (mut host, player, storm) = fixture();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let guide = staff_guide();
+    host.food = 3;
+    assert_eq!(
+        use_held(&mut host, player, Hand::Main, &storm, &guide),
+        Some(false)
+    );
+    assert!(host.queries.borrow().is_empty());
+    assert_eq!(host.slots[&0], storm);
+    assert_eq!(host.food, 3);
+
+    let wind = STAFF_ELEMENTAL_WIND.stack(&host, 1).unwrap();
+    host.slots.insert(0, wind.clone());
+    host.food = 1;
+    host.language = "zh-CN";
+    assert!(elemental_staves::use_staff(
+        &mut host,
+        player,
+        &wind,
+        &guide,
+        || unreachable!()
+    ));
+    elemental_staves::use_wind(&mut host, player, &guide, || unreachable!(), false);
+    assert_eq!(host.food, 1);
+    assert_eq!(host.slots[&0], wind);
+    assert_eq!(
+        host.messages,
+        [
+            colored_label("&6SF &7> &cYou are too hungry to do that!"),
+            colored_label("&6SF &7> &c你太饿了, 先吃点东西再试试吧!"),
+            colored_label("&6SF &7> &c你太饿了, 先吃点东西再试试吧!"),
+        ]
+    );
 }
 
 #[test]
@@ -357,23 +459,31 @@ fn a_denied_landing_block_leaves_the_click_hunger_and_staff_untouched() {
     let (mut host, player, staff) = fixture();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     host.allowed = false;
-    assert_eq!(use_held(&mut host, player, Hand::Main, &staff), Some(false));
+    let guide = staff_guide();
+    assert_eq!(
+        use_held(&mut host, player, Hand::Main, &staff, &guide),
+        Some(false)
+    );
+    assert_eq!(
+        host.messages,
+        [colored_label("&6SF &7> &cYou cannot pvp in here!")]
+    );
     assert_eq!(*host.queries.borrow(), [TARGET]);
     assert!(host.strikes.is_empty());
     assert_eq!(
-        (host.food, host.slots.get(&0), host.messages),
+        (host.food, host.slots.get(&0), host.messages.len()),
         (20, Some(&staff), 1)
     );
 
     host.allowed = true;
-    assert_eq!(use_held(&mut host, player, Hand::Main, &staff), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Main, &staff), Some(true));
     assert_eq!(*host.queries.borrow(), [TARGET, TARGET]);
     assert_eq!(host.strikes, [TARGET.map(f64::from)]);
     assert_eq!(
         (
             host.food,
             remaining(host.slots.get(&0).unwrap()),
-            host.messages
+            host.messages.len()
         ),
         (16, 7, 1)
     );
@@ -386,17 +496,17 @@ fn creative_storm_cast_requires_a_live_hand_and_a_writable_split_destination() {
     host.mode = GameMode::Creative;
     host.food = 0;
     let pair = STAFF_ELEMENTAL_STORM.stack(&host, 2).unwrap();
-    assert_eq!(use_held(&mut host, player, Hand::Off, &pair), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Off, &pair), Some(true));
     assert!(host.strikes.is_empty());
     host.slots.insert(40, pair.clone());
     host.refused_slot = Some(1);
-    assert_eq!(use_held(&mut host, player, Hand::Off, &pair), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Off, &pair), Some(true));
     assert!(host.strikes.is_empty());
     assert_eq!(host.slots[&40], pair);
     assert_eq!(host.slots.len(), 2);
 
     host.refused_slot = None;
-    assert_eq!(use_held(&mut host, player, Hand::Off, &pair), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Off, &pair), Some(true));
     assert_eq!(host.strikes, [TARGET.map(f64::from)]);
     assert_eq!(host.food, 0);
     assert_eq!(host.slots[&0], staff);
@@ -411,13 +521,13 @@ fn vetoed_storm_strike_preserves_the_last_use_and_break_sound_until_success() {
     let last = used_staff(staff, 1).unwrap();
     host.slots.insert(0, last.clone());
     host.veto_strike = true;
-    assert_eq!(use_held(&mut host, player, Hand::Main, &last), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Main, &last), Some(true));
     assert!(host.strikes.is_empty());
     assert_eq!((host.food, host.breaks), (20, 0));
     assert_eq!(host.slots[&0], last);
 
     host.veto_strike = false;
-    assert_eq!(use_held(&mut host, player, Hand::Main, &last), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Main, &last), Some(true));
     assert_eq!(host.strikes, [TARGET.map(f64::from)]);
     assert_eq!((host.food, host.breaks), (16, 1));
     assert!(host.slots.is_empty());
@@ -438,7 +548,7 @@ fn a_full_inventory_keeps_the_storm_staff_if_the_worn_drop_is_refused() {
     let (mut host, player, pair) = full_inventory(Join::Invalid);
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     let initial = host.slots.clone();
-    assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Main, &pair), Some(true));
     assert_eq!(host.drop_attempts, 1);
     assert_eq!(host.slots, initial);
     assert!(host.strikes.is_empty());
@@ -450,14 +560,14 @@ fn storm_staff_requires_real_join_admission_before_spending_a_full_inventory_pai
     let (mut host, player, pair) = full_inventory(Join::Veto);
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     let initial = host.slots.clone();
-    assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Main, &pair), Some(true));
     assert_eq!(host.drop_attempts, 1);
     assert_eq!(host.slots, initial);
     assert!(host.live.is_none() && host.deferred.is_none() && host.strikes.is_empty());
     assert_eq!((host.discarded, host.food), (0, 20));
 
     host.join = Join::Admit;
-    assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Main, &pair), Some(true));
     assert_eq!(host.strikes, [TARGET.map(f64::from)]);
     assert_eq!((host.food, host.drop_attempts, host.discarded), (16, 2, 0));
     let fresh = STAFF_ELEMENTAL_STORM.stack(&host, 1).unwrap();
@@ -482,7 +592,7 @@ fn storm_staff_discards_only_the_admitted_split_after_a_veto_or_join_side_effect
         host.refused_slot = refused;
         host.slots = initial.clone();
         host.food = 20;
-        assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+        assert_eq!(cast(&mut host, player, Hand::Main, &pair), Some(true));
         let mut expected = initial.clone();
         if matches!(join, Join::ChangeHand) {
             expected.remove(&0);
@@ -511,10 +621,10 @@ fn storm_staff_never_reserves_overflow_inside_an_outer_or_closing_transaction() 
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     let initial = host.slots.clone();
     let outer = host.transaction_open();
-    assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Main, &pair), Some(true));
     host.transaction_close(&outer, true);
     host.root_closing = true;
-    assert_eq!(use_held(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(cast(&mut host, player, Hand::Main, &pair), Some(true));
     assert_eq!(host.slots, initial);
     assert!(host.strikes.is_empty() && host.deferred.is_none() && host.live.is_none());
     assert_eq!((host.food, host.drop_attempts), (20, 0));
