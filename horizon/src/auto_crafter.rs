@@ -612,7 +612,7 @@ pub(crate) fn stage(
     level: LevelRef,
     pos: Pos,
     id: &str,
-) -> Result<(), ()> {
+) -> Result<Option<crate::backpacks::NumberedCraft>, ()> {
     let variant = Variant::from_item(id).ok_or(())?;
     let selected = read(host, pos)
         .map_err(|_| ())?
@@ -662,7 +662,7 @@ fn run(
     storage: &Inventory,
     recipe: RecipeView<'_>,
     mut allows: impl FnMut(&mut dyn ServerHost, &ItemStack, bool) -> bool,
-) -> Result<(), ()> {
+) -> Result<Option<crate::backpacks::NumberedCraft>, ()> {
     let size = storage.size(host);
     let slots = (0..size)
         .map(|slot| {
@@ -677,7 +677,7 @@ fn run(
         RecipeView::Vanilla(recipe) => recipe.assemble(host, level, plan.grid),
     }
     .ok_or(())?;
-    crate::backpacks::prepare_automated_craft(
+    let upgrade = crate::backpacks::prepare_automated_craft(
         host,
         tx,
         plan.used.iter().map(|payment| &payment.stack),
@@ -707,7 +707,7 @@ fn run(
             insert_stack(host, tx, storage, size, &stack)?;
         }
     }
-    Ok(())
+    Ok(upgrade)
 }
 
 pub(crate) fn complete(host: &mut dyn ServerHost, level: LevelRef, [x, y, z]: Pos) {
@@ -905,21 +905,42 @@ fn chosen_key<'a>(saved: &'a Selection, candidate: Option<&'a Pages>) -> Option<
     candidate.map(Pages::active).or(saved.recipe.as_deref())
 }
 
+#[derive(Debug)]
+enum MenuError {
+    Notice(&'static str),
+    Problem(&'static str),
+}
+
+impl From<&'static str> for MenuError {
+    fn from(message: &'static str) -> Self {
+        Self::Problem(message)
+    }
+}
+
+impl MenuError {
+    fn report(self, guide: &Guide, host: &mut dyn ServerHost, player: PlayerRef) {
+        match self {
+            Self::Notice(key) => guide.tell_use_message(host, player, key),
+            Self::Problem(message) => tell(host, player, message),
+        }
+    }
+}
+
 fn check_recipe_book(
     host: &dyn ServerHost,
     player: PlayerRef,
     sample: &ItemStack,
-) -> Result<(), &'static str> {
+) -> Result<(), MenuError> {
     match host.game_rule("minecraft:limited_crafting") {
         Ok(mod_api::GameRuleValue::Bool(false)) => Ok(()),
         Ok(mod_api::GameRuleValue::Bool(true)) => {
             if crate::guide::knows_vanilla_recipes(host, player, sample) {
                 Ok(())
             } else {
-                Err("Unlock all recipes for this item in your recipe book first.")
+                Err(MenuError::Notice("auto-crafting.recipe-unavailable"))
             }
         }
-        _ => Err("The server's limited crafting rule could not be read."),
+        _ => Err("The server's limited crafting rule could not be read.".into()),
     }
 }
 
@@ -928,7 +949,7 @@ fn check_candidate(
     host: &mut dyn ServerHost,
     player: PlayerRef,
     recipe: &RecipeView<'_>,
-) -> Result<(), &'static str> {
+) -> Result<(), MenuError> {
     let recipe = match recipe {
         RecipeView::Vanilla(recipe) => return check_recipe_book(host, player, &recipe.output()),
         RecipeView::Slimefun(recipe) => recipe,
@@ -938,13 +959,13 @@ fn check_candidate(
         return Ok(());
     }
     if crate::availability::use_denial(host.dimension(), id).is_some() {
-        return Err("This item is unavailable for a new Auto-Crafter selection.");
+        return Err("This item is unavailable for a new Auto-Crafter selection.".into());
     }
     if guide.item_permissions.denial(host, player, id).is_some() {
-        return Err("You do not have permission to select this Auto-Crafter recipe.");
+        return Err("You do not have permission to select this Auto-Crafter recipe.".into());
     }
     if !recipe.research.id.is_empty() && !research::can_use(host, player, recipe.research) {
-        return Err("Unlock this recipe in your Slimefun research before selecting it.");
+        return Err("Unlock this recipe in your Slimefun research before selecting it.".into());
     }
     Ok(())
 }
@@ -958,9 +979,9 @@ fn open_view(
     variant: Variant,
     saved: Selection,
     candidate: Option<Pages>,
-) -> Result<Option<Viewer>, &'static str> {
+) -> Result<Option<Viewer>, MenuError> {
     let selected = chosen_key(&saved, candidate.as_ref())
-        .ok_or("Sneak and right-click with the item to set an Auto-Crafter recipe.")?;
+        .ok_or(MenuError::Notice("auto-crafting.select-a-recipe"))?;
     let recipe = selected_recipe(host, variant, selected)
         .ok_or("The selected Auto-Crafter recipe is unavailable.")?;
     if candidate.is_some() && variant != Variant::Vanilla {
@@ -1014,7 +1035,7 @@ fn show(host: &mut dyn ServerHost, player: PlayerRef, viewer: Viewer) {
     click_sound(host, player);
 }
 
-fn candidates(host: &dyn Host, variant: Variant, item: &ItemStack) -> Result<Pages, &'static str> {
+fn candidates(host: &dyn Host, variant: Variant, item: &ItemStack) -> Option<Pages> {
     let recipes = match variant {
         Variant::Vanilla => vanilla::candidates(host, item),
         _ => vec![
@@ -1028,20 +1049,10 @@ fn candidates(host: &dyn Host, variant: Variant, item: &ItemStack) -> Result<Pag
                             kind => kind.matches(host, item),
                         }
                     })
-                })
-                .ok_or_else(|| match variant {
-                    Variant::Armor => {
-                        "Hold a Slimefun item made by the Armor Forge to set its recipe."
-                    }
-                    _ => "Hold an item made by the Enhanced Crafting Table to set its recipe.",
                 })?,
         ],
     };
-    if recipes.is_empty() {
-        Err("No available Crafting Table recipe produces the item in your hand.")
-    } else {
-        Ok(Pages { recipes, index: 0 })
-    }
+    (!recipes.is_empty()).then_some(Pages { recipes, index: 0 })
 }
 
 pub(crate) fn use_at(
@@ -1076,9 +1087,9 @@ pub(crate) fn use_at(
     {
         return false;
     }
-    let activate = |host: &mut dyn ServerHost| {
+    let activate = |host: &mut dyn ServerHost| -> Result<(), MenuError> {
         if !research::can_use(host, player, &RESEARCH) {
-            return Err("Unlock the Auto-Crafter with /sf research auto_crafting.");
+            return Err("Unlock the Auto-Crafter with /sf research auto_crafting.".into());
         }
         let sample = if sneaking && *event.use_item != mod_api::TriState::False {
             ItemPlace::PlayerHand {
@@ -1097,14 +1108,12 @@ pub(crate) fn use_at(
             check_recipe_book(host, player, item)?;
         }
         if inventory(host, level, pos).is_none() {
-            return Err(
-                "Place the Auto-Crafter above a chest, trapped chest, barrel or shulker box.",
-            );
+            return Err(MenuError::Notice("auto-crafting.missing-chest"));
         }
         let selected = read(host, pos)?.unwrap_or_default();
         let candidate = if sneaking {
-            let item = sample.ok_or("Hold the desired crafting result to select its recipe.")?;
-            Some(candidates(host, variant, &item)?)
+            let pages = sample.as_ref().and_then(|item| candidates(host, variant, item));
+            Some(pages.ok_or(MenuError::Notice("auto-crafting.no-recipes"))?)
         } else {
             None
         };
@@ -1116,7 +1125,7 @@ pub(crate) fn use_at(
         Ok(())
     };
     if let Err(message) = activate(host) {
-        tell(host, player, message);
+        message.report(guide, host, player);
     }
     *event.use_item = mod_api::TriState::False;
     *event.use_block = mod_api::TriState::False;
@@ -1139,7 +1148,7 @@ pub(crate) fn clicked(guide: &Guide, host: &mut dyn ServerHost, event: &MenuClic
         return;
     };
     if !matches!(slot, PREVIOUS | CONTROL | NEXT)
-        || event.mode != 0
+        || !matches!(event.mode, 0 | 1)
         || !matches!(event.button, 0 | 1)
     {
         return;
@@ -1163,7 +1172,7 @@ pub(crate) fn clicked(guide: &Guide, host: &mut dyn ServerHost, event: &MenuClic
         // even when the old viewer has already been retired.
         forget_window(event.uuid, event.window);
         host.close_menu(event.uuid);
-        tell(host, player, message);
+        message.report(guide, host, player);
     }
 }
 
@@ -1174,10 +1183,10 @@ fn apply_click(
     mut viewer: Viewer,
     slot: usize,
     button: i32,
-) -> Result<(), &'static str> {
+) -> Result<(), MenuError> {
     let mut saved = read(host, viewer.pos)?.unwrap_or_default();
     if saved != viewer.saved || inventory(host, viewer.level, viewer.pos).is_none() {
-        return Err("The Auto-Crafter settings or inventory changed. Reopen its menu.");
+        return Err("The Auto-Crafter settings or inventory changed. Reopen its menu.".into());
     }
     if slot != CONTROL {
         if let Some(pages) = &mut viewer.candidate
@@ -1213,20 +1222,20 @@ fn apply_click(
         || read(host, viewer.pos)?.unwrap_or_default() != viewer.saved
         || inventory(host, viewer.level, viewer.pos).is_none()
     {
-        return Err("The Auto-Crafter settings or inventory changed. Reopen its menu.");
+        return Err("The Auto-Crafter settings or inventory changed. Reopen its menu.".into());
     }
     let message = if let Some(recipe) = &candidate {
         check_candidate(guide, host, player, recipe)?;
-        "The Auto-Crafter recipe was set."
+        "auto-crafting.recipe-set"
     } else if button == 1 {
         saved = Selection::default();
-        "The Auto-Crafter recipe was removed."
+        "auto-crafting.recipe-removed"
     } else {
         saved.disabled = !saved.disabled;
         if saved.disabled {
-            "The Auto-Crafter was paused."
+            "auto-crafting.temporarily-disabled"
         } else {
-            "The Auto-Crafter was enabled."
+            "auto-crafting.re-enabled"
         }
     };
     store(host, viewer.pos, saved)?;
@@ -1236,7 +1245,7 @@ fn apply_click(
         host.close_menu(player.uuid());
         click_sound(host, player);
     }
-    tell(host, player, message);
+    guide.tell_use_message(host, player, message);
     Ok(())
 }
 
@@ -1319,19 +1328,17 @@ mod tests {
         .parse()
         .unwrap();
         guide.item_permissions.configure(&config);
-        assert!(
-            check_candidate(&guide, &mut host, player, &selected)
-                .unwrap_err()
-                .contains("permission")
-        );
+        assert!(matches!(
+            check_candidate(&guide, &mut host, player, &selected),
+            Err(MenuError::Problem(message)) if message.contains("permission")
+        ));
         guide.item_permissions.configure(&toml::Table::new());
         assert!(check_candidate(&guide, &mut host, player, &selected).is_ok());
         let mut locked = World::carrying(&guide.item_permissions, &[], vec!["auto_crafting"]);
-        assert!(
-            check_candidate(&guide, &mut locked, player, &selected)
-                .unwrap_err()
-                .contains("research")
-        );
+        assert!(matches!(
+            check_candidate(&guide, &mut locked, player, &selected),
+            Err(MenuError::Problem(message)) if message.contains("research")
+        ));
     }
 
     #[test]
@@ -1528,7 +1535,7 @@ mod tests {
                 assert_eq!(contents.count(water.id()), 1);
                 assert!(contents.slots[1..].iter().all(Option::is_none));
             } else {
-                assert_eq!(result, Ok(()));
+                assert_eq!(result, Ok(None));
                 assert_eq!(contents.count(output.id()), 2);
                 assert_eq!(contents.count(bucket.id()), u32::from(size == 3));
                 assert_eq!(contents.count(water.id()), 0);
@@ -1595,7 +1602,7 @@ mod tests {
                     |_, _, _| true,
                 )
             }),
-            Ok(())
+            Ok(None)
         );
 
         let mut expected = before;

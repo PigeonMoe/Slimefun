@@ -88,7 +88,40 @@ mod_api::impl_host_areas!(
         players
     )
 );
-mod_api::impl_server_host_areas!(CraftHost, except(items, mod_state, players));
+mod_api::impl_server_host_areas!(CraftHost, except(config, items, mod_state, players));
+
+impl mod_api::prelude::ConfigServerHost for CraftHost {
+    fn world_data_files(&self) -> &dyn mod_api::ConfigFiles {
+        self
+    }
+}
+
+// The player has no imported backpacks or transfer profile.
+impl mod_api::ConfigFiles for CraftHost {
+    fn read(&self, _: &mod_api::ConfigPath) -> Result<Vec<u8>, mod_api::ConfigFileError> {
+        Err(mod_api::ConfigFileError::NotFound)
+    }
+    fn write(&self, _: &mod_api::ConfigPath, _: &[u8]) -> Result<(), mod_api::ConfigFileError> {
+        unreachable!()
+    }
+    fn list(
+        &self,
+        _: &mod_api::ConfigPath,
+        _: Option<&str>,
+        _: u32,
+    ) -> Result<Vec<mod_api::ConfigEntry>, mod_api::ConfigFileError> {
+        unreachable!()
+    }
+    fn stat(
+        &self,
+        _: &mod_api::ConfigPath,
+    ) -> Result<Option<mod_api::ConfigStat>, mod_api::ConfigFileError> {
+        unreachable!()
+    }
+    fn delete(&self, _: &mod_api::ConfigPath) -> Result<(), mod_api::ConfigFileError> {
+        unreachable!()
+    }
+}
 mod_api::impl_backend_areas!(
     CraftHost,
     except(block_entities, items, keys, levels, players)
@@ -1555,6 +1588,50 @@ fn multiblock_craft_washer_dispatches_only_the_pulverized_path_used_by_paper() {
             }
         }
     }
+}
+
+#[test]
+fn a_numbered_backpack_cannot_merge_with_a_blank_template_in_the_output_chest() {
+    use crate::backpacks::{BackpackId, BackpackStore, GlobalBackpacks};
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let mut host = CraftHost::new("minecraft:oak_log", None);
+    let recipe = crate::recipes::crafting()
+        .find(|recipe| recipe.output.kind.id() == "MEDIUM_BACKPACK")
+        .unwrap();
+    let player = host.game.players.get_mut(1).unwrap();
+    let Tag::Compound(researches) = player
+        .persistent_data
+        .get_mut(&"PlayerPersisted".into())
+        .unwrap()
+    else {
+        panic!("missing research data");
+    };
+    researches.insert(
+        format!("slimefun:{}", recipe.research.id).as_str().into(),
+        Tag::Byte(1),
+    );
+    let inputs = recipe
+        .inputs
+        .map(|kind| kind.map(|kind| kind.stack(&host, 1).unwrap()));
+    let template = recipe.output.kind.stack(&host, 1).unwrap();
+    host.response = crate::item_action::stack_value(&host, &template);
+    host.dispenser(CAULDRON, inputs.to_vec());
+    host.chest(SECOND, vec![Some(template.clone())]);
+    let id = BackpackId {
+        owner: 1,
+        number: 0,
+    };
+    host.activate_dispenser(Machine::Crafting);
+    assert_eq!(host.slots(SECOND), [Some(template)]);
+    assert!(host.drops.is_empty());
+    assert!(GlobalBackpacks.load(&mut host, id).unwrap().is_none());
+    assert_eq!(host.slots(CAULDRON), inputs);
+
+    host.inventory(SECOND, vec![None]);
+    host.activate_dispenser(Machine::Crafting);
+    assert!(host.slots(CAULDRON).iter().all(Option::is_none));
+    assert!(host.slots(SECOND)[0].is_some());
+    assert!(GlobalBackpacks.load(&mut host, id).unwrap().is_some());
 }
 
 #[test]

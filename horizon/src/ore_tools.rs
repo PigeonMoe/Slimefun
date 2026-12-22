@@ -312,6 +312,7 @@ impl OreTools {
 
     pub(crate) fn seek(
         &self,
+        guide: &crate::guide::Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         used_hand: Hand,
@@ -338,9 +339,7 @@ impl OreTools {
                 let _ = player.teleport_checked(host, &dimension, position, Some(rotation));
             }
         } else {
-            let mut message = Text::literal("Cannot find any nearby ores!");
-            message.style.color = Some("red".into());
-            let _ = player.tell(host, message);
+            guide.tell_use_message(host, player, "pickaxe-of-the-seeker.no-ores");
         }
         let _ = paper_tool_wear(host, player, level, used_hand, tool, rolls);
         true

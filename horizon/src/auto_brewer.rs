@@ -127,15 +127,17 @@ pub(crate) fn next(host: &dyn Host, inputs: &[Option<ItemStack>]) -> Option<Plan
     if ingredient.components().is_some() || ingredient.damage_component().is_some() {
         return None;
     }
-    let Tag::Compound(mut contents) =
-        ItemResource::of(potion).value(host, &ComponentId::new(CONTENTS)?)?
-    else {
-        return None;
+    // Paper's PotionMeta returns the resolved base type. Saved machine
+    // inputs can use either the compact potion ID or the full component.
+    let mut contents = match ItemResource::of(potion).value(host, &ComponentId::new(CONTENTS)?)? {
+        Tag::Compound(contents) => contents,
+        base @ Tag::String(_) => Compound::from([("potion".into(), base)]),
+        _ => return None,
     };
     let Tag::String(base) = contents.get(&"potion".into())? else {
         return None;
     };
-    let base = base.to_string().ok()?;
+    let base = Identifier::parse(&base.to_string().ok()?).ok()?.to_string();
     let (brewed_vessel, brewed_potion) = combination(vessel, &base, ingredient_id)?;
     let key = host.item_key(&Identifier::parse(brewed_vessel).ok()?)?;
     let mut output = ItemStack::new(key, 1)?;
@@ -202,6 +204,109 @@ mod tests {
             combination(POTION, "minecraft:swiftness", "minecraft:gunpowder"),
             None
         );
+    }
+
+    #[test]
+    fn auto_brewer_resolves_both_potion_encodings_and_preserves_the_other_components() {
+        let mut host = FakeHost::new();
+        let powder = "minecraft:gunpowder";
+        let breath = "minecraft:dragon_breath";
+        let wart = "minecraft:nether_wart";
+        let sugar = "minecraft:sugar";
+        host.registries
+            .resolve_items(
+                [POTION, SPLASH, LINGERING, powder, breath, wart, sugar]
+                    .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let label = Tag::String("Brewery sample".into());
+        for (vessel, contents, ingredient, result, base) in [
+            (
+                POTION,
+                Tag::String("water".into()),
+                powder,
+                SPLASH,
+                "minecraft:water",
+            ),
+            (
+                SPLASH,
+                Tag::String("minecraft:water".into()),
+                breath,
+                LINGERING,
+                "minecraft:water",
+            ),
+            (
+                LINGERING,
+                Tag::compound([("potion", Tag::String("water".into()))]),
+                wart,
+                LINGERING,
+                "minecraft:awkward",
+            ),
+            (
+                POTION,
+                Tag::String("awkward".into()),
+                sugar,
+                POTION,
+                "minecraft:swiftness",
+            ),
+        ] {
+            let mut bottle = Kind::Vanilla(vessel).stack(&host, 1).unwrap();
+            bottle
+                .set_components(Compound::from([
+                    (CONTENTS.into(), contents),
+                    ("minecraft:custom_name".into(), label.clone()),
+                ]))
+                .unwrap();
+            let ingredient = Kind::Vanilla(ingredient).stack(&host, 3).unwrap();
+            for inputs in [
+                [Some(bottle.clone()), Some(ingredient.clone())],
+                [Some(ingredient.clone()), Some(bottle.clone())],
+            ] {
+                let plan = next(&host, &inputs).unwrap();
+                assert_eq!(plan.work_ticks, 60);
+                assert_eq!(plan.consumed.len(), 2);
+                for (slot, original, amount) in &plan.consumed {
+                    assert_eq!(inputs[*slot].as_ref(), Some(original));
+                    assert_eq!(*amount, 1);
+                }
+                assert_eq!(plan.outputs.len(), 1);
+                let output = &plan.outputs[0];
+                assert_eq!(output.item().id(&host), result);
+                assert_eq!(output.count(), 1);
+                let patch = output.components().unwrap().as_nbt();
+                assert_eq!(
+                    patch.get(&CONTENTS.into()).unwrap().get("potion"),
+                    Some(&Tag::String(base.into()))
+                );
+                assert_eq!(patch.get(&"minecraft:custom_name".into()), Some(&label));
+            }
+        }
+    }
+
+    #[test]
+    fn auto_brewer_does_not_consume_foreign_or_malformed_potions() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [POTION, "minecraft:nether_wart"].map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let wart = Kind::Vanilla("minecraft:nether_wart")
+            .stack(&host, 1)
+            .unwrap();
+        for contents in [
+            Tag::String("other:water".into()),
+            Tag::String("water:".into()),
+            Tag::compound([("potion", Tag::String("other:water".into()))]),
+            Tag::compound([("custom_color", Tag::Int(123))]),
+            Tag::compound([("potion", Tag::Int(1))]),
+        ] {
+            let mut bottle = Kind::Vanilla(POTION).stack(&host, 1).unwrap();
+            bottle
+                .set_components(Compound::from([(CONTENTS.into(), contents)]))
+                .unwrap();
+            assert!(next(&host, &[Some(bottle), Some(wart.clone())]).is_none());
+        }
     }
 
     #[test]

@@ -63,7 +63,14 @@ def main():
         command_pack = {name: messages.get("messages", {}).get(name)
                         for name in ("no-permission", "disabled-item", "disabled-in-world", "not-researched",
                                      "only-players", "researching-is-disabled",
+                                     "radiation", "multimeter", "diet-cookie", "bee-suit-slow-fall",
+                                     "piglin-barter", "no-iron-golem-heal", "not-enough-xp",
                                      "give-research", "invalid-research", "not-online", "usage")}
+        fortunes = messages.get("messages", {}).get("fortune-cookie")
+        if isinstance(fortunes, list) and fortunes:
+            command_pack["fortune-cookie"] = fortunes
+        command_pack["actionbar.radiation"] = messages.get("actionbar", {}).get("radiation")
+        command_pack["brewing_stand.not-working"] = messages.get("brewing_stand", {}).get("not-working")
         gps = messages.get("gps", {})
         command_pack["gps.deathpoint"] = gps.get("deathpoint")
         for key in ("new", "added", "max", "duplicate"):
@@ -71,6 +78,11 @@ def main():
         command_pack["research.reset"] = commands.get("research", {}).get("reset")
         command_pack["villagers.no-trading"] = messages.get("villagers", {}).get("no-trading")
         for item, keys_to_import in [
+            ("tape-measure", ("no-anchor", "wrong-world", "distance", "anchor-set")),
+            ("pickaxe-of-the-seeker", ("no-ores",)),
+            ("auto-crafting", ("recipe-set", "recipe-removed", "temporarily-disabled",
+                               "re-enabled", "no-recipes", "missing-chest", "select-a-recipe",
+                               "recipe-unavailable")),
             ("climbing-pick", ("dual-wielding", "wrong-material")),
             ("enchantment-rune", ("fail", "no-enchantment", "success")),
             ("soulbound-rune", ("fail", "success")),

@@ -416,6 +416,7 @@ impl Machine {
         }
 
         let mut production = None;
+        let mut numbered_craft = None;
         let result = host.transaction(|host, tx| {
             let slots = dispenser.slots(host);
             match self {
@@ -724,8 +725,9 @@ impl Machine {
                         None => return Err(Refusal::NoOutputSpace),
                     };
                     if !matches!(self, Self::ArmorCrafting) {
-                        backpacks::prepare_craft(host, tx, player, &slots, &mut output)
-                            .map_err(Refusal::Backpack)?;
+                        numbered_craft =
+                            backpacks::prepare_craft(host, tx, player, &slots, &mut output)
+                                .map_err(Refusal::Backpack)?;
                     }
                     pay_crafting_inputs(
                         host,
@@ -753,6 +755,11 @@ impl Machine {
                         &output,
                         output.count(),
                     );
+                    // A fit check used the blank template. The numbered
+                    // result may not stack there once the ID is attached.
+                    if left != 0 && numbered_craft.is_some() {
+                        return Err(Refusal::NoOutputSpace);
+                    }
                     production = output
                         .shrink(left)
                         .and_then(|result| Production::for_stack(self, player, &result));
@@ -760,10 +767,13 @@ impl Machine {
                 }
             }
         });
-        if result.is_ok()
-            && let Some(production) = production
-        {
-            production.complete(host);
+        if result.is_ok() {
+            if let Some(craft) = numbered_craft {
+                craft.complete(host);
+            }
+            if let Some(production) = production {
+                production.complete(host);
+            }
         }
         result
     }

@@ -192,10 +192,7 @@ pub(crate) fn menu_click(
     let cargo = data
         .cargo
         .get_or_insert_with(|| CargoSettings::legacy(node.channel, node.passes_unfiltered));
-    let Ok(slot) = usize::try_from(event.slot) else {
-        return;
-    };
-    if event.mode != 0 || !matches!(event.button, 0 | 1) || !settings_click(node, cargo, slot) {
+    if !settings_click(node, cargo, event) {
         return;
     }
     if NETWORK_STATE
@@ -394,7 +391,15 @@ impl ResourceHandler<ItemResource> for FilterInventory {
     }
 }
 
-fn settings_click(node: &Node, cargo: &mut CargoSettings, slot: usize) -> bool {
+fn settings_click(node: &Node, cargo: &mut CargoSettings, event: &MenuClickedEvent) -> bool {
+    // Paper's cargo controls ignore ClickAction.isShiftClicked(). Horizon handles
+    // QUICK_MOVE on backed sample slots itself and forwards decorative buttons here.
+    if !matches!(event.mode, 0 | 1) || !matches!(event.button, 0 | 1) {
+        return false;
+    }
+    let Ok(slot) = usize::try_from(event.slot) else {
+        return false;
+    };
     let channel = if node.filters_items() { 42 } else { 13 };
     if slot == channel - 1 {
         cargo.channel = if cargo.channel == 0 {
@@ -797,6 +802,63 @@ mod paper_archive_tests {
     use super::*;
     use mod_api::{HostTransaction, Identifier, testing::FakeHost};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn cargo_shift_clicks_operate_only_the_controls_available_on_each_node() {
+        for id in [
+            "CARGO_NODE_INPUT",
+            "CARGO_NODE_OUTPUT_ADVANCED",
+            "CARGO_NODE_OUTPUT",
+        ] {
+            let (node, _) = super::super::imported(id, &toml::Table::new()).unwrap();
+            let filtered = node.filters_items();
+            let input = node.component == Component::CargoInput;
+            let channel = if filtered { 42 } else { 13 };
+            let mut original = CargoSettings::legacy(0, false);
+            original.filters.insert(19, Compound::new());
+            for mode in [0, 1] {
+                for button in [0, 1] {
+                    let click = |slot| MenuClickedEvent {
+                        uuid: 1,
+                        window: 42,
+                        slot,
+                        button,
+                        mode,
+                    };
+                    let mut settings = original.clone();
+                    assert!(settings_click(&node, &mut settings, &click(channel - 1)));
+                    assert_eq!(settings.channel, 15);
+                    assert!(settings_click(&node, &mut settings, &click(channel + 1)));
+                    assert_eq!(settings.channel, 0);
+                    for slot in [15, 25] {
+                        assert_eq!(settings_click(&node, &mut settings, &click(slot)), filtered);
+                    }
+                    for slot in [16, 24] {
+                        assert_eq!(settings_click(&node, &mut settings, &click(slot)), input);
+                    }
+                    assert_eq!((settings.blacklist, settings.lore), (filtered, filtered));
+                    assert_eq!((settings.smart_fill, settings.round_robin), (input, input));
+                    let before = settings.clone();
+                    for slot in FILTER_SLOTS
+                        .map(|slot| slot as i32)
+                        .into_iter()
+                        .chain([channel, -999, 54, 89])
+                    {
+                        assert!(!settings_click(&node, &mut settings, &click(slot)));
+                    }
+                    for (mode, button) in [(0, 2), (1, 2), (2, 0), (4, 0), (5, 1), (6, 0)] {
+                        let event = MenuClickedEvent {
+                            mode,
+                            button,
+                            ..click(channel + 1)
+                        };
+                        assert!(!settings_click(&node, &mut settings, &event));
+                    }
+                    assert_eq!(settings, before);
+                }
+            }
+        }
+    }
 
     #[test]
     fn cargo_filter_inventory_preserves_unreadable_samples_and_keeps_other_slots_usable() {

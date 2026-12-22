@@ -532,18 +532,34 @@ pub(crate) fn recipes(
 }
 
 pub(crate) fn dry_plant(host: &dyn Host, inputs: &[Option<ItemStack>]) -> Option<Plan> {
+    // AutoDrier registers a recipe per block material, in tag order. Like
+    // AContainer, try recipes before input slots. Item tags can differ.
+    let candidates: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, input)| {
+            let input = input.as_ref()?;
+            if input.components().is_some() || input.damage_component().is_some() {
+                return None;
+            }
+            Some((slot, input, host.block_key(&input.item().id(host))?))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
     let tags = host.tags();
     for (name, output) in [("minecraft:saplings", 2), ("minecraft:leaves", 1)] {
-        let Some(tag) = tags.key(&Identifier::parse(name).ok()?) else {
+        let Some(blocks) = tags
+            .key(&Identifier::parse(name).ok()?)
+            .and_then(|key| tags.blocks(key))
+        else {
             continue;
         };
-        if let Some((slot, input)) = inputs.iter().enumerate().find_map(|(slot, input)| {
-            let input = input.as_ref()?;
-            (input.components().is_none()
-                && input.damage_component().is_none()
-                && tags.is_in_tag(input.item(), tag) == Some(true))
-            .then_some((slot, input))
-        }) {
+        if let Some(&(slot, input, _)) = blocks
+            .into_iter()
+            .find_map(|block| candidates.iter().find(|(_, _, key)| *key == block))
+        {
             return Some(Plan {
                 consumed: vec![(slot, input.clone(), 1)],
                 outputs: vec![Kind::Vanilla("minecraft:stick").stack(host, output)?],
@@ -552,6 +568,111 @@ pub(crate) fn dry_plant(host: &dyn Host, inputs: &[Option<ItemStack>]) -> Option
         }
     }
     None
+}
+
+#[cfg(test)]
+mod drier_tests {
+    use super::*;
+    use mod_api::{
+        __private::{game::BackendRefOf, parts_installation::block_key},
+        Backend, BackendRef, BlockKey, Compound, ItemKey, TagKey, Tags,
+        prelude::{ItemsHost, KeysBackend, KeysHost, TagsHost},
+        testing::FakeHost,
+    };
+
+    const OAK: &str = "minecraft:oak_sapling";
+    const BIRCH: &str = "minecraft:birch_sapling";
+    const LEAVES: &str = "minecraft:oak_leaves";
+    const STONE: &str = "minecraft:stone";
+    const STICK: &str = "minecraft:stick";
+    const BLOCKS: [&str; 4] = [OAK, BIRCH, LEAVES, STONE];
+
+    struct Plants(FakeHost);
+    impl Host for Plants {
+        fn backend(&self) -> Option<BackendRef<'_>> {
+            Some(BackendRef::of(self))
+        }
+    }
+    impl Backend for Plants {}
+    mod_api::impl_host_areas!(Plants, except(items, keys, tags));
+    mod_api::impl_backend_areas!(Plants, except(keys));
+    impl ItemsHost for Plants {
+        fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
+            self.0.item_key(id)
+        }
+    }
+    impl KeysBackend for Plants {
+        fn item_key_id(&self, key: ItemKey) -> String {
+            self.0.item_key_id(key)
+        }
+    }
+    impl KeysHost for Plants {
+        fn block_key(&self, id: &str) -> Option<BlockKey> {
+            BLOCKS
+                .iter()
+                .position(|name| *name == id)
+                .map(|i| block_key(i as u32))
+        }
+    }
+    impl TagsHost for Plants {
+        fn tags(&self) -> &dyn Tags {
+            self
+        }
+    }
+    impl Tags for Plants {
+        fn key(&self, id: &Identifier) -> Option<TagKey> {
+            self.0.tags().key(id)
+        }
+        fn blocks(&self, tag: TagKey) -> Option<Vec<BlockKey>> {
+            match self.0.tags().name(tag)?.to_string().as_str() {
+                "minecraft:saplings" => Some(vec![self.block_key(OAK)?, self.block_key(BIRCH)?]),
+                "minecraft:leaves" => Some(vec![self.block_key(LEAVES)?]),
+                _ => None,
+            }
+        }
+        fn is_in_tag(&self, item: ItemKey, _: TagKey) -> Option<bool> {
+            // A data pack changes the item tags independently of the block tags.
+            Some(item.id(self) == STONE)
+        }
+    }
+
+    #[test]
+    fn auto_drier_uses_block_recipe_order_and_skips_item_only_or_modified_inputs() {
+        let mut host = Plants(FakeHost::new());
+        host.0
+            .registries
+            .resolve_items(
+                [OAK, BIRCH, LEAVES, STONE, STICK].map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let input = |id| Kind::Vanilla(id).stack(&host, 4).unwrap();
+        for (first, second, slot, sticks) in [
+            (STONE, LEAVES, 1, 1),
+            (LEAVES, BIRCH, 1, 2),
+            (BIRCH, OAK, 1, 2),
+            (OAK, OAK, 0, 2),
+        ] {
+            let inputs = [Some(input(first)), Some(input(second))];
+            let plan = dry_plant(&host, &inputs).unwrap();
+            assert_eq!(plan.work_ticks, 12);
+            assert_eq!(
+                plan.consumed,
+                vec![(slot, inputs[slot].clone().unwrap(), 1)]
+            );
+            assert_eq!(
+                plan.outputs,
+                vec![Kind::Vanilla(STICK).stack(&host, sticks).unwrap()]
+            );
+        }
+        let mut named = input(OAK);
+        named
+            .set_components(Compound::from([(
+                "minecraft:custom_name".into(),
+                Tag::String("Saved tree".into()),
+            )]))
+            .unwrap();
+        assert!(dry_plant(&host, &[Some(named), Some(input(STONE))]).is_none());
+    }
 }
 
 #[cfg(test)]

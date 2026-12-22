@@ -129,12 +129,18 @@ impl Learning {
         path: &[Page],
         presentation: Presentation,
         language: Language,
+        chat_prefix: &str,
     ) -> bool {
         let free = self.free_for(host, player);
         let delayed = !free && self.option(host, player, Preference::Animation) == Some(true);
         match research::begin(host, player, topic, free, delayed, Some(item)) {
             Ok(research::Purchase::Started) => {}
             Ok(research::Purchase::GuideCancelled) => return false,
+            Ok(research::Purchase::InsufficientExperience) => {
+                let message = language.command_message("not-enough-xp");
+                let _ = player.tell(host, colored_label(&format!("{chat_prefix}{message}")));
+                return false;
+            }
             Ok(research::Purchase::UnlockCancelled) => {
                 if delayed && let Ok(id) = host.schedule_task(PROGRESS[0].0, 0) {
                     self.cancelled_previews.lock().unwrap().insert(id, (player, topic));
@@ -398,7 +404,7 @@ mod tests {
         actions: Vec<(String, serde_json::Value, i32)>,
         timers: Vec<u32>,
         sounds: usize,
-        messages: usize,
+        messages: Vec<String>,
         titles: Vec<(String, String)>,
         title_times: Vec<[i32; 3]>,
         pending_subtitle: Option<Text>,
@@ -512,8 +518,8 @@ mod tests {
             true
         }
 
-        fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, TextFormError> {
-            self.messages += 1;
+        fn player_tell(&mut self, _: PlayerRef, text: Text) -> Result<bool, TextFormError> {
+            self.messages.push(text.plain());
             Ok(true)
         }
 
@@ -613,7 +619,7 @@ mod tests {
             actions: vec![],
             timers: vec![],
             sounds: 0,
-            messages: 0,
+            messages: Vec::new(),
             titles: vec![],
             title_times: vec![],
             pending_subtitle: None,
@@ -630,6 +636,15 @@ mod tests {
         configure("[slimefun.grind_stone]\ncost = 8");
         assert!(research::begin(&mut host, player, topic, false, false, None).is_err());
         assert_eq!(host.state, (Compound::new(), 7));
+        assert!(!slimefun.guide.learning.start(
+            &mut host, player, topic, "GRIND_STONE", &[Page::Main],
+            Presentation::Book, Language::CHINESE, "[SF] ",
+        ));
+        assert_eq!(host.messages.pop().unwrap(), "[SF] 你没有足够的经验来解锁这个研究");
+        assert_eq!(host.state, (Compound::new(), 7));
+        assert_eq!(host.actions.len(), 1);
+        assert_eq!(host.actions.pop().unwrap().0, "slimefun:player_pre_research");
+        assert!(host.timers.is_empty());
         assert!(!super::super::unlocked(None, entry));
         assert!(!research::unlocked_persisted(None, topic));
         assert!(super::super::research_available(topic.id, Tickers::current(), None));
@@ -707,7 +722,7 @@ mod tests {
             actions: vec![],
             timers: vec![],
             sounds: 0,
-            messages: 0,
+            messages: Vec::new(),
             titles: vec![],
             title_times: vec![],
             pending_subtitle: None,
@@ -731,9 +746,9 @@ mod tests {
 
         let guide = crate::guide::Guide::default();
         host.state.1 = topic.cost + 3;
-        assert!(!guide.learning.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::ENGLISH));
+        assert!(!guide.learning.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::ENGLISH, "[SF] "));
         assert_eq!(host.timers, [5]);
-        assert_eq!(host.messages, 0);
+        assert!(host.messages.is_empty());
         let due = mod_api::ScheduledTaskEvent { owner: "slimefun", id: mod_api::TaskId(1), token: 0 };
         guide.scheduled_task(&mut host, &due);
         guide.scheduled_task(&mut host, &due);
@@ -767,7 +782,7 @@ mod tests {
             actions: vec![],
             timers: vec![],
             sounds: 0,
-            messages: 0,
+            messages: Vec::new(),
             titles: vec![],
             title_times: vec![],
             pending_subtitle: None,
@@ -778,12 +793,12 @@ mod tests {
         assert!(super::super::can_cheat(&host, player));
 
         let guide = Learning::default();
-        assert!(!guide.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::CHINESE));
+        assert!(!guide.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::CHINESE, "[SF] "));
         assert_eq!(host.state, (Compound::new(), topic.cost + 4));
         assert_eq!(host.journal.closed(), [(1, false)]);
 
         host.deny_experience_write = false;
-        assert!(!guide.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::CHINESE));
+        assert!(!guide.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::CHINESE, "[SF] "));
         assert_eq!(host.state.1, 4);
         for _ in 0..20 {
             assert!(guide.tick(&mut host, player, |_, _| Language::CHINESE).is_none());
@@ -796,7 +811,7 @@ mod tests {
         let config: toml::Table = "[researches]\nenable-fireworks = false".parse().unwrap();
         reopened.configure(config.get("researches"));
         reopened.resume(&host, player);
-        assert!(!reopened.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::CHINESE));
+        assert!(!reopened.start(&mut host, player, topic, "GRIND_STONE", &[Page::Main], Presentation::Book, Language::CHINESE, "[SF] "));
         for _ in 0..79 {
             assert!(reopened.tick(&mut host, player, |_, _| Language::CHINESE).is_none());
         }

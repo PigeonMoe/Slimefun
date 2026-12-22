@@ -995,7 +995,7 @@ impl Guide {
                 if !learned(host, player, topic)
                     && {
                         let language = self.player_language(host, player);
-                        !self.learning.start(host, player, topic, item, &path, presentation, language)
+                        !self.learning.start(host, player, topic, item, &path, presentation, language, &self.chat_prefix())
                     }
                 {
                     return;

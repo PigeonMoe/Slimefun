@@ -874,10 +874,10 @@ fn terminal<'a>(
 ) -> Option<Terminal<'a>> {
     let PlannedNode { pos, node, .. } = planned;
     let pos = *pos;
-    let block = host.block_entity(level, pos)?;
+    let block = planned.block?;
     // The queued handle is only an identity. Reloaded or replaced heads do not
     // inherit a pending transfer, even if they are the same type.
-    if Some(block) != planned.block || !node.accepts_block(host, level, pos) {
+    if host.block_entity(level, pos) != Some(block) || !node.accepts_block(host, level, pos) {
         return None;
     }
     let data = block_data(host, level, pos).filter(|data| data.id == node.id)?;
@@ -921,25 +921,31 @@ pub(super) struct Plan {
 pub(super) fn plan(
     host: &mut dyn ServerHost,
     level: LevelRef,
-    active: &BTreeMap<Position, (&Node, u32)>,
+    connected: &BTreeMap<Position, (&Node, u32)>,
+    cold_channels: &BTreeMap<Position, u8>,
     (inputs, outputs): (&[Position], &[Position]),
     world_uuid: u128,
 ) -> Plan {
     let mut input_map = PaperLocations::default();
     let mut input_channels = BTreeMap::new();
     for &pos in inputs {
-        let node = active[&pos].0;
+        let node = connected[&pos].0;
         if node.component != Component::CargoInput {
             continue;
         }
-        let channel = node.cargo_settings(host, level, pos).channel;
+        let cold = cold_channels.get(&pos);
+        let channel = cold
+            .copied()
+            .unwrap_or_else(|| node.cargo_settings(host, level, pos).channel);
         if channel >= 16 {
             continue;
         }
         // Paper builds a fresh location map from its persistent input set.
         // An unattached input still affects the fresh map's bucket order.
         input_map.insert(world_uuid, pos);
-        input_channels.insert(pos, (PlannedNode::at(host, level, pos, node), channel));
+        if cold.is_none() {
+            input_channels.insert(pos, (PlannedNode::at(host, level, pos, node), channel));
+        }
     }
     let inputs = input_map
         .iter()
@@ -947,17 +953,33 @@ pub(super) fn plan(
         .collect();
     let mut output_channels = BTreeMap::<u8, Vec<PlannedNode>>::new();
     for &pos in outputs {
-        let node = active[&pos].0;
+        let node = connected[&pos].0;
         if !matches!(node.component, Component::CargoOutput { .. }) {
             continue;
         }
-        let channel = node.cargo_settings(host, level, pos).channel;
-        output_channels
-            .entry(channel)
-            .or_default()
-            .push(PlannedNode::at(host, level, pos, node));
+        // CargoNet groups all known outputs by frequency first. Its task advances
+        // the cursor even when getAttachedBlock later skips an unloaded head.
+        let (channel, planned) = if let Some(&channel) = cold_channels.get(&pos) {
+            (
+                channel,
+                PlannedNode {
+                    pos,
+                    block: None,
+                    node: node.clone(),
+                },
+            )
+        } else {
+            (
+                node.cargo_settings(host, level, pos).channel,
+                PlannedNode::at(host, level, pos, node),
+            )
+        };
+        output_channels.entry(channel).or_default().push(planned);
     }
-    Plan { inputs, outputs: output_channels }
+    Plan {
+        inputs,
+        outputs: output_channels,
+    }
 }
 
 pub(super) fn submit(
@@ -1629,7 +1651,7 @@ mod tests {
         host.level.block_entity(input.inventory).with_items(4);
 
         networks.begin_tick(Some(10));
-        let plan = plan(&mut host, level, &active, positions, 0);
+        let plan = plan(&mut host, level, &active, &BTreeMap::new(), positions, 0);
         networks.cargo_dispatches.insert(
             dimension.into(),
             vec![CargoDispatch {
@@ -1782,6 +1804,134 @@ mod tests {
         });
         assert!(!replaced.contains_key(&middle));
         assert!(attached(&mut graph, &replaced).is_empty());
+    }
+
+    #[test]
+    fn cold_cargo_terminals_keep_their_channel_and_turn_without_moving_items() {
+        use crate::network_runtime::network_saved_nodes::cargo_member;
+        let (mut host, item, input, mut outputs) = round_robin_fixture();
+        let level = host.level.level();
+        let root = [14, 70, 0];
+        let cold_input = [16, 70, 0];
+        let cold_output = [17, 70, 0];
+        let other = [18, 70, 0];
+        let first = outputs[0].as_ref().unwrap().pos;
+        let last = outputs[2].as_ref().unwrap().pos;
+        let device = |id| imported(id, &toml::Table::new()).unwrap();
+        let nodes = Nodes::from([
+            (root, device("CARGO_MANAGER").0),
+            (input.pos, device("CARGO_NODE_INPUT").0),
+            (first, device("CARGO_NODE_OUTPUT").0),
+            (last, device("CARGO_NODE_OUTPUT").0),
+            (cold_input, device("CARGO_NODE_INPUT").0),
+            (cold_output, device("CARGO_NODE_OUTPUT_ADVANCED").0),
+            (other, device("CARGO_NODE_OUTPUT").0),
+        ]);
+        let live: BTreeMap<_, _> = [root, input.pos, first, last]
+            .map(|pos| (pos, (&nodes[&pos], 0)))
+            .into_iter()
+            .collect();
+        let saved = |pos: Position, channel| {
+            let mut marker = device(&nodes[&pos].id).1;
+            marker.cargo.as_mut().unwrap().channel = channel;
+            Some(SavedBlock {
+                block: "minecraft:player_wall_head".into(),
+                attachment: Some((NETWORK_STATE.codec.as_ref().unwrap().encode)(&marker).unwrap()),
+            })
+        };
+        let loaded = |pos: Position| pos[0] < 16;
+        let mut cache = SavedNetworkNodes::default();
+        let mut connected = live.clone();
+        let cold = cache.connect(&nodes, &mut connected, 3, cargo_member, loaded, |pos| {
+            Ok(saved(pos, if pos == other { 7 } else { 0 }))
+        });
+        assert_eq!(
+            cold,
+            BTreeMap::from([(cold_input, 0), (cold_output, 0), (other, 7)])
+        );
+        let mut cached = live.clone();
+        assert_eq!(
+            cache.connect(&nodes, &mut cached, 0, cargo_member, loaded, |_| panic!()),
+            cold
+        );
+        let mut graph = Discovery::default();
+        let groups = graph.discover(&cached, 500, |_| true);
+        let members = &groups[0].2;
+        assert_eq!(
+            graph.ordered_members(root, Order::CargoInput, members),
+            [cold_input]
+        );
+        assert_eq!(
+            graph
+                .ordered_members(root, Order::CargoOutput, members)
+                .len(),
+            2
+        );
+        assert!(!graph.cargo_due(root, 1));
+        assert!(graph.cargo_due(root, 1));
+
+        // Freeze a known Paper order. Removing the unloaded middle output would
+        // move cursor 2 past the list and deliver to the first chest instead.
+        let plan = plan(
+            &mut host,
+            level,
+            &cached,
+            &cold,
+            (&[input.pos, cold_input], &[first, cold_output, other, last]),
+            0,
+        );
+        assert_eq!(plan.inputs.len(), 1);
+        assert_eq!(plan.inputs[0].0.pos, input.pos);
+        assert_eq!(plan.outputs[&7][0].pos, other);
+        let planned = &plan.outputs[&0];
+        assert_eq!(planned.len(), 3);
+        assert_eq!(planned[1].pos, cold_output);
+        assert!(planned[1].block.is_none());
+        host.level.block_entity(cold_output);
+        let networks = Mutex::new(Networks::default());
+        assert!(terminal(&mut host, level, &planned[1], &networks, ("world", root)).is_none());
+        let destinations: Vec<_> = planned
+            .iter()
+            .zip(&mut outputs)
+            .map(|(node, output)| node.block.and_then(|_| output.take()))
+            .collect();
+        host.level
+            .block_entity(input.inventory)
+            .items
+            .as_mut()
+            .unwrap()
+            .slots[0] = Some(ItemStack::of(item));
+        assert_eq!(
+            route(&mut host, level, &input, &destinations, 2, |_, _, _, _| {
+                true
+            }),
+            Some(0)
+        );
+        assert_eq!(cargo_test_count(&host, first), 0);
+        assert_eq!(cargo_test_count(&host, last), 1);
+
+        // A live menu edit and a replacement invalidate the previous cold witness.
+        assert!(
+            cache
+                .connect(&nodes, &mut cached, 0, cargo_member, |_| true, |_| panic!())
+                .is_empty()
+        );
+        let mut changed = live.clone();
+        let next = cache.connect(&nodes, &mut changed, 3, cargo_member, loaded, |pos| {
+            Ok(saved(pos, 9))
+        });
+        assert_eq!(next[&cold_output], 9);
+        cache.forget_column([1, 0]);
+        let mut replaced = live;
+        let current = cache.connect(&nodes, &mut replaced, 3, cargo_member, loaded, |pos| {
+            if pos == cold_output {
+                Ok(saved(cold_input, 7))
+            } else {
+                Ok(None)
+            }
+        });
+        assert!(current.is_empty());
+        assert!(!replaced.contains_key(&cold_output));
     }
 
     #[test]

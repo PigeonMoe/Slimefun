@@ -133,6 +133,7 @@ pub(crate) fn lore(id: &str) -> Option<Tag> {
 }
 
 pub(crate) fn measure(
+    guide: &crate::guide::Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
@@ -145,25 +146,15 @@ pub(crate) fn measure(
     let Some((stored, capacity)) = network_runtime::energy_buffer(host, level, pos) else {
         return false;
     };
-    let color = |value: String, shade: &str| {
-        let mut result = Text::literal(value);
-        result.style.color = Some(shade.to_owned());
-        result
-    };
+    let language = guide.player_language(host, player);
+    let amount = |value: u32| format!("{} J", network_runtime::compact_energy(u64::from(value)));
+    let message = language
+        .command_message("multimeter")
+        .replace("%stored%", &amount(stored))
+        .replace("%capacity%", &amount(capacity));
+    // Paper displays the meter between blank lines without the chat prefix.
     let _ = player.tell(host, Text::literal(""));
-    let _ = player.tell(
-        host,
-        color("Stored Energy: ".into(), "aqua")
-            .append(color(
-                format!("{} J", network_runtime::compact_energy(u64::from(stored))),
-                "dark_aqua",
-            ))
-            .append(color(" / ".into(), "aqua"))
-            .append(color(
-                format!("{} J", network_runtime::compact_energy(u64::from(capacity))),
-                "dark_aqua",
-            )),
-    );
+    let _ = player.tell(host, crate::hologram_projector::colored_label(&message));
     let _ = player.tell(host, Text::literal(""));
     true
 }

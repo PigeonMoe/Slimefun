@@ -386,9 +386,9 @@ fn allowed_contents(host: &dyn Host, stack: &ItemStack) -> bool {
     {
         return false;
     }
-    item_id(stack).is_none_or(|id| {
-        tier(&id).is_none() && !matches!(id.as_str(), "RESTORED_BACKPACK" | "ENDER_BACKPACK")
-    })
+    // Paper rejects SlimefunBackpack instances. EnderBackpack is a portable
+    // Ender Chest opener with no backpack inventory of its own.
+    item_id(stack).is_none_or(|id| tier(&id).is_none() && id != RESTORED_BACKPACK.id())
 }
 
 fn append_literal(value: &Tag, output: &mut String, depth: u8) -> Option<()> {
@@ -457,7 +457,7 @@ fn binding(stack: &ItemStack) -> Result<Binding, &'static str> {
     found.ok_or("The backpack has no ID lore.")
 }
 
-fn backpack_item(host: &dyn Host, stack: &ItemStack) -> Result<(Binding, u32), &'static str> {
+fn backpack_data(host: &dyn Host, stack: &ItemStack) -> Result<(Binding, u32), &'static str> {
     if stack.item().id(host) != "minecraft:player_head" {
         return Err("Hold a numbered Slimefun backpack.");
     }
@@ -466,10 +466,27 @@ fn backpack_item(host: &dyn Host, stack: &ItemStack) -> Result<(Binding, u32), &
         .and_then(tier)
         .map(|(size, _)| size)
         .ok_or("Hold a numbered Slimefun backpack.")?;
+    Ok((binding(stack)?, capacity))
+}
+
+fn backpack_item(host: &dyn Host, stack: &ItemStack) -> Result<(Binding, u32), &'static str> {
     if stack.count() != 1 {
         return Err("Backpacks must be held one at a time.");
     }
-    Ok((binding(stack)?, capacity))
+    backpack_data(host, stack)
+}
+
+fn upgrade_source(
+    host: &dyn Host,
+    stack: &ItemStack,
+) -> Result<Option<(BackpackId, u32)>, &'static str> {
+    // The crafting grid and Auto-Crafter supply the original stack when
+    // paying for one ingredient. Only blank shells may be split safely.
+    match backpack_data(host, stack)? {
+        (Binding::Blank, _) => Ok(None),
+        (Binding::Named(id), size) if stack.count() == 1 => Ok(Some((id, size))),
+        (Binding::Named(_), _) => Err("Separate numbered backpacks before upgrading them."),
+    }
 }
 
 fn held_id(host: &dyn Host, stack: &ItemStack) -> Result<(BackpackId, u32), &'static str> {
@@ -1099,25 +1116,67 @@ fn initialize_held(
     })
 }
 
+// A numbered output must fit as a separate item even when a blank template
+// could have stacked. For newly allocated records there are no open views.
+// Paper closes all views of the same PlayerBackpack on upgrade. The engine
+// returns cursor items on close, so only the caller that committed the
+// inventory and output transaction may finish this operation.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct NumberedCraft {
+    views: Vec<(u128, i32, mod_api::MenuRef)>,
+}
+
+impl NumberedCraft {
+    fn capture(host: &dyn ServerHost, id: BackpackId, generation: Option<u128>) -> Self {
+        let candidates: Vec<_> = VIEWERS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, view)| view.id == id && view.generation == generation)
+            .map(|(&viewer, view)| (viewer, view.window))
+            .collect();
+        // Release the viewer lock before calling the host. Window numbers
+        // can be reused, so retain the actual menu generation as well.
+        let views = candidates
+            .into_iter()
+            .filter_map(|(uuid, window)| Some((uuid, window, host.menu(uuid, window)?)))
+            .collect();
+        Self { views }
+    }
+
+    pub(crate) fn complete(self, host: &mut dyn ServerHost) {
+        for (uuid, window, menu) in self.views {
+            if host.menu(uuid, window) == Some(menu) {
+                host.close_menu(uuid);
+            }
+        }
+    }
+}
+
 fn upgrade_bound(
     host: &mut dyn ServerHost,
     tx: &Transaction,
     id: BackpackId,
     old_size: u32,
     size: u32,
-) -> Result<(), String> {
+) -> Result<NumberedCraft, String> {
     if !valid_size(size) || size < old_size {
         return Err("A backpack upgrade cannot shrink its capacity.".into());
     }
     require_unfrozen_owner(host, id.owner)?;
     let mut record =
         live_bag(host, id, old_size)?.ok_or("Restore this Paper backpack before upgrading it.")?;
-    if size == old_size {
-        return Ok(());
+    let generation = crate::pm_profile::committed_generation(host, id.owner)?;
+    let upgrade = NumberedCraft::capture(host, id, generation);
+    if !upgrade.views.is_empty() && host.transaction_depth(tx) != Some(0) {
+        return Err("A viewed backpack cannot be upgraded inside another transaction.".into());
     }
-    record.size = size;
-    let saved = record.to_nbt(host)?;
-    GlobalBackpacks.save(host, tx, id, saved)
+    if size != old_size {
+        record.size = size;
+        let saved = record.to_nbt(host)?;
+        GlobalBackpacks.save(host, tx, id, saved)?;
+    }
+    Ok(upgrade)
 }
 
 pub(crate) fn prepare_craft(
@@ -1126,32 +1185,32 @@ pub(crate) fn prepare_craft(
     player: PlayerRef,
     slots: &[Option<ItemStack>; 9],
     output: &mut ItemStack,
-) -> Result<(), String> {
+) -> Result<Option<NumberedCraft>, String> {
     let Some((size, _)) = item_id(output).as_deref().and_then(tier) else {
-        return Ok(());
+        return Ok(None);
     };
     let input = slots
         .iter()
         .flatten()
         .find(|item| item_id(item).as_deref().and_then(tier).is_some());
-    let source = input.map(binding).transpose()?;
-    let id = match source {
-        Some(Binding::Named(_)) => {
-            let previous = input.expect("a named binding was read from a backpack");
-            let (id, old_size) = held_id(host, previous)?;
-            upgrade_bound(host, tx, id, old_size, size)?;
-            id
-        }
-        Some(Binding::Blank) | None => {
-            let reserved = archived_max(host, player.uuid())?;
-            create_record(host, tx, player.uuid(), size, reserved)?
-        }
+    let source = input
+        .map(|stack| upgrade_source(host, stack))
+        .transpose()?
+        .flatten();
+    let (id, craft) = if let Some((id, old_size)) = source {
+        (id, upgrade_bound(host, tx, id, old_size, size)?)
+    } else {
+        let reserved = archived_max(host, player.uuid())?;
+        (
+            create_record(host, tx, player.uuid(), size, reserved)?,
+            NumberedCraft { views: Vec::new() },
+        )
     };
     assign_item_id(output, id)?;
     if let Some(source) = input {
         carry_soulbound(source, output)?;
     }
-    Ok(())
+    Ok(Some(craft))
 }
 
 pub(crate) fn prepare_automated_craft<'a>(
@@ -1159,20 +1218,23 @@ pub(crate) fn prepare_automated_craft<'a>(
     tx: &Transaction,
     mut inputs: impl Iterator<Item = &'a ItemStack>,
     output: &mut ItemStack,
-) -> Result<(), String> {
+) -> Result<Option<NumberedCraft>, String> {
     let Some((size, _)) = item_id(output).as_deref().and_then(tier) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(source) = inputs.find(|stack| item_id(stack).as_deref().and_then(tier).is_some())
     else {
-        return Ok(());
+        return Ok(None);
     };
-    if let (Binding::Named(id), old_size) = backpack_item(host, source)? {
-        upgrade_bound(host, tx, id, old_size, size)?;
+    let upgrade = if let Some((id, old_size)) = upgrade_source(host, source)? {
+        let upgrade = upgrade_bound(host, tx, id, old_size, size)?;
         assign_item_id(output, id)?;
-    }
+        Some(upgrade)
+    } else {
+        None
+    };
     carry_soulbound(source, output)?;
-    Ok(())
+    Ok(upgrade)
 }
 
 const SOULBOUND_KEY: &str = "slimefun:soulbound";
@@ -1193,12 +1255,7 @@ fn soulbound_marker(source: &ItemStack) -> Option<Tag> {
         .as_nbt()
         .get(&"minecraft:lore".into())
         .is_some_and(|lore| {
-            let Tag::List(lines) = lore else { return false };
-            lines.iter().any(|line| {
-                let mut literal = String::new();
-                append_literal(line, &mut literal, 0).is_some()
-                    && matches!(literal.as_str(), "Soulbound" | "§7Soulbound")
-            })
+            matches!(lore, Tag::List(lines) if lines.iter().any(crate::soulbound_rune::is_soulbound_lore))
         });
     has_lore.then_some(Tag::Byte(1))
 }
@@ -2262,6 +2319,204 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_closes_only_original_views_after_the_inventory_commit() {
+        use mod_api::{
+            __private::game::menu_ref, BackendMutRef, BackendRef, MenuRef, TransactionSeal,
+            prelude::ModStateServerHost,
+        };
+        // VIEWERS belongs to one server. Other tests run independent hosts
+        // with the same Paper UUIDs and no native menu implementation.
+        const CHILD: &str = "SLIMEFUN_BACKPACK_VIEW_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backpacks::tests::upgrading_closes_only_original_views_after_the_inventory_commit",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && log.contains("1 passed"),
+                "{log}{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        struct Menus {
+            game: FakeHost,
+            open: BTreeMap<u128, MenuRef>,
+            closed: Vec<u128>,
+        }
+        impl Host for Menus {
+            fn backend(&self) -> Option<BackendRef<'_>> {
+                self.game.backend()
+            }
+        }
+        impl ServerHost for Menus {
+            fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
+                self.game.backend_mut()
+            }
+        }
+        mod_api::impl_host_areas!(Menus, except(mod_state));
+        impl mod_api::prelude::ModStateHost for Menus {
+            fn attachments(&mut self) -> &mut dyn mod_api::AttachmentStore {
+                &mut self.game.attachments
+            }
+        }
+        mod_api::impl_server_host_areas!(Menus, except(menus, mod_state, players));
+        impl mod_api::prelude::PlayersServerHost for Menus {
+            fn player_transfer_profile_generation(
+                &self,
+                _: u128,
+                _: &Identifier,
+            ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
+                Ok(None)
+            }
+            fn player_frozen_handover(&self, _: u128) -> Option<u128> {
+                None
+            }
+        }
+        impl ModStateServerHost for Menus {
+            fn transaction_open(&mut self) -> TransactionSeal {
+                self.game.transaction_open()
+            }
+            fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
+                self.game.transaction_close(seal, commit)
+            }
+            fn transaction_depth(&self, tx: &Transaction) -> Option<u32> {
+                self.game.transaction_depth(tx)
+            }
+        }
+        impl mod_api::prelude::MenusServerHost for Menus {
+            fn menu(&self, uuid: u128, window: i32) -> Option<MenuRef> {
+                self.open.get(&uuid).filter(|_| window == 42).copied()
+            }
+            fn close_menu(&mut self, uuid: u128) {
+                assert!(self.game.transaction_current().is_none());
+                self.open.remove(&uuid).unwrap();
+                self.closed.push(uuid);
+                VIEWERS.lock().unwrap().remove(&uuid);
+            }
+        }
+        let mut host = Menus {
+            game: fixture(),
+            open: BTreeMap::new(),
+            closed: Vec::new(),
+        };
+        let record = Backpack {
+            size: 9,
+            slots: BTreeMap::new(),
+            paper: true,
+        };
+        let data = record.to_nbt(&host).unwrap();
+        host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, data))
+            .unwrap();
+        let base = OpenBackpack {
+            id: ID,
+            window: 42,
+            generation: None,
+        };
+        let viewers = [
+            (701, base),
+            (702, base),
+            (
+                703,
+                OpenBackpack {
+                    id: BackpackId { number: 4, ..ID },
+                    ..base
+                },
+            ),
+            (
+                704,
+                OpenBackpack {
+                    generation: Some(8),
+                    ..base
+                },
+            ),
+            (
+                705,
+                OpenBackpack {
+                    id: BackpackId {
+                        owner: RECIPIENT,
+                        ..ID
+                    },
+                    ..base
+                },
+            ),
+        ];
+        for (uuid, view) in viewers {
+            host.game.join(uuid, uuid as u32);
+            let player = (&host.game as &dyn Host).player(uuid).unwrap();
+            host.open.insert(uuid, menu_ref(player, view.window, 1));
+            VIEWERS.lock().unwrap().insert(uuid, view);
+        }
+        let failed = host.transaction(|host, tx| {
+            let upgrade = upgrade_bound(host, tx, ID, 9, 18)?;
+            assert_eq!(upgrade.views.len(), 2);
+            Err::<(), String>("output rejected".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(load_bag(&mut host, ID).unwrap(), Some(record));
+        assert_eq!(host.open.len(), 5);
+        assert!(host.closed.is_empty());
+        let upgrade = host
+            .transaction(|host, tx| upgrade_bound(host, tx, ID, 9, 18))
+            .unwrap();
+        assert!(host.closed.is_empty());
+        let player = (&host.game as &dyn Host).player(702).unwrap();
+        host.open.insert(702, menu_ref(player, 42, 2));
+        upgrade.complete(&mut host);
+        assert_eq!(host.closed, [701]);
+        assert_eq!(host.open.len(), 4);
+    }
+
+    #[test]
+    fn auto_crafting_splits_only_blank_stacks_and_retains_numbered_contents() {
+        let mut host = fixture();
+        let blank = SMALL_BACKPACK.stack(&host, 2).unwrap();
+        assert!(backpack_item(&host, &blank).is_err());
+        let mut output = MEDIUM_BACKPACK.stack(&host, 1).unwrap();
+        let empty = host.attachments.to_nbt();
+        host.transaction(|host, tx| {
+            prepare_automated_craft(host, tx, [&blank].into_iter(), &mut output)
+        })
+        .unwrap();
+        assert_eq!(binding(&output), Ok(Binding::Blank));
+        assert_eq!(host.attachments.to_nbt(), empty);
+
+        let gem = material(&host, "minecraft:diamond", 3);
+        host.transaction(|host, tx| {
+            bind_paper(host, tx, &GlobalBackpacks, ID, Some(9), |_, _, _| {
+                Ok(Backpack {
+                    size: 9,
+                    slots: BTreeMap::from([(8, gem.clone())]),
+                    paper: true,
+                })
+            })
+        })
+        .unwrap();
+        let mut numbered = bag(&host, "SMALL_BACKPACK", tagged_lines());
+        numbered.set_count(2).unwrap();
+        let saved = host.attachments.to_nbt();
+        let failed = host.transaction(|host, tx| {
+            prepare_automated_craft(host, tx, [&numbered].into_iter(), &mut output)
+        });
+        assert!(failed.is_err());
+        assert_eq!(host.attachments.to_nbt(), saved);
+        assert_eq!(binding(&output), Ok(Binding::Blank));
+
+        numbered.set_count(1).unwrap();
+        host.transaction(|host, tx| {
+            prepare_automated_craft(host, tx, [&numbered].into_iter(), &mut output)
+        })
+        .unwrap();
+        assert_eq!(held_id(&host, &output), Ok((ID, 18)));
+        assert_eq!(live_bag(&mut host, ID, 18).unwrap().unwrap().slots[&8], gem);
+    }
+
+    #[test]
     fn ordinary_upgrade_keeps_the_previous_uuid_slots_and_soulbound_marker() {
         let mut host = fixture();
         host.join(RECIPIENT, 7);
@@ -2405,6 +2660,27 @@ mod tests {
     }
 
     #[test]
+    fn backpack_upgrades_carry_only_papers_exact_legacy_soulbound_marker() {
+        let host = fixture();
+        for (line, bound) in [
+            (string("Soulbound"), false),
+            (text("Soulbound", "red", false), false),
+            (text("Soulbound", "gray", true), false),
+            (text("Soulbound", "gray", false), true),
+            (string("§7Soulbound"), true),
+        ] {
+            let mut lore = tagged_lines();
+            lore.push(line);
+            let source = bag(&host, "SMALL_BACKPACK", lore);
+            assert_eq!(keep_on_death(&host, &source), bound);
+            let mut output = MEDIUM_BACKPACK.stack(&host, 1).unwrap();
+            carry_soulbound(&source, &mut output).unwrap();
+            assert_eq!(soulbound_marker(&output), bound.then_some(Tag::Byte(1)));
+            assert_eq!(keep_on_death(&host, &output), bound);
+        }
+    }
+
+    #[test]
     fn paper_bound_backpacks_keep_the_original_identity_and_recognize_legacy_runes() {
         let mut host = fixture();
         let bound = bag(&host, "BOUND_BACKPACK", tagged_lines());
@@ -2491,6 +2767,57 @@ mod tests {
     }
 
     #[test]
+    fn ender_chest_openers_survive_paper_and_sync_while_nested_inventories_are_rejected() {
+        let mut host = fixture();
+        let ender = special::ENDER_BACKPACK.stack(&host, 1).unwrap();
+        let diamond = material(&host, "minecraft:diamond", 3);
+        let snapshot = |host: &dyn Host, second: &ItemStack| {
+            let contents: [&[u8]; 9] = [b"gem", b"", b"", b"", b"", b"", b"", b"", b"head"];
+            stage_snapshot_bag(host, ID.number, contents.into_iter(), |bytes| match bytes {
+                b"gem" => Some(diamond.clone()),
+                b"head" => Some(second.clone()),
+                _ => None,
+            })
+        };
+        let staged = snapshot(&host, &ender).unwrap();
+        let mut imported = Backpack::from_nbt(&host, &staged).unwrap();
+        assert!(!imported.paper);
+        assert_eq!(imported.slots[&0], diamond);
+        assert_eq!(imported.slots[&8], ender);
+        for invalid in [
+            SMALL_BACKPACK.stack(&host, 1).unwrap(),
+            COOLER.stack(&host, 1).unwrap(),
+            special::BOUND_BACKPACK.stack(&host, 1).unwrap(),
+            RESTORED_BACKPACK.stack(&host, 1).unwrap(),
+            material(&host, "minecraft:red_shulker_box", 1),
+        ] {
+            assert!(snapshot(&host, &invalid).is_err());
+            let failed = host.transaction(|host, tx| {
+                bind_paper(host, tx, &GlobalBackpacks, ID, Some(9), |_, _, _| {
+                    Ok(Backpack {
+                        size: 9,
+                        slots: BTreeMap::from([(0, diamond.clone()), (8, invalid)]),
+                        paper: true,
+                    })
+                })
+            });
+            assert!(failed.is_err());
+            assert!(GlobalBackpacks.load(&mut host, ID).unwrap().is_none());
+        }
+        imported.paper = true;
+        host.transaction(|host, tx| {
+            bind_paper(host, tx, &GlobalBackpacks, ID, Some(9), |_, _, _| {
+                Ok(imported)
+            })
+        })
+        .unwrap();
+        host.attachments = mod_api::Attachments::from_nbt(host.attachments.to_nbt());
+        let record = live_bag(&mut host, ID, 9).unwrap().unwrap();
+        assert!(record.paper);
+        assert_eq!(record.slots, BTreeMap::from([(0, diamond), (8, ender)]));
+    }
+
+    #[test]
     fn transferred_bag_uses_the_origins_canonical_slots_and_retries_cannot_refill() {
         let mut host = fixture();
         let held = bag(&host, "SMALL_BACKPACK", tagged_lines());
@@ -2573,6 +2900,7 @@ mod tests {
             .contains("owner")
         );
         let boxed = material(&host, "minecraft:red_shulker_box", 1);
+        let ender = special::ENDER_BACKPACK.stack(&host, 1).unwrap();
         host.transaction(|host, tx| {
             assert_eq!(
                 transferred.insert(host, tx, 1, &ItemResource::of(&boxed), 1),
@@ -2581,6 +2909,10 @@ mod tests {
             assert_eq!(
                 transferred.insert(host, tx, 1, &ItemResource::of(&held), 1),
                 0
+            );
+            assert_eq!(
+                transferred.insert(host, tx, 1, &ItemResource::of(&ender), 1),
+                1
             );
             assert_eq!(
                 transferred.extract(host, tx, 8, &ItemResource::of(&diamond), 2),
@@ -2601,6 +2933,10 @@ mod tests {
             Ok(Restored::AlreadyInstalled)
         );
         assert_eq!(transferred.amount(&mut host, 8), 0);
+        assert_eq!(
+            live_bag(&mut host, ID, 9).unwrap().unwrap().slots[&1],
+            ender
+        );
     }
 
     #[test]

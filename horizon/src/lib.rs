@@ -928,7 +928,20 @@ impl Hooks for Slimefun {
         {
             return Some(InteractionResult::Consume);
         }
-        if let Some(result) = nether_goo::interact(host, event)
+        // Paper's IronGolemListener checks the clicked hand before vanilla
+        // can consume the ingot. Consume also stops the entity's own handler.
+        if event.kind == "minecraft:iron_golem"
+            && event.stack.is_some_and(|stack| {
+                stack.item().id(host) == "minecraft:iron_ingot"
+                    && guide::blocks_vanilla_station(stack)
+            })
+        {
+            if let Some(player) = host.players().acting_player() {
+                self.guide.tell_use_message(host, player, "no-iron-golem-heal");
+            }
+            return Some(InteractionResult::Consume);
+        }
+        if let Some(result) = nether_goo::interact(&self.guide, host, event)
             .or_else(|| zombie_pills::interact(host, event))
             .or_else(|| villager_rune::interact(host, event, &self.rolls))
         {
@@ -1080,9 +1093,10 @@ impl Hooks for Slimefun {
             event.carried
         };
         if offered.is_some_and(guide::blocks_vanilla_station) {
-            let mut notice = Text::literal("You cannot use Slimefun items in a brewing stand!");
-            notice.style.color = Some("dark_red".into());
-            *event.notice = Some(notice);
+            let language = event.player.and_then(|uuid| host.player(uuid))
+                .map(|player| self.guide.player_language(host, player))
+                .unwrap_or(guide::Language::ENGLISH);
+            *event.notice = Some(self.guide.prefixed_message(language.command_message("brewing_stand.not-working")));
             Flow::Cancel
         } else {
             Flow::Continue
@@ -1814,7 +1828,7 @@ impl Hooks for Slimefun {
                 *event.cancellation_result = InteractionResult::Fail;
                 return Flow::Cancel;
             }
-            if self.ore_tools.seek(host, player, event.click.hand, held, &self.rolls)
+            if self.ore_tools.seek(&self.guide, host, player, event.click.hand, held, &self.rolls)
                 || medical::use_supply(host, player, event.click.hand, held)
                 || magic_eye::use_held(host, player, held)
                 || knowledge_tome::use_held(host, player, event.click.hand, held, &self.guide)
@@ -1847,7 +1861,7 @@ impl Hooks for Slimefun {
             && *event.use_item != TriState::False
             && let Some(held) = event.click.stack
             && let Some(level) = target_level
-            && energy_gadgets::measure(host, player, level, event.click.pos, held)
+            && energy_gadgets::measure(&self.guide, host, player, level, event.click.pos, held)
         {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
@@ -1865,7 +1879,7 @@ impl Hooks for Slimefun {
         if *event.use_item != TriState::False
             && event.click.stack.is_some()
             && let Some(level) = player.entity().level(host)
-            && tape_measure::use_at(host, player, level, event.click.hand, event.click.pos)
+            && tape_measure::use_at(&self.guide, host, player, level, event.click.hand, event.click.pos)
         {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
@@ -2043,7 +2057,7 @@ impl Hooks for Slimefun {
             )
             || self.use_multi_tool(host, player, event.click.hand, event.click.stack, None)
             || self.grapple.use_held(host, player, event.click.hand, event.click.stack)
-            || self.ore_tools.seek(host, player, event.click.hand, event.click.stack, &self.rolls)
+            || self.ore_tools.seek(&self.guide, host, player, event.click.hand, event.click.stack, &self.rolls)
             || jet_boots::STEEL_THRUSTER.matches(host, event.click.stack)
             || items::unplaceable_component(host, event.click.stack)
             || item_clicks::cancel_flask_or_cream_use(host, player, event.click.hand, event.click.stack, None)
@@ -2584,7 +2598,7 @@ impl Hooks for Slimefun {
             let jerky_saturation = self.settings.lock().unwrap().jerky_saturation;
             thermal_machines::finish_eating_jerky(host, event, jerky_saturation);
             medical::finish(host, event);
-            self.snacks.finish(host, event, &self.rolls);
+            self.snacks.finish(&self.guide, host, event, &self.rolls);
         }
     }
 
@@ -2675,7 +2689,7 @@ impl Hooks for Slimefun {
 
     fn player_tick_post(&self, host: HostSide<'_>, event: &mut mod_api::PlayerTickPostEvent) {
         if let HostSide::Server(host) = host {
-            self.radiation.player_tick(host, event.player);
+            self.radiation.player_tick(&self.guide, host, event.player);
             self.guide.tick(host, event.player);
         }
     }
@@ -2733,8 +2747,7 @@ impl Hooks for Slimefun {
             }
             self.magnets
                 .tick(host, event.level, &self.guide.item_permissions);
-            self.bee_wings
-                .tick(host, event.level, &self.guide.item_permissions);
+            self.bee_wings.tick(host, event.level, &self.guide);
             self.transport.tick(&self.networks, host, event.level);
             self.elevators.tick(host, event.level);
         }
@@ -3523,6 +3536,7 @@ mod tests {
         game.registries
             .resolve_items(
                 [
+                    "minecraft:iron_ingot", "minecraft:gold_ingot",
                     "minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(),
                     items::OUTPUT_CHEST.material(), energy_gadgets::MULTIMETER.material(),
                     items::COPPER_WIRE.material(), medical::HEAVY_CREAM.material(),
@@ -3628,6 +3642,50 @@ mod tests {
     }
 
     #[test]
+    fn golem_healing_and_piglin_barter_keep_alloys_in_either_hand_but_allow_vanilla() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let slimefun = Slimefun::default();
+        slimefun.guide.configure_languages(Some(&toml::from_str(
+            "language = 'zh-CN'\nauto-detect-language = false\nchat-prefix = '[SF] '"
+        ).unwrap()));
+        let mut host = click_world();
+        host.game.players.acting = Some(1);
+        host.game.players.get_mut(1).unwrap().persistent_data.insert(
+            "PlayerPersisted".into(),
+            mod_api::Tag::compound([
+                ("slimefun:steel", mod_api::Tag::Byte(1)),
+                ("slimefun:gold_carats", mod_api::Tag::Byte(1)),
+            ]),
+        );
+        for (kind, ingredient, notice) in [
+            ("minecraft:iron_golem", items::STEEL_INGOT, "铁傀儡"),
+            ("minecraft:piglin", items::GOLD_6K, "猪灵"),
+        ] {
+            let alloy = ingredient.stack(&host, 3).unwrap();
+            let vanilla = items::Kind::Vanilla(ingredient.material()).stack(&host, 3).unwrap();
+            for hand in [Hand::Main, Hand::Off] {
+                for (stack, expected) in [
+                    (None, None),
+                    (Some(&vanilla), None),
+                    (Some(&alloy), Some(InteractionResult::Consume)),
+                ] {
+                    let answer = slimefun.entity_interact(HostSide::Server(&mut host),
+                        &mut mod_api::EntityInteractEvent {
+                            dimension: "minecraft:overworld", entity: 2, kind, hand, stack,
+                        });
+                    assert_eq!(answer, expected);
+                    if expected.is_some() {
+                        let message = host.handler_messages.pop().unwrap().plain();
+                        assert!(message.starts_with("[SF] ") && message.contains(notice), "{message}");
+                    }
+                    assert!(host.handler_messages.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn adventure_auto_crafters_respect_the_hand_block_veto_and_machine_permission() {
         use TriState::{Default, False};
         mod_api::__private::initialize().unwrap();
@@ -3705,12 +3763,12 @@ mod tests {
             );
             assert_eq!(answer, (Flow::Cancel, InteractionResult::Consume));
         };
-        let control = |host: &mut Fixture, window, button| {
+        let control = |host: &mut Fixture, window, button, mode| {
             auto_crafter::clicked(&slimefun.guide, host, &mod_api::MenuClickedEvent {
-                uuid: 1, slot: 49, button, mode: 0, window,
+                uuid: 1, slot: 49, button, mode, window,
             });
         };
-        let confirm = |host: &mut Fixture, window| control(host, window, 0);
+        let confirm = |host: &mut Fixture, window| control(host, window, 0, 0);
         // An initial veto never installs a viewer. A second veto can come
         // after the preview opened, before the host has closed that preview.
         preview(&mut host);
@@ -3753,10 +3811,15 @@ mod tests {
         host.next_window = Some(45);
         preview(&mut host);
         host.next_window = Some(46);
-        confirm(&mut host, 45);
+        // A number key must not edit the recipe. Shift-click on a
+        // non-transferable menu button behaves like an ordinary click.
+        control(&mut host, 45, 0, 2);
+        assert_eq!(host.next_window, Some(46));
+        assert_eq!(host.game.attachments.to_nbt(), before);
+        control(&mut host, 45, 0, 1);
         assert_eq!(host.active_window, Some(46));
         assert_ne!(host.game.attachments.to_nbt(), before);
-        assert!(host.handler_messages.pop().unwrap().plain().contains("recipe was set"));
+        assert!(host.handler_messages.pop().unwrap().plain().contains("successfully set the recipe"));
         assert_eq!(host.game.players.get(1).unwrap().slots.get(&0), Some(&meter));
 
         // A player can lose container access after opening the controls.
@@ -3771,16 +3834,23 @@ mod tests {
             assert_eq!(answer, (Flow::Cancel, InteractionResult::Consume));
             assert_eq!(host.active_window, Some(window));
         };
-        for (window, button, message) in [(47, 0, "paused"), (50, 0, "enabled"), (53, 1, "removed")] {
+        slimefun.guide.configure_languages(Some(&toml::from_str(
+            "language = 'zh-CN'\nauto-detect-language = false\nchat-prefix = '[SF] '"
+        ).unwrap()));
+        for (window, button, message) in [
+            (47, 0, "[SF] 成功关闭了自动合成机"),
+            (50, 0, "[SF] 成功重启了自动合成机"),
+            (53, 1, "[SF] 成功从此机器中删除了先前的合成配方"),
+        ] {
             let previous = host.game.attachments.to_nbt();
             inspect(&mut host, window);
-            control(&mut host, window, button);
+            control(&mut host, window, button, 0);
             assert_eq!(host.active_window, None);
             assert_eq!(host.game.attachments.to_nbt(), previous);
             assert!(host.handler_messages.is_empty());
             inspect(&mut host, window + 1);
             host.next_window = Some(window + 2);
-            control(&mut host, window + 1, button);
+            control(&mut host, window + 1, button, 1);
             assert_eq!(host.active_window, None);
             assert_ne!(host.game.attachments.to_nbt(), previous);
             assert!(host.handler_messages.pop().unwrap().plain().contains(message));
@@ -3808,6 +3878,17 @@ mod tests {
         assert_eq!(host.handler_messages.len(), 3);
         assert!(host.handler_messages[1].plain().contains("12 J"));
         host.handler_messages.clear();
+        slimefun.guide.configure_languages(Some(&toml::from_str(
+            "language = 'zh-CN'\nauto-detect-language = false\nchat-prefix = '[SF] '"
+        ).unwrap()));
+        assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, Some(&meter)).0,
+            (Flow::Cancel, InteractionResult::Consume));
+        assert_eq!(host.handler_messages.len(), 3);
+        let reading = host.handler_messages[1].plain();
+        assert!(reading.starts_with("已储存的能源: 12 J / ") && reading.ends_with(" J"), "{reading}");
+        assert!(!reading.contains('%'));
+        host.handler_messages.clear();
+        slimefun.guide.configure_languages(None);
         host.crouching = false;
         host.shift_key = Some(true);
         assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, Some(&meter)),

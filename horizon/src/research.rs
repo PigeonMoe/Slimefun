@@ -41,6 +41,7 @@ fn earned(data: &Compound, research: &Research) -> bool {
 pub(crate) enum Purchase {
     Started,
     GuideCancelled,
+    InsufficientExperience,
     UnlockCancelled,
 }
 
@@ -207,6 +208,9 @@ pub(crate) fn begin(
             .ok_or("远古工艺无法读取你的经验。")?;
         let cost = policy::cost(research);
         if experience.level < cost {
+            if clicked_item.is_some() {
+                return Ok(Purchase::InsufficientExperience);
+            }
             return Err(format!(
                 "解锁“{}”需要 {} 级经验。",
                 research_name(research.id), cost

@@ -196,12 +196,6 @@ fn distance([x, y, z]: [i32; 3], [a, b, c]: [i32; 3]) -> String {
         .to_owned()
 }
 
-fn colored(value: impl Into<String>, color: &str) -> Text {
-    let mut message = Text::literal(value);
-    message.style.color = Some(color.into());
-    message
-}
-
 pub(crate) fn in_air(host: &mut dyn ServerHost, player: PlayerRef, stack: &ItemStack) -> bool {
     if !TAPE_MEASURE.matches(host, stack) {
         return false;
@@ -239,6 +233,7 @@ fn set_held_anchor(
 }
 
 pub(crate) fn use_at(
+    guide: &crate::guide::Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
@@ -268,14 +263,16 @@ pub(crate) fn use_at(
     if player.is_secondary_use_active(host) == Some(true) {
         if set_held_anchor(host, &held, stack, &dimension, pos) {
             let [x, y, z] = pos;
-            let message = colored("Successfully set the anchor: ", "green")
-                .append(colored(format!("{x} | {y} | {z}"), "yellow"));
-            let _ = player.tell(host, message);
+            let message = guide
+                .player_language(host, player)
+                .command_message("tape-measure.anchor-set")
+                .replace("%anchor%", &format!("{x} | {y} | {z}"));
+            let _ = player.tell(host, guide.prefixed_message(&message));
         }
         return true;
     }
     let error = match anchor(&stack) {
-        None => "You need to set an anchor before you can start to measure!",
+        None => "tape-measure.no-anchor",
         Some(anchor) if matches_world(host, &anchor.world, &dimension) => {
             let _ = level.play_sound(
                 host,
@@ -285,16 +282,16 @@ pub(crate) fn use_at(
                 1.0,
                 0.7,
             );
-            let message = colored("Measurement taken. ", "gray").append(colored(
-                format!("Distance: {}", distance(anchor.pos, pos)),
-                "yellow",
-            ));
-            let _ = player.tell(host, message);
+            let message = guide
+                .player_language(host, player)
+                .command_message("tape-measure.distance")
+                .replace("%distance%", &distance(anchor.pos, pos));
+            let _ = player.tell(host, guide.prefixed_message(&message));
             return true;
         }
-        Some(_) => "Your anchor seems to be in a different world!",
+        Some(_) => "tape-measure.wrong-world",
     };
-    let _ = player.tell(host, colored(error, "red"));
+    guide.tell_use_message(host, player, error);
     true
 }
 

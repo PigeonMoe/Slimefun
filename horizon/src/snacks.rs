@@ -95,8 +95,6 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
 pub(crate) const DIET_RECIPE: CraftingRecipe =
     craft([COOKIE, Some(ELYTRA_SCALE), None], DIET_COOKIE, &DIET);
 
-// These defaults come from messages.fortune-cookie in the same project's Paper English catalog.
-const FORTUNES: &str = include_str!("fortune-messages.en.txt");
 const LEVITATION: (&str, i32, i32) = ("minecraft:levitation", 60, 1);
 const SPEED: (&str, i32, i32) = ("minecraft:speed", 600, 3);
 const SATURATION: (&str, i32, i32) = ("minecraft:saturation", 5, 0);
@@ -207,6 +205,7 @@ pub(crate) struct Snacks {
 impl Snacks {
     pub(crate) fn finish(
         &self,
+        guide: &crate::guide::Guide,
         host: &mut dyn ServerHost,
         event: &LivingEntityUseItemFinishEvent<'_>,
         rolls: &Rolls,
@@ -225,19 +224,19 @@ impl Snacks {
         }
         match item {
             FORTUNE_COOKIE => {
-                if let Some(level) = player.entity().level(host)
-                    && let Some(index) = rolls.next(host, level, FORTUNES.lines().count() as u32)
-                    && let Some(fortune) = FORTUNES.lines().nth(index as usize)
+                let fortunes = guide.player_language(host, player).fortunes();
+                if !fortunes.is_empty()
+                    && let Some(level) = player.entity().level(host)
+                    && let Some(index) = rolls.next(host, level, fortunes.len() as u32)
+                    && let Some(fortune) = fortunes
+                        .get(index as usize)
+                        .and_then(serde_json::Value::as_str)
                 {
-                    let mut message = Text::literal(fortune);
-                    message.style.color = Some("gray".into());
-                    let _ = player.tell(host, message);
+                    let _ = player.tell(host, crate::hologram_projector::colored_label(fortune));
                 }
             }
             DIET_COOKIE => {
-                let mut message = Text::literal("You are starting to feel very light...");
-                message.style.color = Some("yellow".into());
-                let _ = player.tell(host, message);
+                guide.tell_use_message(host, player, "diet-cookie");
                 play_eating_sound(host, player);
                 let living = LivingRef::new(player.entity());
                 if let Some(levitation) = host.effect_key(LEVITATION.0) {
@@ -409,7 +408,16 @@ mod tests {
         assert!(sugar_exempt("minecraft:enchanting_table"));
         assert!(!sugar_exempt("minecraft:dropper"));
         assert!(!sugar_exempt("minecraft:crafting_table"));
-        assert_eq!(FORTUNES.lines().count(), 14);
-        assert!(FORTUNES.lines().all(|fortune| !fortune.is_empty()));
+        let fortunes = crate::guide::Language::ENGLISH.fortunes();
+        assert_eq!(fortunes.len(), 14);
+        assert!(
+            fortunes
+                .iter()
+                .all(|line| line.as_str().is_some_and(|s| !s.is_empty()))
+        );
+        assert_eq!(
+            fortunes[0],
+            "&7Help me, I am trapped in a Fortune Cookie Factory!"
+        );
     }
 }

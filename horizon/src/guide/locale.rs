@@ -140,11 +140,24 @@ impl Language {
     }
 
     pub(crate) fn command_message(self, key: &str) -> &'static str {
-        COMMANDS[self.code][key]
-            .as_str()
-            .or_else(|| self.fallback.and_then(|code| COMMANDS[code][key].as_str()))
-            .or_else(|| COMMANDS[Self::ENGLISH.code][key].as_str())
-            .unwrap_or("")
+        self.messages(key).find_map(Value::as_str).unwrap_or("")
+    }
+
+    fn messages(self, key: &str) -> impl Iterator<Item = &'static Value> {
+        [Some(self.code), self.fallback, Some(Self::ENGLISH.code)]
+            .into_iter()
+            .flatten()
+            .filter_map(move |code| COMMANDS[code].get(key))
+    }
+
+    // Choose the full player, server or English catalog before the random
+    // draw, so missing translations never mix languages within a roll.
+    pub(crate) fn fortunes(self) -> &'static [Value] {
+        self.messages("fortune-cookie")
+            .filter_map(Value::as_array)
+            .find(|lines| !lines.is_empty())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub(super) fn message(self, key: &str) -> &'static str {
@@ -655,6 +668,27 @@ mod tests {
             assert_ne!(english, chinese);
             assert_eq!(finnish_on_chinese_server.command_message(key), chinese);
             assert_eq!(finnish.command_message(key), english);
+        }
+    }
+
+    #[test]
+    fn gameplay_uses_one_catalog_per_player_and_preserves_message_placeholders() {
+        let chinese = Language::CHINESE;
+        assert_eq!(chinese.fortunes()[0], "&7救救我! 我被困在了幸运饼干工厂里!");
+        let missing = Language::new("fi");
+        assert!(COMMANDS[missing.code]["fortune-cookie"].is_null());
+        assert_eq!(missing.fortunes(), Language::ENGLISH.fortunes());
+        let fallback = Language { fallback: Some(chinese.code), ..missing };
+        assert_eq!(fallback.fortunes(), chinese.fortunes());
+        for (key, token) in [
+            ("tape-measure.distance", "%distance%"),
+            ("tape-measure.anchor-set", "%anchor%"),
+            ("actionbar.radiation", "%level%"),
+            ("multimeter", "%capacity%"),
+            ("multimeter", "%stored%"),
+        ] {
+            assert!(chinese.command_message(key).contains(token));
+            assert!(Language::ENGLISH.command_message(key).contains(token));
         }
     }
 

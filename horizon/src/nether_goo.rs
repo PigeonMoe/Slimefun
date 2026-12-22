@@ -92,6 +92,7 @@ pub(crate) fn stop_sign_use(
 }
 
 pub(crate) fn interact(
+    guide: &crate::guide::Guide,
     host: &mut dyn ServerHost,
     event: &EntityInteractEvent<'_>,
 ) -> Option<InteractionResult> {
@@ -101,10 +102,7 @@ pub(crate) fn interact(
         && stack.item().id(host) == "minecraft:gold_ingot"
         && is_stock_item(stack)
     {
-        let _ = player.tell(
-            host,
-            colored_label("&cYou cannot barter with Slimefun gold."),
-        );
+        guide.tell_use_message(host, player, "piglin-barter");
         return Some(InteractionResult::Consume);
     }
     if event.kind != "minecraft:sheep" || !STRANGE_NETHER_GOO.matches(host, stack) {

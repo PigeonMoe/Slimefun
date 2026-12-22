@@ -2,12 +2,11 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use mod_api::{ActiveEffect, Heightmap, LevelRef, LivingRef, PlayerRef, ServerHost, Text};
+use mod_api::{ActiveEffect, Heightmap, LevelRef, LivingRef, PlayerRef, ServerHost};
 
 use crate::{
     armor_forge::{BEE_ARMOR, BEE_WINGS},
     guide::Guide,
-    item_permissions::ItemPermissions,
 };
 
 #[derive(Default)]
@@ -57,12 +56,7 @@ impl BeeWings {
         self.0.lock().unwrap().clear();
     }
 
-    pub(crate) fn tick(
-        &self,
-        host: &mut dyn ServerHost,
-        level: LevelRef,
-        permissions: &ItemPermissions,
-    ) {
+    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef, guide: &Guide) {
         let mut flying = self.0.lock().unwrap();
         if flying.is_empty() {
             return;
@@ -85,7 +79,9 @@ impl BeeWings {
                 || living.health(host).is_none_or(|health| health <= 0.0)
                 || living.potion_affected(host, effect)
                 || !Self::equipped(host, player)
-                || !permissions.allows_passive(host, player, BEE_WINGS.id(), &BEE_ARMOR)
+                || !guide
+                    .item_permissions
+                    .allows_passive(host, player, BEE_WINGS.id(), &BEE_ARMOR)
             {
                 return false;
             }
@@ -97,11 +93,7 @@ impl BeeWings {
                     return true;
                 };
                 if in_range(distance, || solid_below(host, level, player)) {
-                    let mut message = Text::literal(
-                        "Your Bee Wings will help you to get back to the ground safe and slow",
-                    );
-                    message.style.color = Some("yellow".into());
-                    let _ = player.tell(host, message);
+                    guide.tell_use_message(host, player, "bee-suit-slow-fall");
                     let _ = player.entity().reset_fall_distance(host);
                     let active = ActiveEffect::new(effect, 60, 0, false, true, true);
                     let _ = living.add_effect(host, &active);

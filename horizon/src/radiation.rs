@@ -4,10 +4,13 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
     ActiveEffect, AttachmentCodec, AttachmentError, AttachmentType, Compound, GameMode, Holder,
-    Identifier, ItemStack, LivingRef, PlayerRef, ServerHost, Tag, Text, text::TextStyle,
+    Identifier, ItemStack, LivingRef, PlayerRef, ServerHost, Tag,
 };
 
-use crate::hologram_projector::colored_lore;
+use crate::{
+    guide::Guide,
+    hologram_projector::{colored_label, colored_lore},
+};
 
 const MAX_EXPOSURE: u8 = 100;
 const TICKS_PER_SECOND: u32 = 20;
@@ -183,7 +186,7 @@ impl Radiation {
         state.grace.insert(player.uuid(), deadline);
     }
 
-    pub(crate) fn player_tick(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+    pub(crate) fn player_tick(&self, guide: &Guide, host: &mut dyn ServerHost, player: PlayerRef) {
         let rules = {
             let state = self.0.lock().unwrap();
             if !state.due || state.grace.contains_key(&player.uuid()) {
@@ -220,12 +223,7 @@ impl Radiation {
             return;
         }
         if before == 0 && dose > 0 {
-            let warning = colored("You have been exposed to deadly radiation! ", "dark_red")
-                .append(colored(
-                    "Get rid of the radioactive item or equip the complete hazmat suit!",
-                    "red",
-                ));
-            let _ = player.tell(host, warning);
+            guide.tell_use_message(host, player, "radiation");
         }
         let payload = serde_json::json!({
             "player": crate::pm_profile::uuid_string(player.uuid()),
@@ -245,19 +243,14 @@ impl Radiation {
             }
         }
         if before > 0 || after > 0 {
-            let meter = colored("Radiation Exposure Level: ", "gold")
-                .append(colored(after.to_string(), "red"))
-                .append(colored("/", "gray"))
-                .append(colored("100", "yellow"));
+            let label = guide
+                .player_language(host, player)
+                .command_message("actionbar.radiation")
+                .replace("%level%", &after.to_string());
+            let meter = colored_label(&label);
             let _ = player.action_bar(host, meter);
         }
     }
-}
-
-fn colored(text: impl Into<String>, color: &str) -> Text {
-    let mut style = TextStyle::default();
-    style.color = Some(color.into());
-    Text::literal(text).with_style(style)
 }
 
 pub(crate) fn clear_exposure(host: &mut dyn ServerHost, player: PlayerRef) {
@@ -430,9 +423,9 @@ mod tests {
     use super::*;
     use crate::{armor_forge, heated_pressure, items::Kind, network_recipes};
     use mod_api::{
-        AttachmentStore, Attachments, Backend, BackendMut, BackendMutRef, BackendRef, EffectKey,
-        Host, TextFormError,
         __private::game::{BackendMutRefOf, BackendRefOf},
+        AttachmentStore, Attachments, Backend, BackendMut, BackendMutRef, BackendRef, EffectKey,
+        Host, Text, TextFormError,
         prelude::{
             KeysHost, LivingBackend, LivingClientBackend, ModStateHost, ModStateServerHost,
             PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersClientBackendMut,
@@ -449,6 +442,7 @@ mod tests {
         samples: Vec<(serde_json::Value, u8)>,
         requested_effects: RefCell<Vec<String>>,
         meters: Vec<Text>,
+        warnings: Vec<Text>,
     }
 
     impl Host for RadiationHost {
@@ -518,13 +512,22 @@ mod tests {
             Some(vec![(0, self.item.clone())])
         }
 
+        fn player_persistent_data(&self, _: PlayerRef) -> Option<Compound> {
+            Some(Compound::new())
+        }
+
+        fn player_client_language(&self, _: PlayerRef) -> Option<String> {
+            Some("zh_cn".into())
+        }
+
         fn player_paper_persistent_value(&self, _: PlayerRef, _: &Identifier) -> Option<Tag> {
             None
         }
     }
 
     impl PlayersBackendMut for RadiationHost {
-        fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, TextFormError> {
+        fn player_tell(&mut self, _: PlayerRef, text: Text) -> Result<bool, TextFormError> {
+            self.warnings.push(text);
             Ok(true)
         }
 
@@ -552,32 +555,51 @@ mod tests {
             samples: Vec::new(),
             requested_effects: RefCell::new(Vec::new()),
             meters: Vec::new(),
+            warnings: Vec::new(),
         };
         let radiation = Radiation::default();
+        let guide = Guide::default();
+        guide.configure_languages(Some(&toml::from_str("chat-prefix = '[SF] '").unwrap()));
         radiation.begin_tick(|| 0);
-        radiation.player_tick(&mut host, player);
+        radiation.player_tick(&guide, &mut host, player);
         assert_eq!(
             host.samples,
-            [(serde_json::json!({
-                "player": "00000000-0000-0000-0000-000000000001",
-                "exposure": 25,
-            }), 25)],
+            [(
+                serde_json::json!({
+                    "player": "00000000-0000-0000-0000-000000000001",
+                    "exposure": 25,
+                }),
+                25
+            )],
         );
         assert!(host.requested_effects.borrow().is_empty());
         assert_eq!(host.meters.len(), 1);
+        assert_eq!(host.meters[0].plain(), "辐射暴露等级：25/100");
+        assert_eq!(host.warnings.len(), 1);
+        assert!(
+            host.warnings[0]
+                .plain()
+                .starts_with("[SF] 你已经暴露在致命的辐射之下")
+        );
 
         host.cancelled = false;
         for _ in 0..20 {
             radiation.begin_tick(|| 0);
         }
-        radiation.player_tick(&mut host, player);
+        radiation.player_tick(&guide, &mut host, player);
         assert_eq!(host.samples[1].1, 50);
         assert_eq!(host.samples[1].0["exposure"], 50);
         assert_eq!(
             *host.requested_effects.borrow(),
-            ["minecraft:slowness", "minecraft:wither", "minecraft:blindness"],
+            [
+                "minecraft:slowness",
+                "minecraft:wither",
+                "minecraft:blindness"
+            ],
         );
         assert_eq!(host.meters.len(), 2);
+        assert_eq!(host.meters[1].plain(), "辐射暴露等级：50/100");
+        assert_eq!(host.warnings.len(), 1);
     }
 
     #[test]

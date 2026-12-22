@@ -1086,7 +1086,7 @@ impl Networks {
                 scan.forget(pos);
             }
         }
-        let saved_nodes = if component == Component::CargoConnector {
+        let saved_nodes = if network_saved_nodes::cargo_member(component) {
             self.cargo_relays.get_mut(&dimension)
         } else if generates_at_night(component) {
             self.solar_sources.get_mut(&dimension)
@@ -2445,7 +2445,7 @@ pub(crate) fn tick(
         && uses_saved_solar(&dimension, settings.solar_night_in_other_dimensions, || {
             level.dimension_type(host).map(|kind| kind.id)
         });
-    let (groups, world_uuid) = {
+    let (groups, world_uuid, cold_channels) = {
         let mut networks = networks.lock().unwrap();
         let scan_cargo = crate::availability::globally_enabled("CARGO_MANAGER")
             && active
@@ -2466,7 +2466,7 @@ pub(crate) fn tick(
                 NETWORK_STATE.name,
             )
         };
-        networks
+        let cold_channels = networks
             .cargo_relays
             .entry(dimension.clone())
             .or_default()
@@ -2478,7 +2478,7 @@ pub(crate) fn tick(
                 } else {
                     0
                 },
-                |component| component == Component::CargoConnector,
+                network_saved_nodes::cargo_member,
                 &mut is_loaded,
                 &mut read,
             );
@@ -2502,7 +2502,7 @@ pub(crate) fn tick(
             // A missing tracked entry was retired or could not be verified. Do not
             // let a previously seen but removed node continue participating.
             if nodes.get(&pos).is_some_and(|node| {
-                node.component == Component::CargoConnector
+                network_saved_nodes::cargo_member(node.component)
                     || scan_solar && generates_at_night(node.component)
                     || energy_store::tracked(node.component, &node.id)
             }) {
@@ -2513,7 +2513,7 @@ pub(crate) fn tick(
                 .entry(column)
                 .or_insert_with(|| level.is_loaded(host, pos))
         });
-        (groups, world_uuid)
+        (groups, world_uuid, cold_channels)
     };
     for (start, family, group) in groups {
         if !active.contains_key(&start) {
@@ -2595,7 +2595,8 @@ pub(crate) fn tick(
                             let plan = cargo_topology::plan(
                                 host,
                                 level,
-                                &active,
+                                &connected,
+                                &cold_channels,
                                 (&ordered.0, &ordered.1),
                                 world_uuid,
                             );
@@ -2682,10 +2683,14 @@ pub(crate) fn tick(
                     let crafted = host.transaction(|host, tx| {
                         let mut data = block_data(host, level, pos).ok_or(())?;
                         data.charge = data.charge.checked_sub(cost).ok_or(())?;
-                        crate::auto_crafter::stage(host, tx, level, pos, &node.id)?;
-                        write_data(host, level, pos, data).map_err(|_| ())
+                        let upgrade = crate::auto_crafter::stage(host, tx, level, pos, &node.id)?;
+                        write_data(host, level, pos, data).map_err(|_| ())?;
+                        Ok::<_, ()>(upgrade)
                     });
-                    if crafted.is_ok() {
+                    if let Ok(upgrade) = crafted {
+                        if let Some(upgrade) = upgrade {
+                            upgrade.complete(host);
+                        }
                         crate::auto_crafter::complete(host, level, pos);
                     }
                     return;
