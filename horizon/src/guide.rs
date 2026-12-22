@@ -31,6 +31,7 @@ mod learning;
 mod locale;
 mod processing;
 mod vanilla;
+mod wiki;
 use catalog::{Entry, GROUPS, Group, MultiblockItem, group_entries, lookup, search_entries};
 pub(crate) use catalog::is_stock_id;
 use learning::Preference;
@@ -356,7 +357,7 @@ enum Action {
     Grant(&'static Entry),
     SearchPrompt,
     FollowVanilla,
-    Link(&'static str),
+    Link(String),
 }
 
 struct View {
@@ -1062,7 +1063,7 @@ impl Guide {
             Action::Link(url) => {
                 host.close_menu(event.uuid);
                 let mut style = TextStyle::default();
-                style.click = Some(TextClick::OpenUrl(url.to_owned()));
+                style.click = Some(TextClick::OpenUrl(url.clone()));
                 style.color = Some("aqua".into());
                 style.underlined = Some(true);
                 let _ = player.tell(host, Text::literal(url).with_style(style));
@@ -1343,6 +1344,7 @@ fn render(
             pagination(host, &mut menu, group, page, pages, language);
         }
         Page::Recipe(entry) | Page::ProcessingRecipes(entry, _) => {
+            wiki::add_button(host, &mut menu, entry.id, language);
             let processing = processing::entries(
                 host, entry.id, availability.machine_settings, availability.machine_recipes,
             );
@@ -1445,7 +1447,7 @@ fn render(
                 menu.set(
                     slot,
                     icon(host, material, &title, &["", tooltip]),
-                    Some(Action::Link(url)),
+                    Some(Action::Link(url.to_owned())),
                 );
             }
         }
@@ -1734,6 +1736,9 @@ fn group_icon(host: &dyn Host, group: &Group, name: &str) -> Option<ItemStack> {
 
 fn method_icon(host: &dyn Host, entry: &Entry, language: Language) -> Option<ItemStack> {
     let method = entry.recipe_type;
+    if matches!(method.icon, Kind::Vanilla("minecraft:air")) {
+        return None;
+    }
     let mut stack = method.icon.guide_stack(host, 1, language)?;
     if let Some((name, lore)) = method.locale_key.and_then(|key| language.recipe_badge(key)) {
         stack
@@ -1948,7 +1953,7 @@ fn language_picker(host: &dyn Host, menu: &mut Menu, language: Language, default
     let help = format!("&7⇨ &e{}", language.message("languages.translations.lore"));
     menu.set(7, locale::help_flag().and_then(|flag| {
         language_icon(host, flag, language.message("languages.translations.name"), &["", &help])
-    }), Some(Action::Link("https://github.com/Slimefun/Slimefun4/wiki/Translating-Slimefun")));
+    }), Some(Action::Link("https://github.com/Slimefun/Slimefun4/wiki/Translating-Slimefun".to_owned())));
     let default_title = format!("&7{}", default_language_name(language, default));
     let select = format!("&7⇨ &e{}", language.message("languages.select-default"));
     menu.set(9, locale::default_flag().and_then(|flag| language_icon(host, flag, &default_title, &["", &select])),

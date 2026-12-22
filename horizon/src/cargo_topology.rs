@@ -240,6 +240,20 @@ pub(super) fn item_key(host: &dyn ServerHost, id: &str) -> Option<ItemKey> {
     host.item_key(&mod_api::Identifier::parse(id).ok()?)
 }
 
+pub(super) fn read_filter(
+    data: &Compound,
+    key: impl FnOnce(&str) -> Option<ItemKey>,
+) -> Option<ItemStack> {
+    // A broken component patch cannot safely be compared as a plain vanilla item.
+    if !matches!(
+        data.get(&"components".into()),
+        None | Some(Tag::Compound(_))
+    ) {
+        return None;
+    }
+    read_stack(data, key)
+}
+
 fn component<'a>(stack: &'a ItemStack, key: &str) -> Option<&'a Tag> {
     stack.components()?.as_nbt().get(&key.into())
 }
@@ -628,7 +642,7 @@ impl Filter {
         let items = filter
             .filters
             .values()
-            .map(|data| read_stack(data, |id| item_key(host, id)))
+            .map(|data| read_filter(data, |id| item_key(host, id)))
             .collect::<Option<_>>()?;
         Some(Self {
             items,
@@ -1796,6 +1810,23 @@ mod tests {
             .filters
             .insert(FILTER_SLOTS[0], stack.to_nbt(host).unwrap());
         Filter::new(host, &CargoSettings::load(&settings.save()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn cargo_rejects_an_unreadable_filter_instead_of_matching_a_plain_item() {
+        let (host, stone, _, _) = round_robin_fixture();
+        let mut sample = ItemStack::of(stone).to_nbt(&host).unwrap();
+        sample.insert("components".into(), Tag::List(Vec::new()));
+        for blacklist in [true, false] {
+            let mut settings = CargoSettings::legacy(0, blacklist);
+            settings.filters.insert(19, sample.clone());
+            assert!(Filter::new(&host, &settings).is_none());
+            settings
+                .filters
+                .insert(19, ItemStack::of(stone).to_nbt(&host).unwrap());
+            let filter = Filter::new(&host, &settings).unwrap();
+            assert_eq!(filter.accepts(&host, &ItemStack::of(stone)), !blacklist);
+        }
     }
 
     #[test]

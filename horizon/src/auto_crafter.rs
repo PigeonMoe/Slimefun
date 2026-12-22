@@ -270,6 +270,14 @@ pub(crate) fn is_machine(id: &str) -> bool {
     Variant::from_item(id).is_some()
 }
 
+// RightClickBlock runs before adventure's can_place_on check. Selecting a
+// recipe never places the sample, but it must remain a player action even
+// if the player's mode changes while the menu is open.
+pub(crate) fn permits_interaction(mode: Option<mod_api::GameMode>) -> bool {
+    use mod_api::GameMode;
+    matches!(mode, Some(GameMode::Survival | GameMode::Creative | GameMode::Adventure))
+}
+
 pub(crate) fn operation_cost(id: &str) -> Option<u32> {
     Variant::from_item(id).map(Variant::cost)
 }
@@ -774,13 +782,16 @@ pub(crate) fn invalidate_vanilla_recipes() {
 }
 
 pub(crate) fn closed(event: &MenuClosedEvent) {
+    forget_window(event.uuid, event.window);
+}
+
+fn forget_window(uuid: u128, window: i32) -> bool {
     let mut viewers = VIEWERS.lock().unwrap();
-    if viewers
-        .get(&event.uuid)
-        .is_some_and(|viewer| viewer.window == event.window)
-    {
-        viewers.remove(&event.uuid);
+    if viewers.get(&uuid).is_some_and(|viewer| viewer.window == window) {
+        viewers.remove(&uuid);
+        return true;
     }
+    false
 }
 
 fn named_icon(host: &dyn Host, id: &'static str, name: &str, color: &str) -> Option<ItemStack> {
@@ -938,7 +949,7 @@ fn check_candidate(
     Ok(())
 }
 
-fn present(
+fn open_view(
     guide: &Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
@@ -947,7 +958,7 @@ fn present(
     variant: Variant,
     saved: Selection,
     candidate: Option<Pages>,
-) -> Result<(), &'static str> {
+) -> Result<Option<Viewer>, &'static str> {
     let selected = chosen_key(&saved, candidate.as_ref())
         .ok_or("Sneak and right-click with the item to set an Auto-Crafter recipe.")?;
     let recipe = selected_recipe(host, variant, selected)
@@ -969,34 +980,38 @@ fn present(
         language,
     );
     let preview_start = level.game_time(host).unwrap_or_default();
-    let window = host
-        .open_block_inventory_menu(
-            player,
-            body,
-            6,
-            Text::literal(variant.title()),
-            items,
-            MenuReplace::InPlace,
-        )
-        .map_err(|_| "The Auto-Crafter menu could not open.")?;
-    if let Some(window) = window {
-        VIEWERS.lock().unwrap().insert(
-            player.uuid(),
-            Viewer {
-                level,
-                pos,
-                body,
-                window,
-                variant,
-                language,
-                saved,
-                candidate,
-                preview_start,
-            },
-        );
-        click_sound(host, player);
-    }
-    Ok(())
+    let previous = VIEWERS.lock().unwrap().get(&player.uuid())
+        .filter(|old| old.body == body)
+        .map(|old| old.window);
+    let opened = host.open_block_inventory_menu(
+        player,
+        body,
+        6,
+        Text::literal(variant.title()),
+        items,
+        MenuReplace::InPlace,
+    );
+    // container_opened is checked before the old window is closed. A veto
+    // must also retire the previous preview for this machine, not leave its
+    // confirmation button live. Never hold VIEWERS across a host callback.
+    let retired = previous.is_some_and(|window| forget_window(player.uuid(), window));
+    let Ok(Some(window)) = opened else {
+        if retired {
+            host.close_menu(player.uuid());
+        }
+        if opened.is_err() {
+            tell(host, player, "The Auto-Crafter menu could not open.");
+        }
+        return Ok(None);
+    };
+    Ok(Some(Viewer {
+        level, pos, body, window, variant, language, saved, candidate, preview_start,
+    }))
+}
+
+fn show(host: &mut dyn ServerHost, player: PlayerRef, viewer: Viewer) {
+    VIEWERS.lock().unwrap().insert(player.uuid(), viewer);
+    click_sound(host, player);
 }
 
 fn candidates(host: &dyn Host, variant: Variant, item: &ItemStack) -> Result<Pages, &'static str> {
@@ -1034,9 +1049,9 @@ pub(crate) fn use_at(
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
-    click: &mod_api::BlockClick<'_>,
-    use_item: bool,
+    event: &mut mod_api::RightClickBlockEvent<'_>,
 ) -> bool {
+    let click = event.click;
     let pos = click.pos;
     let Some(id) = network_runtime::factory_identity(host, level, pos) else {
         return false;
@@ -1046,7 +1061,9 @@ pub(crate) fn use_at(
     };
     let dimension = host.dimension();
     if guide.refuses_item_use(host, player, dimension, &id) {
-        // Only an authorized Auto-Crafter supersedes the normal item handler.
+        // The held item still gets its own permission check. Do not try
+        // the denied block again in the ordinary placed-block handler.
+        *event.use_block = mod_api::TriState::False;
         return false;
     }
     let sneaking = player.entity().is_shift_key_down(host) == Some(true);
@@ -1063,7 +1080,7 @@ pub(crate) fn use_at(
         if !research::can_use(host, player, &RESEARCH) {
             return Err("Unlock the Auto-Crafter with /sf research auto_crafting.");
         }
-        let sample = if sneaking && use_item {
+        let sample = if sneaking && *event.use_item != mod_api::TriState::False {
             ItemPlace::PlayerHand {
                 player: player.uuid(),
                 hand: Hand::Main,
@@ -1091,14 +1108,30 @@ pub(crate) fn use_at(
         } else {
             None
         };
-        present(
+        if let Some(viewer) = open_view(
             guide, host, player, level, pos, variant, selected, candidate,
-        )
+        )? {
+            show(host, player, viewer);
+        }
+        Ok(())
     };
     if let Err(message) = activate(host) {
         tell(host, player, message);
     }
+    *event.use_item = mod_api::TriState::False;
+    *event.use_block = mod_api::TriState::False;
     true
+}
+
+fn can_edit(guide: &Guide, host: &mut dyn ServerHost, player: PlayerRef, viewer: &Viewer) -> bool {
+    permits_interaction(player.game_mode(host))
+        && player.entity().level(host) == Some(viewer.level)
+        && host.block_entity(viewer.level, viewer.pos) == Some(viewer.body)
+        && network_runtime::factory_identity(host, viewer.level, viewer.pos).is_some_and(|id| {
+            Variant::from_item(&id) == Some(viewer.variant)
+                && !guide.refuses_activation(host, player, &id)
+        })
+        && research::can_use(host, player, &RESEARCH)
 }
 
 pub(crate) fn clicked(guide: &Guide, host: &mut dyn ServerHost, event: &MenuClickedEvent) {
@@ -1118,19 +1151,17 @@ pub(crate) fn clicked(guide: &Guide, host: &mut dyn ServerHost, event: &MenuClic
     let Some(player) = host.player(event.uuid) else {
         return;
     };
-    if player.entity().level(host) != Some(viewer.level)
-        || host.block_entity(viewer.level, viewer.pos) != Some(viewer.body)
-        || !network_runtime::factory_identity(host, viewer.level, viewer.pos).is_some_and(|id| {
-            Variant::from_item(&id) == Some(viewer.variant)
-                && !guide.refuses_activation(host, player, &id)
-        })
-        || !research::can_use(host, player, &RESEARCH)
-    {
+    if !can_edit(guide, host, player, &viewer) {
+        forget_window(event.uuid, event.window);
         host.close_menu(event.uuid);
         return;
     }
     let result = apply_click(guide, host, player, viewer, slot, event.button);
     if let Err(message) = result {
+        // A failed post-open check or write leaves the replacement on
+        // screen but never registers it for clicks. Close the live window
+        // even when the old viewer has already been retired.
+        forget_window(event.uuid, event.window);
         host.close_menu(event.uuid);
         tell(host, player, message);
     }
@@ -1160,26 +1191,34 @@ fn apply_click(
         }
         return Ok(());
     }
-    if let Some(candidate) = viewer.candidate {
+    let candidate = if let Some(candidate) = &viewer.candidate {
         let selected = candidate.active();
         let recipe = selected_recipe(host, viewer.variant, selected)
             .ok_or("The selected Auto-Crafter recipe is unavailable.")?;
         check_candidate(guide, host, player, &recipe)?;
         saved.recipe = Some(selected.to_owned());
-        store(host, viewer.pos, saved.clone())?;
-        tell(host, player, "The Auto-Crafter recipe was set.");
-        return present(
-            guide,
-            host,
-            player,
-            viewer.level,
-            viewer.pos,
-            viewer.variant,
-            saved,
-            None,
-        );
+        Some(recipe)
+    } else {
+        None
+    };
+    // Opening the actual block menu is how Horizon checks container_opened.
+    // Reopen in place for every write, even a pause or deletion that closes
+    // the menu immediately afterward. Wait for all callbacks before saving.
+    let Some(next) = open_view(
+        guide, host, player, viewer.level, viewer.pos, viewer.variant, saved.clone(), None,
+    )? else {
+        return Ok(());
+    };
+    if !can_edit(guide, host, player, &viewer)
+        || read(host, viewer.pos)?.unwrap_or_default() != viewer.saved
+        || inventory(host, viewer.level, viewer.pos).is_none()
+    {
+        return Err("The Auto-Crafter settings or inventory changed. Reopen its menu.");
     }
-    let message = if button == 1 {
+    let message = if let Some(recipe) = &candidate {
+        check_candidate(guide, host, player, recipe)?;
+        "The Auto-Crafter recipe was set."
+    } else if button == 1 {
         saved = Selection::default();
         "The Auto-Crafter recipe was removed."
     } else {
@@ -1191,8 +1230,12 @@ fn apply_click(
         }
     };
     store(host, viewer.pos, saved)?;
-    host.close_menu(player.uuid());
-    click_sound(host, player);
+    if candidate.is_some() {
+        show(host, player, next);
+    } else {
+        host.close_menu(player.uuid());
+        click_sound(host, player);
+    }
     tell(host, player, message);
     Ok(())
 }

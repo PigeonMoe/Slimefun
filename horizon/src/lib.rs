@@ -661,6 +661,21 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::BreakBlockEvent<'_>,
     ) -> Flow {
+        if !event.cancelled
+            && host.block_key("minecraft:player_wall_head") == Some(event.state.block())
+            && let Some(level) = host.level(host.dimension())
+            && network_runtime::unreadable_cargo_at(host, level, event.pos)
+        {
+            if let Some(player) = host.players().acting_player() {
+                let message = if self.guide.player_language(host, player) == guide::Language::CHINESE {
+                    "货运节点有无法读取的过滤物品。请先恢复对应的物品或备份数据，再拆除节点。"
+                } else {
+                    "Unreadable cargo filter. Restore the missing item or saved data before breaking this node."
+                };
+                let _ = player.tell(host, Text::literal(message));
+            }
+            return Flow::Cancel;
+        }
         let Some(player) = host.players().acting_player() else {
             return Flow::Continue;
         };
@@ -1159,9 +1174,12 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::LivingDestroyBlockEvent<'_>,
     ) -> Flow {
-        if event.kind == "minecraft:wither"
+        let wall_head = host.block_key("minecraft:player_wall_head") == Some(event.state.block());
+        if (wall_head || event.kind == "minecraft:wither")
             && let Some(level) = host.level(host.dimension())
-            && network_runtime::blast_resistant_at(host, level, event.pos, true)
+            && ((wall_head && network_runtime::unreadable_cargo_at(host, level, event.pos))
+                || (event.kind == "minecraft:wither"
+                    && network_runtime::blast_resistant_at(host, level, event.pos, true)))
         {
             Flow::Cancel
         } else {
@@ -1181,6 +1199,20 @@ impl Hooks for Slimefun {
         }
     }
 
+    // The final block list also covers dragon impacts and explicitly listed
+    // block explosions that do not run the initial detonation hook.
+    #[listener(priority = -100)]
+    fn explosion_blocks(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::ExplosionBlocksEvent<'_>,
+    ) -> Flow {
+        if let Some(level) = host.level(event.dimension) {
+            event.blocks.retain(|&pos| !network_runtime::unreadable_cargo_at(host, level, pos));
+        }
+        Flow::Continue
+    }
+
     #[listener(priority = -100)]
     fn wind_burst(&self, host: &mut dyn ServerHost, event: &mut mod_api::WindBurstEvent<'_>) {
         let Some(level) = host.level(event.dimension) else {
@@ -1190,6 +1222,7 @@ impl Hooks for Slimefun {
         // Paper's explosion listener removes marked inventory blocks from the trigger list.
         event.blocks.retain(|&pos| {
             !(network_runtime::blast_resistant_at(host, level, pos, false)
+                || network_runtime::unreadable_cargo_at(host, level, pos)
                 || inventory_destruction::break_without_shell(host, level, pos)
                 || ancient_altar::break_marked_device(host, level, pos)
                 || factory::break_marked_machine(host, level, pos))
@@ -1653,16 +1686,19 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
+        let mode = player.game_mode(host);
+        let survival_or_creative = matches!(mode, Some(GameMode::Survival | GameMode::Creative));
+        let crafter_target = clicked_id.is_some_and(auto_crafter::is_machine)
+            && auto_crafter::permits_interaction(mode);
         if let Some(id) = clicked_id
             && *event.use_block != TriState::False
             && event.click.hand == Hand::Main
-            && matches!(player.game_mode(host), Some(GameMode::Survival | GameMode::Creative))
             && let Some(level) = target_level
         {
-            let use_item = *event.use_item != TriState::False;
-            let handled = if auto_crafter::is_machine(id) {
-                auto_crafter::use_at(&self.guide, host, player, level, event.click, use_item)
-            } else if ancient_altar::paper_device(id).is_some() {
+            let handled = if crafter_target {
+                auto_crafter::use_at(&self.guide, host, player, level, event)
+            } else if survival_or_creative && ancient_altar::paper_device(id).is_some() {
+                let use_item = *event.use_item != TriState::False;
                 ancient_altar::use_at(&self.guide, host, player, level, event.click.pos, use_item)
             } else {
                 false
@@ -1805,10 +1841,18 @@ impl Hooks for Slimefun {
                     .record_block_use(host, event.click.player, event.click.hand, held);
             }
         }
-        if !matches!(
-            player.game_mode(host),
-            Some(GameMode::Survival | GameMode::Creative)
-        ) {
+        // A non-sneaking multimeter is the exception to AutoCrafterListener.
+        // Keep that exception available in the same modes as the machine.
+        if (survival_or_creative || crafter_target)
+            && *event.use_item != TriState::False
+            && let Some(held) = event.click.stack
+            && let Some(level) = target_level
+            && energy_gadgets::measure(host, player, level, event.click.pos, held)
+        {
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
+        }
+        if !survival_or_creative {
             return Flow::Continue;
         }
         if *event.use_item != TriState::False
@@ -1819,10 +1863,9 @@ impl Hooks for Slimefun {
             return Flow::Cancel;
         }
         if *event.use_item != TriState::False
-            && let Some(held) = event.click.stack
+            && event.click.stack.is_some()
             && let Some(level) = player.entity().level(host)
-            && (energy_gadgets::measure(host, player, level, event.click.pos, held)
-                || tape_measure::use_at(host, player, level, event.click.hand, event.click.pos))
+            && tape_measure::use_at(host, player, level, event.click.hand, event.click.pos)
         {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
@@ -3142,13 +3185,13 @@ fn describe_available_recipe(
 mod tests {
     use super::*;
 
-    #[test]
-    fn multiblock_listener_admits_main_hand_clicks_and_respects_prior_denials() {
+    mod click_fixture {
+        use super::*;
         use mod_api::{
-            AttachmentStore, Backend, BackendMut, BackendMutRef, BackendRef, BlockClick,
-            BlockEntityRef, BlockHit, BlockKey, BlockState, BlockStateRecord, DimensionKey,
-            EntityRef, Host, Identifier, ItemKey, ItemPlace, ItemStack, LevelDimension, LevelRef,
-            LogicalSide, PlayerRef, RegistryEntry, TextFormError,
+            AttachmentStore, Backend, BackendMut, BackendMutRef, BackendRef,
+            BlockEntityRef, BlockKey, BlockState, BlockStateRecord, DimensionKey,
+            EntityRef, Host, Identifier, ItemKey, ItemPlace, ItemStack, LevelRef,
+            PlayerRef, RegistryEntry, TextFormError,
             __private::{
                 game::{BackendMutRefOf, BackendRefOf},
                 parts_installation::block_key,
@@ -3162,25 +3205,25 @@ mod tests {
             testing::FakeHost,
         };
 
-        const POS: [i32; 3] = [0, 64, 0];
-        const FACE: [i32; 3] = [0, 0, -1];
+        pub(super) const POS: [i32; 3] = [0, 64, 0];
+        pub(super) const FACE: [i32; 3] = [0, 0, -1];
         const MATERIALS: &[&str] = &[
             "minecraft:crafting_table", "minecraft:dispenser", "minecraft:stonecutter",
             "minecraft:iron_block", "minecraft:smooth_stone_slab", "minecraft:blast_furnace",
             "minecraft:chest", "minecraft:piston", "minecraft:diamond_block",
-            "minecraft:player_head",
+            "minecraft:player_head", "minecraft:player_wall_head",
         ];
-        const WORKBENCH: &[([i32; 3], &str)] = &[
+        pub(super) const WORKBENCH: &[([i32; 3], &str)] = &[
             (POS, "minecraft:crafting_table"),
             ([0, 63, 0], "minecraft:dispenser"),
         ];
-        const SAW: &[([i32; 3], &str)] = &[
+        pub(super) const SAW: &[([i32; 3], &str)] = &[
             (POS, "minecraft:stonecutter"),
             ([0, 63, 0], "minecraft:iron_block"),
             ([-1, 64, 0], "minecraft:smooth_stone_slab"),
             ([1, 64, 0], "minecraft:smooth_stone_slab"),
         ];
-        const MINER: &[([i32; 3], &str)] = &[
+        pub(super) const MINER: &[([i32; 3], &str)] = &[
             (POS, "minecraft:blast_furnace"),
             ([0, 65, 0], "minecraft:chest"),
             ([-1, 65, 0], "minecraft:piston"),
@@ -3188,20 +3231,28 @@ mod tests {
             ([-1, 64, 0], "minecraft:diamond_block"),
             ([1, 64, 0], "minecraft:diamond_block"),
         ];
-        struct Fixture {
-            game: FakeHost,
-            level: LevelRef,
-            blocks: &'static [([i32; 3], &'static str)],
-            crouching: bool,
-            veto: bool,
-            events: Vec<serde_json::Value>,
-            click_events: Vec<(serde_json::Value, serde_json::Value)>,
-            click_reply: Option<serde_json::Value>,
-            block_events: Vec<(String, serde_json::Value)>,
-            marked_output: bool,
-            handler_messages: Vec<Text>,
-            xp_levels: i32,
-            fills: usize,
+        pub(super) struct Fixture {
+            pub(super) game: FakeHost,
+            pub(super) level: LevelRef,
+            pub(super) blocks: &'static [([i32; 3], &'static str)],
+            pub(super) mode: Option<GameMode>,
+            pub(super) crouching: bool,
+            pub(super) shift_key: Option<bool>,
+            pub(super) veto: bool,
+            pub(super) events: Vec<serde_json::Value>,
+            pub(super) click_events: Vec<(serde_json::Value, serde_json::Value)>,
+            pub(super) click_reply: Option<serde_json::Value>,
+            pub(super) block_events: Vec<(String, serde_json::Value)>,
+            pub(super) marked_output: bool,
+            pub(super) saved_network: Option<mod_api::Compound>,
+            pub(super) handler_messages: Vec<Text>,
+            pub(super) xp_levels: i32,
+            pub(super) fills: usize,
+            pub(super) next_window: Option<i32>,
+            pub(super) active_window: Option<i32>,
+            pub(super) mode_on_open: Option<GameMode>,
+            pub(super) menu_attempts: usize,
+            pub(super) closes: usize,
         }
 
         impl Host for Fixture {
@@ -3218,14 +3269,19 @@ mod tests {
         impl BackendMut for Fixture {}
         mod_api::impl_host_areas!(
             Fixture,
-            except(block_entities, config, items, keys, mod_state, players)
+            except(block_entities, config, entities, items, keys, mod_state, players)
         );
-        mod_api::impl_server_host_areas!(Fixture, except(config, mod_state, services));
-        mod_api::impl_backend_areas!(Fixture, except(entities, keys, levels, players));
+        mod_api::impl_server_host_areas!(Fixture, except(config, menus, mod_state, services, players));
+        mod_api::impl_backend_areas!(Fixture, except(entities, items, keys, levels, players));
         mod_api::impl_backend_mut_areas!(Fixture, except(items, players));
         impl PlayersClientBackend for Fixture {}
         impl PlayersClientBackendMut for Fixture {}
 
+        impl mod_api::prelude::EntitiesHost for Fixture {
+            fn level(&self, dimension: &str) -> Option<LevelRef> {
+                (dimension == self.dimension()).then_some(self.level)
+            }
+        }
         impl BlockEntitiesHost for Fixture {
             fn block_entity(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockEntityRef> {
                 self.game.block_entity(level, pos)
@@ -3234,6 +3290,9 @@ mod tests {
             fn block_entity_saved_attachment(
                 &self, _: BlockEntityRef, namespace: &str, name: &str,
             ) -> Option<mod_api::Compound> {
+                if namespace == "slimefun" && name == "network_state" {
+                    return self.saved_network.clone();
+                }
                 (self.marked_output && namespace == "slimefun" && name == "output_chest")
                     .then(|| mod_api::Compound::from([("placed".into(), mod_api::Tag::Byte(1))]))
             }
@@ -3249,14 +3308,57 @@ mod tests {
         impl ConfigServerHost for Fixture {
             fn server_monotonic_millis(&self) -> u64 { 0 }
         }
+        impl mod_api::prelude::MenusServerHost for Fixture {
+            fn open_block_inventory_menu(
+                &mut self, player: PlayerRef, body: BlockEntityRef, rows: u8, _: Text,
+                items: Vec<Option<ItemStack>>, _: mod_api::MenuReplace,
+            ) -> Result<Option<i32>, mod_api::StackWriteError> {
+                assert_eq!(player.uuid(), 1);
+                assert_eq!(Some(body), self.game.block_entity(self.level, POS));
+                assert_eq!((rows, items.len()), (6, 54));
+                self.menu_attempts += 1;
+                let opened = self.next_window.take();
+                if let Some(window) = opened {
+                    self.active_window = Some(window);
+                    if let Some(mode) = self.mode_on_open.take() {
+                        self.mode = Some(mode);
+                    }
+                }
+                Ok(opened)
+            }
+
+            fn close_menu(&mut self, uuid: u128) {
+                assert_eq!(uuid, 1);
+                self.closes += 1;
+                self.active_window = None;
+            }
+        }
         impl PlayersHost for Fixture {
             fn player(&self, uuid: u128) -> Option<PlayerRef> {
                 self.game.player(uuid)
             }
         }
+        impl mod_api::prelude::PlayersServerHost for Fixture {
+            fn permission_query_read(
+                &self, node: &mod_api::PermissionNode, _: u128, _: &[mod_api::PermissionContext],
+            ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+                assert_eq!(node.name, "test.crafter");
+                Ok(mod_api::PermissionRead {
+                    value: mod_api::PermissionValue::Boolean(false), builtin: false,
+                })
+            }
+        }
         impl PlayersBackend for Fixture {
             fn player_game_mode(&self, _: PlayerRef) -> Option<GameMode> {
-                Some(GameMode::Survival)
+                self.mode
+            }
+
+            fn player_client_language(&self, _: PlayerRef) -> Option<String> {
+                Some("en_us".into())
+            }
+
+            fn player_paper_persistent_value(&self, _: PlayerRef, _: &Identifier) -> Option<mod_api::Tag> {
+                None
             }
 
             fn player_persistent_data(&self, player: PlayerRef) -> Option<mod_api::Compound> {
@@ -3272,6 +3374,11 @@ mod tests {
         impl ItemsHost for Fixture {
             fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
                 self.game.item_key(id)
+            }
+        }
+        impl mod_api::prelude::ItemsBackend for Fixture {
+            fn container_size(&self, at: mod_api::BlockSide) -> Option<usize> {
+                mod_api::prelude::ItemsBackend::container_size(&self.game, at)
             }
         }
         impl ItemsBackendMut for Fixture {
@@ -3303,7 +3410,7 @@ mod tests {
             }
 
             fn entity_is_shift_key_down(&self, _: EntityRef) -> Option<bool> {
-                Some(self.crouching)
+                Some(self.shift_key.unwrap_or(self.crouching))
             }
         }
         impl KeysHost for Fixture {
@@ -3331,6 +3438,10 @@ mod tests {
         impl mod_api::prelude::LevelsClientBackend for Fixture {}
 
         impl LevelsBackend for Fixture {
+            fn level_game_time(&self, _: LevelRef) -> Option<i64> {
+                Some(0)
+            }
+
             fn level_in_place(&self, level: LevelRef) -> bool {
                 self.level == level
             }
@@ -3404,9 +3515,10 @@ mod tests {
                 Ok(true)
             }
         }
+    }
 
-        mod_api::__private::initialize().unwrap();
-        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    fn click_world() -> click_fixture::Fixture {
+        use mod_api::{Identifier, testing::FakeHost};
         let mut game = FakeHost::new();
         game.registries
             .resolve_items(
@@ -3433,23 +3545,59 @@ mod tests {
                 ("slimefun:flask_of_knowledge", mod_api::Tag::Byte(1)),
             ]),
         );
-        let slimefun = Slimefun::default();
-        let mut host = Fixture {
+        click_fixture::Fixture {
             level: game.level.level(),
             game,
             blocks: &[],
+            mode: Some(GameMode::Survival),
             crouching: true,
+            shift_key: None,
             veto: true,
             events: Vec::new(),
             click_events: Vec::new(),
             click_reply: None,
             block_events: Vec::new(),
             marked_output: false,
+            saved_network: None,
             handler_messages: Vec::new(),
             xp_levels: 2,
             fills: 0,
-        };
-        let click = |host: &mut Fixture, hand, mut use_block, mut use_item, cancelled, stack| {
+            next_window: None,
+            active_window: None,
+            mode_on_open: None,
+            menu_attempts: 0,
+            closes: 0,
+        }
+    }
+
+    mod cargo_damage;
+
+    impl click_fixture::Fixture {
+        fn mark_crafter(&mut self, id: &str) {
+            use click_fixture::POS;
+            use mod_api::{Attachments, Compound, Tag};
+            self.blocks = &[(POS, "minecraft:player_head")];
+            self.game.level.block_entity(POS);
+            self.game.attachments = Attachments::from_nbt(Compound::from([(
+                "slimefun".into(),
+                Tag::compound([("network_state", Tag::compound([("value", Tag::compound([
+                    ("id", Tag::String(id.into())),
+                    ("charge", Tag::Int(12)),
+                ]))]))]),
+            )]));
+        }
+
+        fn block_click(
+            &mut self,
+            slimefun: &Slimefun,
+            hand: Hand,
+            mut use_block: TriState,
+            mut use_item: TriState,
+            cancelled: bool,
+            stack: Option<&mod_api::ItemStack>,
+        ) -> ((Flow, InteractionResult), (TriState, TriState)) {
+            use click_fixture::{FACE, POS};
+            use mod_api::{BlockClick, BlockHit, LevelDimension, LogicalSide};
             let click = BlockClick::from(mod_api::__private::built::BlockClick {
                 side: LogicalSide::Server,
                 dimension: LevelDimension::Overworld,
@@ -3466,7 +3614,7 @@ mod tests {
                 InteractionResult::Pass
             };
             let flow = slimefun.right_click_block(
-                HostSide::Server(host),
+                HostSide::Server(self),
                 &mut RightClickBlockEvent {
                     click: &click,
                     use_block: &mut use_block,
@@ -3475,7 +3623,213 @@ mod tests {
                     cancelled,
                 },
             );
-            (flow, result)
+            ((flow, result), (use_block, use_item))
+        }
+    }
+
+    #[test]
+    fn adventure_auto_crafters_respect_the_hand_block_veto_and_machine_permission() {
+        use TriState::{Default, False};
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let slimefun = Slimefun::default();
+        let mut host = click_world();
+        host.mode = Some(GameMode::Adventure);
+        host.crouching = false;
+        for id in ["VANILLA_AUTO_CRAFTER", "ARMOR_AUTO_CRAFTER", "ENHANCED_AUTO_CRAFTER"] {
+            host.mark_crafter(id);
+            assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, None),
+                ((Flow::Cancel, InteractionResult::Consume), (False, False)), "{id}");
+            assert!(host.handler_messages.pop().unwrap().plain().contains("above a chest"));
+        }
+        for mode in [Some(GameMode::Spectator), None] {
+            host.mode = mode;
+            assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, None).0,
+                (Flow::Continue, InteractionResult::Pass));
+        }
+        host.mode = Some(GameMode::Adventure);
+        let pills = zombie_pills::MAGICAL_ZOMBIE_PILLS.stack(&host, 1).unwrap();
+        assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, true, Some(&pills)).0,
+            (Flow::Continue, InteractionResult::Fail));
+        for (hand, block) in [(Hand::Main, False), (Hand::Off, Default)] {
+            assert_eq!(host.block_click(&slimefun, hand, block, Default, false, Some(&pills)).0,
+                (Flow::Cancel, InteractionResult::Fail));
+        }
+        host.click_reply = Some(serde_json::json!({"use_item": "default", "use_block": "deny"}));
+        assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, Some(&pills)).0,
+            (Flow::Cancel, InteractionResult::Fail));
+        host.click_reply = None;
+        assert!(host.handler_messages.is_empty());
+        assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, Some(&pills)).0,
+            (Flow::Cancel, InteractionResult::Consume));
+        assert!(host.handler_messages.pop().unwrap().plain().contains("above a chest"));
+        assert!(slimefun.item_clicks.consume_fallthrough(&host, 1, Hand::Main, &pills));
+
+        // Losing permission denies only the block. An allowed item still
+        // runs normally and the ordinary block path cannot emit a second denial.
+        slimefun.guide.item_permissions.configure(&r#"
+            [item-permissions.ENHANCED_AUTO_CRAFTER]
+            permission = "test.crafter"
+        "#.parse().unwrap());
+        for mode in [GameMode::Adventure, GameMode::Survival, GameMode::Creative] {
+            host.mode = Some(mode);
+            assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, None),
+                ((Flow::Continue, InteractionResult::Pass), (False, Default)));
+            assert_eq!(host.handler_messages.len(), 1);
+            assert!(!host.handler_messages.pop().unwrap().plain().contains("above a chest"));
+            assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, Some(&pills)).0,
+                (Flow::Cancel, InteractionResult::Fail));
+            assert_eq!(host.handler_messages.len(), 1);
+            host.handler_messages.clear();
+        }
+    }
+
+    #[test]
+    fn auto_crafter_requires_an_accepted_block_menu_before_recording_a_selection() {
+        use click_fixture::{Fixture, POS};
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let slimefun = Slimefun::default();
+        let mut host = click_world();
+        host.mode = Some(GameMode::Adventure);
+        host.mark_crafter("ENHANCED_AUTO_CRAFTER");
+        const BELOW: [i32; 3] = [0, 63, 0];
+        host.blocks = &[(POS, "minecraft:player_head"), (BELOW, "minecraft:chest")];
+        host.game.level.block_entity(BELOW).with_items(27);
+        let meter = energy_gadgets::MULTIMETER.stack(&host, 1).unwrap();
+        host.game.players.get_mut(1).unwrap().slots.insert(0, meter.clone());
+        let before = host.game.attachments.to_nbt();
+        let preview = |host: &mut Fixture| {
+            let (answer, _) = host.block_click(
+                &slimefun, Hand::Main, TriState::Default, TriState::Default, false, Some(&meter),
+            );
+            assert_eq!(answer, (Flow::Cancel, InteractionResult::Consume));
+        };
+        let control = |host: &mut Fixture, window, button| {
+            auto_crafter::clicked(&slimefun.guide, host, &mod_api::MenuClickedEvent {
+                uuid: 1, slot: 49, button, mode: 0, window,
+            });
+        };
+        let confirm = |host: &mut Fixture, window| control(host, window, 0);
+        // An initial veto never installs a viewer. A second veto can come
+        // after the preview opened, before the host has closed that preview.
+        preview(&mut host);
+        confirm(&mut host, 41);
+        assert_eq!((host.menu_attempts, host.closes), (1, 0));
+        host.next_window = Some(41);
+        preview(&mut host);
+        confirm(&mut host, 41);
+        assert_eq!((host.menu_attempts, host.closes), (3, 1));
+        assert_eq!(host.active_window, None);
+        host.next_window = Some(42);
+        confirm(&mut host, 41);
+        assert_eq!(host.next_window, Some(42));
+        assert_eq!(host.game.attachments.to_nbt(), before);
+        assert!(host.handler_messages.is_empty());
+
+        preview(&mut host);
+        host.mode = Some(GameMode::Spectator);
+        confirm(&mut host, 42);
+        assert_eq!((host.menu_attempts, host.closes), (4, 2));
+        host.mode = Some(GameMode::Adventure);
+        confirm(&mut host, 42);
+        assert_eq!(host.menu_attempts, 4);
+        assert_eq!(host.game.attachments.to_nbt(), before);
+
+        // A policy callback can change the player's mode while accepting
+        // the replacement. Neither window may remain active or writable.
+        host.next_window = Some(43);
+        preview(&mut host);
+        host.next_window = Some(44);
+        host.mode_on_open = Some(GameMode::Spectator);
+        confirm(&mut host, 43);
+        assert_eq!(host.active_window, None);
+        assert_eq!(host.game.attachments.to_nbt(), before);
+        host.mode = Some(GameMode::Adventure);
+        confirm(&mut host, 43);
+        confirm(&mut host, 44);
+        assert_eq!(host.menu_attempts, 6);
+        host.handler_messages.clear();
+        host.next_window = Some(45);
+        preview(&mut host);
+        host.next_window = Some(46);
+        confirm(&mut host, 45);
+        assert_eq!(host.active_window, Some(46));
+        assert_ne!(host.game.attachments.to_nbt(), before);
+        assert!(host.handler_messages.pop().unwrap().plain().contains("recipe was set"));
+        assert_eq!(host.game.players.get(1).unwrap().slots.get(&0), Some(&meter));
+
+        // A player can lose container access after opening the controls.
+        // A veto of pause, enable or remove preserves the previous state.
+        host.crouching = false;
+        host.game.players.get_mut(1).unwrap().slots.remove(&0);
+        let inspect = |host: &mut Fixture, window| {
+            host.next_window = Some(window);
+            let (answer, _) = host.block_click(
+                &slimefun, Hand::Main, TriState::Default, TriState::Default, false, None,
+            );
+            assert_eq!(answer, (Flow::Cancel, InteractionResult::Consume));
+            assert_eq!(host.active_window, Some(window));
+        };
+        for (window, button, message) in [(47, 0, "paused"), (50, 0, "enabled"), (53, 1, "removed")] {
+            let previous = host.game.attachments.to_nbt();
+            inspect(&mut host, window);
+            control(&mut host, window, button);
+            assert_eq!(host.active_window, None);
+            assert_eq!(host.game.attachments.to_nbt(), previous);
+            assert!(host.handler_messages.is_empty());
+            inspect(&mut host, window + 1);
+            host.next_window = Some(window + 2);
+            control(&mut host, window + 1, button);
+            assert_eq!(host.active_window, None);
+            assert_ne!(host.game.attachments.to_nbt(), previous);
+            assert!(host.handler_messages.pop().unwrap().plain().contains(message));
+        }
+    }
+
+    #[test]
+    fn adventure_meter_uses_secondary_action_not_the_crouching_pose() {
+        use TriState::{Default, False};
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let slimefun = Slimefun::default();
+        let mut host = click_world();
+        host.mark_crafter("ENHANCED_AUTO_CRAFTER");
+        host.mode = Some(GameMode::Adventure);
+        let meter = energy_gadgets::MULTIMETER.stack(&host, 1).unwrap();
+        host.game.players.get_mut(1).unwrap().slots.insert(0, meter.clone());
+        host.crouching = true;
+        host.shift_key = Some(false);
+        assert_eq!(host.block_click(&slimefun, Hand::Main, Default, False, false, Some(&meter)).0,
+            (Flow::Continue, InteractionResult::Pass));
+        assert!(host.handler_messages.is_empty());
+        assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, Some(&meter)).0,
+            (Flow::Cancel, InteractionResult::Consume));
+        assert_eq!(host.handler_messages.len(), 3);
+        assert!(host.handler_messages[1].plain().contains("12 J"));
+        host.handler_messages.clear();
+        host.crouching = false;
+        host.shift_key = Some(true);
+        assert_eq!(host.block_click(&slimefun, Hand::Main, Default, Default, false, Some(&meter)),
+            ((Flow::Cancel, InteractionResult::Consume), (False, False)));
+        assert_eq!(host.handler_messages.len(), 1);
+        assert!(host.handler_messages[0].plain().contains("above a chest"));
+        assert_eq!(host.game.players.get(1).unwrap().slots.get(&0), Some(&meter));
+    }
+
+    #[test]
+    fn multiblock_listener_admits_main_hand_clicks_and_respects_prior_denials() {
+        use click_fixture::*;
+        use mod_api::{
+            BlockStateRecord, Identifier, ItemStack, LevelDimension, LogicalSide,
+            prelude::{ItemsHost, KeysHost, PlayersHost},
+        };
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let slimefun = Slimefun::default();
+        let mut host = click_world();
+        let click = |host: &mut Fixture, hand, block, item, cancelled, stack| {
+            host.block_click(&slimefun, hand, block, item, cancelled, stack).0
         };
         let ordinary_stack = ItemStack::new(
             host.item_key(&Identifier::parse("minecraft:stick").unwrap())
@@ -3741,14 +4095,7 @@ mod tests {
         // handles them first, including the missing-storage case, and suppresses
         // the follow-up air packet. A denied use-block or off-hand click does not.
         use mod_api::{Attachments, Compound, Tag};
-        host.blocks = &[(POS, "minecraft:player_head")];
-        host.game.attachments = Attachments::from_nbt(Compound::from([(
-            "slimefun".into(),
-            Tag::compound([("network_state", Tag::compound([("value", Tag::compound([
-                ("id", Tag::String("ENHANCED_AUTO_CRAFTER".into())),
-                ("charge", Tag::Int(12)),
-            ]))]))]),
-        )]));
+        host.mark_crafter("ENHANCED_AUTO_CRAFTER");
         assert_eq!(block_events::placed_id(&mut host, level, POS), Some("ENHANCED_AUTO_CRAFTER"));
         host.crouching = true;
         host.handler_messages.clear();

@@ -44,6 +44,68 @@ class BlockStorageTest(unittest.TestCase):
             IMPORT.publish(output, {}, permissions=fragment)
             self.assertEqual((output / "settings-item-permissions.toml").read_text(), fragment)
 
+    def test_hidden_item_switches_are_separate_from_world_and_permission_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot"
+            (snapshot / "stored-blocks").mkdir(parents=True)
+            output = root / "import"
+            items = root / "Items.yml"
+            permissions = root / "permissions.yml"
+            worlds = root / "world-settings"
+            worlds.mkdir()
+            filled = "FILLED_FLASK_OF_KNOWLEDGE"
+            items.write_text(yaml.safe_dump({
+                "RESTORED_BACKPACK": {"hide-in-guide": False},
+                filled: {"enabled": False, "hide-in-guide": False, "allow-enchanting": True},
+            }), encoding="utf-8")
+            (worlds / "world_the_end.yml").write_text(
+                yaml.safe_dump({"slimefun": {filled: False}}), encoding="utf-8")
+            rule = {"permission": "Example.Flask", "lore": ["&4受限\x7f"]}
+            permissions.write_text(yaml.safe_dump({filled: rule}), encoding="utf-8")
+            result = subprocess.run([
+                sys.executable, "-B", MODULE_PATH, snapshot, output, "--item-config", items,
+                "--world-settings", worlds, "--permission-config", permissions,
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(tomllib.loads((output / "settings-item-availability.toml").read_text()), {
+                "item-settings": {"RESTORED_BACKPACK": {"hide-in-guide": False}},
+                "worlds": {"minecraft:the_end": {"items": {filled: False}}},
+            })
+            self.assertEqual(tomllib.loads((output / "settings-item-permissions.toml").read_text()), {
+                "item-permissions": {filled: rule},
+            })
+
+    def test_unregistrable_permission_nodes_stop_migration_before_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "permissions.yml"
+
+            def write_rule(node):
+                config.write_text(yaml.safe_dump({"GOLD_DUST": {"permission": node}}), encoding="utf-8")
+
+            valid = "Team_1.A-b." + "x" * 245
+            write_rule(valid)
+            result = tomllib.loads(IMPORT.permission_fragment(config))
+            self.assertEqual(result["item-permissions"]["GOLD_DUST"]["permission"], valid)
+            for node in ("", ".a", "foo..bar", "a.", "foo bar", valid + "x", "group.*"):
+                with self.subTest(node=node):
+                    write_rule(node)
+                    with self.assertRaisesRegex(ValueError, r"GOLD_DUST\.permission .*Horizon"):
+                        IMPORT.permission_fragment(config)
+
+            snapshot = root / "snapshot"
+            (snapshot / "stored-blocks").mkdir(parents=True)
+            output = root / "import"
+            result = subprocess.run([
+                sys.executable, "-B", MODULE_PATH, snapshot, output, "--permission-config", config,
+            ], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("GOLD_DUST.permission 'group.*'", result.stderr)
+            self.assertIn("dedicated exact node", result.stderr)
+            self.assertIn("grants and denials", result.stderr)
+            self.assertFalse(output.exists())
+
     def test_research_migration_keeps_disabled_stock_keys_and_unresolved_stock_numbers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -3,17 +3,17 @@
 use std::sync::Mutex;
 
 use mod_api::{
-    BlockEntityRef, ComponentId, Compound, Holder, ITEMS, ItemResource, ItemStack, LevelRef,
-    MenuClickedEvent, MenuClosedEvent, MenuReplace, MenuSlotPlace, PlayerRef, ResourceHandler,
-    ServerHost, Tag, Text, Transaction,
+    BlockEntityRef, Compound, Holder, ITEMS, ItemResource, ItemStack, LevelRef, MenuClickedEvent,
+    MenuClosedEvent, MenuReplace, MenuSlotPlace, PlayerRef, ResourceHandler, ServerHost, Tag, Text,
+    Transaction,
 };
 
 use crate::hologram_projector::{colored_label, colored_lore};
 
 use super::{
     Component, FILTER_SLOTS, NETWORK_STATE, Networks, Node, Position, block_data,
-    cargo_topology::{CargoSettings, item_key},
-    network_item, network_visuals, read_stack, trash,
+    cargo_topology::{CargoSettings, item_key, read_filter},
+    network_item, network_visuals, trash,
 };
 
 #[derive(Clone)]
@@ -127,6 +127,10 @@ pub(crate) fn use_node(
             vec![MenuSlotPlace::Decoration; if node.filters_items() { 54 } else { 27 }];
         if node.filters_items() {
             for (slot, menu_slot) in FILTER_SLOTS.into_iter().enumerate() {
+                if filter_slot(host, cargo, menu_slot).is_err() {
+                    // Keep the warning icon decorative even during a shift-click or drag.
+                    continue;
+                }
                 backing[menu_slot] = MenuSlotPlace::BlockEntityItems {
                     entity: block,
                     slot,
@@ -258,6 +262,20 @@ struct FilterInventory {
     entity: BlockEntityRef,
 }
 
+fn filter_slot(
+    host: &dyn ServerHost,
+    cargo: &CargoSettings,
+    slot: usize,
+) -> Result<Option<ItemStack>, ()> {
+    // A missing registry entry can become available again after a restart.
+    // Only a slot with no saved compound is free to receive a new filter.
+    cargo
+        .filters
+        .get(&slot)
+        .map(|saved| read_filter(saved, |id| item_key(host, id)).ok_or(()))
+        .transpose()
+}
+
 impl FilterInventory {
     fn data(&self, host: &mut dyn ServerHost) -> Option<super::BlockData> {
         (host.block_entity(self.level, self.pos) == Some(self.entity))
@@ -265,10 +283,10 @@ impl FilterInventory {
             .flatten()
     }
 
-    fn stack(&self, host: &mut dyn ServerHost, index: usize) -> Option<ItemStack> {
-        let data = self.data(host)?;
-        let saved = data.cargo.as_ref()?.filters.get(FILTER_SLOTS.get(index)?)?;
-        read_stack(saved, |id| item_key(host, id))
+    fn stack(&self, host: &mut dyn ServerHost, index: usize) -> Result<Option<ItemStack>, ()> {
+        let slot = FILTER_SLOTS.get(index).ok_or(())?;
+        let cargo = self.data(host).and_then(|data| data.cargo).ok_or(())?;
+        filter_slot(host, &cargo, *slot)
     }
 
     fn store(
@@ -297,23 +315,22 @@ impl ResourceHandler<ItemResource> for FilterInventory {
     }
 
     fn resource(&self, host: &mut dyn ServerHost, index: usize) -> Option<ItemResource> {
-        self.stack(host, index).as_ref().map(ItemResource::of)
+        self.stack(host, index).ok()?.as_ref().map(ItemResource::of)
     }
 
     fn amount(&self, host: &mut dyn ServerHost, index: usize) -> u32 {
-        self.stack(host, index).as_ref().map_or(0, ItemStack::count)
+        self.stack(host, index)
+            .ok()
+            .flatten()
+            .as_ref()
+            .map_or(0, ItemStack::count)
     }
 
     fn capacity(&self, host: &mut dyn ServerHost, index: usize, item: &ItemResource) -> u32 {
-        if index >= FILTER_SLOTS.len() {
+        if self.stack(host, index).is_err() {
             return 0;
         }
-        let key =
-            ComponentId::new("minecraft:max_stack_size").expect("valid built-in component id");
-        match item.value(host, &key) {
-            Some(Tag::Int(size @ 1..=99)) => size.min(64) as u32,
-            _ => host.max_stack_size(item.item()).unwrap_or(0).min(64),
-        }
+        crate::factory::max_stack(host, item)
     }
 
     fn insert(
@@ -324,7 +341,9 @@ impl ResourceHandler<ItemResource> for FilterInventory {
         item: &ItemResource,
         amount: u32,
     ) -> u32 {
-        let old = self.stack(host, index);
+        let Ok(old) = self.stack(host, index) else {
+            return 0;
+        };
         if old
             .as_ref()
             .is_some_and(|existing| ItemResource::of(existing) != *item)
@@ -332,8 +351,7 @@ impl ResourceHandler<ItemResource> for FilterInventory {
             return 0;
         }
         let count = old.as_ref().map_or(0, ItemStack::count);
-        let moved = self
-            .capacity(host, index, item)
+        let moved = crate::factory::max_stack(host, item)
             .saturating_sub(count)
             .min(amount);
         if moved == 0 {
@@ -357,7 +375,7 @@ impl ResourceHandler<ItemResource> for FilterInventory {
         item: &ItemResource,
         amount: u32,
     ) -> u32 {
-        let Some(stack) = self.stack(host, index) else {
+        let Ok(Some(stack)) = self.stack(host, index) else {
             return 0;
         };
         if ItemResource::of(&stack) != *item {
@@ -679,10 +697,18 @@ fn view(host: &dyn ServerHost, node: &Node, cargo: &CargoSettings) -> Vec<Option
             None,
         );
         for slot in FILTER_SLOTS {
-            items[slot] = cargo
-                .filters
-                .get(&slot)
-                .and_then(|data| read_stack(data, |id| item_key(host, id)));
+            items[slot] = filter_slot(host, cargo, slot).unwrap_or_else(|()| {
+                icon(
+                    host,
+                    "minecraft:barrier",
+                    "&cUnreadable Filter Item",
+                    &[
+                        "&7Cargo is paused. Keep this node in place",
+                        "&7until the item can be restored.",
+                    ],
+                    None,
+                )
+            });
         }
         let (wool, name, toggle) = if cargo.blacklist {
             (
@@ -769,8 +795,70 @@ fn view(host: &dyn ServerHost, node: &Node, cargo: &CargoSettings) -> Vec<Option
 #[cfg(test)]
 mod paper_archive_tests {
     use super::*;
-    use mod_api::{Identifier, testing::FakeHost};
+    use mod_api::{HostTransaction, Identifier, testing::FakeHost};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn cargo_filter_inventory_preserves_unreadable_samples_and_keeps_other_slots_usable() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                ["minecraft:stone", "minecraft:barrier"]
+                    .map(|name| Identifier::parse(name).unwrap()),
+            )
+            .unwrap();
+        let level = host.level.level();
+        let pos = [7, 64, 8];
+        host.level.block_entity(pos);
+        let inventory = FilterInventory {
+            level,
+            pos,
+            entity: (&host as &dyn ServerHost).block_entity(level, pos).unwrap(),
+        };
+        let stone = item_key(&host, "minecraft:stone").unwrap();
+        let offered = ItemResource::of(&ItemStack::of(stone));
+        let mut missing = ItemStack::new(stone, 5).unwrap().to_nbt(&host).unwrap();
+        missing.insert("id".into(), Tag::String("addon:filter_sample".into()));
+        let mut malformed = ItemStack::of(stone).to_nbt(&host).unwrap();
+        malformed.insert("components".into(), Tag::Int(42));
+        for id in ["CARGO_NODE_INPUT", "CARGO_NODE_OUTPUT_ADVANCED"] {
+            let (node, mut marker) = super::super::imported(id, &toml::Table::new()).unwrap();
+            let cargo = marker.cargo.as_mut().unwrap();
+            cargo.imported_paper = true;
+            cargo.filters.insert(19, missing.clone());
+            cargo.filters.insert(20, malformed.clone());
+            let expected = cargo.clone();
+            let preview = view(&host, &node, &expected);
+            for slot in [19, 20] {
+                assert_eq!(
+                    preview[slot].as_ref().unwrap().item().id(&host),
+                    "minecraft:barrier"
+                );
+            }
+            assert!(preview[21].is_none());
+            super::super::write_marker(&mut host, pos, marker).unwrap();
+            host.transaction(|host, tx| {
+                for index in [0, 1] {
+                    assert_eq!(inventory.capacity(host, index, &offered), 0);
+                    assert_eq!(inventory.insert(host, tx, index, &offered, 3), 0);
+                    assert_eq!(inventory.extract(host, tx, index, &offered, 1), 0);
+                }
+                assert_eq!(inventory.insert(host, tx, 2, &offered, 3), 3);
+                assert_eq!(inventory.insert(host, tx, 2, &offered, 1), 1);
+                assert_eq!(inventory.amount(host, 2), 4);
+                assert_eq!(inventory.extract(host, tx, 2, &offered, 4), 4);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            let saved = block_data(&mut host, level, pos).unwrap().cargo.unwrap();
+            assert_eq!(saved, expected);
+            // Once the add-on is loadable again, the original amount is still there.
+            let recovered = read_filter(&saved.filters[&19], |id| {
+                (id == "addon:filter_sample").then_some(stone)
+            });
+            assert_eq!(recovered, ItemStack::new(stone, 5));
+        }
+    }
 
     #[test]
     fn cargo_facing_survives_rotation_and_basic_output_menu_but_refreshes_after_filter_menu_and_replacement() {

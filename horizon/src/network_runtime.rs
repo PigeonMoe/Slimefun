@@ -279,6 +279,42 @@ pub(crate) fn remove_network_status(host: &mut dyn ServerHost, level: LevelRef, 
     network_visuals::remove_status(host, level, pos);
 }
 
+// Drops cannot represent an unknown registry key or an invalid component patch.
+// Check the raw attachment before destruction, even when the typed codec failed.
+// Replaying the import receipt afterwards would duplicate already removed items.
+pub(crate) fn unreadable_cargo_at(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+) -> bool {
+    let Some(entity) = host.block_entity(level, pos) else {
+        return false;
+    };
+    let Some(data) =
+        host.block_entity_saved_attachment(entity, NETWORK_STATE.namespace, NETWORK_STATE.name)
+    else {
+        return false;
+    };
+    if !data.contains_key(&"cargo".into())
+        || !read_id(&data)
+            .as_deref()
+            .and_then(Component::for_item)
+            .is_some_and(has_filter_slots)
+        || !level.block(host, pos).is_some_and(|key| key.id(host) == "minecraft:player_wall_head")
+    {
+        return false;
+    }
+    let Some(Tag::Compound(saved)) = data.get(&"cargo".into()) else {
+        return true;
+    };
+    let Ok(cargo) = CargoSettings::load(saved) else {
+        return true;
+    };
+    cargo.filters.values().any(|sample| {
+        cargo_topology::read_filter(sample, |id| cargo_topology::item_key(host, id)).is_none()
+    })
+}
+
 pub(crate) fn cargo_filter_items(
     data: &Compound,
     key: impl Fn(&str) -> Option<ItemKey>,
@@ -291,7 +327,7 @@ pub(crate) fn cargo_filter_items(
     };
     FILTER_SLOTS
         .iter()
-        .filter_map(|slot| read_stack(cargo.filters.get(slot)?, &key))
+        .filter_map(|slot| cargo_topology::read_filter(cargo.filters.get(slot)?, &key))
         .collect()
 }
 

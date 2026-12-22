@@ -148,6 +148,9 @@ def main():
     ]
     COMMAND_OUTPUT.write_text("{\n" + ",\n".join(entries) + "\n}\n", encoding="utf-8")
     OUTPUT.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    # Cargo packages only horizon/src. Keep PostSetup's original ID mapping,
+    # including page anchors, without a dependency on Paper at runtime.
+    OUTPUT.with_name("wiki.json").write_bytes((LANGUAGES.parent / "wiki.json").read_bytes())
 
 
 if __name__ == "__main__":

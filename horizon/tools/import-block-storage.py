@@ -24,6 +24,9 @@ WORLDS = {
     "world_the_end": "minecraft:the_end",
 }
 DIMENSION = re.compile(r"[a-z0-9_.-]+:[a-z0-9_./-]+\Z")
+# Keep in sync with Horizon's check_node_name and MAX_NODE_NAME_LEN.
+PERMISSION_NODE = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
+MAX_NODE_NAME_LEN = 256
 COMPONENT = re.compile(r"!?[a-z0-9_.-]+:[a-z0-9_./-]+\Z")
 PAPER_ITEM_CLASS = "org.bukkit.inventory.ItemStack"
 WORLD_ENVIRONMENTS = "world-environments.yml"
@@ -342,13 +345,21 @@ def permission_fragment(config):
             continue
         if not isinstance(node, str):
             raise ValueError(f"{config}: {item}.permission must be a string.")
-        lines = [f"[item-permissions.{json.dumps(item, ensure_ascii=False)}]",
-                 f"permission = {json.dumps(node, ensure_ascii=False)}"]
-        if "lore" in rule:
-            lore = rule["lore"]
-            if not isinstance(lore, list) or any(not isinstance(line, str) for line in lore):
-                raise ValueError(f"{config}: {item}.lore must be a list of strings.")
-            lines.append(f"lore = {json.dumps(lore, ensure_ascii=False)}")
+        # ItemPermissions lowercases only after comparing the literal "none".
+        # A node Horizon cannot register would otherwise deny every player.
+        normalized = node.lower()
+        if len(normalized) > MAX_NODE_NAME_LEN or not PERMISSION_NODE.fullmatch(normalized):
+            raise ValueError(
+                f"{config}: {item}.permission {node!r} is not a valid Horizon permission node. "
+                f"Use at most {MAX_NODE_NAME_LEN} ASCII letters, digits, '_' or '-' "
+                "in nonempty dot-separated segments. Wildcards cannot be mapped automatically. "
+                "In a copy of permissions.yml replace this value with a dedicated exact node. "
+                "In Horizon's permission provider reproduce the old grants and denials "
+                "(including operators) for that node before enabling the item."
+            )
+        key = json.dumps(item, ensure_ascii=False).replace("\x7f", "\\u007f")
+        lines = [f"[item-permissions.{key}]"]
+        lines.extend(setting_lines(rule, f"{config}: {item}", {"permission": str, "lore": list}))
         sections.append("\n".join(lines))
     return "\n\n".join(sections) + ("\n" if sections else "")
 
@@ -556,6 +567,10 @@ def availability_fragment(item_config, world_settings, mappings, environments=No
         sections.extend(tiered_machine_settings(items, item_config))
         for item, data in sorted(items.items(), key=lambda row: str(row[0])):
             if not isinstance(item, str) or not PAPER_ITEM_ID.fullmatch(item) or not isinstance(data, dict):
+                continue
+            # Paper HiddenItem ignores Items.yml, including enchantment and
+            # guide switches. World and permission rules still apply.
+            if item == "FILLED_FLASK_OF_KNOWLEDGE":
                 continue
             flags = [
                 f"{flag} = {boolean_setting(data[flag], f'{item_config}: {item}.{flag}')}"

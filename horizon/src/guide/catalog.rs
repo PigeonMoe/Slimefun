@@ -63,6 +63,10 @@ const MOB_DROP: RecipeType = RecipeType {
     lore: &["", "&r击杀指定生物即可获得"],
     ..RecipeType::plain("minecraft:iron_sword", "生物掉落").local("mob_drop")
 };
+const INTERACT: RecipeType = RecipeType {
+    lore: &["", "&a&oRight click with this item"],
+    ..RecipeType::plain("minecraft:player_head", "Interact").local("interact")
+};
 const BARTER_DROP: RecipeType = RecipeType {
     locale_key: Some("barter_drop"),
     lore: &[
@@ -326,6 +330,12 @@ struct StockItem {
     name: &'static str,
 }
 
+impl StockItem {
+    fn listed(&self) -> bool {
+        !self.hidden || crate::availability::guide_hide_override(self.id) == Some(false)
+    }
+}
+
 fn stock_items() -> impl Iterator<Item = StockItem> {
     include_str!("stock.tsv")
         .lines()
@@ -360,13 +370,13 @@ pub(super) fn research_topic(id: &str) -> Option<&'static Research> {
 
 pub(super) fn group_entries(group: &Group) -> impl Iterator<Item = &'static Entry> {
     stock_items()
-        .filter(move |item| !item.hidden && item.group == group.key)
+        .filter(move |item| item.group == group.key && item.listed())
         .filter_map(|item| lookup(item.id))
 }
 
 pub(super) fn search_entries()
 -> impl Iterator<Item = (&'static Group, &'static str, &'static str, &'static Entry)> {
-    stock_items().filter(|item| !item.hidden).filter_map(|item| {
+    stock_items().filter(StockItem::listed).filter_map(|item| {
         let group = GROUPS.iter().find(|group| group.key == item.group)?;
         Some((group, item.id, item.name, lookup(item.id)?))
     })
@@ -766,6 +776,24 @@ fn stock_sources(entries: &mut BTreeMap<String, Entry>) {
         );
     };
 
+    // Hidden items still participate in recipe navigation and ingredient
+    // permission checks. Paper's restored token has RecipeType.NULL.
+    add(
+        RecipeType::plain("minecraft:air", ""),
+        crate::backpacks::RESTORED_BACKPACK,
+        1,
+        &[],
+        None,
+        &[],
+    );
+    add(
+        INTERACT,
+        crate::factory::experience_collector::FILLED_FLASK_OF_KNOWLEDGE,
+        1,
+        &[(0, crate::factory::experience_collector::FLASK_OF_KNOWLEDGE)],
+        None,
+        &[],
+    );
     add(
         GOLD_PAN,
         items::SIFTED_ORE,
@@ -917,6 +945,86 @@ mod tests {
         assert_eq!(hidden, ["RESTORED_BACKPACK", "FILLED_FLASK_OF_KNOWLEDGE"]);
         let visible: std::collections::BTreeSet<_> = search_entries().map(|(_, id, _, _)| id).collect();
         assert_eq!(visible.len(), 553);
+    }
+
+    #[test]
+    fn hidden_stock_visibility_and_ingredient_access_follow_paper() {
+        use crate::{
+            backpacks::{BackpackId, assign_item_id},
+            guide::{
+                Action, Availability, INGREDIENT_SLOTS, Page, RECIPE_METHOD_SLOT, entry_action,
+                inventory_template, render, screen_permission_denials, search_matches,
+            },
+            item_permissions::{ItemPermissions, tests::World},
+        };
+        use mod_api::{Identifier, prelude::PlayersHost, testing::FakeHost};
+
+        // Isolate server-wide config reloads from other guide tests.
+        const CHILD: &str = "SLIMEFUN_HIDDEN_STOCK_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "guide::catalog::tests::hidden_stock_visibility_and_ingredient_access_follow_paper"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && log.contains("1 passed"), "{log}{}", String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+
+        let config = r#"
+            [item-settings.RESTORED_BACKPACK]
+            hide-in-guide = false
+            [item-settings.FILLED_FLASK_OF_KNOWLEDGE]
+            hide-in-guide = false
+            [item-permissions.FILLED_FLASK_OF_KNOWLEDGE]
+            permission = "example.flask"
+            [worlds."minecraft:the_end".items]
+            FILLED_FLASK_OF_KNOWLEDGE = false
+        "#.parse().unwrap();
+        crate::availability::configure(&config);
+        let available = Availability::for_dimension("minecraft:overworld");
+        let restored = lookup("RESTORED_BACKPACK").unwrap();
+        let filled = lookup("FILLED_FLASK_OF_KNOWLEDGE").unwrap();
+        for (entry, listed) in [(restored, true), (filled, false)] {
+            let group = group_for_item(entry.id).unwrap();
+            assert_eq!(group_entries(group).any(|item| item.id == entry.id), listed);
+            assert_eq!(search_matches(entry.id, 1, false, available).count(), usize::from(listed));
+            assert!(entry.research.is_none());
+        }
+
+        let mut host = FakeHost::new();
+        host.registries.resolve_items(
+            ["minecraft:player_head", "minecraft:air", "minecraft:experience_bottle", "minecraft:barrier"]
+                .map(|id| Identifier::parse(id).unwrap()),
+        ).unwrap();
+        assert!(matches!(entry_action(restored, false), Action::Push(Page::Recipe(_))));
+        let menu = render(&host, None, &Page::Recipe(restored), 1, false, available, false);
+        assert!(menu.slots[RECIPE_METHOD_SLOT].is_none());
+        assert!(restored.ingredients.iter().all(Option::is_none));
+        // Even the cheat template must still be blank. Binding rejects any existing ID.
+        let mut blank = inventory_template(&host, restored).unwrap();
+        assign_item_id(&mut blank, BackpackId { owner: 11, number: 1 }).unwrap();
+
+        assert_eq!(filled.recipe_type.locale_key, Some("interact"));
+        assert_eq!(filled.ingredients[0].unwrap().kind.id(), "FLASK_OF_KNOWLEDGE");
+        let page = Page::Recipe(lookup("REINFORCED_SPAWNER").unwrap());
+        let slot = INGREDIENT_SLOTS[1];
+        let allowed = render(&host, None, &page, 1, false, available, false);
+        assert!(matches!(&allowed.actions[slot], Some(Action::Push(Page::Recipe(entry))) if entry.id == filled.id));
+        let rules = ItemPermissions::default();
+        rules.configure(&config);
+        let world = World::carrying(&rules, &[], vec![]);
+        let denied = screen_permission_denials(&rules, &world, world.player(11).unwrap(), &page, available, false);
+        assert!(denied.contains_key(filled.id));
+        for settings in [
+            Availability { denied_items: Some(&denied), ..available },
+            Availability::for_dimension("minecraft:the_end"),
+        ] {
+            let blocked = render(&host, None, &page, 1, false, settings, false);
+            assert!(blocked.slots[slot].is_some());
+            assert!(blocked.actions[slot].is_none());
+        }
     }
 
     #[test]

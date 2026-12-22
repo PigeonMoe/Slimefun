@@ -38,7 +38,7 @@ impl Denied {
 #[derive(Debug, Default)]
 struct Rules {
     disabled_items: BTreeSet<String>,
-    hidden_in_guide: BTreeSet<String>,
+    hidden_in_guide: BTreeMap<String, bool>,
     workbenches: BTreeMap<String, bool>,
     worlds: BTreeMap<String, World>,
 }
@@ -67,10 +67,10 @@ impl Rules {
         let hidden_in_guide = item_settings
             .into_iter()
             .flatten()
-            .filter(|(_, value)| {
-                value.get("hide-in-guide").and_then(toml::Value::as_bool) == Some(true)
-            })
-            .map(|(id, _)| id.clone())
+            // Paper's HiddenItem is NotConfigurable. Other items can override
+            // their initial hidden state in either direction (RestoredBackpack).
+            .filter(|(id, _)| id.as_str() != "FILLED_FLASK_OF_KNOWLEDGE")
+            .filter_map(|(id, value)| Some((id.clone(), value.get("hide-in-guide")?.as_bool()?)))
             .collect();
         let workbenches = item_settings
             .into_iter()
@@ -157,7 +157,11 @@ pub(crate) fn globally_enabled(id: &str) -> bool {
 }
 
 pub(crate) fn hidden_in_guide(id: &str) -> bool {
-    RULES.read().unwrap().hidden_in_guide.contains(id)
+    guide_hide_override(id).unwrap_or(false)
+}
+
+pub(crate) fn guide_hide_override(id: &str) -> Option<bool> {
+    RULES.read().unwrap().hidden_in_guide.get(id).copied()
 }
 
 pub(crate) fn usable_in_workbench(id: &str) -> bool {
@@ -414,7 +418,7 @@ mod tests {
             Some(Denied::World)
         );
         assert_eq!(rules.use_denial(enabled, nether, "CARGO_NODE_OUTPUT"), None);
-        assert!(rules.hidden_in_guide.contains("CARGO_NODE_OUTPUT"));
+        assert_eq!(rules.hidden_in_guide.get("CARGO_NODE_OUTPUT"), Some(&true));
         assert!(rules.world_enabled(overworld));
         assert!(!rules.world_enabled("minecraft:the_end"));
         assert!(rules.world_enabled(nether));
