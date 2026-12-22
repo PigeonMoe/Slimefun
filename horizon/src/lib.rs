@@ -721,19 +721,32 @@ impl Hooks for Slimefun {
         event: &mut mod_api::BreakBlockEvent<'_>,
     ) -> Flow {
         if !event.cancelled
-            && host.block_key("minecraft:player_wall_head") == Some(event.state.block())
             && let Some(level) = host.level(host.dimension())
-            && network_runtime::unreadable_cargo_at(host, level, event.pos)
         {
-            if let Some(player) = host.players().acting_player() {
-                let message = if self.guide.player_language(host, player) == guide::Language::CHINESE {
-                    "货运节点有无法读取的过滤物品。请先恢复对应的物品或备份数据，再拆除节点。"
-                } else {
-                    "Unreadable cargo filter. Restore the missing item or saved data before breaking this node."
-                };
-                let _ = player.tell(host, Text::literal(message));
+            let cargo = host.block_key("minecraft:player_wall_head") == Some(event.state.block())
+                && network_runtime::unreadable_cargo_at(host, level, event.pos);
+            if cargo || factory::unreadable_inventory_at(host, level, event.pos) {
+                if let Some(player) = host.players().acting_player() {
+                    let chinese =
+                        self.guide.player_language(host, player) == guide::Language::CHINESE;
+                    let message = match (cargo, chinese) {
+                        (true, true) => {
+                            "货运节点有无法读取的过滤物品。请先恢复对应的物品或备份数据，再拆除节点。"
+                        }
+                        (true, false) => {
+                            "Unreadable cargo filter. Restore the missing item or saved data before breaking this node."
+                        }
+                        (false, true) => {
+                            "机器库存有无法读取的物品。请先恢复对应的物品或备份数据，再拆除机器。"
+                        }
+                        (false, false) => {
+                            "Unreadable machine inventory. Restore the missing item or saved data before breaking this machine."
+                        }
+                    };
+                    let _ = player.tell(host, Text::literal(message));
+                }
+                return Flow::Cancel;
             }
-            return Flow::Cancel;
         }
         let Some(player) = host.players().acting_player() else {
             return Flow::Continue;
@@ -1246,9 +1259,9 @@ impl Hooks for Slimefun {
         event: &mut mod_api::LivingDestroyBlockEvent<'_>,
     ) -> Flow {
         let wall_head = host.block_key("minecraft:player_wall_head") == Some(event.state.block());
-        if (wall_head || event.kind == "minecraft:wither")
-            && let Some(level) = host.level(host.dimension())
-            && ((wall_head && network_runtime::unreadable_cargo_at(host, level, event.pos))
+        if let Some(level) = host.level(host.dimension())
+            && (factory::unreadable_inventory_at(host, level, event.pos)
+                || (wall_head && network_runtime::unreadable_cargo_at(host, level, event.pos))
                 || (event.kind == "minecraft:wither"
                     && network_runtime::blast_resistant_at(host, level, event.pos, true)))
         {
@@ -1279,7 +1292,10 @@ impl Hooks for Slimefun {
         event: &mut mod_api::ExplosionBlocksEvent<'_>,
     ) -> Flow {
         if let Some(level) = host.level(event.dimension) {
-            event.blocks.retain(|&pos| !network_runtime::unreadable_cargo_at(host, level, pos));
+            event.blocks.retain(|&pos| {
+                !network_runtime::unreadable_cargo_at(host, level, pos)
+                    && !factory::unreadable_inventory_at(host, level, pos)
+            });
         }
         Flow::Continue
     }
@@ -1294,6 +1310,7 @@ impl Hooks for Slimefun {
         event.blocks.retain(|&pos| {
             !(network_runtime::blast_resistant_at(host, level, pos, false)
                 || network_runtime::unreadable_cargo_at(host, level, pos)
+                || factory::unreadable_inventory_at(host, level, pos)
                 || inventory_destruction::break_without_shell(host, level, pos)
                 || ancient_altar::break_marked_device(host, level, pos)
                 || factory::break_marked_machine(host, level, pos))

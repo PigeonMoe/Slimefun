@@ -514,24 +514,30 @@ impl ItemPart for NetworkPlacement {
             cargo.lore = node.filters_items();
         }
         let android = node.component == Component::Android;
-        let geo = id == geology::GEO_MINER.id();
+        let placed_status = match node.component {
+            Component::EnergyRegulator => Some(Status::EnergyConnecting),
+            _ if id == geology::GEO_MINER.id() => Some(Status::GeoIdle),
+            _ => None,
+        };
         let mut replaced_geo = false;
         let placed = host.transaction(|host, _| {
             if android && !crate::android_machine::init(host, level, event.pos, player) {
                 return Err("Could not initialize the Programmable Android.".to_owned());
             }
             let mut networks = self.networks.lock().unwrap();
-            if !geo && let Some(dimension) = level.dimension().id(host) {
+            if placed_status.is_none()
+                && let Some(dimension) = level.dimension().id(host)
+            {
                 replaced_geo = networks.nodes(host, &dimension).is_ok_and(|nodes| {
                     nodes
                         .get(&event.pos)
                         .is_some_and(|node| node.id == geology::GEO_MINER.id())
                 });
             }
-            networks.register(host, level, event.pos, node, data, false)
+            networks.register(host, level, event.pos, node, data, Registration::Placement)
         });
-        if placed.is_ok() && (geo || replaced_geo) {
-            network_visuals::geo_miner_placement(host, level, event.pos, geo);
+        if placed.is_ok() && (placed_status.is_some() || replaced_geo) {
+            network_visuals::placement(host, level, event.pos, placed_status);
         }
     }
 }
@@ -690,6 +696,16 @@ fn accepts_carrier(component: Component, actual: &str) -> bool {
 pub(crate) struct MachineRecipes {
     pub fuels: crate::fuel_generators::TagFuels,
     pub furnaces: crate::factory::FurnaceRecipes,
+}
+
+enum Registration<'a> {
+    Placement,
+    Paper,
+    PaperMachine {
+        id: &'a str,
+        metadata: &'a toml::Table,
+        inventory: Option<Compound>,
+    },
 }
 
 #[derive(Default)]
@@ -951,6 +967,30 @@ impl Networks {
         Arc::make_mut(self.levels.entry(dimension).or_default()).insert(pos, node);
     }
 
+    pub(crate) fn restore_machine(
+        &mut self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        pos: Position,
+        id: &str,
+        metadata: &toml::Table,
+        inventory: Option<Compound>,
+    ) -> Result<(), String> {
+        let (node, data) = paper_node(id, metadata)?;
+        self.register(
+            host,
+            level,
+            pos,
+            node,
+            data,
+            Registration::PaperMachine {
+                id,
+                metadata,
+                inventory,
+            },
+        )
+    }
+
     pub(crate) fn restore(
         &mut self,
         host: &mut dyn ServerHost,
@@ -960,13 +1000,7 @@ impl Networks {
         metadata: &toml::Table,
         row: &toml::Table,
     ) -> Result<String, String> {
-        let (node, mut data) = imported(id, metadata)?;
-        if (matches!(node.component, Component::GpsTransmitter { .. })
-            || crate::gps_transport::needs_owner(id))
-            && data.owner.is_none()
-        {
-            return Err("The Paper GPS device is missing a valid owner UUID.".into());
-        }
+        let (node, mut data) = paper_node(id, metadata)?;
         let saved_menu = if row.contains_key("paper_inventory")
             && (data.cargo.is_some()
                 || matches!(node.component, Component::Android | Component::TrashCan))
@@ -991,7 +1025,7 @@ impl Networks {
         if crate::auto_crafter::is_machine(id) {
             host.transaction(|host, _| {
                 crate::auto_crafter::restore_paper(host, level, pos, id, row)?;
-                self.register(host, level, pos, node, data, true)
+                self.register(host, level, pos, node, data, Registration::Paper)
             })?;
         } else if saved_menu.is_some() || node.component == Component::Android {
             host.transaction(|host, _| {
@@ -1016,10 +1050,10 @@ impl Networks {
                     }
                     _ => {}
                 }
-                self.register(host, level, pos, node, data, true)
+                self.register(host, level, pos, node, data, Registration::Paper)
             })?;
         } else {
-            self.register(host, level, pos, node, data, true)?;
+            self.register(host, level, pos, node, data, Registration::Paper)?;
         }
         Ok(format!("Restored the Slimefun network node {id}."))
     }
@@ -1031,8 +1065,9 @@ impl Networks {
         pos: Position,
         node: Node,
         data: BlockData,
-        import: bool,
+        registration: Registration<'_>,
     ) -> Result<(), String> {
+        let import = !matches!(registration, Registration::Placement);
         if !level.in_place(host) || !node.accepts_block(host, level, pos) {
             return Err("Load the matching Paper network block in the active dimension.".into());
         }
@@ -1083,6 +1118,19 @@ impl Networks {
                     write_data(host, level, pos, marker)
                 }
                 .map_err(|_| "The block entity could not store its Slimefun network marker.")?;
+            }
+            // World files and the in-memory network are outside the attachment
+            // transaction. Finish every fallible menu write before publishing either.
+            if let Registration::PaperMachine {
+                id,
+                metadata,
+                inventory,
+            } = registration
+            {
+                crate::factory::restore_paper_assembler_controls(host, level, pos, id, metadata)?;
+                if let Some(inventory) = inventory {
+                    crate::factory::restore_paper_inventory(host, level, pos, id, inventory)?;
+                }
             }
             if let Some(next) = &next {
                 save(host, &dimension, next)?;
@@ -1226,6 +1274,17 @@ fn merge_import(
         false
     };
     Ok((restore_owner || restore_cargo).then_some(old))
+}
+
+fn paper_node(id: &str, metadata: &toml::Table) -> Result<(Node, BlockData), &'static str> {
+    let (node, data) = imported(id, metadata)?;
+    if (matches!(node.component, Component::GpsTransmitter { .. })
+        || crate::gps_transport::needs_owner(id))
+        && data.owner.is_none()
+    {
+        return Err("The Paper GPS device is missing a valid owner UUID.");
+    }
+    Ok((node, data))
 }
 
 fn imported(id: &str, metadata: &toml::Table) -> Result<(Node, BlockData), &'static str> {
@@ -1516,6 +1575,14 @@ pub(crate) fn android_interface_at(
         .block(host, pos)
         .is_some_and(|block| block.id(host) == "minecraft:dispenser")
         && block_data(host, level, pos).is_some_and(|data| data.id == id)
+}
+
+pub(crate) fn plain_machine_id(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+) -> Option<String> {
+    plain_network::read(host, level, pos).map(|marker| marker.id)
 }
 
 pub(crate) fn saved_machine_id(

@@ -12,7 +12,7 @@ use crate::hologram_projector::{colored_label, colored_lore};
 
 use super::{
     Component, FILTER_SLOTS, NETWORK_STATE, Networks, Node, Position, block_data,
-    cargo_topology::{CargoSettings, item_key, read_filter},
+    cargo_topology::{CargoSettings, item_key, read_filter, unwrap_list_item},
     network_item, network_visuals, trash,
 };
 
@@ -646,10 +646,11 @@ pub(super) fn paper_control(
     }
     match parts.get(&"minecraft:lore".into()) {
         None => lore.is_empty(),
-        Some(Tag::List(saved)) if saved.len() == lore.len() => saved
-            .iter()
-            .zip(lore)
-            .all(|(saved, expected)| plain_text(saved).as_deref() == Some(*expected)),
+        Some(Tag::List(saved)) if saved.len() == lore.len() => {
+            saved.iter().zip(lore).all(|(saved, expected)| {
+                plain_text(unwrap_list_item(saved)).as_deref() == Some(*expected)
+            })
+        }
         _ => false,
     }
 }
@@ -1211,6 +1212,56 @@ mod paper_archive_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn paper_mixed_lore_restores_controls_without_removing_matching_samples() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:white_wool").unwrap()])
+            .unwrap();
+        let make = |blank: Tag| {
+            let mut mode = button(
+                &host,
+                "minecraft:white_wool",
+                "§7Type: §rWhitelist",
+                &[],
+                None,
+            );
+            let explanation = Tag::compound([
+                ("text", Tag::String("> Click to change it to ".into())),
+                ("color", Tag::String("yellow".into())),
+                (
+                    "extra",
+                    Tag::List(vec![
+                        Tag::compound([("", Tag::String("Black".into()))]),
+                        Tag::compound([("text", Tag::String("list".into()))]),
+                    ]),
+                ),
+            ]);
+            mode.apply_components(&Compound::from([(
+                "minecraft:lore".into(),
+                Tag::List(vec![blank, explanation]),
+            )]))
+            .unwrap();
+            mode
+        };
+        let mode = make(Tag::compound([("", Tag::String("".into()))]));
+        let extra = make(Tag::compound([
+            ("", Tag::String("".into())),
+            ("other", Tag::Byte(1)),
+        ]));
+        for component in [
+            Component::CargoInput,
+            Component::CargoOutput { advanced: true },
+        ] {
+            let slots = BTreeMap::from([(15, mode.clone()), (19, mode.clone())]);
+            assert_eq!(
+                super::super::paper_cargo_filters(&host, component, slots).unwrap(),
+                BTreeMap::from([(19, mode.to_nbt(&host).unwrap())]),
+            );
+            assert!(!paper_control(&host, component, 15, &extra));
         }
     }
 

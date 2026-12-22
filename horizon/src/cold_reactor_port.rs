@@ -38,6 +38,10 @@ enum Direction {
 }
 
 impl<'a> LinkedPort<'a> {
+    pub(super) fn readable(&self, host: &dyn Host, slots: &[usize]) -> bool {
+        super::readable(host, &self.inventory, slots)
+    }
+
     pub(super) fn open(
         host: &mut dyn ServerHost,
         storage: Storage,
@@ -332,6 +336,58 @@ mod tests {
         operation.progress = progress;
         operation.store(&mut menu);
         assert!(save(host, storage, menu));
+    }
+
+    #[test]
+    fn unreadable_coolant_in_either_inventory_pauses_without_melting_or_spending() {
+        for damaged_port in [false, true] {
+            let mut host = setup();
+            let level = host.level.level();
+            let core = storage(level, CORE, &NUCLEAR);
+            let port = port_storage(level, PORT);
+            let mut reactor = Compound::new();
+            Operation {
+                fuel_index: 0,
+                progress: 49,
+                missing_water: false,
+                pending_water: false,
+                last_cold_round: None,
+            }
+            .store(&mut reactor);
+            assert!(save(&mut host, core, reactor));
+            let damaged = if damaged_port { port } else { core };
+            let mut data = data_at(&mut host, damaged).unwrap();
+            let key = crate::factory::SLOTS[COOLANT_SLOTS[0]];
+            data.insert(key.into(), Tag::Int(1));
+            assert!(save(&mut host, damaged, data));
+            let before = [core, port].map(|place| data_at(&mut host, place));
+            let mut allow = |_: &dyn Host,
+                             _: &InventoryTransferEndpoint,
+                             _: &InventoryTransferEndpoint,
+                             _: &ItemStack| Ok(true);
+            let mut linked = link(&mut host, &mut allow);
+            let result = round(&mut host, 150, &mut linked).unwrap();
+            assert_eq!(result.energy, 0);
+            assert!(!result.melt && result.deferred.is_none() && result.finished.is_none());
+            assert_eq!([core, port].map(|place| data_at(&mut host, place)), before);
+
+            let mut repaired = data_at(&mut host, damaged).unwrap();
+            assert!(write_stack(
+                &host,
+                &mut repaired,
+                COOLANT_SLOTS[0],
+                REACTOR_COLLANT_CELL.stack(&host, 1)
+            ));
+            assert!(save(&mut host, damaged, repaired));
+            let mut linked = link(&mut host, &mut allow);
+            let result = round(&mut host, 151, &mut linked).unwrap();
+            assert_eq!(result.energy, NUCLEAR.generation);
+            assert!(!result.melt && result.deferred.is_some());
+            assert_eq!(
+                progress(&data_at(&mut host, core).unwrap(), &NUCLEAR),
+                Some((50, 2400))
+            );
+        }
     }
 
     #[test]

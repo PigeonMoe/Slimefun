@@ -294,12 +294,7 @@ fn append_paper_text(
     let (literal, color, reference) = match tag {
         Tag::List(children) => {
             for child in children {
-                let child = if host.is_some() {
-                    unwrap_list_item(child)
-                } else {
-                    child
-                };
-                append_paper_text(child, output, formatted, host, depth + 1)?;
+                append_paper_text(unwrap_list_item(child), output, formatted, host, depth + 1)?;
             }
             return Some(());
         }
@@ -395,7 +390,7 @@ fn text_string(tag: &Tag) -> Option<String> {
     }
 }
 
-fn unwrap_list_item(tag: &Tag) -> &Tag {
+pub(super) fn unwrap_list_item(tag: &Tag) -> &Tag {
     // Minecraft uses a one-entry compound to wrap bare items in mixed NBT lists.
     match tag {
         Tag::Compound(fields) if fields.len() == 1 => tag.get("").unwrap_or(tag),
@@ -556,16 +551,23 @@ pub(crate) fn same_text(host: &dyn ServerHost, a: &Tag, b: &Tag) -> bool {
 }
 
 fn same_lore(host: &dyn ServerHost, a: &ItemStack, b: &ItemStack) -> bool {
-    let lines = |line: &&Tag| !crate::soulbound_rune::is_soulbound_lore(line);
-    fn comparable<'a>(host: &dyn ServerHost, line: &'a Tag) -> Result<String, &'a Tag> {
-        render_paper_text(line, Some(host)).ok_or(line)
+    fn comparable<'a>(host: &dyn ServerHost, line: &'a Tag) -> Option<Result<String, &'a Tag>> {
+        // Each lore line is itself a list element. A plain line next to a styled
+        // component may acquire an NbtOps wrapper when the sample is saved.
+        let line = unwrap_list_item(line);
+        if crate::soulbound_rune::is_soulbound_lore(line) {
+            return None;
+        }
+        // SlimefunUtils.equalsLore skips the exact legacy string returned by
+        // ItemMeta.getLore(), including a translated or nested component.
+        let text = render_paper_text(line, Some(host));
+        (text.as_deref() != Some("§7Soulbound")).then_some(text.ok_or(line))
     }
     match (paper_lore(a), paper_lore(b)) {
         (Some(a), Some(b)) => a
             .iter()
-            .filter(lines)
-            .map(|line| comparable(host, line))
-            .eq(b.iter().filter(lines).map(|line| comparable(host, line))),
+            .filter_map(|line| comparable(host, line))
+            .eq(b.iter().filter_map(|line| comparable(host, line))),
         (None, None) => true,
         _ => false,
     }
@@ -3044,6 +3046,64 @@ mod tests {
         assert!(!filter.accepts(&host, &make(vec![label], model(13.0, 5.0))));
         let gray_only = restored_filter(&host, &make(vec![gray], model(12.0, 5.0)));
         assert!(!gray_only.accepts(&host, &make(Vec::new(), model(12.0, 5.0))));
+    }
+
+    #[test]
+    fn restored_mixed_lore_keeps_whitelist_blacklist_and_smart_fill_routing() {
+        let (mut host, stone, mut source, outputs) = round_robin_fixture();
+        let level = host.level.level();
+        let [first, fallback, _] = outputs
+            .each_ref()
+            .map(|out| out.as_ref().unwrap().inventory);
+        let label = crate::items::text("Warehouse", "aqua", false);
+        let line = |s: &str| Tag::String(s.into());
+        let plain = |s: &str| Tag::compound([("text", line(s))]);
+        let wrapped = |s: &str| Tag::compound([("", line(s))]);
+        let make = |count, lines| {
+            let mut stack = ItemStack::new(stone, count).unwrap();
+            stack
+                .set_components(Compound::from([(
+                    "minecraft:lore".into(),
+                    Tag::List(lines),
+                )]))
+                .unwrap();
+            stack
+        };
+        let saved = make(
+            64,
+            vec![wrapped("A"), label.clone(), wrapped("§7Soulbound")],
+        );
+        let shipment = make(3, vec![plain("A"), label.clone()]);
+        let other = make(3, vec![plain("B"), label.clone()]);
+        let styled = make(3, vec![plain("A"), label.clone(), plain("§cSoulbound")]);
+        let bound = make(3, vec![plain("A"), label.clone(), plain("§7Soulbound")]);
+        let mut filter = restored_filter(&host, &saved);
+        for blacklist in [false, true] {
+            filter.blacklist = blacklist;
+            assert_eq!(filter.accepts(&host, &shipment), !blacklist);
+            assert_eq!(filter.accepts(&host, &bound), !blacklist);
+            assert_eq!(filter.accepts(&host, &other), blacklist);
+            assert_eq!(filter.accepts(&host, &styled), blacklist);
+            let malformed = Tag::compound([("", line("A")), ("other", Tag::Int(1))]);
+            assert_eq!(
+                filter.accepts(&host, &make(1, vec![malformed, label.clone()])),
+                blacklist
+            );
+        }
+
+        // A full equivalent stack stops Smart-Filling on this output, even
+        // when the next slot is empty. The original components travel intact.
+        source.options.smart_fill = true;
+        host.level.block_entity(first).with_items(2);
+        stock_cargo_slot(&mut host, first, saved.clone());
+        stock_cargo_slot(&mut host, source.inventory, shipment.clone());
+        assert_eq!(
+            route(&mut host, level, &source, &outputs, 0, |_, _, _, _| true),
+            Some(2)
+        );
+        assert_eq!(cargo_test_slot(&host, source.inventory), None);
+        assert_eq!(cargo_test_slot(&host, first), Some(&saved));
+        assert_eq!(cargo_test_slot(&host, fallback), Some(&shipment));
     }
 
     #[test]

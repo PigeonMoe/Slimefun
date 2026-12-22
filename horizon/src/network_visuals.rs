@@ -21,6 +21,7 @@ pub(super) fn register(registrar: &mut dyn Registrar) {
 pub(super) enum Status {
     CargoOnline,
     CargoEmpty,
+    EnergyConnecting,
     EnergyEmpty,
     CargoConflict,
     EnergyConflict,
@@ -33,11 +34,28 @@ pub(super) enum Status {
 }
 
 impl Status {
-    fn is_geo_miner(self) -> bool {
-        matches!(
-            self,
-            Self::GeoIdle | Self::GeoNeedsScan | Self::GeoMining(_) | Self::GeoFinished
-        )
+    fn accepts_paper_name(self, name: &str) -> bool {
+        match self {
+            Self::GeoIdle | Self::GeoNeedsScan | Self::GeoMining(_) | Self::GeoFinished => {
+                paper_geo_name(name)
+            }
+            Self::EnergyConnecting
+            | Self::EnergyEmpty
+            | Self::EnergyConflict
+            | Self::Energy { .. } => {
+                matches!(
+                    name,
+                    "Connecting..."
+                        | "No Energy Network found"
+                        | "Multiple Energy Regulators connected"
+                ) || paper_energy_balance(name)
+            }
+            Self::CargoOnline | Self::CargoEmpty | Self::CargoConflict => matches!(
+                name,
+                "Status: ONLINE" | "No Cargo Nodes found" | "Multiple Cargo Regulators connected"
+            ),
+            Self::ReactorCooling(_) => false,
+        }
     }
 
     pub(super) fn geo_miner(
@@ -61,6 +79,7 @@ impl Status {
                 color("Status: ", "gray", false).append(color("ONLINE", "green", true)),
             ),
             Self::CargoEmpty => single_label("No Cargo Nodes found", "red"),
+            Self::EnergyConnecting => single_label("Connecting...", "gray"),
             Self::EnergyEmpty => single_label("No Energy Network found", "dark_red"),
             Self::CargoConflict => single_label("Multiple Cargo Regulators connected", "dark_red"),
             Self::EnergyConflict => {
@@ -175,14 +194,14 @@ pub(super) fn remove_status(host: &mut dyn ServerHost, level: LevelRef, pos: Pos
     }
 }
 
-pub(super) fn geo_miner_placement(
+pub(super) fn placement(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
-    placed: bool,
+    status: Option<Status>,
 ) {
     if let Some(dimension) = level.dimension().id(host) {
-        let label = placed.then_some((pos, Some(Status::GeoIdle)));
+        let label = status.map(|status| (pos, Some(status)));
         reconcile_at(
             host,
             level,
@@ -207,9 +226,9 @@ fn reconcile_at(
         && labels
             .values()
             .flatten()
-            .any(|status| status.is_geo_miner());
+            .any(|status| !matches!(status, Status::ReactorCooling(_)));
     let mut native = Vec::new();
-    let mut paper_geo = BTreeMap::new();
+    let mut paper = BTreeMap::new();
     for entity in entities {
         if !entity
             .kind(host)
@@ -232,14 +251,10 @@ fn reconcile_at(
         };
         if owned {
             native.push((pos, entity));
-        } else if labels
-            .get(&pos)
-            .copied()
-            .flatten()
-            .is_some_and(Status::is_geo_miner)
-            && paper_geo_stand(host, entity, pos)
+        } else if let Some(Some(status)) = labels.get(&pos)
+            && paper_stand(host, entity, pos, *status)
         {
-            paper_geo
+            paper
                 .entry(pos)
                 .and_modify(|found| *found = None)
                 .or_insert(Some(entity));
@@ -247,7 +262,7 @@ fn reconcile_at(
     }
     // Prefer the original entity even when a Horizon label was already spawned
     // before the Paper entity loaded. Only one verified candidate can be adopted.
-    for (&pos, &candidate) in &paper_geo {
+    for (&pos, &candidate) in &paper {
         if let Some(entity) = candidate
             && entity.add_tag(host, HOLOGRAM)
             && let Some(Some(status)) = labels.remove(&pos)
@@ -269,7 +284,7 @@ fn reconcile_at(
         }
     }
     // Preserve all ambiguous Paper markers and avoid creating another at that anchor.
-    for pos in paper_geo.into_keys() {
+    for pos in paper.into_keys() {
         labels.remove(&pos);
     }
     for (pos, status) in labels
@@ -300,15 +315,47 @@ fn reconcile_at(
     }
 }
 
-fn paper_geo_stand(host: &mut dyn ServerHost, entity: EntityRef, pos: Position) -> bool {
+fn paper_stand(
+    host: &mut dyn ServerHost,
+    entity: EntityRef,
+    pos: Position,
+    status: Status,
+) -> bool {
     let [x, y, z] = pos.map(f64::from);
     entity.position(host) == Some([x + 0.5, y + 0.75, z + 0.5])
         && entity.vehicle(host).is_none()
         && entity.is_vehicle(host) == Some(false)
-        && entity.name(host).is_some_and(|name| paper_geo_name(&name))
+        && entity
+            .name(host)
+            .is_some_and(|name| status.accepts_paper_name(&name))
         && entity
             .nbt(host)
-            .is_some_and(|data| paper_geo_marker(&data, pos))
+            .is_some_and(|data| paper_marker(&data, pos))
+}
+
+fn paper_energy_balance(name: &str) -> bool {
+    let Some(value) = name
+        .strip_prefix("+ ")
+        .or_else(|| name.strip_prefix("- "))
+        .and_then(|text| text.strip_suffix(" J ⚡"))
+    else {
+        return false;
+    };
+    if value.len() > 7 || name.starts_with('-') && value == "0" {
+        return false;
+    }
+    // EnergyNet formats integer joules with NumberUtils.getCompactDouble.
+    // Round-trip a representative value so malformed or custom names cannot
+    // be adopted. 999,999 J rounds to 1000K and Integer.MAX_VALUE to 2.15B.
+    let (number, scale) = [('K', 1_000_u64), ('M', 1_000_000), ('B', 1_000_000_000)]
+        .into_iter()
+        .find_map(|(suffix, scale)| value.strip_suffix(suffix).map(|number| (number, scale)))
+        .unwrap_or((value, 1));
+    let Ok(number) = number.parse::<f64>() else {
+        return false;
+    };
+    let joules = (number * scale as f64).round() as u64;
+    compact(joules.min(scale * 1000 - 1).min(i32::MAX as u64)) == value
 }
 
 fn paper_geo_name(name: &str) -> bool {
@@ -332,7 +379,7 @@ pub(crate) fn paper_hologram_id(values: &Compound, [x, y, z]: Position) -> bool 
     values.get(&"slimefun:hologram_id".into()) == Some(&Tag::Long(packed))
 }
 
-fn paper_geo_marker(data: &Compound, pos: Position) -> bool {
+fn paper_marker(data: &Compound, pos: Position) -> bool {
     let Some(Tag::Compound(values)) = data.get(&"BukkitValues".into()) else {
         return false;
     };
@@ -389,24 +436,24 @@ mod tests {
         };
         let pos = [760, 110, 150];
         let mut valid = stand(208_907_209_891_950);
-        assert!(paper_geo_marker(&valid, pos));
-        assert!(!paper_geo_marker(&valid, [776, 110, 150]));
-        assert!(!paper_geo_marker(&valid, [760, 110 + 4096, 150]));
-        assert!(paper_geo_marker(&stand(-4_672_924_287_040), [-17, -64, 31]));
+        assert!(paper_marker(&valid, pos));
+        assert!(!paper_marker(&valid, [776, 110, 150]));
+        assert!(!paper_marker(&valid, [760, 110 + 4096, 150]));
+        assert!(paper_marker(&stand(-4_672_924_287_040), [-17, -64, 31]));
         for protected in ["equipment", "ArmorItems", "HandItems", "Passengers"] {
             let mut modified = valid.clone();
             modified.insert(protected.into(), Tag::List(vec![]));
-            assert!(!paper_geo_marker(&modified, pos));
+            assert!(!paper_marker(&modified, pos));
         }
         let Some(Tag::Compound(values)) = valid.get_mut(&"BukkitValues".into()) else {
             panic!("the fixture stores the entity PDC")
         };
         values.insert("other:entity-owner".into(), Tag::Long(23));
-        assert!(!paper_geo_marker(&valid, pos));
+        assert!(!paper_marker(&valid, pos));
         let mut wrong_domain = stand(208_907_209_891_950);
         let item_pdc = wrong_domain.remove(&"BukkitValues".into()).unwrap();
         wrong_domain.insert("PublicBukkitValues".into(), item_pdc);
-        assert!(!paper_geo_marker(&wrong_domain, pos));
+        assert!(!paper_marker(&wrong_domain, pos));
         assert!(paper_geo_name("Mining: Nether Ice"));
         assert!(!paper_geo_name("Mining: Oil"));
         assert!(!paper_geo_name("Status: ONLINE"));
@@ -430,6 +477,64 @@ mod tests {
         assert_eq!(plain, "Mining: Small Chunks of Uranium");
         assert_eq!(label.style.color.as_deref(), Some("gray"));
         assert_eq!(label.children[0].style.color.as_deref(), Some("white"));
+    }
+
+    #[test]
+    fn regulator_recovery_only_accepts_paper_labels_for_the_installed_network() {
+        let (name, label) = Status::EnergyConnecting.label();
+        assert_eq!(name, "Connecting...");
+        assert_eq!(label.style.color.as_deref(), Some("gray"));
+        for previous in [
+            Status::EnergyConnecting,
+            Status::EnergyConflict,
+            Status::EnergyEmpty,
+            Status::Energy {
+                supply: 0,
+                demand: 3_660,
+            },
+            Status::Energy {
+                supply: 999_999,
+                demand: 0,
+            },
+            Status::Energy {
+                supply: 0,
+                demand: 0,
+            },
+            Status::Energy {
+                supply: i32::MAX as u64,
+                demand: 0,
+            },
+        ] {
+            let name = previous.label().0;
+            assert!(Status::EnergyEmpty.accepts_paper_name(&name), "{name}");
+            assert!(!Status::CargoOnline.accepts_paper_name(&name));
+            assert!(!Status::GeoIdle.accepts_paper_name(&name));
+        }
+        for previous in [
+            Status::CargoConflict,
+            Status::CargoOnline,
+            Status::CargoEmpty,
+        ] {
+            let name = previous.label().0;
+            assert!(Status::CargoEmpty.accepts_paper_name(&name));
+            assert!(!Status::EnergyConflict.accepts_paper_name(&name));
+        }
+        for custom in [
+            "Connecting…",
+            "My regulator",
+            "Idling...",
+            "- 0 J ⚡",
+            "+ 00 J ⚡",
+            "+ 12.34 J ⚡",
+            "+ 999.999K J ⚡",
+            "- 3B J ⚡",
+            "+ NaN J ⚡",
+            "+ 32 J ⚡ (backup)",
+            "Status: ONLINE!",
+        ] {
+            assert!(!Status::EnergyEmpty.accepts_paper_name(custom), "{custom}");
+            assert!(!Status::CargoEmpty.accepts_paper_name(custom));
+        }
     }
 
     #[test]

@@ -874,6 +874,38 @@ fn next_fuel(
     })
 }
 
+// Reactor.findFuel checks all six inputs, while the access port only supplies
+// the three fuel slots. Later rounds read coolant or output independently.
+// An unavailable item must not be treated as missing coolant or a free slot.
+fn required_slots(
+    operation: Option<Operation>,
+    spec: &Reactor,
+    linked: bool,
+    advancing: bool,
+) -> (&'static [usize], &'static [usize]) {
+    let Some(operation) = operation else {
+        return (&[0, 1, 2, 3, 4, 5], &FUEL_SLOTS);
+    };
+    if operation.missing_water || operation.pending_water {
+        return (&[], &[]);
+    }
+    let fuel = spec.fuels[operation.fuel_index];
+    if operation.progress == fuel.ticks {
+        if linked || fuel.byproduct.is_some() {
+            return (&[OUTPUT], &[OUTPUT]);
+        }
+    } else if advancing && (operation.progress + 1).is_multiple_of(COOLANT_DURATION) {
+        return (&COOLANT_SLOTS, &COOLANT_SLOTS);
+    }
+    (&[], &[])
+}
+
+fn readable(host: &dyn Host, data: &Compound, slots: &[usize]) -> bool {
+    slots
+        .iter()
+        .all(|&slot| super::checked_slot(host, data, super::SLOTS[slot]).is_ok())
+}
+
 #[derive(Clone, Copy)]
 enum DeferredAction {
     Water {
@@ -1280,7 +1312,22 @@ fn advance_cold(
     let storage = storage(level, pos, spec);
     let mut data = data_at(host, storage).ok_or(())?;
     let mut result = Poll::default();
-    let Some(mut operation) = Operation::load(&data, spec)? else {
+    let operation = Operation::load(&data, spec)?;
+    let can_generate = spec.capacity.saturating_sub(charge) >= spec.generation;
+    let (core_slots, port_slots) = required_slots(
+        operation,
+        spec,
+        linked.is_some(),
+        can_generate || production_mode,
+    );
+    if !readable(host, &data, core_slots)
+        || linked
+            .as_ref()
+            .is_some_and(|port| !port.readable(host, port_slots))
+    {
+        return Ok(Some(result));
+    }
+    let Some(mut operation) = operation else {
         if matches!(data.get(&PORT_RESTOCK_ROUND.into()), Some(Tag::Long(last)) if now <= *last) {
             return Ok(Some(result));
         }
@@ -1353,7 +1400,6 @@ fn advance_cold(
         result.deferred = spec.withers.then_some(deferred);
         return Ok(Some(result));
     }
-    let can_generate = spec.capacity.saturating_sub(charge) >= spec.generation;
     if !can_generate && !production_mode {
         if spec.withers {
             operation.last_cold_round = Some(now);
@@ -1487,7 +1533,24 @@ pub(crate) fn poll(
     let port = crate::network_runtime::factory_identity(host, level, port)
         .is_some_and(|id| id == REACTOR_ACCESS_PORT.id())
         .then_some(port);
-    let Some(mut operation) = Operation::load(&initial, spec)? else {
+    let operation = Operation::load(&initial, spec)?;
+    let can_generate = spec.capacity.saturating_sub(charge) >= spec.generation;
+    let (core_slots, port_slots) = required_slots(
+        operation,
+        spec,
+        port.is_some(),
+        can_generate || production_mode,
+    );
+    if !readable(host, &initial, core_slots)
+        || (!port_slots.is_empty()
+            && port.is_some_and(|pos| {
+                data_at(host, port_storage(level, pos))
+                    .is_none_or(|data| !readable(host, &data, port_slots))
+            }))
+    {
+        return Ok(Poll::default());
+    }
+    let Some(mut operation) = operation else {
         // Paper finds the next fuel before restocking, so port-only fuel
         // starts its operation on the following network tick.
         let fuel = next_fuel(host, &initial, spec);
@@ -1549,7 +1612,6 @@ pub(crate) fn poll(
         return Ok(outcome);
     }
 
-    let can_generate = spec.capacity.saturating_sub(charge) >= spec.generation;
     if !can_generate && !production_mode {
         return Ok(outcome);
     }
@@ -1566,15 +1628,17 @@ pub(crate) fn poll(
             restock_coolant(host, tx, port_storage(level, port), storage, spec.coolant)?;
         }
         let data = data_at(host, storage).ok_or(())?;
-        let cooled = COOLANT_SLOTS.into_iter().any(|slot| {
-            let Some(stack) =
-                stack_in(host, &data, slot).filter(|stack| spec.coolant.matches(host, stack))
-            else {
-                return false;
-            };
-            place(level, pos, slot).extract(host, tx, &ItemResource::of(&stack), 1) == 1
+        let coolant = COOLANT_SLOTS.into_iter().find_map(|slot| {
+            stack_in(host, &data, slot)
+                .filter(|stack| spec.coolant.matches(host, stack))
+                .map(|stack| (slot, stack))
         });
-        if !cooled {
+        if let Some((slot, stack)) = coolant {
+            // A rejected inventory write must roll back, never trigger a melt.
+            if place(level, pos, slot).extract(host, tx, &ItemResource::of(&stack), 1) != 1 {
+                return Err(());
+            }
+        } else {
             // A coolant failure can melt even with water. Keep the failed
             // operation while the actual replacement is still retryable.
             operation.missing_water = true;
@@ -2759,6 +2823,56 @@ mod tests {
                 Operation::load(&saved, &NUCLEAR),
                 Ok(still_burning.then_some(operation))
             );
+        }
+    }
+
+    #[test]
+    fn live_reactor_retries_only_the_unreadable_stage_without_burning_or_melting() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let level = host.level.level();
+        let pos = [0, 64, 0];
+        host.level.block_entity(pos);
+        crate::network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            NUCLEAR_REACTOR.id(),
+            &toml::Table::new(),
+            true,
+        );
+        let core = storage(level, pos, &NUCLEAR);
+        let fuel = NUCLEAR.fuels[0];
+        for (progress, bad_slot) in [
+            (None, 0),
+            (Some(COOLANT_DURATION - 1), COOLANT_SLOTS[0]),
+            (Some(fuel.ticks), OUTPUT),
+        ] {
+            let mut data = Compound::new();
+            if let Some(progress) = progress {
+                Operation {
+                    fuel_index: 0,
+                    progress,
+                    missing_water: false,
+                    pending_water: false,
+                    last_cold_round: None,
+                }
+                .store(&mut data);
+            }
+            data.insert(super::super::SLOTS[bad_slot].into(), Tag::Int(7));
+            assert!(write_stack(&host, &mut data, 1, URANIUM.stack(&host, 2)));
+            assert!(save(&mut host, core, data));
+            let before = data_at(&mut host, core).unwrap();
+            let result = host
+                .transaction(|host, tx| {
+                    poll(host, tx, level, pos, &NUCLEAR, 0, false, &Rolls::default())
+                })
+                .unwrap();
+            assert_eq!(result.energy, 0);
+            assert!(!result.melt && result.deferred.is_none() && result.finished.is_none());
+            assert_eq!(data_at(&mut host, core), Some(before));
         }
     }
 

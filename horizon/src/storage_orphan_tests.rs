@@ -202,6 +202,101 @@ fn fixture_host(material: &'static str) -> OrphanHost {
 }
 
 #[test]
+fn failed_assembler_import_leaves_no_network_node_and_can_be_retried() {
+    let mut host = fixture_host("minecraft:iron_block");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    let networks = Mutex::new(Networks::default());
+    let archive = |offset: &str| {
+        format!("[metadata]\nid='IRON_GOLEM_ASSEMBLER'\noffset='{offset}'")
+            .parse::<toml::Table>()
+            .unwrap()
+    };
+    let before = host.0.attachments.to_nbt();
+    let error =
+        restore_network(&mut host, level, POSITION, &archive("NaN"), &networks).unwrap_err();
+    assert_eq!(error, "Invalid Paper assembler offset.");
+    assert_eq!(host.0.attachments.to_nbt(), before);
+    assert!(host.1.files.lock().unwrap().is_empty());
+
+    // A leaked in-memory node would suppress the file write on retry.
+    restore_network(&mut host, level, POSITION, &archive("1.5"), &networks).unwrap();
+    let files = host.1.files.lock().unwrap().clone();
+    assert!(files.keys().any(|name| name.starts_with("network/")));
+    let installed = host.0.attachments.to_nbt();
+    assert_ne!(installed, before);
+    restore_network(&mut host, level, POSITION, &archive("1.5"), &networks).unwrap();
+    assert_eq!(*host.1.files.lock().unwrap(), files);
+    assert_eq!(host.0.attachments.to_nbt(), installed);
+}
+
+#[test]
+fn plain_machine_break_guard_reads_only_the_live_menu_without_changing_saved_data() {
+    use crate::factory::{PLAIN_INVENTORIES, unreadable_inventory_at};
+
+    let mut host = fixture_host(CARRIER);
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    let pos = POSITION;
+    let key = menu_receipt_key(pos);
+    let neighbor = menu_receipt_key([pos[0] + 1, pos[1], pos[2]]);
+    let archive = tests::orphan_gold_pan();
+    let id = orphan_preset(&archive).unwrap().unwrap();
+    Networks::default().bind_fixture_node(
+        &mut host,
+        level,
+        pos,
+        id,
+        &"energy-charge = '37'".parse().unwrap(),
+        true,
+    );
+    let gravel = Identifier::parse("minecraft:gravel").unwrap();
+    host.0.registries.resolve_items([gravel.clone()]).unwrap();
+    let stack = ItemStack::new(host.item_key(&gravel).unwrap(), 3).unwrap();
+    let missing = Tag::compound([
+        ("id", Tag::String("addon:missing".into())),
+        ("count", Tag::Int(3)),
+    ]);
+    for (entry, protect) in [
+        (Tag::compound([("19", missing.clone())]), true),
+        (Tag::compound([("19", Tag::Int(1))]), true),
+        (Tag::String("broken".into()), true),
+        (
+            Tag::compound([("paper_inventory_import", missing.clone())]),
+            false,
+        ),
+        (
+            Tag::compound([("19", Tag::Compound(stack.to_nbt(&host).unwrap()))]),
+            false,
+        ),
+        (Tag::Compound(Compound::new()), false),
+    ] {
+        PLAIN_INVENTORIES
+            .set(
+                &mut host as &mut dyn ServerHost,
+                Holder::Chunk(column(pos)),
+                Compound::from([
+                    (key.as_str().into(), entry.clone()),
+                    (
+                        neighbor.as_str().into(),
+                        Tag::compound([("19", missing.clone())]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let before = host.0.attachments.to_nbt();
+        let files = host.1.files.lock().unwrap().clone();
+        assert_eq!(
+            unreadable_inventory_at(&mut host, level, pos),
+            protect,
+            "{entry:?}"
+        );
+        assert_eq!(host.0.attachments.to_nbt(), before);
+        assert_eq!(*host.1.files.lock().unwrap(), files);
+    }
+}
+
+#[test]
 fn legacy_access_port_migrates_the_plain_menu_without_refilling_it() {
     use crate::{factory::PLAIN_INVENTORIES, network_runtime};
 
@@ -242,6 +337,10 @@ fn legacy_access_port_migrates_the_plain_menu_without_refilling_it() {
         .unwrap();
 
     let before = host.0.attachments.to_nbt();
+    assert!(!crate::factory::unreadable_inventory_at(
+        &mut host, level, pos
+    ));
+    assert_eq!(host.0.attachments.to_nbt(), before);
     let aborted = (&mut host as &mut dyn ServerHost).transaction(|host, _| {
         assert_eq!(
             network_runtime::fuel_inventory(host, level, pos, id),
@@ -265,6 +364,17 @@ fn legacy_access_port_migrates_the_plain_menu_without_refilling_it() {
         Some(&other_inventory)
     );
 
+    let damaged = Compound::from([("28".into(), Tag::String("broken".into()))]);
+    assert!(network_runtime::save_fuel_inventory(
+        &mut host, level, pos, id, damaged
+    ));
+    let files = host.1.files.lock().unwrap().clone();
+    let saved = host.0.attachments.to_nbt();
+    assert!(crate::factory::unreadable_inventory_at(
+        &mut host, level, pos
+    ));
+    assert_eq!(*host.1.files.lock().unwrap(), files);
+    assert_eq!(host.0.attachments.to_nbt(), saved);
     assert!(network_runtime::save_fuel_inventory(
         &mut host,
         level,

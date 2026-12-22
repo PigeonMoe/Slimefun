@@ -795,18 +795,20 @@ impl ElectricMachine {
     }
 }
 
+const ENTITY_CARRIERS: [&str; 5] = [
+    "minecraft:furnace",
+    "minecraft:smoker",
+    "minecraft:enchanting_table",
+    "minecraft:player_head",
+    "minecraft:player_wall_head",
+];
+
 pub(crate) fn register(registrar: &mut dyn mod_api::Registrar) {
     animal_machines::register(registrar);
     tree_growth::register(registrar);
-    for material in [
-        "minecraft:furnace",
-        "minecraft:smoker",
-        "minecraft:enchanting_table",
-        "minecraft:player_head",
-        "minecraft:player_wall_head",
-    ]
-    .into_iter()
-    .chain(network_runtime::PLAIN_CARRIERS.iter().copied())
+    for material in ENTITY_CARRIERS
+        .into_iter()
+        .chain(network_runtime::PLAIN_CARRIERS.iter().copied())
     {
         let block = registrar.block_key(material);
         registrar.block_part(block, MachineDestruction);
@@ -1253,6 +1255,66 @@ fn installed_machine(
     placed_machine(&id, &material)
 }
 
+// Preflight the same persistent slots that are returned when this machine is
+// destroyed. An add-on may be absent for one restart. Its saved items must not
+// disappear with the carrier while other slots are still available to players.
+fn readable_slots(host: &dyn Host, machine: ElectricMachine, data: &Compound) -> bool {
+    machine.slot_keys()[..machine.slot_count()]
+        .iter()
+        .all(|&key| {
+            match data.get(&key.into()) {
+                None => true,
+                Some(Tag::Compound(stack)) => {
+                    // The drop path requires an explicit count. Reject malformed
+                    // components too: substituting a plain stack loses its identity.
+                    matches!(stack.get(&"count".into()), Some(Tag::Int(1..=99)))
+                        && ItemStack::from_nbt(host, stack).is_some()
+                }
+                Some(_) => false,
+            }
+        })
+}
+
+pub(crate) fn unreadable_inventory_at(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+) -> bool {
+    let Some(block) = level.block(host, pos) else {
+        return false;
+    };
+    let material = block.id(host);
+    let plain = network_runtime::is_plain_carrier(&material);
+    let id = if plain {
+        network_runtime::plain_machine_id(host, level, pos)
+    } else if ENTITY_CARRIERS.contains(&material.as_str()) {
+        network_runtime::saved_machine_id(host, level, pos)
+    } else {
+        return false;
+    };
+    let Some(machine) = id.as_deref().and_then(|id| placed_machine(id, &material)) else {
+        return false;
+    };
+    let storage = machine.storage(level, pos);
+    // Read generation-bound fuel menus without migrating inventories or
+    // reconciling energy balances during a cancelled break.
+    if let Some(id) = storage.fuel_generator {
+        match network_runtime::inspect_fuel_inventory(host, level, pos, id) {
+            Ok(Some(data)) => return !readable_slots(host, machine, &data),
+            Err(_) => return true,
+            Ok(None) => {}
+        }
+    }
+    if !plain
+        && let Some(block) = host.block_entity(level, pos)
+        && let Some(data) =
+            host.block_entity_saved_attachment(block, INVENTORY.namespace, INVENTORY.name)
+    {
+        return !readable_slots(host, machine, &data);
+    }
+    legacy_inventory(host, storage).is_none_or(|data| !readable_slots(host, machine, &data))
+}
+
 /// Paper removes the machine block from the explosion's loot list, sets it to air,
 /// and drops the real slots of its virtual menu. Removing the carrier first also
 /// performs any ordinary pre-removal effects of its vanilla block entity.
@@ -1269,9 +1331,13 @@ pub(crate) fn break_marked_machine(
     let Some(air) = host.block_state_id("minecraft:air") else {
         return false;
     };
-    let items = data_at(host, machine.storage(level, pos))
-        .map(|data| machine_break_items(host, machine, &data))
-        .unwrap_or_default();
+    let Some(data) = data_at(host, machine.storage(level, pos)) else {
+        return false;
+    };
+    if !readable_slots(host, machine, &data) {
+        return false;
+    }
+    let items = machine_break_items(host, machine, &data);
     let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
     if level.set_block(host, pos, air, flags) != Ok(true) {
         return false;
@@ -2742,17 +2808,26 @@ pub(crate) fn generate(
             if returns_bucket {
                 let bucket = Kind::Vanilla("minecraft:bucket").stack(host, 1).ok_or(())?;
                 let resource = ItemResource::of(&bucket);
-                // Paper's generator advances even if the output inventory is full.
+                // A known full inventory finishes the operation on Paper. An
+                // unreadable stack is reserved until its item can be loaded.
+                let mut retry = false;
                 for index in OUTPUT {
-                    let stack = stack_in(host, &data, index);
+                    let Ok(stack) = checked_slot(host, &data, SLOTS[index]) else {
+                        retry = true;
+                        continue;
+                    };
                     if output_space(max_stack(host, &resource), &resource, stack.as_ref()) != 0 {
                         let count = stack.map_or(1, |stack| stack.count() + 1);
                         let next = resource.to_stack(count).ok_or(())?;
                         write_stack(host, &mut data, index, Some(next))
                             .then_some(())
                             .ok_or(())?;
+                        retry = false;
                         break;
                     }
+                }
+                if retry {
+                    return Ok((0, None));
                 }
             }
             completed = Some(generator_finished(host, &data));
@@ -2771,10 +2846,17 @@ pub(crate) fn generate(
             produced = energy;
         }
         None => {
+            // A missing item definition can hide a higher priority fuel.
+            // Defer ignition rather than burn the other slot out of order.
+            let [Ok(left), Ok(right)] = INPUT.map(|index| checked_slot(host, &data, SLOTS[index]))
+            else {
+                return Ok((0, None));
+            };
             let Some((index, stack, fuel)) = INPUT
                 .into_iter()
-                .filter_map(|index| {
-                    let stack = stack_in(host, &data, index)?;
+                .zip([left, right])
+                .filter_map(|(index, stack)| {
+                    let stack = stack?;
                     let fuel = generator.fuel(host, tagged, &stack)?;
                     Some((index, stack, fuel))
                 })
@@ -3049,6 +3131,35 @@ mod tests {
                 )
                 .unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn machine_guard_checks_real_slots_and_never_counts_menu_controls_as_stock() {
+        let host = recipe_host(["minecraft:stick"]);
+        let valid = Kind::Vanilla("minecraft:stick").stack(&host, 1).unwrap();
+        for (id, last, control) in [
+            ("AUTO_DRIER", "25", "29"),
+            ("ELECTRIC_SMELTERY_2", "29", "22"),
+            (
+                "GEO_MINER",
+                *geology::MINER_SLOT_KEYS.last().unwrap(),
+                "background",
+            ),
+            ("XP_COLLECTOR", "24", "25"),
+            ("REACTOR_ACCESS_PORT", "28", "29"),
+        ] {
+            let machine = ElectricMachine::for_item(id).expect(id);
+            let mut data = Compound::from([(control.into(), Tag::String("control".into()))]);
+            assert!(readable_slots(&host, machine, &data), "{id}");
+            for count in [0, -1, 100] {
+                let mut stack = valid.to_nbt(&host).unwrap();
+                stack.insert("count".into(), Tag::Int(count));
+                data.insert(last.into(), Tag::Compound(stack));
+                assert!(!readable_slots(&host, machine, &data), "{id}");
+            }
+            assert!(write_slot(&host, &mut data, last, Some(valid.clone())));
+            assert!(readable_slots(&host, machine, &data), "{id}");
         }
     }
 
@@ -3797,6 +3908,106 @@ mod tests {
             }
             assert_eq!(remaining(&data), Some(60));
             assert_eq!(data.get(&RETURNS_BUCKET.into()), Some(&Tag::Byte(1)));
+        }
+    }
+
+    #[test]
+    fn generators_reserve_unreadable_slots_and_retry_bucket_delivery_without_reburning() {
+        let mut host = recipe_host([
+            "minecraft:lava_bucket",
+            "minecraft:bucket",
+            "minecraft:stone",
+            "minecraft:player_head",
+        ]);
+        let level = host.level.level();
+        let tagged = TagFuels::default();
+        let unknown = Tag::compound([
+            ("id", Tag::String("absent:addon_fuel".into())),
+            ("count", Tag::Int(6)),
+        ]);
+        let stone = Kind::Vanilla("minecraft:stone").stack(&host, 64).unwrap();
+        for (id, pos, kind) in [
+            (
+                "LAVA_GENERATOR",
+                [2, 64, 2],
+                Kind::Vanilla("minecraft:lava_bucket"),
+            ),
+            (
+                "COMBUSTION_REACTOR",
+                [3, 64, 2],
+                fuel_generators::BUCKET_OF_FUEL,
+            ),
+        ] {
+            let storage = ElectricMachine::for_item(id).unwrap().storage(level, pos);
+            host.level.block_entity(pos);
+            network_runtime::Networks::default().bind_fixture_node(
+                &mut host,
+                level,
+                pos,
+                id,
+                &toml::Table::new(),
+                true,
+            );
+            let poll = |host: &mut FakeHost| {
+                host.transaction(|host, _| {
+                    generate(host, level, pos, id, 0, &tagged)
+                        .map(|(energy, finished)| (energy, finished.is_some()))
+                })
+                .unwrap()
+            };
+            let mut data = Compound::from([(SLOTS[INPUT[0]].into(), unknown.clone())]);
+            assert!(write_stack(
+                &host,
+                &mut data,
+                INPUT[1],
+                kind.stack(&host, 1)
+            ));
+            assert!(save(&mut host, storage, data.clone()));
+            assert_eq!(poll(&mut host), (0, false));
+            assert_eq!(data_at(&mut host, storage), Some(data.clone()));
+            assert!(write_stack(&host, &mut data, INPUT[0], None));
+            assert!(save(&mut host, storage, data));
+            assert_eq!(poll(&mut host), (0, false));
+            let mut done = data_at(&mut host, storage).unwrap();
+            assert!(stack_in(&host, &done, INPUT[1]).is_none());
+            assert!(remaining(&done).unwrap() > 0);
+            done.insert(REMAINING.into(), Tag::Int(0));
+            done.insert(SLOTS[OUTPUT[0]].into(), unknown.clone());
+            assert!(write_stack(
+                &host,
+                &mut done,
+                OUTPUT[1],
+                Some(stone.clone())
+            ));
+            assert!(save(&mut host, storage, done.clone()));
+            for _ in 0..2 {
+                assert_eq!(poll(&mut host), (0, false));
+                assert_eq!(data_at(&mut host, storage), Some(done.clone()));
+            }
+            assert!(write_stack(&host, &mut done, OUTPUT[1], None));
+            assert!(save(&mut host, storage, done.clone()));
+            assert_eq!(poll(&mut host), (0, true));
+            assert_eq!(poll(&mut host), (0, false));
+            let saved = data_at(&mut host, storage).unwrap();
+            assert_eq!(saved.get(&SLOTS[OUTPUT[0]].into()), Some(&unknown));
+            assert_eq!(
+                stack_in(&host, &saved, OUTPUT[1]),
+                Kind::Vanilla("minecraft:bucket").stack(&host, 1)
+            );
+
+            // Two genuinely full slots end the operation exactly as on Paper.
+            for slot in OUTPUT {
+                assert!(write_stack(&host, &mut done, slot, Some(stone.clone())));
+            }
+            assert!(save(&mut host, storage, done));
+            assert_eq!(poll(&mut host), (0, true));
+            let saved = data_at(&mut host, storage).unwrap();
+            assert_eq!(remaining(&saved), None);
+            assert!(
+                OUTPUT
+                    .into_iter()
+                    .all(|slot| stack_in(&host, &saved, slot).as_ref() == Some(&stone))
+            );
         }
     }
 

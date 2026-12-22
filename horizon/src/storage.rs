@@ -674,15 +674,20 @@ fn restore_network(
         if let Some(receipt) = pending_receipts {
             receipt.save(host)?;
         }
-        let restored = networks.restore(host, level, pos, id, metadata, row)?;
-        crate::factory::restore_paper_assembler_controls(host, level, pos, id, metadata)?;
+        networks.restore_machine(
+            host,
+            level,
+            pos,
+            id,
+            metadata,
+            has_archive.then_some(prepared),
+        )?;
         if has_archive {
-            crate::factory::restore_paper_inventory(host, level, pos, id, prepared)?;
             Ok(format!(
                 "Restored {id} from {count} archived Paper menu slots."
             ))
         } else {
-            Ok(restored)
+            Ok(format!("Restored the Slimefun network node {id}."))
         }
     })
 }

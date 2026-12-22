@@ -347,14 +347,19 @@ impl Discovery {
             .keys()
             .chain(topology.keys())
             .copied()
-            // Paper calls its network hooks only when the classification changes.
-            .filter(|pos| role(self.topology.get(pos)) != role(topology.get(pos)))
+            .filter(|pos| self.topology.get(pos) != topology.get(pos))
             .collect();
         let mut changes: Vec<_> = placements
             .into_iter()
             .filter(|pos| changed.remove(pos))
             .collect();
         changes.extend(changed);
+        // A break and placement may both occur between scans. Paper's routing
+        // role can stay the same while the component map changes (for example
+        // a connector becomes a capacitor). Keep the graph and its scan budget.
+        let (replacements, changes): (Vec<_>, Vec<_>) = changes
+            .into_iter()
+            .partition(|pos| role(self.topology.get(pos)) == role(topology.get(pos)));
         self.graphs.retain(|start, graph| {
             let Some((family, Role::Regulator)) = role(topology.get(start)) else {
                 return false;
@@ -369,6 +374,16 @@ impl Discovery {
                 })
             {
                 return false;
+            }
+            for &pos in &replacements {
+                if graph.members.contains(&pos) {
+                    graph.cargo_filters.remove(&pos);
+                    graph.cargo_targets.remove(&pos);
+                    graph.remove_from_order(self.world_uuid, pos);
+                    if let Some(order) = topology[&pos].order {
+                        graph.order[order as usize].insert(self.world_uuid, pos);
+                    }
+                }
             }
             for &pos in &changes {
                 if graph.seen.contains(&pos)
@@ -583,6 +598,107 @@ mod tests {
         discovery.retire_regulator(manager);
         assert!(!discovery.connects_to(Network::Cargo, near_cargo));
         assert!(discovery.connects_to(Network::Energy, near_energy));
+    }
+
+    #[test]
+    fn replacing_a_connector_with_a_capacitor_rebinds_charge_without_splitting_the_mesh() {
+        let root = [8, 70, 0];
+        let relay = [15, 70, 0];
+        let remote = [22, 70, 0];
+        let regulator = node("ENERGY_REGULATOR");
+        let connector = node("ENERGY_CONNECTOR");
+        let capacitor = node("SMALL_CAPACITOR");
+        let machine = node("GPS_TRANSMITTER_2");
+        let mut active = BTreeMap::from([
+            (root, (&regulator, 0)),
+            (relay, (&connector, 0)),
+            (remote, (&machine, 0)),
+        ]);
+        let mut discovery = Discovery::default();
+        let groups = discovery.discover(&active, 200, |_| true);
+        assert_eq!(groups[0].2, [root, relay, remote]);
+
+        active.insert(relay, (&capacitor, 37));
+        discovery.placed(relay);
+        let groups = discovery.discover(&active, 1, |pos| pos[0] < 16);
+        assert_eq!(groups[0].2, [root, relay, remote]);
+        let mut ordered = discovery.ordered_members(root, Order::Capacitor, &groups[0].2);
+        assert_eq!(ordered, [relay]);
+        ordered.extend(discovery.ordered_members(root, Order::Consumer, &groups[0].2));
+        assert_eq!(
+            crate::network_runtime::capacity_updates(37, &active, &ordered),
+            [(remote, 37), (relay, 0)]
+        );
+
+        active.insert(relay, (&connector, 0));
+        let groups = discovery.discover(&active, 1, |_| true);
+        assert!(
+            discovery
+                .ordered_members(root, Order::Capacitor, &groups[0].2)
+                .is_empty()
+        );
+        assert_eq!(
+            discovery.ordered_members(root, Order::Consumer, &groups[0].2),
+            [remote]
+        );
+    }
+
+    #[test]
+    fn terminal_replacements_move_between_component_maps_only_after_discovery() {
+        let root = [0, 70, 0];
+        let target = [7, 70, 0];
+        let regulator = node("ENERGY_REGULATOR");
+        let consumer = node("GPS_TRANSMITTER_2");
+        let generator = node("SOLAR_GENERATOR_4");
+        let mut discovery = Discovery::default();
+        let mut active = BTreeMap::from([(root, (&regulator, 0)), (target, (&consumer, 0))]);
+        discovery.discover(&active, 1, |_| true);
+        active.insert(target, (&generator, 0));
+        let groups = discovery.discover(&active, 1, |_| true);
+        assert_eq!(
+            discovery.ordered_members(root, Order::Generator, &groups[0].2),
+            [target]
+        );
+        active.insert(target, (&consumer, 0));
+        let groups = discovery.discover(&active, 1, |_| true);
+        assert!(
+            discovery
+                .ordered_members(root, Order::Generator, &groups[0].2)
+                .is_empty()
+        );
+        assert_eq!(
+            discovery.ordered_members(root, Order::Consumer, &groups[0].2),
+            [target]
+        );
+    }
+
+    #[test]
+    fn replacing_a_cargo_input_with_an_output_updates_the_existing_net() {
+        let root = [0, 70, 0];
+        let target = [6, 70, 0];
+        let manager = node("CARGO_MANAGER");
+        let input = node("CARGO_NODE_INPUT");
+        let output = node("CARGO_NODE_OUTPUT_ADVANCED");
+        let mut active = BTreeMap::from([(root, (&manager, 0)), (target, (&input, 0))]);
+        let mut discovery = Discovery::default();
+        let groups = discovery.discover(&active, 200, |_| true);
+        assert_eq!(
+            discovery.ordered_members(root, Order::CargoInput, &groups[0].2),
+            [target]
+        );
+        assert!(!discovery.cargo_due(root, 1));
+        active.insert(target, (&output, 0));
+        let groups = discovery.discover(&active, 1, |_| true);
+        assert!(discovery.cargo_due(root, 1));
+        assert!(
+            discovery
+                .ordered_members(root, Order::CargoInput, &groups[0].2)
+                .is_empty()
+        );
+        assert_eq!(
+            discovery.ordered_members(root, Order::CargoOutput, &groups[0].2),
+            [target]
+        );
     }
 
     #[test]
