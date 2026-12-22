@@ -29,6 +29,7 @@ const WINDOW: i32 = 12;
 // Only the menu, registry and network-facing player methods are simulated.
 struct CargoHost {
     game: FakeHost,
+    cursor_reads: std::cell::Cell<usize>,
     backing: Vec<MenuSlotPlace>,
     shown: Vec<Option<ItemStack>>,
     refreshes: usize,
@@ -231,6 +232,11 @@ impl MenusServerHost for CargoHost {
 }
 impl MenusClientBackend for CargoHost {}
 impl MenusBackend for CargoHost {
+    fn menu_carried(&self, _: MenuRef) -> Option<Option<ItemStack>> {
+        self.cursor_reads.set(self.cursor_reads.get() + 1);
+        let id = Identifier::parse("minecraft:stone").unwrap();
+        Some(Some(ItemStack::of(self.item_key(&id).unwrap())))
+    }
     fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
         Some(self.backing.len() + 36)
     }
@@ -302,6 +308,7 @@ smart-fill = "true"
         ]),
     );
     let mut host = CargoHost {
+        cursor_reads: Default::default(),
         game,
         backing: Vec::new(),
         shown: Vec::new(),
@@ -493,6 +500,37 @@ fn cargo_controls_ignore_drags_bad_buttons_frozen_players_and_stale_backing() {
     press(&mut host, &networks, WINDOW, 15, 1, 1);
     assert_eq!(host.refreshes, 1);
     assert!(saved(&mut host).blacklist);
+}
+
+#[test]
+fn cargo_throw_checks_cursor_for_live_samples_and_player_slots_in_both_layouts() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for (id, size) in [
+        ("CARGO_NODE_OUTPUT", 27),
+        ("CARGO_NODE_OUTPUT_ADVANCED", 54),
+        ("CARGO_NODE_INPUT", 54),
+    ] {
+        let (mut host, networks) = open(id, size == 54);
+        let before = saved(&mut host);
+        press(&mut host, &networks, WINDOW, 19, 4, 0); // inert border or unavailable sample
+        press(&mut host, &networks, WINDOW - 1, size, 4, 1);
+        if size == 54 {
+            host.backing.swap(20, 21);
+            press(&mut host, &networks, WINDOW, 20, 4, 0);
+            host.backing.swap(20, 21);
+        }
+        assert_eq!(host.cursor_reads.get(), 0);
+        press(&mut host, &networks, WINDOW, size, 4, 0);
+        press(&mut host, &networks, WINDOW, size + 35, 4, 1);
+        assert_eq!(host.cursor_reads.get(), 2);
+        if size == 54 {
+            press(&mut host, &networks, WINDOW, 20, 4, 0);
+            press(&mut host, &networks, WINDOW, 39, 4, 1);
+            assert_eq!(host.cursor_reads.get(), 4);
+        }
+        assert_eq!(saved(&mut host), before);
+    }
 }
 
 #[test]

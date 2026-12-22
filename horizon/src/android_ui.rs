@@ -316,13 +316,15 @@ impl Menus {
         else {
             return;
         };
-        let swap = event.mode == 2
-            && matches!(event.button, 0..=8 | 40)
+        // Only the main BlockMenu permits player-inventory actions. The
+        // editor and script library are ChestMenus with a locked lower pane.
+        let storage_click = matches!(event.mode, 2 | 4)
+            && crate::menu_click::classify(event).is_some()
             && matches!(view.screen, Screen::Main)
             && ((54..90).contains(&event.slot)
                 || usize::try_from(event.slot).is_ok_and(|slot| PAPER_SLOTS.contains(&slot)));
         let action = view.screen.click(event);
-        if !swap && action.is_none() {
+        if !storage_click && action.is_none() {
             return;
         }
         // Permission listeners may close or replace a menu, including by
@@ -358,7 +360,7 @@ impl Menus {
             host.close_menu(event.uuid);
             return;
         };
-        if swap {
+        if storage_click {
             let Some(menu) = special_menu else {
                 return;
             };
@@ -384,16 +386,32 @@ impl Menus {
             if menu.slot_count(host) != Some(90) || !current(host, FUEL) {
                 return;
             }
-            if crate::menu_swap::quick_swap(host, event, 54, None, |host, _, slot, incoming| {
-                let index = PAPER_SLOTS
+            let source = |host: &mut dyn ServerHost, slot: usize| {
+                PAPER_SLOTS
                     .iter()
-                    .position(|&p| p == slot as usize)
-                    .ok_or(())?;
-                if !current(host, index) {
-                    return Err(());
+                    .position(|&p| p == slot)
+                    .filter(|&index| current(host, index))
+            };
+            let moved = if event.mode == 4 {
+                if event.slot < 54 && source(host, event.slot as usize).is_none() {
+                    return;
                 }
-                android_machine::swap_menu_slot(host, level, pos, machine.owner, index, incoming)
-            }) && current(host, FUEL)
+                crate::menu_swap::throw(host, event, 54, None, |_, _| true)
+            } else {
+                crate::menu_swap::quick_swap(host, event, 54, None, |host, _, slot, incoming| {
+                    let index = source(host, slot as usize).ok_or(())?;
+                    android_machine::swap_menu_slot(
+                        host,
+                        level,
+                        pos,
+                        machine.owner,
+                        index,
+                        incoming,
+                    )
+                })
+            };
+            if moved
+                && current(host, FUEL)
                 && let Some(latest) = android_machine::data(host, level, pos)
                 && latest.owner == machine.owner
             {

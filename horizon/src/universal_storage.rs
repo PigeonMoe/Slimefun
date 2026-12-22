@@ -424,7 +424,7 @@ impl UniversalStorage {
         host: &mut dyn ServerHost,
         event: &mod_api::MenuClickedEvent,
     ) -> bool {
-        if event.mode != 2 {
+        if !matches!(event.mode, 2 | 4) || crate::menu_click::classify(event).is_none() {
             return false;
         }
         let view = self.0.lock().unwrap().open.iter().find_map(|(&key, view)| {
@@ -453,15 +453,30 @@ impl UniversalStorage {
         else {
             return true;
         };
-        // The visible contents can be stale when a second viewer is editing.
-        // Always fetch the current record inside the transaction.
-        crate::menu_swap::quick_swap(host, event, size, None, |host, _, slot, incoming| {
+        let bound = |host: &dyn mod_api::Host, slot: u32| {
             let expected = MenuSlotPlace::ModSlot {
                 provider: PROVIDER,
                 key: (key << SLOT_BITS) | u64::from(slot),
             };
-            if !matches!(menu.slot_backing(host, slot as usize), Some(mod_api::MenuSlotBacking::Place(place)) if place == expected)
+            menu.slot_backing(host, slot as usize)
+                == Some(mod_api::MenuSlotBacking::Place(expected))
+        };
+        if event.mode == 4 {
+            let slot = event.slot as u32;
+            // An operator may have replaced the shared layout since opening.
+            if let Ok(Some(current)) = live(host, &view.preset)
+                && current.layout.size == size
+                && current.layout.slots == view.slots
+                && (slot >= size || (current.layout.has(slot) && bound(host, slot)))
             {
+                crate::menu_swap::throw(host, event, size, None, |_, _| true);
+            }
+            return true;
+        }
+        // The visible contents can be stale when a second viewer is editing.
+        // Always fetch the current record inside the transaction.
+        crate::menu_swap::quick_swap(host, event, size, None, |host, _, slot, incoming| {
+            if !bound(host, slot) {
                 return Err(());
             }
             let mut current = live(host, &view.preset).map_err(|_| ())?.ok_or(())?;

@@ -1506,10 +1506,24 @@ struct BackpackInventory {
 }
 
 impl BackpackInventory {
+    // HeldItem resolves ITEM_ITEMS through the numbered PlayerSlot so creative
+    // hands cannot supply an extra stack. A saved handler must stop working
+    // as soon as that hotbar slot is no longer selected.
+    fn holder(host: &dyn Host, at: &ItemPlace) -> Option<u128> {
+        match *at {
+            ItemPlace::PlayerHand { player, .. } | ItemPlace::PlayerSlot { player, slot: -106 } => {
+                Some(player)
+            }
+            ItemPlace::PlayerSlot {
+                player,
+                slot: slot @ 0..=8,
+            } if host.player(player)?.selected_slot(host)? == slot as usize => Some(player),
+            _ => None,
+        }
+    }
+
     fn held(host: &mut dyn ServerHost, at: &ItemPlace) -> Option<Self> {
-        let ItemPlace::PlayerHand { player, .. } = *at else {
-            return None;
-        };
+        let player = Self::holder(host, at)?;
         let stack = at.stack(host)?;
         let (id, bag) = held_record(host, &stack)?;
         Some(Self {
@@ -1576,7 +1590,7 @@ impl BackpackInventory {
     }
 
     fn current_generation(&self, host: &dyn ServerHost) -> bool {
-        let ItemPlace::PlayerHand { player, .. } = self.at else {
+        let Some(player) = Self::holder(host, &self.at) else {
             return false;
         };
         if !accessible_generation(host, player, self.id.owner)
@@ -1729,7 +1743,7 @@ impl BackpackMenus {
         let Some(view) = view.filter(|v| v.window == event.window) else {
             return false;
         };
-        if event.mode != 2 {
+        if !matches!(event.mode, 2 | 4) {
             return true;
         }
         let Some(menu) = host.menu(event.uuid, event.window) else {
@@ -1764,13 +1778,33 @@ impl BackpackMenus {
                 index as u32
             }
         };
-        if crate::menu_swap::quick_swap(
-            host,
-            event,
-            inventory.size,
-            Some(locked),
-            |host, tx, slot, stack| inventory.swap(host, tx, slot, stack),
-        ) && host.menu(event.uuid, event.window) == Some(menu)
+        let changed = if event.mode == 4 {
+            // BackpackListener checks getCurrentItem() for both inventories
+            // on DROP / CONTROL_DROP, including legacy items in a cooler.
+            if let Ok(slot) = usize::try_from(event.slot)
+                && slot < inventory.size as usize
+                && menu.slot_backing(host, slot)
+                    != Some(mod_api::MenuSlotBacking::Place(MenuSlotPlace::HeldItem {
+                        hand,
+                        slot,
+                    }))
+            {
+                return true;
+            }
+            crate::menu_swap::throw(host, event, inventory.size, Some(locked), |host, stack| {
+                inventory.accepts(host, stack)
+            })
+        } else {
+            crate::menu_swap::quick_swap(
+                host,
+                event,
+                inventory.size,
+                Some(locked),
+                |host, tx, slot, stack| inventory.swap(host, tx, slot, stack),
+            )
+        };
+        if changed
+            && host.menu(event.uuid, event.window) == Some(menu)
             && let Some(mut bag) = inventory.read(host)
         {
             let slots = (0..bag.size).map(|slot| bag.slots.remove(&slot)).collect();

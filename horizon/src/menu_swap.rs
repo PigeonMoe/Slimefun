@@ -98,6 +98,114 @@ pub(crate) fn quick_swap(
     .is_ok()
 }
 
+/// THROW is a manual drop, never an inventory replacement. Keep the exact
+/// storage mutation and the player's toss in one root transaction. Horizon
+/// also journals any refund requested by item_toss and can veto the root
+/// when the entity is admitted, even if drop_stack has returned Ok(None).
+pub(crate) fn throw(
+    host: &mut dyn ServerHost,
+    event: &MenuClickedEvent,
+    size: u32,
+    locked: Option<u32>,
+    accepts: impl Fn(&dyn Host, &ItemStack) -> bool,
+) -> bool {
+    use mod_api::{GameMode, ItemPlace, MenuSlotBacking};
+
+    if event.mode != 4 || !matches!(event.button, 0 | 1) || !(1..=54).contains(&size) {
+        return false;
+    }
+    let Ok(slot) = usize::try_from(event.slot) else {
+        return false;
+    };
+    let size = size as usize;
+    if slot >= size + 36 {
+        return false;
+    }
+    let Some(menu) = host.menu(event.uuid, event.window) else {
+        return false;
+    };
+    if menu.carried(host) != Some(None)
+        || menu.slot_count(host) != Some(size + 36)
+        || host.player_frozen_handover(event.uuid).is_some()
+        || host.transaction_current().is_some()
+    {
+        return false;
+    }
+    let Some(player) = host.player(event.uuid) else {
+        return false;
+    };
+    if !matches!(
+        player.game_mode(host),
+        Some(GameMode::Survival | GameMode::Creative | GameMode::Adventure)
+    ) {
+        return false;
+    }
+    let Some(backing) = menu.slot_backing(host, slot) else {
+        return false;
+    };
+    let inventory = match backing {
+        MenuSlotBacking::Place(place) if slot < size && !place.is_decoration() => None,
+        MenuSlotBacking::Player(index) if slot >= size => {
+            let offset = slot - size;
+            let expected = if offset < 27 { offset + 9 } else { offset - 27 };
+            if index != expected || Some(index as u32) == locked {
+                return false;
+            }
+            Some(index as u32)
+        }
+        _ => return false,
+    };
+    if menu.slot_gives(host, slot) != Some(true) {
+        return false;
+    }
+    let Some(Some(shown)) = menu.slot(host, slot) else {
+        return false;
+    };
+    if !accepts(host, &shown) {
+        return false;
+    }
+    let place = ItemPlace::MenuSlot { menu, slot };
+    let resource = ItemResource::of(&shown);
+    let count = if event.button == 0 { 1 } else { shown.count() };
+    let Some(dropped) = resource.to_stack(count) else {
+        return false;
+    };
+    let rest = resource.to_stack(shown.count() - count);
+    let valid = |host: &dyn ServerHost| {
+        host.menu(event.uuid, event.window) == Some(menu)
+            && menu.carried(host) == Some(None)
+            && menu.slot_backing(host, slot) == Some(backing)
+            && host.player_frozen_handover(event.uuid).is_none()
+    };
+    let moved: Result<(), ()> = host.transaction(|host, tx| {
+        if !valid(host) || place.stack(host).as_ref() != Some(&shown) {
+            return Err(());
+        }
+        if let Some(index) = inventory {
+            // The player's actual numbered slot is finite even in Creative.
+            if at(&player.inventory_slots(host).ok_or(())?, index) != Some(&shown) {
+                return Err(());
+            }
+            player
+                .set_inventory_slot(host, index, rest.clone())
+                .map_err(|_| ())?;
+        } else if place.extract(host, tx, &resource, count) != count {
+            return Err(());
+        }
+        if !valid(host)
+            || place.stack(host) != rest
+            || !matches!(player.drop_stack(host, dropped, true), Ok(None))
+            || !valid(host)
+            || place.stack(host) != rest
+        {
+            return Err(());
+        }
+        Ok(())
+    });
+    // A root veto restores storage without changing the closure's result.
+    moved.is_ok() && valid(host) && place.stack(host) == rest
+}
+
 pub(crate) fn capacity(host: &dyn Host, resource: &ItemResource) -> u32 {
     let id = ComponentId::new("minecraft:max_stack_size").expect("built-in component");
     match resource.value(host, &id) {

@@ -25,6 +25,7 @@ const WINDOW: i32 = 12;
 // Only the menu, registry and network-facing player methods are simulated.
 struct FurnaceHost {
     game: FakeHost,
+    cursor_reads: std::cell::Cell<usize>,
     carrier: &'static str,
     backing: Vec<MenuSlotPlace>,
     generation: u64,
@@ -179,6 +180,11 @@ impl MenusServerHost for FurnaceHost {
 }
 impl MenusClientBackend for FurnaceHost {}
 impl MenusBackend for FurnaceHost {
+    fn menu_carried(&self, _: MenuRef) -> Option<Option<ItemStack>> {
+        self.cursor_reads.set(self.cursor_reads.get() + 1);
+        let id = Identifier::parse("minecraft:sand").unwrap();
+        Some(Some(ItemStack::of(self.item_key(&id).unwrap())))
+    }
     fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
         Some(self.backing.len() + 36)
     }
@@ -230,6 +236,7 @@ fn machine_menu(id: &str) -> (FurnaceHost, FactoryViewers, Storage) {
         backing[raw] = furnace.backing(block_key(0), storage, entity, slot);
     }
     let mut host = FurnaceHost {
+        cursor_reads: Default::default(),
         game,
         carrier: furnace.carrier,
         backing,
@@ -363,6 +370,47 @@ fn click(host: &mut FurnaceHost, viewers: &FactoryViewers, window: i32, slot: i3
             mode: 2,
         },
     );
+}
+
+#[test]
+fn furnace_throw_checks_cursor_on_input_output_and_player_slots_only() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, viewers, storage) = furnace();
+    let product = Kind::Vanilla("minecraft:iron_ingot")
+        .stack(&host, 8)
+        .unwrap();
+    let mut data = Compound::new();
+    assert!(write_stack(&host, &mut data, 2, Some(product)));
+    assert!(save(&mut host, storage, data.clone()));
+    let press = |host: &mut FurnaceHost, slot, button| {
+        viewers.clicked(
+            &Guide::default(),
+            host,
+            &MenuClickedEvent {
+                uuid: PLAYER,
+                window: WINDOW,
+                slot,
+                mode: 4,
+                button,
+            },
+        );
+    };
+    press(&mut host, 22, 0); // Progress icon
+    press(&mut host, 24, 2);
+    host.backing.swap(24, 25);
+    press(&mut host, 24, 1);
+    host.backing.swap(24, 25);
+    assert_eq!(host.cursor_reads.get(), 0);
+    for (n, (slot, button)) in [(19, 0), (24, 1), (45, 0), (80, 1)].into_iter().enumerate() {
+        press(&mut host, slot, button);
+        assert_eq!(host.cursor_reads.get(), n + 1);
+        assert_eq!(data_at(&mut host, storage).unwrap(), data);
+    }
+    host.game.level.remove_block_entity(POS);
+    press(&mut host, 24, 1);
+    assert!(host.closed);
+    assert_eq!(host.cursor_reads.get(), 4);
 }
 
 #[test]

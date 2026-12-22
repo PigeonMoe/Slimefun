@@ -26,6 +26,7 @@ const WINDOW: i32 = 12;
 // Only the menu, registry and network-facing player methods are simulated.
 struct TrashHost {
     game: FakeHost,
+    cursor_reads: std::cell::Cell<usize>,
     backing: Vec<MenuSlotPlace>,
     generation: u64,
     closed: bool,
@@ -249,6 +250,11 @@ impl MenusServerHost for TrashHost {
 }
 impl MenusClientBackend for TrashHost {}
 impl MenusBackend for TrashHost {
+    fn menu_carried(&self, _: MenuRef) -> Option<Option<ItemStack>> {
+        self.cursor_reads.set(self.cursor_reads.get() + 1);
+        let id = Identifier::parse("minecraft:stone").unwrap();
+        Some(Some(ItemStack::of(self.item_key(&id).unwrap())))
+    }
     fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
         Some(self.backing.len() + 36)
     }
@@ -292,6 +298,7 @@ fn bin() -> (crate::Slimefun, TrashHost, TrashInventory) {
         ]),
     );
     let mut host = TrashHost {
+        cursor_reads: Default::default(),
         game,
         backing: Vec::new(),
         generation: 0,
@@ -323,6 +330,53 @@ fn swap(plugin: &crate::Slimefun, host: &mut TrashHost, slot: i32, button: i32) 
             mode: 2,
         },
     );
+}
+
+#[test]
+fn trash_throw_checks_cursor_for_the_seven_real_slots_and_current_portable_bin() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host, storage) = bin();
+    let item = Kind::Vanilla("minecraft:diamond").stack(&host, 4).unwrap();
+    storage.write(&mut host, 0, Some(item.clone())).unwrap();
+    let press = |host: &mut TrashHost, slot, button| {
+        plugin.menu_clicked(
+            host,
+            &mut MenuClickedEvent {
+                uuid: PLAYER,
+                window: WINDOW,
+                slot,
+                mode: 4,
+                button,
+            },
+        );
+    };
+    press(&mut host, 9, 1);
+    press(&mut host, 17, 0);
+    host.backing.swap(10, 11);
+    press(&mut host, 10, 0);
+    host.backing.swap(10, 11);
+    assert_eq!(host.cursor_reads.get(), 0);
+    for slot in 10..=16 {
+        press(&mut host, slot, slot % 2);
+    }
+    press(&mut host, 27, 1);
+    assert_eq!(host.cursor_reads.get(), 8);
+    assert_eq!(storage.stack(&mut host, 0), Some(item));
+    portable_bin(&mut host);
+    let old = host.backing[0];
+    portable_bin(&mut host);
+    let current = std::mem::replace(&mut host.backing[0], old);
+    press(&mut host, 0, 0);
+    assert_eq!(host.cursor_reads.get(), 8);
+    host.backing[0] = current;
+    press(&mut host, 0, 0);
+    press(&mut host, 26, 1);
+    press(&mut host, 62, 1);
+    assert_eq!(host.cursor_reads.get(), 11);
 }
 
 #[test]

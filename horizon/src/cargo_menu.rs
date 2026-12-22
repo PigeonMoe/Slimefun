@@ -210,31 +210,38 @@ pub(crate) fn menu_click(
         return;
     }
     // MenuListener dispatches registered top-slot handlers before vanilla
-    // inventory actions. A number key or F on a control must not swap its icon.
+    // inventory actions. A key on a control must not swap or drop its icon.
     let cargo = data
         .cargo
         .get_or_insert_with(|| CargoSettings::legacy(node.channel, node.passes_unfiltered));
     if !settings_click(node, cargo, event) {
-        if event.mode != 2 {
+        if !matches!(event.mode, 2 | 4) || crate::menu_click::classify(event).is_none() {
             return;
         }
-        // Both layouts support swaps in the player's inventory. Only the
-        // nine live sample slots in the larger layout accept a top swap.
-        crate::menu_swap::quick_swap(host, event, size as u32, None, |host, _, at, incoming| {
+        // Both layouts expose the player inventory. Only the larger layout
+        // has actual, retrievable samples in its top inventory.
+        let source = |host: &dyn mod_api::Host, at: usize| {
             if !session.filters_items {
-                return Err(());
+                return None;
             }
-            let at = at as usize;
-            let slot = FILTER_SLOTS.iter().position(|&raw| raw == at).ok_or(())?;
+            let slot = FILTER_SLOTS.iter().position(|&raw| raw == at)?;
             let expected = MenuSlotPlace::BlockEntityItems {
                 entity: block,
                 slot,
                 allow_insert: true,
             };
-            if !matches!(menu.slot_backing(host, at), Some(mod_api::MenuSlotBacking::Place(place)) if place == expected)
-            {
-                return Err(());
+            (menu.slot_backing(host, at) == Some(mod_api::MenuSlotBacking::Place(expected)))
+                .then_some(slot)
+        };
+        if event.mode == 4 {
+            let at = event.slot as usize;
+            if at >= size || source(host, at).is_some() {
+                crate::menu_swap::throw(host, event, size as u32, None, |_, _| true);
             }
+            return;
+        }
+        crate::menu_swap::quick_swap(host, event, size as u32, None, |host, _, at, incoming| {
+            let slot = source(host, at as usize).ok_or(())?;
             let inventory = FilterInventory {
                 level,
                 pos,

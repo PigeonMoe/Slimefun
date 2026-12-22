@@ -26,6 +26,7 @@ const WINDOW: i32 = 12;
 // Only the menu, registry and network-facing player methods are simulated.
 struct RobotHost {
     game: FakeHost,
+    cursor_reads: std::cell::Cell<usize>,
     backing: Vec<MenuSlotPlace>,
     generation: u64,
     closed: bool,
@@ -234,6 +235,11 @@ impl MenusServerHost for RobotHost {
 }
 impl MenusClientBackend for RobotHost {}
 impl MenusBackend for RobotHost {
+    fn menu_carried(&self, _: MenuRef) -> Option<Option<ItemStack>> {
+        self.cursor_reads.set(self.cursor_reads.get() + 1);
+        let id = Identifier::parse("minecraft:stone").unwrap();
+        Some(Some(ItemStack::of(self.item_key(&id).unwrap())))
+    }
     fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
         Some(self.backing.len() + 36)
     }
@@ -262,6 +268,7 @@ fn robot() -> (crate::Slimefun, RobotHost) {
     let level = game.level.level();
     game.level.block_entity(POS);
     let mut host = RobotHost {
+        cursor_reads: Default::default(),
         game,
         backing: Vec::new(),
         shown: Vec::new(),
@@ -329,6 +336,45 @@ fn swap(plugin: &crate::Slimefun, host: &mut RobotHost, slot: i32, button: i32) 
             mode: 2,
         },
     );
+}
+
+#[test]
+fn android_throw_checks_cursor_for_main_storage_but_not_the_editor_or_controls() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host) = robot();
+    let before = host.game.attachments.to_nbt();
+    let press = |host: &mut RobotHost, slot, button| {
+        plugin.menu_clicked(
+            host,
+            &mut MenuClickedEvent {
+                uuid: PLAYER,
+                window: WINDOW,
+                slot,
+                mode: 4,
+                button,
+            },
+        );
+    };
+    host.backing.swap(31, 30);
+    press(&mut host, 31, 0);
+    host.backing.swap(31, 30);
+    press(&mut host, 34, 1);
+    assert_eq!(host.cursor_reads.get(), 0);
+    for (n, (slot, button)) in [(43, 0), (31, 1), (54, 0), (89, 1)].into_iter().enumerate() {
+        press(&mut host, slot, button);
+        assert_eq!(host.cursor_reads.get(), n + 1);
+        assert_eq!(host.game.attachments.to_nbt(), before);
+    }
+    press(&mut host, 16, 1); // Q still activates the memory button.
+    assert_eq!(host.shown.len(), 9);
+    press(&mut host, 9, 0);
+    press(&mut host, 43, 1);
+    assert_eq!(host.cursor_reads.get(), 4);
+    assert_eq!(host.shown.len(), 9);
 }
 
 #[test]

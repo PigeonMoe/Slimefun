@@ -257,7 +257,7 @@ pub(crate) struct FactoryViewers(Mutex<BTreeMap<u128, Viewer>>);
 pub(crate) static VIEWERS: FactoryViewers = FactoryViewers(Mutex::new(BTreeMap::new()));
 
 impl FactoryViewers {
-    fn swap(
+    fn inventory_click(
         host: &mut dyn ServerHost,
         event: &mod_api::MenuClickedEvent,
         viewer: Viewer,
@@ -271,23 +271,27 @@ impl FactoryViewers {
         else {
             return;
         };
-        crate::menu_swap::quick_swap(host, event, size, None, |host, _, at, incoming| {
-            let machine = viewer.furnace;
+        let machine = viewer.furnace;
+        let source = |host: &dyn Host, at: u32| {
             let at = at as usize;
-            let index = machine
-                .menu_slots()
-                .iter()
-                .position(|&slot| slot == at)
-                .ok_or(())?;
-            let block = level.block(host, pos).ok_or(())?;
-            if viewer.storage.plain && block.id(host) != machine.carrier {
-                return Err(());
+            let index = machine.menu_slots().iter().position(|&slot| slot == at)?;
+            let block = level.block(host, pos)?;
+            if !machine.accepts_carrier(&block.id(host)) {
+                return None;
             }
             let expected = machine.backing(block, viewer.storage, viewer.entity, index);
-            if !matches!(menu.slot_backing(host, at), Some(mod_api::MenuSlotBacking::Place(place)) if place == expected)
-            {
-                return Err(());
+            (menu.slot_backing(host, at) == Some(mod_api::MenuSlotBacking::Place(expected)))
+                .then_some(index)
+        };
+        if event.mode == 4 {
+            let slot = event.slot as u32;
+            if slot >= size || source(host, slot).is_some() {
+                crate::menu_swap::throw(host, event, size, None, |_, _| true);
             }
+            return;
+        }
+        crate::menu_swap::quick_swap(host, event, size, None, |host, _, at, incoming| {
+            let index = source(host, at).ok_or(())?;
             let mut data = data_at(host, viewer.storage).ok_or(())?;
             let previous = machine.swap_stack(host, &mut data, index, incoming)?;
             save(host, viewer.storage, data)
@@ -317,7 +321,7 @@ impl FactoryViewers {
             RecipeFamily::ReactorPort => event.slot == 49,
             _ => false,
         };
-        if !control && event.mode != 2 {
+        if !control && !matches!(event.mode, 2 | 4) {
             return;
         }
         let Some(player) = host.player(event.uuid) else {
@@ -340,7 +344,7 @@ impl FactoryViewers {
             return;
         }
         if !control {
-            Self::swap(host, event, viewer, menu);
+            Self::inventory_click(host, event, viewer, menu);
             return;
         }
         if menu.slot_backing(host, event.slot as usize)

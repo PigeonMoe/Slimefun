@@ -2,7 +2,7 @@
 
 use super::*;
 use mod_api::{
-    __private::game::{BackendMutRefOf, BackendRefOf},
+    __private::game::{BackendMutRefOf, BackendRefOf, Fields},
     Backend, BackendMut, BackendMutRef, BackendRef, EntityRef, ItemEntityRef, ItemTossEvent,
     LevelRef, StackWriteError, TransactionSeal,
     prelude::{
@@ -25,6 +25,9 @@ struct MenuHost {
     hand: Option<Hand>,
     shown: Vec<Option<ItemStack>>,
     ignored_write: Option<u32>,
+    cursor: Option<ItemStack>,
+    refuse_drop: bool,
+    drops: Vec<ItemStack>,
 }
 
 impl Host for MenuHost {
@@ -45,7 +48,7 @@ mod_api::impl_host_areas!(MenuHost, except(items, mod_state, players));
 mod_api::impl_server_host_areas!(MenuHost, except(menus, mod_state, players));
 mod_api::impl_backend_areas!(
     MenuHost,
-    except(entities, item_entities, keys, menus, players)
+    except(entities, item_entities, items, keys, menus, players)
 );
 mod_api::impl_backend_mut_areas!(MenuHost, except(item_entities, items, levels, players));
 
@@ -57,6 +60,9 @@ impl ModStateHost for MenuHost {
 impl ModStateServerHost for MenuHost {
     fn transaction_open(&mut self) -> TransactionSeal {
         self.game.transaction_open()
+    }
+    fn transaction_current(&self) -> Option<Transaction> {
+        self.game.transaction_current()
     }
     fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
         self.game.transaction_close(seal, commit)
@@ -108,6 +114,14 @@ impl MenusServerHost for MenuHost {
 impl KeysBackend for MenuHost {
     fn item_key_id(&self, key: mod_api::ItemKey) -> String {
         self.game.item_key_id(key)
+    }
+}
+impl mod_api::prelude::ItemsBackend for MenuHost {
+    fn item_container_slots(&self, _: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
+        None
+    }
+    fn item_bundle_slots(&self, _: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
+        None
     }
 }
 impl ItemsBackendMut for MenuHost {
@@ -189,6 +203,22 @@ impl ItemsHost for MenuHost {
 }
 impl mod_api::prelude::MenusClientBackend for MenuHost {}
 impl mod_api::prelude::MenusBackend for MenuHost {
+    fn menu_carried(&self, _: mod_api::MenuRef) -> Option<Option<ItemStack>> {
+        Some(self.cursor.clone())
+    }
+    fn menu_slot_gives(&self, _: mod_api::MenuRef, slot: usize) -> Option<bool> {
+        Some(slot < self.shown.len() + 36)
+    }
+    fn menu_slot(&self, menu: mod_api::MenuRef, slot: usize) -> Option<Option<ItemStack>> {
+        if let Some(stack) = self.shown.get(slot) {
+            return Some(stack.clone());
+        }
+        let mod_api::MenuSlotBacking::Player(index) = self.menu_slot_backing(menu, slot)? else {
+            return None;
+        };
+        let player = self.game.players.get(menu.fields().player.uuid())?;
+        Some(player.slots.get(&(index as i32)).cloned())
+    }
     fn menu_slot_count(&self, _: mod_api::MenuRef) -> Option<usize> {
         Some(self.shown.len() + 36)
     }
@@ -197,14 +227,26 @@ impl mod_api::prelude::MenusBackend for MenuHost {
         _: mod_api::MenuRef,
         slot: usize,
     ) -> Option<mod_api::MenuSlotBacking> {
-        Some(mod_api::MenuSlotBacking::Place(MenuSlotPlace::HeldItem {
-            hand: self.hand?,
-            slot,
-        }))
+        Some(match slot.checked_sub(self.shown.len()) {
+            None => mod_api::MenuSlotBacking::Place(MenuSlotPlace::HeldItem {
+                hand: self.hand?,
+                slot,
+            }),
+            Some(n @ 0..=26) => mod_api::MenuSlotBacking::Player(n + 9),
+            Some(n @ 27..=35) => mod_api::MenuSlotBacking::Player(n - 27),
+            _ => return None,
+        })
     }
 }
 impl mod_api::prelude::PlayersClientBackend for MenuHost {}
 impl mod_api::prelude::PlayersBackend for MenuHost {
+    fn player_game_mode(&self, player: PlayerRef) -> Option<mod_api::GameMode> {
+        Some(if self.game.players.get(player.uuid())?.creative {
+            mod_api::GameMode::Creative
+        } else {
+            mod_api::GameMode::Survival
+        })
+    }
     fn player_selected_slot(&self, player: PlayerRef) -> Option<usize> {
         Some(self.game.players.get(player.uuid())?.selected_slot)
     }
@@ -258,6 +300,20 @@ impl LevelsBackendMut for MenuHost {
     }
 }
 impl PlayersBackendMut for MenuHost {
+    fn player_drop_stack(
+        &mut self,
+        _: PlayerRef,
+        stack: ItemStack,
+        thrown_by_player: bool,
+    ) -> Result<Option<ItemStack>, StackWriteError> {
+        assert!(self.game.transaction_current().is_some());
+        assert!(thrown_by_player);
+        if self.refuse_drop {
+            return Ok(Some(stack));
+        }
+        self.drops.push(stack);
+        Ok(None)
+    }
     fn player_set_inventory_slot(
         &mut self,
         player: PlayerRef,
@@ -331,6 +387,9 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
         hand: None,
         shown: Vec::new(),
         ignored_write: None,
+        cursor: None,
+        refuse_drop: false,
+        drops: Vec::new(),
     };
     let toss = ItemTossEvent {
         player: uuid,
@@ -365,6 +424,7 @@ fn swap_view(kind: Kind, hand: Hand, size: u32) -> (MenuHost, BackpackId) {
         .unwrap();
     host.hand = Some(hand);
     host.shown = vec![None; size as usize];
+    host.shown[size as usize - 1] = Kind::Vanilla("minecraft:stone").stack(&host, 11);
     BackpackMenus.opened(
         &mut host,
         player,
@@ -375,6 +435,190 @@ fn swap_view(kind: Kind, hand: Hand, size: u32) -> (MenuHost, BackpackId) {
         },
     );
     (host, id)
+}
+
+struct BackpackParts;
+
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for BackpackParts {
+    fn register(&self, registrar: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+        super::register(registrar);
+    }
+}
+
+// Exercise the same ITEM_ITEMS provider that HeldItem::resolves, stack and
+// extract use on the server, rather than making the menu mirror the storage.
+fn with_backpack_parts(test: impl FnOnce()) {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    mod_api::__private::part_tests::install_parts_fixture(&[mod_api::ModEntry::new(
+        "backpack_fixture",
+        Box::new(BackpackParts),
+    )])
+    .unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    test();
+}
+
+fn throw_key(host: &mut MenuHost, id: BackpackId, slot: i32, button: i32) {
+    assert!(BackpackMenus.clicked(
+        host,
+        &mod_api::MenuClickedEvent {
+            uuid: id.owner,
+            window: 42,
+            slot,
+            button,
+            mode: 4,
+        }
+    ));
+}
+
+#[test]
+fn held_backpack_provider_follows_selected_slots_and_expires_when_switching_away() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(SMALL_BACKPACK, Hand::Main, 9);
+        let player = host.player(id.owner).unwrap();
+        let slot = |slot| ItemPlace::PlayerSlot {
+            player: id.owner,
+            slot,
+        };
+        let held = MenuSlotPlace::HeldItem {
+            hand: Hand::Main,
+            slot: 8,
+        };
+        assert!(held.resolves(&mut host, player));
+        let old = BackpackInventory::held(&mut host, &slot(3)).unwrap();
+        let bag = slot(3).stack(&mut host).unwrap();
+        host.game.players.get_mut(id.owner).unwrap().slots.extend([
+            (5, bag.clone()),
+            (9, bag.clone()),
+            (-106, bag),
+        ]);
+        assert!(BackpackInventory::held(&mut host, &slot(5)).is_none());
+        assert!(BackpackInventory::held(&mut host, &slot(9)).is_none());
+        host.game.players.get_mut(id.owner).unwrap().selected_slot = 5;
+        assert!(old.read(&mut host).is_none());
+        assert!(BackpackInventory::held(&mut host, &slot(5)).is_some());
+        let off = MenuSlotPlace::HeldItem {
+            hand: Hand::Off,
+            slot: 8,
+        };
+        assert!(off.resolves(&mut host, player));
+        BackpackMenus.logout(id.owner);
+    });
+}
+
+#[test]
+fn backpack_throw_keys_extract_exact_counts_and_rollback_refused_drops() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(RESTORED_BACKPACK, Hand::Main, 9);
+        let stone = Kind::Vanilla("minecraft:stone").stack(&host, 11).unwrap();
+        let diamond = Kind::Vanilla("minecraft:diamond").stack(&host, 4).unwrap();
+        let box_item = Kind::Vanilla("minecraft:shulker_box")
+            .stack(&host, 1)
+            .unwrap();
+        let nested = SMALL_BACKPACK.stack(&host, 1).unwrap();
+        host.game.players.get_mut(id.owner).unwrap().slots.extend([
+            (9, diamond.clone()),
+            (10, box_item),
+            (8, nested),
+        ]);
+        let before = host.game.players.get(id.owner).unwrap().slots.clone();
+        let saved = load_bag(&mut host, id).unwrap().unwrap();
+        for (slot, button) in [(39, 1), (10, 0), (44, 1), (8, 2), (-999, 0), (45, 0)] {
+            throw_key(&mut host, id, slot, button);
+        }
+        host.cursor = Some(diamond.clone());
+        throw_key(&mut host, id, 8, 1);
+        host.cursor = None;
+        host.game.frozen_player_handovers.insert(id.owner, 9);
+        throw_key(&mut host, id, 9, 1);
+        host.game.frozen_player_handovers.clear();
+        VIEWERS
+            .lock()
+            .unwrap()
+            .get_mut(&id.owner)
+            .unwrap()
+            .generation = Some(7);
+        throw_key(&mut host, id, 9, 0);
+        VIEWERS
+            .lock()
+            .unwrap()
+            .get_mut(&id.owner)
+            .unwrap()
+            .generation = None;
+        host.game.players.get_mut(id.owner).unwrap().selected_slot = 1;
+        throw_key(&mut host, id, 9, 1);
+        host.game.players.get_mut(id.owner).unwrap().selected_slot = 3;
+        host.refuse_drop = true;
+        throw_key(&mut host, id, 8, 0);
+        throw_key(&mut host, id, 9, 1);
+        host.refuse_drop = false;
+        assert!(host.drops.is_empty());
+        assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
+        assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), saved);
+        assert_eq!(host.shown[8].as_ref(), Some(&stone));
+
+        throw_key(&mut host, id, 8, 0);
+        let rest = stone.clone().shrink(1).unwrap();
+        assert_eq!(host.shown[8].as_ref(), Some(&rest));
+        let bag = load_bag(&mut host, id).unwrap().unwrap();
+        assert!(bag.paper);
+        assert_eq!(bag.slots[&8], rest);
+        throw_key(&mut host, id, 8, 1);
+        assert!(host.shown[8].is_none());
+        assert!(load_bag(&mut host, id).unwrap().unwrap().slots.is_empty());
+        throw_key(&mut host, id, 9, 1);
+        let player = host.game.players.get(id.owner).unwrap();
+        assert_eq!(player.slots[&3], before[&3]);
+        assert!(!player.slots.contains_key(&9));
+        assert!(player.given.is_empty());
+        assert_eq!(host.drops, [stone.shrink(10).unwrap(), rest, diamond]);
+        BackpackMenus.logout(id.owner);
+    });
+}
+
+#[test]
+fn cooler_throw_keys_require_juice_in_both_rows_but_swap_still_removes_legacy_items() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(COOLER, Hand::Off, 27);
+        let juice = crate::items::GOLDEN_APPLE_JUICE.stack(&host, 1).unwrap();
+        let water = Kind::Vanilla("minecraft:potion").stack(&host, 1).unwrap();
+        let player = host.game.players.get_mut(id.owner).unwrap();
+        player.creative = false;
+        player
+            .slots
+            .extend([(9, water), (3, juice.clone()), (8, juice.clone())]);
+        let before = player.slots.clone();
+        throw_key(&mut host, id, 26, 1);
+        throw_key(&mut host, id, 27, 0);
+        assert!(host.drops.is_empty());
+        assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
+        assert!(BackpackMenus.clicked(
+            &mut host,
+            &mod_api::MenuClickedEvent {
+                uuid: id.owner,
+                window: 42,
+                slot: 26,
+                button: 3,
+                mode: 2,
+            }
+        ));
+        assert_eq!(host.shown[26].as_ref(), Some(&juice));
+        throw_key(&mut host, id, 26, 0);
+        throw_key(&mut host, id, 62, 1);
+        assert_eq!(host.drops, [juice.clone(), juice]);
+        assert!(host.shown[26].is_none());
+        assert!(load_bag(&mut host, id).unwrap().unwrap().slots.is_empty());
+        let player = host.game.players.get(id.owner).unwrap();
+        assert_eq!(player.slots[&-106], before[&-106]);
+        assert_eq!(player.slots[&9], before[&9]);
+        assert_eq!(player.slots[&3].count(), 11);
+        assert!(!player.slots.contains_key(&8));
+        BackpackMenus.logout(id.owner);
+    });
 }
 
 #[test]

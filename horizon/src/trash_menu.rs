@@ -149,7 +149,7 @@ pub(crate) fn clicked(
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
 ) -> bool {
-    if event.mode != 2 {
+    if !matches!(event.mode, 2 | 4) || crate::menu_click::classify(event).is_none() {
         return false;
     }
     let target = VIEWS.lock().unwrap().iter().find_map(|(&id, &v)| {
@@ -181,10 +181,35 @@ pub(crate) fn clicked(
         host.close_menu(event.uuid);
         return true;
     }
-    quick_swap(host, event, SIZE, None, |host, _, slot, incoming| {
-        let Some(MenuSlotBacking::Place(actual)) = menu.slot_backing(host, slot as usize) else {
-            return Err(());
+    let bound = |host: &dyn mod_api::Host, slot: u32| {
+        let expected = if let Some(block) = view.block {
+            if !(10..=16).contains(&slot) {
+                return false;
+            }
+            MenuSlotPlace::BlockEntityItems {
+                entity: block.entity,
+                slot: (slot - 10) as usize,
+                allow_insert: true,
+            }
+        } else {
+            place(id, slot)
         };
+        menu.slot_backing(host, slot as usize) == Some(MenuSlotBacking::Place(expected))
+    };
+    if host.menu(event.uuid, event.window) != Some(menu) {
+        return true;
+    }
+    if event.mode == 4 {
+        let slot = event.slot as u32;
+        if slot >= SIZE || bound(host, slot) {
+            crate::menu_swap::throw(host, event, SIZE, None, |_, _| true);
+        }
+        return true;
+    }
+    quick_swap(host, event, SIZE, None, |host, _, slot, incoming| {
+        if !bound(host, slot) {
+            return Err(());
+        }
         if incoming
             .as_ref()
             .is_some_and(|s| s.count() > capacity(host, &ItemResource::of(s)))
@@ -193,21 +218,10 @@ pub(crate) fn clicked(
         }
         if let Some(block) = view.block {
             let index = slot.checked_sub(10).ok_or(())? as usize;
-            let expected = MenuSlotPlace::BlockEntityItems {
-                entity: block.entity,
-                slot: index,
-                allow_insert: true,
-            };
-            if actual != expected {
-                return Err(());
-            }
             let old = block.checked_slot(host, index).ok_or(())?;
             block.write(host, index, incoming).ok_or(())?;
             Ok(old)
         } else {
-            if actual != place(id, slot) {
-                return Err(());
-            }
             let holder = Holder::Player(event.uuid);
             let mut bin = load(host, holder, id).ok_or(())?;
             let old = bin.slots.remove(&slot);

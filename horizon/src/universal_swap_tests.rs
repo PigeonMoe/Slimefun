@@ -19,6 +19,7 @@ const WINDOW: i32 = 42;
 
 struct SharedHost {
     game: FakeHost,
+    cursor_reads: std::cell::Cell<usize>,
     menus: BTreeMap<u128, (MenuRef, Vec<MenuSlotPlace>)>,
     deopped: Option<u128>,
     refuse_write: bool,
@@ -159,6 +160,11 @@ impl MenusServerHost for SharedHost {
     }
 }
 impl MenusBackend for SharedHost {
+    fn menu_carried(&self, _: MenuRef) -> Option<Option<ItemStack>> {
+        self.cursor_reads.set(self.cursor_reads.get() + 1);
+        let id = Identifier::parse("minecraft:diamond").unwrap();
+        Some(Some(ItemStack::of(self.item_key(&id).unwrap())))
+    }
     fn menu_slot_count(&self, menu: MenuRef) -> Option<usize> {
         self.menus
             .values()
@@ -171,15 +177,10 @@ impl MenusBackend for SharedHost {
     }
 }
 
-#[test]
-fn universal_swaps_share_one_live_stack_and_refuse_stale_or_unauthorized_moves() {
-    if !crate::player_sync::isolated_test() {
-        return;
-    }
-    mod_api::__private::initialize().unwrap();
-    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+fn shared_menu() -> (crate::Slimefun, SharedHost, ItemStack) {
     let plugin = crate::Slimefun::default();
     let mut host = SharedHost {
+        cursor_reads: Default::default(),
         game: FakeHost::new(),
         menus: BTreeMap::new(),
         deopped: None,
@@ -213,6 +214,54 @@ fn universal_swaps_share_one_live_stack_and_refuse_stale_or_unauthorized_moves()
         let player = host.player(uuid).unwrap();
         plugin.universal.open(&mut host, player, PRESET).unwrap();
     }
+    (plugin, host, archived)
+}
+
+#[test]
+fn universal_throw_checks_cursor_only_for_authorized_live_slots_and_player_inventory() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host, archived) = shared_menu();
+    let press = |host: &mut SharedHost, slot, button| {
+        plugin.menu_clicked(
+            host,
+            &mut MenuClickedEvent {
+                uuid: FIRST,
+                window: WINDOW,
+                slot,
+                mode: 4,
+                button,
+            },
+        );
+    };
+    press(&mut host, 0, 0);
+    let other = host.menus[&SECOND].1[8];
+    let own = std::mem::replace(&mut host.menus.get_mut(&FIRST).unwrap().1[8], other);
+    press(&mut host, 8, 1);
+    assert_eq!(host.cursor_reads.get(), 0);
+    host.menus.get_mut(&FIRST).unwrap().1[8] = own;
+    press(&mut host, 8, 0);
+    press(&mut host, 9, 1);
+    press(&mut host, 44, 0);
+    assert_eq!(host.cursor_reads.get(), 3);
+    host.deopped = Some(FIRST);
+    press(&mut host, 8, 1);
+    assert!(!host.menus.contains_key(&FIRST));
+    assert_eq!(host.cursor_reads.get(), 3);
+    assert_eq!(live_stack(&mut host, PRESET, 8), Some(archived));
+}
+
+#[test]
+fn universal_swaps_share_one_live_stack_and_refuse_stale_or_unauthorized_moves() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host, archived) = shared_menu();
     let click = |host: &mut SharedHost, uuid, window, slot, button| {
         plugin.menu_clicked(
             host,
