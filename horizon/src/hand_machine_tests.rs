@@ -580,7 +580,7 @@ impl CraftHost {
                         .filter(|recipe| {
                             matches!(
                                 recipe.output.kind.id(),
-                                "MEDIUM_BACKPACK" | "BOUND_BACKPACK"
+                                "MEDIUM_BACKPACK" | "BOUND_BACKPACK" | "ENHANCED_AUTO_CRAFTER"
                             )
                         })
                         .flat_map(|recipe| {
@@ -1591,6 +1591,108 @@ fn multiblock_craft_washer_dispatches_only_the_pulverized_path_used_by_paper() {
 }
 
 #[test]
+fn washer_reuses_the_last_sifted_ore_slot_only_after_output_admission() {
+    use crate::items::{SIFTED_ORE, STONE_CHUNK};
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for has_room in [false, true] {
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let mut slots = vec![Some(host.stock("minecraft:diamond", 64)); 9];
+        slots[0] = SIFTED_ORE.stack(&host, 1);
+        if has_room {
+            slots[8] = None;
+        }
+        host.dispenser(CAULDRON, slots.clone());
+        host.activate_dispenser(Machine::Washing);
+        let result = host.slots(CAULDRON);
+        if has_room {
+            assert!(
+                WASHER_DUSTS
+                    .iter()
+                    .any(|dust| result[0] == dust.stack(&host, 1))
+            );
+            assert_eq!(result[1..8], slots[1..8]);
+            assert_eq!(result[8], STONE_CHUNK.stack(&host, 1));
+            assert_eq!(host.dispenser_debits, [(0, 1)]);
+        } else {
+            assert_eq!(result, slots);
+            assert!(host.dispenser_debits.is_empty());
+            assert_eq!(host.messages.len(), 1);
+        }
+        assert!(host.calls.is_empty() && host.drops.is_empty());
+    }
+}
+
+#[test]
+fn washer_only_allows_a_chest_without_empty_slots_in_legacy_mode() {
+    use crate::items::{SIFTED_ORE, STONE_CHUNK};
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for legacy in [false, true] {
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let mut slots = vec![Some(host.stock("minecraft:diamond", 64)); 9];
+        slots[0] = SIFTED_ORE.stack(&host, 1);
+        host.dispenser(CAULDRON, slots.clone());
+        let mut chest: Vec<_> = WASHER_DUSTS
+            .iter()
+            .map(|dust| dust.stack(&host, 1))
+            .collect();
+        chest.push(STONE_CHUNK.stack(&host, 1));
+        host.chest(FIRST, chest.clone());
+        host.activate_dispenser_with(
+            Machine::Washing,
+            Settings {
+                legacy_ore_washer: legacy,
+                ..Settings::default()
+            },
+        );
+        if legacy {
+            assert_eq!(host.slots(CAULDRON)[0], None);
+            let result = host.slots(FIRST);
+            assert_eq!(result[WASHER_DUSTS.len()], STONE_CHUNK.stack(&host, 2));
+            let dusts = &result[..WASHER_DUSTS.len()];
+            assert_eq!(
+                dusts
+                    .iter()
+                    .flatten()
+                    .filter(|stack| stack.count() == 2)
+                    .count(),
+                1
+            );
+        } else {
+            assert_eq!(host.slots(CAULDRON), slots);
+            assert_eq!(host.slots(FIRST), chest);
+        }
+    }
+}
+
+#[test]
+fn washer_pays_sand_from_the_first_matching_stack_and_rolls_back_a_failed_debit() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for refuse_second in [false, true] {
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let mut slots = vec![None; 9];
+        slots[0] = Some(host.stock("minecraft:sand", 1));
+        slots[2] = Some(host.stock("minecraft:sand", 2));
+        host.dispenser(CAULDRON, slots.clone());
+        host.chest(FIRST, vec![None]);
+        host.refuse_debit_slot = refuse_second.then_some(2);
+        host.activate_dispenser(Machine::Washing);
+        assert_eq!(host.dispenser_debits, [(0, 1), (2, 1)]);
+        if refuse_second {
+            assert_eq!(host.slots(CAULDRON), slots);
+            assert_eq!(host.slots(FIRST), [None]);
+            assert!(host.sounds.is_empty());
+        } else {
+            assert_eq!(host.slots(CAULDRON)[0], None);
+            assert_eq!(host.slots(CAULDRON)[2], slots[0]);
+            assert_eq!(host.slots(FIRST), [crate::items::SALT.stack(&host, 1)]);
+        }
+        assert!(host.calls.is_empty() && host.drops.is_empty());
+    }
+}
+
+#[test]
 fn a_numbered_backpack_cannot_merge_with_a_blank_template_in_the_output_chest() {
     use crate::backpacks::{BackpackId, BackpackStore, GlobalBackpacks};
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
@@ -1987,6 +2089,112 @@ fn multiblock_craft_hot_chocolate_returns_the_original_milks_glass_bottle() {
             }
             assert_eq!(host.slots(FIRST), [Some(decorated(&host, 2, &components))]);
             assert_eq!(host.dispenser_debits, [(7, 1)]);
+        }
+    }
+}
+
+#[test]
+fn multiblock_reload_skips_disabled_recipes_before_debit_and_keeps_item_registration() {
+    // Reload is global. Run the inventory under its own server configuration.
+    const CHILD: &str = "SLIMEFUN_MACHINE_RELOAD_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hand_machine::craft_tests::multiblock_reload_skips_disabled_recipes_before_debit_and_keeps_item_registration"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && log.contains("1 passed"),
+            "{log}{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let config = "item-settings.STONE_CHUNK.enabled = false
+                  item-settings.CARBON_CHUNK.enabled = false
+                  item-settings.IRON_DUST.enabled = false";
+    for disabled in [false, true, false] {
+        crate::availability::configure(&if disabled { config } else { "" }.parse().unwrap());
+        // A disabled display ingredient must be skipped even with a full stack
+        // in the first slot. The next recipe costs eight flint.
+        let mut host = CraftHost::new("minecraft:oak_log", Some(replacement(1).0));
+        let mut slots = vec![None; 9];
+        slots[0] = crate::items::STONE_CHUNK.stack(&host, 4);
+        slots[1] = Some(host.stock("minecraft:flint", 8));
+        host.dispenser(CAULDRON, slots.clone());
+        host.chest(FIRST, vec![None]);
+        host.activate_dispenser(Machine::Compressing);
+        slots[usize::from(disabled)] = None;
+        assert_eq!(host.slots(CAULDRON), slots);
+        let describe = |id| crate::describe_recipe(id, Settings::default());
+        let cobble = describe("minecraft:cobblestone");
+        assert_eq!(
+            cobble.iter().any(|s| s.contains("4 × STONE_CHUNK")),
+            !disabled
+        );
+        assert!(cobble.iter().any(|s| s.contains("8 × minecraft:flint")));
+        assert_eq!(
+            describe("minecraft:iron_ingot")
+                .iter()
+                .any(|s| s.contains("IRON_DUST")),
+            !disabled
+        );
+
+        // SlimefunItem.load adds this recipe via the output. Existing carbon
+        // chunks can still be processed even if the item itself was disabled.
+        let mut host = CraftHost::new("minecraft:oak_log", Some(replacement(1).0));
+        let mut slots = vec![None; 9];
+        slots[0] = PRESSING[0].input.kind.stack(&host, 1);
+        host.dispenser(CAULDRON, slots);
+        host.activate_dispenser(Machine::Pressing);
+        assert_eq!(host.calls.len(), 1);
+        assert!(host.slots(CAULDRON)[0].is_none());
+    }
+}
+
+#[test]
+fn enhanced_table_matches_a_legacy_motor_without_accepting_retitled_or_foreign_heads() {
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let recipe = crate::recipes::crafting()
+        .find(|recipe| recipe.output.kind.id() == "ENHANCED_AUTO_CRAFTER")
+        .unwrap();
+    let motor = recipe
+        .inputs
+        .iter()
+        .position(|cell| cell.is_some_and(|kind| kind.id() == "CRAFTING_MOTOR"))
+        .unwrap();
+    for mode in ["legacy", "retitled", "foreign"] {
+        let mut host = CraftHost::new("minecraft:oak_log", Some(replacement(1).0));
+        let mut slots = recipe
+            .inputs
+            .map(|cell| cell.and_then(|kind| kind.stack(&host, 1)));
+        let mut stack = recipe.inputs[motor]
+            .unwrap()
+            .guide_stack(&host, 1, crate::guide::Language::ENGLISH)
+            .unwrap();
+        let mut parts = stack.components().unwrap().as_nbt().clone();
+        parts.remove(&"minecraft:custom_data".into());
+        match mode {
+            "retitled" => {
+                parts.insert("minecraft:custom_name".into(), Tag::String("Other".into()));
+            }
+            "foreign" => {
+                parts.insert(
+                    "minecraft:custom_data".into(),
+                    crate::items::paper_item_data("BATTERY"),
+                );
+            }
+            _ => {}
+        }
+        stack.set_components(parts).unwrap();
+        slots[motor] = Some(stack);
+        host.dispenser(CAULDRON, slots.to_vec());
+        host.activate_dispenser(Machine::Crafting);
+        assert_eq!(host.calls.len(), usize::from(mode == "legacy"), "{mode}");
+        if mode != "legacy" {
+            assert_eq!(host.slots(CAULDRON), slots);
         }
     }
 }

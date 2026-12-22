@@ -432,7 +432,11 @@ pub(crate) struct PressRecipe {
 const fn press(seconds: u32, input: Stack, output: Stack) -> PressRecipe {
     PressRecipe {
         seconds,
-        recipe: SingleRecipe { input, output },
+        recipe: SingleRecipe {
+            input,
+            output,
+            registered_by_output: false,
+        },
     }
 }
 

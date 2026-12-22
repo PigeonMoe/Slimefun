@@ -443,7 +443,8 @@ impl Machine {
                         let Some((recipe, multiplier)) =
                             candidates.into_iter().find(|(recipe, _)| {
                                 input.count() >= recipe.input.count
-                                    && recipe.input.kind.matches(host, input)
+                                    && recipe.input.kind.matches_ingredient(host, input)
+                                    && recipe.enabled()
                             })
                         else {
                             continue;
@@ -521,9 +522,9 @@ impl Machine {
                     Err(Refusal::MissingRecipe)
                 }
                 Self::Washing => {
-                    for (slot, item) in slots.iter().enumerate() {
-                        let Some(item) = item else { continue };
-                        if SIFTED_ORE.matches(host, item) {
+                    for item in slots.iter().flatten() {
+                        let (original, amount, stone, dispatch) = if SIFTED_ORE.matches_ingredient(host, item)
+                        {
                             let index = rolls
                                 .next(host, dispenser.level, WASHER_DUSTS.len() as u32)
                                 .ok_or(Refusal::Unavailable)?;
@@ -531,73 +532,96 @@ impl Machine {
                                 .stack(host, 1)
                                 .ok_or(Refusal::Unavailable)?;
                             let stone = STONE_CHUNK.stack(host, 1).ok_or(Refusal::Unavailable)?;
-                            let require_empty = !settings.legacy_ore_washer;
-                            if !output_chest::try_deposit_with_extra(
+                            (dust, 1, Some(stone), false)
+                        } else if let Some(recipe) = WASHING.iter().find(|recipe| {
+                            item.count() >= recipe.input.count
+                                && recipe.input.kind.matches_ingredient(host, item)
+                        }) {
+                            let output = recipe
+                                .output
+                                .kind
+                                .stack(host, recipe.output.count)
+                                .ok_or(Refusal::Unavailable)?;
+                            // Paper only publishes the pulverized ore event.
+                            let dispatch = recipe.input.kind == crate::items::PULVERIZED_ORE;
+                            (output, recipe.input.count, None, dispatch)
+                        } else {
+                            continue;
+                        };
+
+                        // Paper probes with DEBUG_FISH in non-legacy mode to require
+                        // an empty slot before removing any sifted ore.
+                        let inventory = if stone.is_some() && !settings.legacy_ore_washer {
+                            output_chest::paper_output_chest(
                                 host,
                                 dispenser.level,
                                 dispenser.position,
-                                &dust,
-                                Some(&stone),
-                                require_empty,
-                            ) && !store_washed(host, tx, dispenser, &dust, &stone, require_empty)
-                            {
-                                return Err(Refusal::NoOutputSpace);
-                            }
-                            return consume(host, tx, &dispenser.place(slot), item, 1);
+                                None,
+                            )
+                            .or_else(|| {
+                                slots
+                                    .iter()
+                                    .any(Option::is_none)
+                                    .then_some((dispenser.position, slots.len()))
+                            })
+                        } else {
+                            dispenser.paper_output_inventory(host, &original, true)
+                        };
+                        let output = if dispatch {
+                            let Some(Some(stack)) = edit_multiblock_output(
+                                host,
+                                player,
+                                dispenser.level,
+                                self.paper_id(),
+                                clicked,
+                                [Some(item)],
+                                Some(&original),
+                            ) else {
+                                return Err(Refusal::Cancelled);
+                            };
+                            stack
+                        } else {
+                            original
+                        };
+                        let (destination, size) = inventory.ok_or(Refusal::NoOutputSpace)?;
+                        // removeItem pays from the earliest alike stack. A newly
+                        // vacated slot can now take the dust or its stone by-product.
+                        consume_recipe_input(host, tx, dispenser, &slots, item, amount)?;
+                        let left = deposit_into(
+                            host,
+                            tx,
+                            dispenser.level,
+                            destination,
+                            0..size,
+                            &output,
+                            output.count(),
+                        );
+                        if left != 0 && !dispatch {
+                            return Err(Refusal::NoOutputSpace);
                         }
-                        if let Some(recipe) = WASHING.iter().find(|recipe| {
-                            item.count() >= recipe.input.count
-                                && recipe.input.kind.matches(host, item)
-                        }) {
-                            // Paper constructs an event for sifted ore and sand without
-                            // dispatching it. Only pulverized ore enters the editable path.
-                            if recipe.input.kind == crate::items::PULVERIZED_ORE {
-                                let original = recipe.output.kind.stack(host, recipe.output.count)
-                                    .ok_or(Refusal::Unavailable)?;
-                                let inventory = dispenser.paper_output_inventory(host, &original, true);
-                                let Some(Some(stack)) = edit_multiblock_output(
-                                    host, player, dispenser.level, self.paper_id(), clicked,
-                                    [Some(item)], Some(&original),
-                                ) else {
-                                    return Err(Refusal::Cancelled);
-                                };
-                                let (destination, destination_slots) =
-                                    inventory.ok_or(Refusal::NoOutputSpace)?;
-                                consume_recipe_input(
-                                    host, tx, dispenser, &slots, item, recipe.input.count,
-                                )?;
-                                let _ = deposit_into(
-                                    host, tx, dispenser.level, destination, 0..destination_slots,
-                                    &stack, stack.count(),
-                                );
-                                return Ok(());
-                            }
-                            deposit(host, tx, dispenser, recipe.output)?;
-                            return consume(
+                        if let Some(stone) = stone {
+                            // Paper keeps both outputs in the selected inventory, even
+                            // when no space remains for the optional by-product.
+                            let _ = deposit_into(
                                 host,
                                 tx,
-                                &dispenser.place(slot),
-                                item,
-                                recipe.input.count,
+                                dispenser.level,
+                                destination,
+                                0..size,
+                                &stone,
+                                stone.count(),
                             );
                         }
+                        return Ok(());
                     }
                     Err(Refusal::MissingRecipe)
                 }
                 Self::Smelting { makeshift, .. } => {
-                    let tickers = crate::ticker_policy::Tickers::current();
                     let recipe = paper_smeltery_recipes()
                         .iter()
                         .copied()
                         .filter(|recipe| !makeshift || makeshift_recipe(recipe))
-                        .find(|recipe| {
-                            crate::availability::recipe_registered(tickers, recipe.output.kind)
-                                && (recipe.output.kind != Kind::Vanilla("minecraft:iron_ingot")
-                                    || crate::availability::globally_enabled(
-                                        crate::items::IRON_DUST.id(),
-                                    ))
-                                && matches_smelting_inputs(host, &slots, recipe)
-                        })
+                        .find(|recipe| recipe.enabled() && matches_smelting_inputs(host, &slots, recipe))
                         .ok_or(Refusal::MissingRecipe)?;
                     let original = recipe
                         .output
@@ -654,7 +678,7 @@ impl Machine {
                             && recipe.inputs.iter().zip(&slots).all(|(input, actual)| {
                                 match (input, actual) {
                                     (None, None) => true,
-                                    (Some(input), Some(actual)) => input.matches(host, actual),
+                                    (Some(input), Some(actual)) => input.matches_ingredient(host, actual),
                                     _ => false,
                                 }
                             })
@@ -886,7 +910,7 @@ pub(crate) fn makeshift_recipe(recipe: &SmeltingRecipe) -> bool {
 }
 
 fn matches_smelting_inputs(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     slots: &[Option<ItemStack>; 9],
     recipe: &SmeltingRecipe,
 ) -> bool {
@@ -898,13 +922,13 @@ fn matches_smelting_inputs(
 }
 
 fn smelting_slot(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     slots: &[Option<ItemStack>; 9],
     ingredient: Stack,
 ) -> Option<usize> {
     slots.iter().position(|item| {
         item.as_ref().is_some_and(|item| {
-            item.count() >= ingredient.count && ingredient.kind.matches(host, item)
+            item.count() >= ingredient.count && ingredient.kind.matches_ingredient(host, item)
         })
     })
 }
@@ -956,25 +980,6 @@ fn smelting_container(host: &dyn Host, item: &ItemStack) -> Result<Option<ItemSt
         container.set_damage(damage);
     }
     Ok(Some(container))
-}
-
-fn store_washed(
-    host: &mut dyn ServerHost,
-    tx: &Transaction,
-    dispenser: Dispenser,
-    dust: &ItemStack,
-    stone: &ItemStack,
-    require_empty: bool,
-) -> bool {
-    if require_empty && dispenser.slots(host).iter().all(Option::is_some) {
-        return false;
-    }
-    if deposit_stack(host, tx, dispenser, dust, dust.count()) != 0 {
-        return false;
-    }
-    // Paper adds the by-product to the already selected inventory and discards overflow.
-    let _ = deposit_stack(host, tx, dispenser, stone, stone.count());
-    true
 }
 
 fn is_wooden_fence(host: &dyn Host, block: &str) -> bool {
@@ -1115,34 +1120,6 @@ fn consume_recipe_input(
         }
     }
     Err(Refusal::Unavailable)
-}
-
-fn deposit(
-    host: &mut dyn ServerHost,
-    tx: &Transaction,
-    dispenser: Dispenser,
-    output: Stack,
-) -> Result<(), Refusal> {
-    let stack = output
-        .kind
-        .stack(host, output.count)
-        .ok_or(Refusal::Unavailable)?;
-    deposit_output(host, tx, dispenser, &stack)
-}
-
-fn deposit_output(
-    host: &mut dyn ServerHost,
-    tx: &Transaction,
-    dispenser: Dispenser,
-    stack: &ItemStack,
-) -> Result<(), Refusal> {
-    if output_chest::try_deposit(host, dispenser.level, dispenser.position, stack)
-        || deposit_stack(host, tx, dispenser, stack, stack.count()) == 0
-    {
-        Ok(())
-    } else {
-        Err(Refusal::NoOutputSpace)
-    }
 }
 
 pub(crate) fn deposit_stack(

@@ -485,9 +485,9 @@ enum IngredientKind<'a> {
 }
 
 impl IngredientKind<'_> {
-    fn matches(self, host: &dyn Host, stack: &ItemStack) -> bool {
+    fn matches(self, host: &dyn ServerHost, stack: &ItemStack) -> bool {
         match self {
-            Self::Slimefun(kind) => kind.matches(host, stack),
+            Self::Slimefun(kind) => kind.matches_ingredient(host, stack),
             Self::Vanilla(ingredient) => {
                 crate::items::usable_in_workbench(stack) && ingredient.test(host, stack)
             }
@@ -534,9 +534,9 @@ struct PaymentPlan {
 }
 
 fn payments(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     inputs: [Option<IngredientKind<'_>>; 9],
-    slots: Vec<Option<ItemStack>>,
+    mut slots: Vec<Option<ItemStack>>,
 ) -> Option<PaymentPlan> {
     // Paper requires a free slot before consuming any ingredient.
     if slots.iter().all(Option::is_some) {
@@ -547,6 +547,7 @@ fn payments(
         .map(|stack| stack.as_ref().map_or(0, ItemStack::count))
         .collect();
     let mut grid = vec![None; 9];
+    let mut used_slots = Vec::new();
     for (cell, expected) in inputs
         .into_iter()
         .enumerate()
@@ -555,23 +556,30 @@ fn payments(
         let slot = slots.iter().enumerate().find_map(|(slot, stack)| {
             (available[slot] > 0 && expected.matches(host, stack.as_ref()?)).then_some(slot)
         })?;
+        let stack = slots[slot].as_ref()?;
+        if available[slot] == stack.count() {
+            used_slots.push(slot);
+        }
         available[slot] -= 1;
-        grid[cell] = ItemResource::of(slots[slot].as_ref()?).to_stack(1);
+        grid[cell] = ItemResource::of(stack).to_stack(1);
     }
-    let used = slots
+    // AbstractAutoCrafter processes its HashMap<Integer, Integer> in bucket
+    // order. Nine cells cannot grow the default sixteen-bucket table, and
+    // equal buckets retain first-use order. This decides which container
+    // comes back when the output leaves only one free slot.
+    used_slots.sort_by_key(|slot| slot & 15);
+    let used = used_slots
         .into_iter()
-        .zip(available)
-        .enumerate()
-        .filter_map(|(slot, (stack, left))| {
-            let stack = stack?;
-            let amount = stack.count() - left;
-            (amount != 0).then_some(Payment {
+        .map(|slot| {
+            let stack = slots[slot].take()?;
+            let amount = stack.count() - available[slot];
+            Some(Payment {
                 slot,
                 stack,
                 amount,
             })
         })
-        .collect();
+        .collect::<Option<_>>()?;
     Some(PaymentPlan { used, grid })
 }
 
@@ -806,17 +814,22 @@ fn named_icon(host: &dyn Host, id: &'static str, name: &str, color: &str) -> Opt
 
 fn page_icon(
     host: &dyn Host,
-    label: &str,
+    language: Language,
+    slot: usize,
     page: usize,
     total: usize,
-    available: bool,
 ) -> Option<ItemStack> {
+    let (label, available) = match slot {
+        PREVIOUS => (format!("⇦ {}", language.message("pages.previous")), page > 1),
+        NEXT => (format!("{} ⇨", language.message("pages.next")), page < total),
+        _ => return None,
+    };
     let (material, color) = if available {
         ("minecraft:lime_stained_glass_pane", "white")
     } else {
         ("minecraft:black_stained_glass_pane", "dark_gray")
     };
-    let mut icon = named_icon(host, material, label, color)?;
+    let mut icon = named_icon(host, material, &label, color)?;
     icon.apply_components(&Compound::from([(
         "minecraft:lore".into(),
         Tag::List(vec![
@@ -880,8 +893,8 @@ fn preview(
     if let Some(pages) = candidate.filter(|_| variant == Variant::Vanilla) {
         let current = pages.index + 1;
         let total = pages.recipes.len();
-        items[PREVIOUS] = page_icon(host, "⇦ Previous page", current, total, current > 1);
-        items[NEXT] = page_icon(host, "Next page ⇨", current, total, current < total);
+        items[PREVIOUS] = page_icon(host, language, PREVIOUS, current, total);
+        items[NEXT] = page_icon(host, language, NEXT, current, total);
     }
     items[CONTROL] = recipe_control(host, language, candidate.is_some(), disabled);
     items
@@ -1620,6 +1633,132 @@ mod tests {
     }
 
     #[test]
+    fn only_an_intact_legacy_template_can_stand_in_for_a_missing_slimefun_id() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [CRAFTING_MOTOR.material(), "minecraft:stone"]
+                    .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let expected = IngredientKind::Slimefun(CRAFTING_MOTOR);
+        let stock = CRAFTING_MOTOR
+            .guide_stack(&host, 1, Language::ENGLISH)
+            .unwrap();
+        let mut legacy = stock.components().unwrap().as_nbt().clone();
+        legacy.remove(&"minecraft:custom_data".into());
+        let with_parts = |parts: Compound| {
+            let mut stack = ItemStack::of(stock.item());
+            stack.set_components(parts).unwrap();
+            stack
+        };
+        let original = with_parts(legacy.clone());
+        assert!(expected.matches(&host, &stock));
+        assert_eq!(item_id(&original), None);
+        assert!(expected.matches(&host, &original));
+        let mut wrong_type = Kind::Vanilla("minecraft:stone").stack(&host, 1).unwrap();
+        wrong_type.set_components(legacy.clone()).unwrap();
+        assert!(!expected.matches(&host, &wrong_type));
+        for (key, value) in [
+            ("minecraft:custom_name", text("Reserved", "gold", false)),
+            (
+                "minecraft:lore",
+                Tag::List(vec![colored_lore("&7Not a motor")]),
+            ),
+            ("minecraft:custom_model_data", Tag::Int(42)),
+            (
+                "minecraft:custom_data",
+                crate::items::paper_item_data("CARGO_MOTOR"),
+            ),
+            (
+                "minecraft:custom_data",
+                Tag::compound([(
+                    "PublicBukkitValues",
+                    Tag::compound([(crate::items::ID_KEY, Tag::Int(2))]),
+                )]),
+            ),
+        ] {
+            let mut changed = legacy.clone();
+            changed.insert(key.into(), value);
+            assert!(!expected.matches(&host, &with_parts(changed)), "{key}");
+        }
+        let mut named = legacy;
+        named.remove(&"minecraft:lore".into());
+        assert!(!expected.matches(&host, &with_parts(named)));
+    }
+
+    #[test]
+    fn mixed_containers_use_paper_bucket_order_and_keep_the_first_payment_on_ties() {
+        let mut host = FakeHost::new();
+        let water = Kind::Vanilla("minecraft:water_bucket");
+        let honey = Kind::Vanilla("minecraft:honey_bottle");
+        let bucket = Kind::Vanilla("minecraft:bucket");
+        let bottle = Kind::Vanilla("minecraft:glass_bottle");
+        let filler = Kind::Vanilla("minecraft:stone");
+        let result = Kind::Vanilla("minecraft:paper");
+        host.registries
+            .resolve_items(
+                [water, honey, bucket, bottle, filler, result]
+                    .map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let level = host.level.level();
+        let chest = [0, 64, 0];
+        for (honey_slot, ingredients, returned) in [
+            (2, [honey, water], bucket),
+            (1, [water, honey], bucket),
+            (1, [honey, water], bottle),
+        ] {
+            let mut inputs = [None; 9];
+            inputs[..2].copy_from_slice(&ingredients.map(Some));
+            let recipe = CraftingRecipe {
+                inputs,
+                output: Stack {
+                    kind: result,
+                    count: 1,
+                },
+                research: &RESEARCH,
+            };
+            // Consuming the water frees slot 17 for the result. The leftover
+            // honey keeps its slot occupied, leaving just slot 26 for returns.
+            let mut slots = vec![filler.stack(&host, 64); 27];
+            slots[17] = water.stack(&host, 1);
+            slots[honey_slot] = honey.stack(&host, 2);
+            slots[26] = None;
+            host.level
+                .block_entity(chest)
+                .with_items(27)
+                .items
+                .as_mut()
+                .unwrap()
+                .slots = slots.clone();
+            host.transaction(|host, tx| {
+                let storage = level.capability(host, &ITEMS, chest, None).unwrap();
+                run(
+                    host,
+                    tx,
+                    level,
+                    &storage,
+                    RecipeView::Slimefun(&recipe),
+                    |_, _, _| true,
+                )
+            })
+            .unwrap();
+            slots[honey_slot] = honey.stack(&host, 1);
+            slots[17] = result.stack(&host, 1);
+            slots[26] = returned.stack(&host, 1);
+            let contents = host
+                .level
+                .block_entity_at(chest)
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap();
+            assert_eq!(contents.slots, slots);
+        }
+    }
+
+    #[test]
     fn split_stacks_feed_paper_order_and_a_full_inventory_stays_idle() {
         let mut host = FakeHost::new();
         host.registries
@@ -1842,10 +1981,20 @@ mod tests {
         host.registries
             .resolve_items([black, lime].map(|kind| Identifier::parse(kind.id()).unwrap()))
             .unwrap();
-        let previous = page_icon(&host, "⇦ Previous page", 1, 2, false).unwrap();
-        let next = page_icon(&host, "Next page ⇨", 1, 2, true).unwrap();
+        let previous = page_icon(&host, Language::ENGLISH, PREVIOUS, 1, 2).unwrap();
+        let next = page_icon(&host, Language::ENGLISH, NEXT, 1, 2).unwrap();
         assert_eq!(previous.item(), black.stack(&host, 1).unwrap().item());
         assert_eq!(next.item(), lime.stack(&host, 1).unwrap().item());
+        for (slot, title, color) in [
+            (PREVIOUS, "⇦ 上一页", "white"),
+            (NEXT, "下一页 ⇨", "dark_gray"),
+        ] {
+            let icon = page_icon(&host, Language::CHINESE, slot, 2, 2).unwrap();
+            assert_eq!(
+                icon.components().unwrap().as_nbt().get(&"minecraft:custom_name".into()),
+                Some(&text(title, color, false)),
+            );
+        }
         assert_eq!(
             next.components()
                 .unwrap()

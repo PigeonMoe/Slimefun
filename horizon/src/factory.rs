@@ -19,7 +19,7 @@ use crate::recipes::{
     ELECTRIC_FURNACES_RESEARCH, ELECTRIC_ORE_GRINDING_RESEARCH, GRINDING,
     HEATED_PRESSURE_CHAMBER_RESEARCH, HIGH_TIER_ELECTRIC_INGOT_MACHINES_RESEARCH,
     MEDIUM_TIER_ELECTRIC_INGOT_MACHINES_RESEARCH, Research, SingleRecipe, Stack, WASHER_DUSTS,
-    smelting,
+    paper_smeltery_recipes,
 };
 use crate::{
     advanced_processing,
@@ -1996,34 +1996,52 @@ impl FurnaceRecipes {
     }
 }
 
-fn grinder_recipes(settings: Settings) -> impl Iterator<Item = SingleRecipe> {
-    let grinder_enabled = crate::availability::globally_enabled("GRIND_STONE");
-    let crusher_enabled = crate::availability::globally_enabled("ORE_CRUSHER");
-    GRINDING
-        .iter()
-        .filter(move |_| grinder_enabled)
-        .chain(CRUSHING.iter().filter(move |_| crusher_enabled))
-        .copied()
-        .chain(
-            DOUBLING
-                .iter()
-                .filter(move |_| crusher_enabled)
-                .map(move |recipe| SingleRecipe {
-                    input: recipe.input,
-                    output: Stack {
-                        count: recipe.output.count * (1 + u32::from(settings.double_ores)),
-                        ..recipe.output
-                    },
-                }),
-        )
+// PostSetup copies the filtered multiblock recipes into the electric machines.
+pub(crate) fn enabled_singles(
+    recipes: impl Iterator<Item = SingleRecipe>,
+) -> impl Iterator<Item = SingleRecipe> {
+    recipes.filter(SingleRecipe::enabled)
 }
 
-fn dust_to_ingot_recipes() -> impl Iterator<Item = SingleRecipe> {
-    smelting()
-        .filter(|recipe| makeshift_recipe(recipe))
+pub(crate) fn ore_crushing(settings: Settings) -> impl Iterator<Item = SingleRecipe> {
+    let multiplying = || {
+        DOUBLING.iter().map(move |recipe| SingleRecipe {
+            output: Stack {
+                count: recipe.output.count * (1 + u32::from(settings.double_ores)),
+                ..recipe.output
+            },
+            ..*recipe
+        })
+    };
+    // OreCrusher loads its default and tag-era rows before adding SlimefunItemSetup recipes.
+    enabled_singles(
+        CRUSHING[..18]
+            .iter()
+            .copied()
+            .chain(multiplying().take(8))
+            .chain(CRUSHING[18..21].iter().copied())
+            .chain(multiplying().skip(8))
+            .chain(CRUSHING[21..].iter().copied()),
+    )
+}
+
+pub(crate) fn grinder_recipes(settings: Settings) -> impl Iterator<Item = SingleRecipe> {
+    let grinder_enabled = crate::availability::globally_enabled("GRIND_STONE");
+    let crusher_enabled = crate::availability::globally_enabled("ORE_CRUSHER");
+    enabled_singles(GRINDING.iter().copied().filter(move |_| grinder_enabled))
+        .chain(ore_crushing(settings).filter(move |_| crusher_enabled))
+}
+
+pub(crate) fn dust_to_ingot_recipes() -> impl Iterator<Item = SingleRecipe> {
+    // PostSetup copies the manual smeltery's registration order. AContainer
+    // tries recipes before slots, even when the first output cannot fit.
+    paper_smeltery_recipes()
+        .iter()
+        .filter(|recipe| makeshift_recipe(recipe) && recipe.enabled())
         .map(|recipe| SingleRecipe {
             input: recipe.inputs[0],
             output: recipe.output,
+            registered_by_output: recipe.output.kind != Kind::Vanilla("minecraft:iron_ingot"),
         })
 }
 
@@ -2035,6 +2053,7 @@ pub(crate) fn ingot_pulverizer_recipes(post_setup_recipes: bool) -> impl Iterato
     ]
     .into_iter()
     .map(|(ingot, dust)| SingleRecipe {
+        registered_by_output: false,
         input: Stack {
             kind: ingot,
             count: 1,
@@ -2050,6 +2069,7 @@ pub(crate) fn ingot_pulverizer_recipes(post_setup_recipes: bool) -> impl Iterato
             .map(|recipe| SingleRecipe {
                 input: recipe.output,
                 output: recipe.input,
+                registered_by_output: recipe.registered_by_output,
             }),
     )
 }
@@ -2259,6 +2279,7 @@ fn find_recipe(
             host,
             &inputs,
             std::iter::once(SingleRecipe {
+                registered_by_output: false,
                 input: Stack {
                     kind: advanced_processing::EMPTY_BUCKET,
                     count: 1,
@@ -4843,6 +4864,116 @@ mod tests {
             ),
             (1, 1, 2, 20)
         );
+    }
+
+    #[test]
+    fn electric_grinder_uses_paper_crusher_order_for_equal_amounts() {
+        let host = recipe_host([
+            "minecraft:raw_gold",
+            "minecraft:glowstone_dust",
+            "minecraft:coal_ore",
+            "minecraft:coal",
+        ]);
+        let mut data = Compound::new();
+        let raw = Kind::Vanilla("minecraft:raw_gold");
+        let ore = Kind::Vanilla("minecraft:coal_ore");
+        for legacy_ore_grinder in [false, true] {
+            for double_ores in [false, true] {
+                let settings = Settings {
+                    legacy_ore_grinder,
+                    double_ores,
+                    ..Settings::default()
+                };
+                assert!(write_stack(&host, &mut data, INPUT[0], raw.stack(&host, 8)));
+                assert!(write_stack(&host, &mut data, INPUT[1], ore.stack(&host, 4)));
+                let next = |data: &Compound| {
+                    test_recipe(&host, "ELECTRIC_ORE_GRINDER", data, settings, |_| None).unwrap()
+                };
+                let first = next(&data);
+                assert_eq!(first.inputs[0].0, INPUT[1]);
+                assert!(Kind::Vanilla("minecraft:coal").matches(&host, &first.outputs[0]));
+                assert_eq!(first.outputs[0].count(), 1 + u32::from(double_ores));
+                assert!(write_stack(&host, &mut data, INPUT[1], None));
+                let second = next(&data);
+                assert!(GOLD_DUST.matches(&host, &second.outputs[0]));
+                assert_eq!(second.outputs[0].count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn electric_ingot_machines_try_the_registered_recipe_before_the_first_slot() {
+        use crate::items::{ALUMINUM_DUST, ALUMINUM_INGOT, IRON_DUST};
+
+        let host = recipe_host([
+            "minecraft:gunpowder",
+            "minecraft:iron_ingot",
+            "minecraft:sugar",
+        ]);
+        let iron = Kind::Vanilla("minecraft:iron_ingot");
+        for (machine, early, late, output, later_output) in [
+            (
+                "ELECTRIC_INGOT_FACTORY",
+                IRON_DUST,
+                ALUMINUM_DUST,
+                iron,
+                ALUMINUM_INGOT,
+            ),
+            (
+                "ELECTRIC_INGOT_FACTORY_2",
+                IRON_DUST,
+                ALUMINUM_DUST,
+                iron,
+                ALUMINUM_INGOT,
+            ),
+            (
+                "ELECTRIC_INGOT_FACTORY_3",
+                IRON_DUST,
+                ALUMINUM_DUST,
+                iron,
+                ALUMINUM_INGOT,
+            ),
+            (
+                "ELECTRIC_INGOT_PULVERIZER",
+                iron,
+                ALUMINUM_INGOT,
+                IRON_DUST,
+                ALUMINUM_DUST,
+            ),
+        ] {
+            let mut data = Compound::new();
+            let next =
+                |data: &Compound| test_recipe(&host, machine, data, Settings::default(), |_| None);
+            assert!(write_stack(
+                &host,
+                &mut data,
+                INPUT[0],
+                late.stack(&host, 4)
+            ));
+            assert!(write_stack(
+                &host,
+                &mut data,
+                INPUT[1],
+                early.stack(&host, 2)
+            ));
+            let run = next(&data).unwrap();
+            assert_eq!(run.inputs[0].0, INPUT[1]);
+            assert_eq!(run.quantity(), 1);
+            assert!(output.matches(&host, &run.outputs[0]));
+            for slot in OUTPUT {
+                assert!(write_stack(
+                    &host,
+                    &mut data,
+                    slot,
+                    later_output.stack(&host, 1)
+                ));
+            }
+            // AContainer stops here; it does not consume the lower priority
+            // ingredient just because that result would fit.
+            assert!(next(&data).is_none());
+            assert!(write_stack(&host, &mut data, INPUT[1], None));
+            assert!(later_output.matches(&host, &next(&data).unwrap().outputs[0]));
+        }
     }
 
     #[test]

@@ -368,6 +368,14 @@ pub(crate) fn smeltery_recipes() -> &'static [&'static SmeltingRecipe] {
     &RECIPES
 }
 
+pub(crate) fn registered_smeltery_recipes() -> impl Iterator<Item = &'static SmeltingRecipe> {
+    // Keep the registration order cached, but honor item settings after reloads.
+    smeltery_recipes()
+        .iter()
+        .copied()
+        .filter(|recipe| recipe.enabled())
+}
+
 pub(crate) const EMPTY_BUCKET: Kind = vanilla("minecraft:bucket");
 pub(crate) const WATER_BUCKET: Kind = vanilla("minecraft:water_bucket");
 pub(crate) const LAVA_BUCKET: Kind = vanilla("minecraft:lava_bucket");
@@ -497,7 +505,7 @@ pub(crate) fn next(
     enchantment_viewed: bool,
 ) -> Option<Plan> {
     match machine.family {
-        Family::Smeltery => smeltery_recipes().iter().find_map(|recipe| {
+        Family::Smeltery => registered_smeltery_recipes().find_map(|recipe| {
             plan(
                 host,
                 inputs,

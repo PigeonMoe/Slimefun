@@ -48,6 +48,20 @@ macro_rules! vanilla {
 pub(crate) struct SingleRecipe {
     pub input: Stack,
     pub output: Stack,
+    pub registered_by_output: bool,
+}
+
+impl SingleRecipe {
+    // MultiBlockMachine.load filters both sides of its own display recipes.
+    // SlimefunItem.load registers the item's recipe directly through addRecipe:
+    // only the output must be enabled, so an old disabled input may still work.
+    pub(crate) fn enabled(&self) -> bool {
+        let available = |kind: Kind| match kind {
+            Kind::Slimefun(_) => crate::availability::globally_enabled(kind.id()),
+            _ => true,
+        };
+        available(self.output.kind) && (self.registered_by_output || available(self.input.kind))
+    }
 }
 
 macro_rules! single {
@@ -55,6 +69,16 @@ macro_rules! single {
         SingleRecipe {
             input: stack($input, $input_count),
             output: stack($output, $output_count),
+            registered_by_output: false,
+        }
+    };
+}
+
+macro_rules! registered_single {
+    ($($args:tt)*) => {
+        SingleRecipe {
+            registered_by_output: true,
+            ..single!($($args)*)
         }
     };
 }
@@ -84,9 +108,9 @@ pub(crate) const GRINDING: &[SingleRecipe] = &[
     single!(ENDER_LUMP_2, 1, ENDER_LUMP_1, 4),
     single!(ENDER_LUMP_3, 1, ENDER_LUMP_2, 4),
     single!(vanilla!("diamond"), 1, CARBON, 4),
-    single!(vanilla!("nether_wart"), 1, MAGIC_LUMP_1, 2),
-    single!(vanilla!("ender_eye"), 1, ENDER_LUMP_1, 2),
-    single!(vanilla!("wheat"), 1, WHEAT_FLOUR, 1),
+    registered_single!(vanilla!("nether_wart"), 1, MAGIC_LUMP_1, 2),
+    registered_single!(vanilla!("ender_eye"), 1, ENDER_LUMP_1, 2),
+    registered_single!(vanilla!("wheat"), 1, WHEAT_FLOUR, 1),
 ];
 
 #[derive(Clone, Copy)]
@@ -1148,10 +1172,10 @@ pub(crate) const COMPRESSING: &[SingleRecipe] = &[
     single!(vanilla!("flint"), 8, vanilla!("cobblestone"), 1),
     single!(vanilla!("coal_block"), 8, CARBON, 9),
     single!(vanilla!("charcoal"), 4, vanilla!("coal"), 1),
-    single!(vanilla!("coal"), 8, CARBON, 1),
-    single!(STEEL_INGOT, 8, STEEL_PLATE, 1),
-    single!(CARBON, 4, COMPRESSED_CARBON, 1),
-    single!(REINFORCED_ALLOY_INGOT, 8, REINFORCED_PLATE, 1),
+    registered_single!(vanilla!("coal"), 8, CARBON, 1),
+    registered_single!(STEEL_INGOT, 8, STEEL_PLATE, 1),
+    registered_single!(CARBON, 4, COMPRESSED_CARBON, 1),
+    registered_single!(REINFORCED_ALLOY_INGOT, 8, REINFORCED_PLATE, 1),
 ];
 
 // OreCrusher.registerDefaultRecipes, non-multiplying postRegister rows, and item setup.
@@ -1177,10 +1201,10 @@ pub(crate) const CRUSHING: &[SingleRecipe] = &[
     single!(vanilla!("raw_iron"), 1, IRON_DUST, 1),
     single!(vanilla!("raw_copper"), 1, COPPER_DUST, 1),
     single!(vanilla!("raw_gold"), 1, GOLD_DUST, 1),
-    single!(vanilla!("netherrack"), 16, SULFATE, 1),
-    single!(SIFTED_ORE, 1, CRUSHED_ORE, 1),
-    single!(CRUSHED_ORE, 1, PULVERIZED_ORE, 1),
-    single!(PURE_ORE_CLUSTER, 1, crate::heated_pressure::TINY_URANIUM, 1),
+    registered_single!(vanilla!("netherrack"), 16, SULFATE, 1),
+    registered_single!(SIFTED_ORE, 1, CRUSHED_ORE, 1),
+    registered_single!(CRUSHED_ORE, 1, PULVERIZED_ORE, 1),
+    registered_single!(PURE_ORE_CLUSTER, 1, crate::heated_pressure::TINY_URANIUM, 1),
 ];
 
 // Base yields with Paper's double-ores setting disabled.
@@ -1212,8 +1236,8 @@ pub(crate) const DOUBLING: &[SingleRecipe] = &[
     single!(vanilla!("deepslate_gold_ore"), 1, GOLD_DUST, 1),
     single!(vanilla!("deepslate_copper_ore"), 1, COPPER_DUST, 1),
     single!(vanilla!("copper_ore"), 1, COPPER_DUST, 1),
-    single!(vanilla!("iron_ore"), 1, IRON_DUST, 1),
-    single!(vanilla!("gold_ore"), 1, GOLD_DUST, 1),
+    registered_single!(vanilla!("iron_ore"), 1, IRON_DUST, 1),
+    registered_single!(vanilla!("gold_ore"), 1, GOLD_DUST, 1),
 ];
 
 pub(crate) const SYNTHETIC_DIAMONDS: Research = Research {
@@ -1309,28 +1333,37 @@ pub(crate) const WASHER_DUSTS: &[Kind] = &[
 
 pub(crate) const WASHING: &[SingleRecipe] = &[
     single!(vanilla!("sand"), 2, SALT, 1),
-    single!(PULVERIZED_ORE, 1, PURE_ORE_CLUSTER, 1),
+    registered_single!(PULVERIZED_ORE, 1, PURE_ORE_CLUSTER, 1),
 ];
 
 pub(crate) const PRESSING: &[SingleRecipe] = &[
-    single!(CARBON_CHUNK, 1, SYNTHETIC_DIAMOND, 1),
-    single!(RAW_CARBONADO, 1, CARBONADO, 1),
+    registered_single!(CARBON_CHUNK, 1, SYNTHETIC_DIAMOND, 1),
+    registered_single!(RAW_CARBONADO, 1, CARBONADO, 1),
 ];
 
 pub(crate) const JUICING: &[SingleRecipe] = &[
-    single!(vanilla!("apple"), 1, APPLE_JUICE, 1),
-    single!(vanilla!("carrot"), 1, CARROT_JUICE, 1),
-    single!(vanilla!("melon_slice"), 1, MELON_JUICE, 1),
-    single!(vanilla!("pumpkin"), 1, PUMPKIN_JUICE, 1),
-    single!(vanilla!("sweet_berries"), 1, SWEET_BERRY_JUICE, 1),
-    single!(vanilla!("golden_apple"), 1, GOLDEN_APPLE_JUICE, 1),
-    single!(vanilla!("glow_berries"), 1, GLOW_BERRY_JUICE, 1),
+    registered_single!(vanilla!("apple"), 1, APPLE_JUICE, 1),
+    registered_single!(vanilla!("carrot"), 1, CARROT_JUICE, 1),
+    registered_single!(vanilla!("melon_slice"), 1, MELON_JUICE, 1),
+    registered_single!(vanilla!("pumpkin"), 1, PUMPKIN_JUICE, 1),
+    registered_single!(vanilla!("sweet_berries"), 1, SWEET_BERRY_JUICE, 1),
+    registered_single!(vanilla!("golden_apple"), 1, GOLDEN_APPLE_JUICE, 1),
+    registered_single!(vanilla!("glow_berries"), 1, GLOW_BERRY_JUICE, 1),
 ];
 
 #[derive(Clone, Copy)]
 pub(crate) struct SmeltingRecipe {
     pub inputs: &'static [Stack],
     pub output: Stack,
+}
+
+impl SmeltingRecipe {
+    pub(crate) fn enabled(&self) -> bool {
+        let tickers = crate::ticker_policy::Tickers::current();
+        crate::availability::recipe_registered(tickers, self.output.kind)
+            && (self.output.kind != vanilla!("iron_ingot")
+                || crate::availability::globally_enabled(IRON_DUST.id()))
+    }
 }
 
 const fn smelt(inputs: &'static [Stack], kind: Kind) -> SmeltingRecipe {

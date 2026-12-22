@@ -107,6 +107,40 @@ impl Kind {
         }
     }
 
+    pub(crate) fn matches_ingredient(
+        self,
+        host: &dyn mod_api::ServerHost,
+        stack: &ItemStack,
+    ) -> bool {
+        if self.matches(host, stack) {
+            return true;
+        }
+        let Kind::Slimefun(item) = self else {
+            return false;
+        };
+        let Some(parts) = stack.components().map(|patch| patch.as_nbt()) else {
+            return false;
+        };
+        // Paper uses isItemSimilar(..., true) for recipes. Only use the metadata
+        // fallback for an untagged legacy stack, never a conflicting or malformed
+        // id, a name alone, or a bag whose identity is needed for an upgrade.
+        if !parts.contains_key(&"minecraft:custom_name".into())
+            || parts
+                .get(&"minecraft:custom_data".into())
+                .and_then(|data| data.get("PublicBukkitValues"))
+                .and_then(|data| data.get(ID_KEY))
+                .is_some()
+            || (!matches!(parts.get(&"minecraft:lore".into()), Some(Tag::List(lines)) if !lines.is_empty())
+                && crate::network_runtime::paper_model_data(stack).is_none())
+            || stack.item().id(host) != item.material
+            || crate::backpacks::opens_menu(item.id)
+        {
+            return false;
+        }
+        self.guide_stack(host, 1, crate::guide::Language::ENGLISH)
+            .is_some_and(|template| crate::network_runtime::paper_item_similar(host, stack, &template, true))
+    }
+
     pub fn decorate(self, stack: &mut ItemStack) {
         if let Self::Slimefun(item) = self {
             let _ = stack.apply_components(&item.components());

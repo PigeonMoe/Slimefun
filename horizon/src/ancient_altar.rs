@@ -1609,7 +1609,7 @@ fn advance(
 }
 
 fn ritual_recipe(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     catalyst: &ItemStack,
     ring: &[ItemStack; 8],
 ) -> Option<&'static CraftingRecipe> {
@@ -1621,11 +1621,11 @@ fn ritual_recipe(
         .chain(crate::soulbound_gear::ALTAR_RECIPES)
         .find(|recipe| {
             crate::availability::recipe_registered(tickers, recipe.output.kind)
-                && recipe.inputs[4].is_some_and(|kind| kind.matches(host, catalyst))
+                && recipe.inputs[4].is_some_and(|kind| kind.matches_ingredient(host, catalyst))
                 && (0..8).any(|rotation| {
                     PEDESTAL_PATTERN.iter().enumerate().all(|(offset, &cell)| {
                         recipe.inputs[cell]
-                            .is_some_and(|kind| kind.matches(host, &ring[(offset + rotation) % 8]))
+                            .is_some_and(|kind| kind.matches_ingredient(host, &ring[(offset + rotation) % 8]))
                     })
                 })
         })

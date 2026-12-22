@@ -136,17 +136,6 @@ pub(crate) fn restore_paper_marker(
         || MARKER.set(host, holder, true).is_ok()
 }
 
-/// Paper's output selection follows faces in this exact order. A chest with
-/// insufficient space leaves its inventory untouched before the next candidate.
-pub(crate) fn try_deposit(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    dispenser: [i32; 3],
-    stack: &ItemStack,
-) -> bool {
-    try_deposit_with_extra(host, level, dispenser, stack, None, false)
-}
-
 pub(crate) fn route_hand_output(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -328,32 +317,13 @@ fn lore(stack: &ItemStack) -> &[Tag] {
     }
 }
 
-pub(crate) fn try_deposit_with_extra(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    dispenser: [i32; 3],
-    stack: &ItemStack,
-    extra: Option<&ItemStack>,
-    require_empty: bool,
-) -> bool {
-    try_deposit_matching(
-        host,
-        level,
-        dispenser,
-        stack,
-        extra,
-        require_empty,
-        |_, _| true,
-    )
-}
-
 pub(crate) fn try_deposit_checked(
     host: &mut dyn ServerHost,
     level: LevelRef,
     origin: [i32; 3],
     stack: &ItemStack,
 ) -> bool {
-    try_deposit_matching(host, level, origin, stack, None, false, |host, target| {
+    try_deposit_matching(host, level, origin, stack, |host, target| {
         if !level.allow_inventory_transfer(host, origin, target, stack) {
             return false;
         }
@@ -398,12 +368,10 @@ fn try_deposit_matching(
     level: LevelRef,
     dispenser: [i32; 3],
     stack: &ItemStack,
-    extra: Option<&ItemStack>,
-    require_empty: bool,
     mut allowed: impl FnMut(&mut dyn ServerHost, [i32; 3]) -> bool,
 ) -> bool {
     visit_output_chests(host, level, dispenser, |host, pos| {
-        allowed(host, pos) && try_store(host, level, pos, stack, extra, require_empty)
+        allowed(host, pos) && try_store(host, level, pos, stack)
     })
 }
 
@@ -442,27 +410,14 @@ fn visit_output_chests(
     false
 }
 
-fn try_store(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    pos: [i32; 3],
-    stack: &ItemStack,
-    extra: Option<&ItemStack>,
-    require_empty: bool,
-) -> bool {
+fn try_store(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], stack: &ItemStack) -> bool {
     let Some(handler) = level.capability(host, &ITEMS, pos, None) else {
         return false;
     };
     let slots = handler.size(host);
-    if require_empty && (0..slots).all(|slot| handler.resource(host, slot).is_some()) {
-        return false;
-    }
     host.transaction(|host, tx| {
         if deposit_into(host, tx, level, pos, 0..slots, stack, stack.count()) != 0 {
             return Err(());
-        }
-        if let Some(extra) = extra {
-            let _ = deposit_into(host, tx, level, pos, 0..slots, extra, extra.count());
         }
         Ok(())
     })
@@ -551,8 +506,8 @@ mod tests {
         host.level.block_entity(first).items.as_mut().unwrap().slots[0] = Some(occupied);
         let stack = powder.stack(&host, 4).unwrap();
 
-        assert!(!try_store(&mut host, level, first, &stack, None, false));
-        assert!(try_store(&mut host, level, next, &stack, None, false));
+        assert!(!try_store(&mut host, level, first, &stack));
+        assert!(try_store(&mut host, level, next, &stack));
         let amounts = [first, next].map(|pos| {
             host.level
                 .block_entity_at(pos)

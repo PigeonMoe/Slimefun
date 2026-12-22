@@ -3036,7 +3036,7 @@ fn describe_available_recipe(
         lines.extend(
             recipes
                 .iter()
-                .filter(|recipe| outputs(recipe.output.kind.id()))
+                .filter(|recipe| outputs(recipe.output.kind.id()) && recipe.enabled())
                 .map(|recipe| {
                     format!(
                         "{name} | {} × {} -> {} × {}",
@@ -3104,7 +3104,7 @@ fn describe_available_recipe(
     for recipe in ALLOY_RECIPES
         .iter()
         .chain(smelting())
-        .filter(|recipe| outputs(recipe.output.kind.id()))
+        .filter(|recipe| outputs(recipe.output.kind.id()) && recipe.enabled())
     {
         let machines: &[&str] = if machine::makeshift_recipe(recipe) {
             &["Smeltery or Makeshift Smeltery", "Electric Ingot Factory"]
@@ -3165,8 +3165,7 @@ fn describe_available_recipe(
         ));
     }
 
-    for recipe in advanced_processing::smeltery_recipes()
-        .iter()
+    for recipe in advanced_processing::registered_smeltery_recipes()
         .filter(|recipe| outputs(recipe.output.kind.id()))
     {
         let inputs = recipe

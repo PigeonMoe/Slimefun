@@ -4,7 +4,7 @@ use mod_api::{Compound, Host, Identifier, ItemStack, Tag};
 
 use crate::{
     advanced_processing::{self, Family},
-    factory,
+    factory::{self, dust_to_ingot_recipes, enabled_singles, ore_crushing},
     hologram_projector::colored_lore,
     items::{self, Kind},
     machine::Settings,
@@ -84,7 +84,7 @@ pub(super) fn entries(
         "ORE_WASHER" => ore_washer(host),
         "COMPOSTER" => composter(host),
         "SMELTERY" => smeltery(host, false),
-        "MAKESHIFT_SMELTERY" if enabled("SMELTERY") => singles(host, ingot_factory()),
+        "MAKESHIFT_SMELTERY" if enabled("SMELTERY") => singles(host, dust_to_ingot_recipes()),
         "ELECTRIC_PRESS" | "ELECTRIC_PRESS_2" => singles(
             host,
             crate::electric_processing::PRESSING
@@ -94,29 +94,13 @@ pub(super) fn entries(
         "ELECTRIC_INGOT_FACTORY" | "ELECTRIC_INGOT_FACTORY_2" | "ELECTRIC_INGOT_FACTORY_3"
             if enabled("SMELTERY") =>
         {
-            singles(host, ingot_factory())
+            singles(host, dust_to_ingot_recipes())
         }
         "ELECTRIC_INGOT_PULVERIZER" => {
-            let mut items = singles(host, factory::ingot_pulverizer_recipes(false));
-            if enabled("SMELTERY") {
-                items.extend(singles(
-                    host,
-                    ingot_factory().map(|recipe| SingleRecipe {
-                        input: recipe.output,
-                        output: recipe.input,
-                    }),
-                ));
-            }
-            items
+            singles(host, factory::ingot_pulverizer_recipes(enabled("SMELTERY")))
         }
         "ELECTRIC_ORE_GRINDER" | "ELECTRIC_ORE_GRINDER_2" | "ELECTRIC_ORE_GRINDER_3" => {
-            let mut source = Vec::new();
-            if enabled("GRIND_STONE") {
-                source.extend(enabled_singles(recipes::GRINDING.iter().copied()));
-            }
-            if enabled("ORE_CRUSHER") {
-                source.extend(ore_crushing(settings));
-            }
+            let mut source: Vec<_> = factory::grinder_recipes(settings).collect();
             if !settings.legacy_ore_grinder {
                 source.sort_by_key(|recipe| std::cmp::Reverse(recipe.input.count));
             }
@@ -134,6 +118,7 @@ pub(super) fn entries(
                 Some(SingleRecipe {
                     input,
                     output: recipe.output,
+                    registered_by_output: false,
                 })
             }),
         ),
@@ -203,19 +188,6 @@ fn enabled(id: &str) -> bool {
     crate::availability::globally_enabled(id)
 }
 
-fn enabled_singles(
-    recipes: impl Iterator<Item = SingleRecipe>,
-) -> impl Iterator<Item = SingleRecipe> {
-    recipes.filter(|recipe| {
-        [recipe.input, recipe.output]
-            .into_iter()
-            .all(|stack| match stack.kind {
-                Kind::Slimefun(_) => enabled(stack.kind.id()),
-                _ => true,
-            })
-    })
-}
-
 fn thermal(
     host: &dyn Host,
     machine: &advanced_processing::Machine,
@@ -238,28 +210,6 @@ fn thermal(
         }
     }
     items
-}
-
-fn ore_crushing(settings: Settings) -> impl Iterator<Item = SingleRecipe> {
-    let multiplying = || {
-        recipes::DOUBLING.iter().map(move |recipe| SingleRecipe {
-            input: recipe.input,
-            output: Stack {
-                count: recipe.output.count * (1 + u32::from(settings.double_ores)),
-                ..recipe.output
-            },
-        })
-    };
-    // OreCrusher loads its default and tag-era rows before adding SlimefunItemSetup recipes.
-    enabled_singles(
-        recipes::CRUSHING[..18]
-            .iter()
-            .copied()
-            .chain(multiplying().take(8))
-            .chain(recipes::CRUSHING[18..21].iter().copied())
-            .chain(multiplying().skip(8))
-            .chain(recipes::CRUSHING[21..].iter().copied()),
-    )
 }
 
 fn ore_washer(host: &dyn Host) -> DisplayItems {
@@ -318,43 +268,19 @@ fn composter(host: &dyn Host) -> DisplayItems {
     items
 }
 
-fn ingot_factory() -> impl Iterator<Item = SingleRecipe> {
-    // Smeltery's default iron recipe precedes the dust recipes added by SlimefunItemSetup.
-    const PAPER_ORDER: &[&str] = &[
-        "minecraft:iron_ingot",
-        "COPPER_INGOT",
-        "TIN_INGOT",
-        "SILVER_INGOT",
-        "LEAD_INGOT",
-        "ALUMINUM_INGOT",
-        "ZINC_INGOT",
-        "MAGNESIUM_INGOT",
-        "GOLD_4K",
-    ];
-    enabled_singles(PAPER_ORDER.iter().filter_map(|id| {
-        recipes::smelting()
-            .find(|recipe| recipe.output.kind.id() == *id)
-            .map(|recipe| SingleRecipe {
-                input: recipe.inputs[0],
-                output: recipe.output,
-            })
-    }))
-}
-
 fn smeltery(host: &dyn Host, electric: bool) -> DisplayItems {
-    let other = enabled_singles(advanced_processing::smeltery_recipes().iter().filter_map(
-        |recipe| {
-            let [input] = *recipe.inputs else { return None };
-            Some(SingleRecipe {
-                input,
-                output: recipe.output,
-            })
-        },
-    ));
+    let other = advanced_processing::registered_smeltery_recipes().filter_map(|recipe| {
+        let [input] = *recipe.inputs else { return None };
+        Some(SingleRecipe {
+            input,
+            output: recipe.output,
+            registered_by_output: true,
+        })
+    });
     if electric {
         singles(host, other)
     } else {
-        let mut source: Vec<_> = ingot_factory().collect();
+        let mut source: Vec<_> = dust_to_ingot_recipes().collect();
         // The vanilla quartz recipe is registered after the gold carats.
         source.extend(other);
         singles(host, source)
@@ -392,6 +318,121 @@ fn produce_collector(host: &dyn Host) -> DisplayItems {
 mod tests {
     use super::*;
     use mod_api::testing::FakeHost;
+
+    #[test]
+    fn electric_recipes_share_guide_order_yields_and_disabled_ingredients() {
+        // A reload changes global item settings for every player on the server.
+        const CHILD: &str = "SLIMEFUN_ELECTRIC_RECIPE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "guide::processing::tests::electric_recipes_share_guide_order_yields_and_disabled_ingredients"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && log.contains("1 passed"),
+                "{log}{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [
+                    "minecraft:coal_ore",
+                    "minecraft:coal",
+                    "minecraft:raw_gold",
+                    "minecraft:glowstone_dust",
+                    "minecraft:gunpowder",
+                    "minecraft:iron_ingot",
+                    "minecraft:quartz_block",
+                    "minecraft:firework_star",
+                ]
+                .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        for double_ores in [false, true] {
+            let settings = Settings {
+                double_ores,
+                ..Settings::default()
+            };
+            let rows = entries(&host, "ELECTRIC_ORE_GRINDER", settings, None);
+            let offset = |material: &str| {
+                rows.chunks_exact(2)
+                    .position(|pair| {
+                        pair[0]
+                            .as_ref()
+                            .is_some_and(|stack| stack.item().id(&host) == material)
+                    })
+                    .unwrap()
+                    * 2
+            };
+            let coal = offset("minecraft:coal_ore");
+            let gold = offset("minecraft:raw_gold");
+            assert!(coal < gold);
+            assert_eq!(
+                rows[coal + 1].as_ref().unwrap().count(),
+                1 + u32::from(double_ores)
+            );
+            assert_eq!(rows[gold + 1].as_ref().unwrap().count(), 1);
+        }
+        let factory_items = || entries(&host, "ELECTRIC_INGOT_FACTORY", Settings::default(), None);
+        let silicon = |machine: &str| {
+            let settings = Settings::default();
+            let rows = entries(&host, machine, settings, None);
+            let shown = rows
+                .iter()
+                .flatten()
+                .any(|stack| items::SILICON.matches(&host, stack));
+            let inputs = [Kind::Vanilla("minecraft:quartz_block").stack(&host, 1)];
+            let produces = advanced_processing::next(
+                &host,
+                advanced_processing::machine(machine).unwrap(),
+                &inputs,
+                settings,
+                false,
+            )
+            .is_some_and(|plan| items::SILICON.matches(&host, &plan.outputs[0]));
+            (shown, produces)
+        };
+        assert_eq!(silicon("ELECTRIC_SMELTERY"), (true, true));
+        assert_eq!(silicon("ELECTRIC_SMELTERY_2"), (true, true));
+        assert!(items::IRON_DUST.matches(&host, factory_items()[0].as_ref().unwrap()));
+        crate::availability::configure(
+            &r#"
+                item-settings.IRON_DUST.enabled = false
+                item-settings.GOLD_DUST.enabled = false
+                item-settings.ALUMINUM_INGOT.enabled = false
+                item-settings.SILICON.enabled = false
+            "#
+            .parse()
+            .unwrap(),
+        );
+        assert_eq!(silicon("ELECTRIC_SMELTERY"), (false, false));
+        assert_eq!(silicon("ELECTRIC_SMELTERY_2"), (false, false));
+        assert_eq!(factory_items().len(), 14);
+        assert!(dust_to_ingot_recipes().all(|recipe| recipe.input.kind != items::IRON_DUST));
+        assert!(dust_to_ingot_recipes().all(|recipe| recipe.output.kind != items::ALUMINUM_INGOT));
+        // The 4K gold recipe is registered by its output. Existing gold dust
+        // still smelts when new dust can no longer be made by the crusher.
+        assert!(dust_to_ingot_recipes().any(|recipe| recipe.input.kind == items::GOLD_DUST));
+        let disabled = [items::IRON_DUST, items::GOLD_DUST];
+        assert!(
+            factory::grinder_recipes(Settings::default())
+                .all(|recipe| !disabled.contains(&recipe.output.kind))
+        );
+        let reversed: Vec<_> = factory::ingot_pulverizer_recipes(true).collect();
+        assert_eq!(reversed.len(), 9);
+        // The pulverizer's two independent built-in recipes are still present.
+        assert_eq!(
+            reversed[0].input.kind,
+            Kind::Vanilla("minecraft:gold_ingot")
+        );
+        assert_eq!(reversed[0].output.kind, items::GOLD_DUST);
+    }
 
     #[test]
     fn freezer_uses_configured_ice_ratios_and_displays_the_frozen_result() {

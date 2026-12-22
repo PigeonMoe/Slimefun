@@ -1,6 +1,14 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.42` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.43` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.43 更新
+
+- 洗矿机先确认输出空间，再扣原料并按顺序放入粉尘和石块。发射器原来只剩一格时，可复用刚刚腾空的原料槽。洗沙先扣靠前的同质材料，写入失败时撤销扣料。
+- 电锭厂和粉碎机按 Paper 的配方顺序选择原料。磨矿机在相同用量下保留碎矿机的注册顺序。指南与加工逻辑共用筛选规则，重载后排除已禁用的机器自带配方。由物品直接注册的配方仍按产物开关决定是否保留。
+- 手工机器、工作台、古代祭坛和自动合成机可识别部分丢失 Slimefun 标识的旧原料。只接受同材质、带说明或模型且与原版模板匹配的物品，排除仅改名的物品、标识冲突和需要核验身份的背包。
+- 自动合成按 Paper 的槽位顺序返还剩余容器。装配机先核对头部与身体材料再扣料，原版自动合成机的翻页按钮跟随玩家语言。
+- 配方对照扩展至 424 张九格配方和 43 张冶炼配方，包含按模板注册的盔甲与末影护身符。冶炼检查覆盖重复原料、产量和同优先级下的顺序。
 
 ## dev.42 更新
 
@@ -180,7 +188,7 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 rustup toolchain install "$(cat ../horizon/tools/ci/rust-version)" --profile minimal --component rust-src --target wasm32-unknown-unknown
 ```
 
-从同一目录运行测试并打包。测试已包含 `horizon/tools/fixtures/paper-recipes.tsv`，独立源码包无需 Java 环境。完整仓库可用 `python3 horizon/tools/import-paper-recipes.py --check` 核对 Paper 源码，去掉 `--check` 可重新生成快照。仅提取 `SlimefunItemSetup.java` 中直接声明的四类九格配方。动态生成的配方和其他机器配方需另行验证。
+从同一目录运行测试并打包。测试已包含 `horizon/tools/fixtures/` 下的九格与冶炼配方快照，独立源码包无需 Java 环境。完整仓库可用 `python3 horizon/tools/import-paper-recipes.py --check` 核对 Paper 源码，去掉 `--check` 可重新生成快照。提取器读取 `SlimefunItemSetup.java`、物品定义、护身符和冶炼炉等构造器及其注册模板。其他机器、附属插件和自定义配方需另行验证。
 
 ```sh
 ./horizon/build.sh ../horizon test

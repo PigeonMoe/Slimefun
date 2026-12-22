@@ -453,6 +453,23 @@ pub(crate) fn stage(
     if controls.enabled == Some(false) {
         return None;
     }
+    consume_resources(host, tx, level, pos, spec)?;
+    Some(Spawn {
+        spec,
+        y_offset: controls.offset,
+    })
+}
+
+fn consume_resources(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    level: LevelRef,
+    pos: [i32; 3],
+    spec: &Assembler,
+) -> Option<()> {
+    // AbstractEntityAssembler checks both materials before consuming either
+    // one. A machine waiting for its last head must not write its body slots.
+    let mut payments = Vec::with_capacity(MENU_SLOTS.len());
     for (range, required) in [(BODY, spec.body), (HEAD, spec.head)] {
         let mut left = required.count;
         for index in range {
@@ -464,9 +481,7 @@ pub(crate) fn stage(
                 continue;
             };
             let used = left.min(stack.count());
-            if place.extract(host, tx, &ItemResource::of(&stack), used) != used {
-                return None;
-            }
+            payments.push((place, ItemResource::of(&stack), used));
             left -= used;
             if left == 0 {
                 break;
@@ -476,10 +491,12 @@ pub(crate) fn stage(
             return None;
         }
     }
-    Some(Spawn {
-        spec,
-        y_offset: controls.offset,
-    })
+    for (place, resource, count) in payments {
+        if place.extract(host, tx, &resource, count) != count {
+            return None;
+        }
+    }
+    Some(())
 }
 
 pub(crate) struct Spawn {
@@ -513,7 +530,70 @@ impl Spawn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mod_api::{Identifier, testing::FakeHost};
+    use mod_api::{HostTransaction, Identifier, testing::FakeHost};
+
+    #[test]
+    fn assembler_preflights_both_materials_and_consumes_split_stacks_in_menu_order() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                ASSEMBLERS
+                    .iter()
+                    .flat_map(|spec| [spec.head.kind, spec.body.kind])
+                    .map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let pos = [2, 62, 5];
+        let level = host.level.level();
+        for spec in ASSEMBLERS {
+            let head = spec.head.kind;
+            let body = spec.body.kind;
+            let mut reserved = head.stack(&host, 4).unwrap();
+            reserved
+                .apply_components(&Compound::from([(
+                    "minecraft:custom_name".into(),
+                    colored_lore("&6Reserved"),
+                )]))
+                .unwrap();
+            let mut slots = vec![
+                head.stack(&host, spec.head.count - 1),
+                Some(reserved),
+                body.stack(&host, 3),
+                body.stack(&host, 6),
+            ];
+            for ready in [false, true] {
+                if ready {
+                    slots[1] = head.stack(&host, 4);
+                }
+                host.level
+                    .block_entity(pos)
+                    .with_items(4)
+                    .items
+                    .as_mut()
+                    .unwrap()
+                    .slots = slots.clone();
+                // Deliberately commit the no-op too, so a missing head can't
+                // hide a premature body withdrawal behind outer rollback.
+                host.transaction(|host, tx| {
+                    let consumed = consume_resources(host, tx, level, pos, spec);
+                    assert_eq!(consumed.is_some(), ready);
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+                if ready {
+                    slots = vec![None, head.stack(&host, 3), None, body.stack(&host, 5)];
+                }
+                let after = host
+                    .level
+                    .block_entity_at(pos)
+                    .unwrap()
+                    .items
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(after.slots, slots);
+            }
+        }
+    }
 
     #[test]
     fn assembler_windows_show_paper_previews_controls_and_coloured_panes() {
