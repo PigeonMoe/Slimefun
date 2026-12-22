@@ -616,9 +616,13 @@ pub(crate) fn matches_fuel(host: &dyn ServerHost, fuel: Kind, stack: &ItemStack)
     ) {
         return fuel.matches_ingredient(host, stack);
     }
-    // Liquid fuel and coolant heads have no lore. Require the original texture as well
-    // as Paper's display metadata, never a retitled head or a conflicting ID.
-    if fuel.matches(host, stack) {
+    matches_head(host, fuel, stack)
+}
+
+// Some old machine inputs (including cans and liquid fuels) have no lore.
+// Require the original texture and Paper's display metadata on untagged heads.
+pub(crate) fn matches_head(host: &dyn ServerHost, kind: Kind, stack: &ItemStack) -> bool {
+    if kind.matches(host, stack) {
         return true;
     }
     if stack.item().id(host) != DEVICE {
@@ -641,7 +645,7 @@ pub(crate) fn matches_fuel(host: &dyn ServerHost, fuel: Kind, stack: &ItemStack)
     else {
         return false;
     };
-    let Some(template) = fuel.guide_stack(host, 1, crate::guide::Language::ENGLISH) else {
+    let Some(template) = kind.guide_stack(host, 1, crate::guide::Language::ENGLISH) else {
         return false;
     };
     template

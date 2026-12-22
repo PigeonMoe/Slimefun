@@ -605,7 +605,7 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
 ];
 
 pub(crate) fn next(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     machine: &Machine,
     inputs: &[Option<ItemStack>],
 ) -> Option<Plan> {
@@ -715,6 +715,123 @@ mod tests {
             assert_eq!(composted.outputs[0].count(), 2);
             assert!(next(&host, comp, &[Some(composted.outputs[0].clone()), None]).is_none());
         }
+    }
+
+    #[test]
+    fn restored_cans_and_food_require_their_original_textures_and_recipe_metadata() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [CAN, WHEAT.crop].map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let fab = crate::advanced_processing::machine("FOOD_FABRICATOR_2").unwrap();
+        let comp = crate::advanced_processing::machine("FOOD_COMPOSTER_2").unwrap();
+        let legacy = |kind: Kind| {
+            let mut stack = kind
+                .guide_stack(&host, 3, crate::guide::Language::ENGLISH)
+                .unwrap();
+            let mut patch = stack.components().unwrap().as_nbt().clone();
+            patch.remove(&"minecraft:custom_data".into());
+            stack.set_components(patch).unwrap();
+            stack
+        };
+        let can = legacy(CAN);
+        let wheat = WHEAT.crop.stack(&host, 2).unwrap();
+        let fabricate = |tin| next(&host, fab, &[Some(wheat.clone()), Some(tin)]);
+        let run = fabricate(can.clone()).unwrap();
+        assert_eq!(run.consumed, [(1, can.clone(), 1), (0, wheat, 1)]);
+        assert_eq!(run.outputs, [WHEAT.food.stack(&host, 2).unwrap()]);
+        assert_eq!(run.work_ticks, 4);
+
+        // Every filled can uses one skin and display name. The content lore
+        // still selects its own fertilizer, even for a late recipe.
+        for produce in PRODUCE {
+            let food = legacy(produce.food);
+            let plan = next(&host, comp, &[None, Some(food.clone())]).unwrap();
+            assert_eq!(plan.consumed, [(1, food, 1)]);
+            assert_eq!(plan.outputs, [produce.fertilizer.stack(&host, 2).unwrap()]);
+            assert_eq!(plan.work_ticks, 6);
+        }
+        let filled = legacy(WHEAT.food);
+        for (kind, input, other) in [(fab, &can, &filled), (comp, &filled, &can)] {
+            for case in [
+                "renamed",
+                "texture",
+                "missing",
+                "foreign",
+                "malformed",
+                "model",
+            ] {
+                let mut changed = input.clone();
+                let mut patch = input.components().unwrap().as_nbt().clone();
+                match case {
+                    "renamed" => {
+                        patch.insert("minecraft:custom_name".into(), Tag::String("Other".into()));
+                    }
+                    "texture" => {
+                        let profile = other
+                            .components()
+                            .unwrap()
+                            .as_nbt()
+                            .get(&"minecraft:profile".into())
+                            .unwrap()
+                            .clone();
+                        patch.insert("minecraft:profile".into(), profile);
+                    }
+                    "missing" => {
+                        patch.remove(&"minecraft:profile".into());
+                    }
+                    "foreign" => {
+                        patch.insert(
+                            "minecraft:custom_data".into(),
+                            crate::items::paper_item_data("BATTERY"),
+                        );
+                    }
+                    "malformed" => {
+                        patch.insert(
+                            "minecraft:custom_data".into(),
+                            Tag::compound([(
+                                "PublicBukkitValues",
+                                Tag::compound([(crate::items::ID_KEY, Tag::Int(42))]),
+                            )]),
+                        );
+                    }
+                    _ => {
+                        patch.insert("minecraft:custom_model_data".into(), Tag::Int(99));
+                    }
+                }
+                changed.set_components(patch).unwrap();
+                assert!(
+                    next(&host, kind, &[Some(changed), WHEAT.crop.stack(&host, 1)]).is_none(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fabricators_accept_plain_restored_crops_but_not_changed_components() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [CAN, WHEAT.crop].map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let limit = "minecraft:max_stack_size";
+        host.registries
+            .item_component(WHEAT.crop.material(), limit, Tag::Int(64));
+        let machine = crate::advanced_processing::machine("FOOD_FABRICATOR").unwrap();
+        let mut crop = WHEAT.crop.stack(&host, 4).unwrap();
+        let run = |crop| next(&host, machine, &[CAN.stack(&host, 1), Some(crop)]);
+        crop.set_components(Compound::from([(limit.into(), Tag::Int(64))]))
+            .unwrap();
+        let batch = run(crop.clone()).unwrap();
+        assert_eq!(batch.consumed[1], (1, crop.clone(), 1));
+        assert_eq!(batch.outputs, [WHEAT.food.stack(&host, 2).unwrap()]);
+        crop.set_components(Compound::from([(limit.into(), Tag::Int(16))]))
+            .unwrap();
+        assert!(run(crop).is_none());
     }
 
     #[test]

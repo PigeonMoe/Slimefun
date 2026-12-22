@@ -257,12 +257,69 @@ pub(crate) struct FactoryViewers(Mutex<BTreeMap<u128, Viewer>>);
 pub(crate) static VIEWERS: FactoryViewers = FactoryViewers(Mutex::new(BTreeMap::new()));
 
 impl FactoryViewers {
+    fn swap(&self, guide: &Guide, host: &mut dyn ServerHost, event: &mod_api::MenuClickedEvent) {
+        let viewer = self.0.lock().unwrap().get(&event.uuid).copied();
+        let Some(viewer) = viewer.filter(|v| v.window == event.window) else {
+            return;
+        };
+        let Some(player) = host.player(event.uuid) else {
+            return;
+        };
+        let Some(menu) = host.menu(event.uuid, event.window) else {
+            return;
+        };
+        let Storage { level, pos, .. } = viewer.storage;
+        if player.entity().level(host) != Some(level)
+            || host.block_entity(level, pos) != viewer.entity
+            || network_runtime::factory_identity(host, level, pos).as_deref()
+                != Some(viewer.furnace.id)
+            || guide.refuses_activation(host, player, viewer.furnace.id)
+        {
+            host.close_menu(event.uuid);
+            return;
+        }
+        let Some(size) = menu
+            .slot_count(host)
+            .and_then(|n| n.checked_sub(36))
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            return;
+        };
+        crate::menu_swap::quick_swap(host, event, size, None, |host, _, at, incoming| {
+            let machine = viewer.furnace;
+            let at = at as usize;
+            let index = machine
+                .menu_slots()
+                .iter()
+                .position(|&slot| slot == at)
+                .ok_or(())?;
+            let block = level.block(host, pos).ok_or(())?;
+            if viewer.storage.plain && block.id(host) != machine.carrier {
+                return Err(());
+            }
+            let expected = machine.backing(block, viewer.storage, viewer.entity, index);
+            if !matches!(menu.slot_backing(host, at), Some(mod_api::MenuSlotBacking::Place(place)) if place == expected)
+            {
+                return Err(());
+            }
+            let mut data = data_at(host, viewer.storage).ok_or(())?;
+            let previous = machine.swap_stack(host, &mut data, index, incoming)?;
+            save(host, viewer.storage, data)
+                .then_some(previous)
+                .ok_or(())
+        });
+    }
+
     pub fn clicked(
         &self,
         guide: &Guide,
         host: &mut dyn ServerHost,
         event: &mod_api::MenuClickedEvent,
     ) {
+        if event.mode == 2 {
+            self.swap(guide, host, event);
+            return;
+        }
         if !matches!(event.mode, 0 | 1)
             || !matches!(event.button, 0 | 1)
             || !matches!(event.slot, 4 | 22 | 31 | 49)
@@ -754,6 +811,50 @@ impl ElectricMachine {
         &MENU_SLOTS[..count]
     }
 
+    fn backing(
+        self,
+        block: mod_api::BlockKey,
+        storage: Storage,
+        entity: Option<BlockEntityRef>,
+        slot: usize,
+    ) -> MenuSlotPlace {
+        let allow_insert = self.input_slot(slot);
+        match entity {
+            Some(entity) => MenuSlotPlace::BlockEntityItems {
+                entity,
+                slot,
+                allow_insert,
+            },
+            None => MenuSlotPlace::BlockItems {
+                level: storage.level,
+                pos: storage.pos,
+                expected_block: block,
+                slot,
+                allow_insert,
+            },
+        }
+    }
+
+    fn swap_stack(
+        self,
+        host: &dyn Host,
+        data: &mut Compound,
+        index: usize,
+        incoming: Option<ItemStack>,
+    ) -> Result<Option<ItemStack>, ()> {
+        if let Some(stack) = &incoming
+            && (!self.input_slot(index)
+                || stack.count() > max_stack(host, &ItemResource::of(stack)))
+        {
+            return Err(());
+        }
+        let key = *self.slot_keys().get(index).ok_or(())?;
+        let old = checked_slot(host, data, key)?;
+        write_slot(host, data, key, incoming)
+            .then_some(old)
+            .ok_or(())
+    }
+
     fn input_slot(self, index: usize) -> bool {
         if matches!(self.family, RecipeFamily::Assembler(_)) {
             return index < assemblers::MENU_SLOTS.len();
@@ -912,21 +1013,7 @@ pub(crate) fn open(
     if let Ok(Some(window)) = opened {
         let mut backing = vec![MenuSlotPlace::Decoration; usize::from(rows) * 9];
         for (slot, &menu_slot) in furnace.menu_slots().iter().enumerate() {
-            let allow_insert = furnace.input_slot(slot);
-            backing[menu_slot] = match entity {
-                Some(entity) => MenuSlotPlace::BlockEntityItems {
-                    entity,
-                    slot,
-                    allow_insert,
-                },
-                None => MenuSlotPlace::BlockItems {
-                    level,
-                    pos,
-                    expected_block: block,
-                    slot,
-                    allow_insert,
-                },
-            };
+            backing[menu_slot] = furnace.backing(block, storage, entity, slot);
         }
         if player.back_mod_menu_slots(host, window, backing).is_err() {
             host.close_menu(player.uuid());
@@ -2043,15 +2130,14 @@ impl FurnaceRecipes {
             .find_map(|(keys, output)| keys.contains(&item).then_some(output))
     }
 
-    fn find(&self, inputs: &[Option<ItemStack>; 2]) -> Option<RecipeRun> {
+    fn find(&self, host: &dyn Host, inputs: &[Option<ItemStack>; 2]) -> Option<RecipeRun> {
         for (keys, output) in &self.0 {
             // Paper registers one machine recipe per choice, in choice order.
             for &key in keys.iter() {
                 for (index, input) in INPUT.into_iter().zip(inputs) {
                     if let Some(input) = input
                         && input.item() == key
-                        && input.components().is_none()
-                        && input.damage_component().is_none()
+                        && crate::auto_crafter::plain_ingredient(host, input)
                     {
                         return Some(RecipeRun::single(index, input.clone(), 1, output.clone()));
                     }
@@ -2141,7 +2227,7 @@ pub(crate) fn ingot_pulverizer_recipes(post_setup_recipes: bool) -> impl Iterato
 }
 
 fn single_recipe(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     inputs: &[Option<ItemStack>; 2],
     recipes: impl Iterator<Item = SingleRecipe>,
     priority_by_amount: bool,
@@ -2149,7 +2235,8 @@ fn single_recipe(
     let mut candidates = recipes.filter_map(|recipe| {
         let (index, input) = INPUT.into_iter().zip(inputs).find_map(|(index, stack)| {
             let stack = stack.as_ref()?;
-            (stack.count() >= recipe.input.count && recipe.input.kind.matches(host, stack))
+            (stack.count() >= recipe.input.count
+                && advanced_processing::matches_input(host, recipe.input.kind, stack))
                 .then_some((index, stack))
         })?;
         Some(RecipeRun::single(
@@ -2173,7 +2260,7 @@ fn single_recipe(
 }
 
 fn heated_recipe(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     inputs: &[Option<ItemStack>; 2],
     speed: u32,
 ) -> Option<RecipeRun> {
@@ -2194,7 +2281,7 @@ fn heated_recipe(
 }
 
 fn processing_recipe(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     data: &Compound,
     inputs: &[Option<ItemStack>; 2],
     spec: &MachineSpec,
@@ -2212,9 +2299,9 @@ fn processing_recipe(
                 return None;
             }
             INPUT.into_iter().zip(inputs).find_map(|(slot, input)| {
-                let input = input.as_ref().filter(|item| {
-                    item.components().is_none() && item.damage_component().is_none()
-                })?;
+                let input = input
+                    .as_ref()
+                    .filter(|item| crate::auto_crafter::plain_ingredient(host, item))?;
                 let material = input.item().id(host);
                 let pan = PANS
                     .iter()
@@ -2234,14 +2321,18 @@ fn processing_recipe(
                 let Some(input) = input.as_ref() else {
                     continue;
                 };
-                let kind = if SIFTED_ORE.matches(host, input) {
+                let kind = if advanced_processing::matches_input(host, SIFTED_ORE, input) {
                     if !settings.legacy_dust_washer && !free_output(data) {
                         return None;
                     }
                     *WASHER_DUSTS.get(roll(WASHER_DUSTS.len() as u32)? as usize)?
-                } else if PULVERIZED_ORE.matches(host, input) {
+                } else if advanced_processing::matches_input(host, PULVERIZED_ORE, input) {
                     PURE_ORE_CLUSTER
-                } else if Kind::Vanilla("minecraft:sand").matches(host, input) {
+                } else if advanced_processing::matches_input(
+                    host,
+                    Kind::Vanilla("minecraft:sand"),
+                    input,
+                ) {
                     SALT
                 } else {
                     continue;
@@ -2324,7 +2415,7 @@ fn find_recipe(
         return None;
     }
     let run = match machine.family {
-        RecipeFamily::Furnace => furnace_recipes.find(&inputs),
+        RecipeFamily::Furnace => furnace_recipes.find(host, &inputs),
         RecipeFamily::OreGrinder => single_recipe(
             host,
             &inputs,
@@ -3262,6 +3353,98 @@ mod tests {
     }
 
     #[test]
+    fn refinery_recognizes_an_original_legacy_oil_bucket_without_accepting_other_heads() {
+        use crate::heated_pressure::BUCKET_OF_OIL;
+        let host = recipe_host(["minecraft:player_head"]);
+        let run = |input: ItemStack| {
+            let mut data = Compound::new();
+            assert!(write_stack(&host, &mut data, INPUT[1], Some(input)));
+            test_recipe(
+                &host,
+                "REFINERY",
+                &data,
+                Settings::default(),
+                |_| unreachable!(),
+            )
+        };
+        let mut oil = BUCKET_OF_OIL
+            .guide_stack(&host, 2, crate::guide::Language::ENGLISH)
+            .unwrap();
+        let mut parts = oil.components().unwrap().as_nbt().clone();
+        parts.remove(&"minecraft:custom_data".into());
+        oil.set_components(parts.clone()).unwrap();
+        let refined = run(oil.clone()).unwrap();
+        assert_eq!(refined.inputs, [(INPUT[1], oil.clone(), 1)]);
+        assert_eq!(
+            refined.outputs,
+            [fuel_generators::BUCKET_OF_FUEL.stack(&host, 1).unwrap()]
+        );
+        assert_eq!(refined.work_override, Some(80));
+
+        let mut wrong_id = oil.clone();
+        wrong_id
+            .apply_components(&Compound::from([(
+                "minecraft:custom_data".into(),
+                crate::items::paper_item_data("BUCKET_OF_FUEL"),
+            )]))
+            .unwrap();
+        assert!(run(wrong_id).is_none());
+        let mut wrong_skin = oil.clone();
+        let fuel = fuel_generators::BUCKET_OF_FUEL.stack(&host, 1).unwrap();
+        wrong_skin.copy_component_from(&fuel, "minecraft:profile");
+        assert!(run(wrong_skin).is_none());
+        parts.remove(&"minecraft:profile".into());
+        oil.set_components(parts).unwrap();
+        assert!(run(oil).is_none());
+    }
+
+    #[test]
+    fn electric_furnace_and_washer_accept_neutral_patches_and_preserve_the_paid_stack() {
+        let mut host = recipe_host(["minecraft:sand", "minecraft:glass", SALT.material()]);
+        let limit = "minecraft:max_stack_size";
+        host.registries
+            .item_component("minecraft:sand", limit, Tag::Int(64));
+        let mut sand = Kind::Vanilla("minecraft:sand").stack(&host, 7).unwrap();
+        let glass = Kind::Vanilla("minecraft:glass").stack(&host, 1).unwrap();
+        let recipes = FurnaceRecipes(vec![(Arc::from([sand.item()]), glass.clone())]);
+        for (machine, expected) in [
+            ("ELECTRIC_FURNACE", glass),
+            ("ELECTRIC_DUST_WASHER_2", SALT.stack(&host, 1).unwrap()),
+        ] {
+            let run = |input: ItemStack| {
+                let mut data = Compound::new();
+                assert!(write_stack(&host, &mut data, INPUT[0], Some(input)));
+                super::find_recipe(
+                    &host,
+                    &data,
+                    ElectricMachine::for_item(machine).unwrap(),
+                    Settings::default(),
+                    false,
+                    &recipes,
+                    |_| unreachable!(),
+                )
+            };
+            sand.set_components(Compound::from([(limit.into(), Tag::Int(64))]))
+                .unwrap();
+            let plan = run(sand.clone()).unwrap();
+            assert_eq!(plan.inputs, [(INPUT[0], sand.clone(), 1)]);
+            assert_eq!(plan.outputs, [expected]);
+            for (name, value) in [
+                (limit, Tag::Int(16)),
+                ("minecraft:custom_name", Tag::String("Saved sand".into())),
+                (
+                    "minecraft:custom_data",
+                    crate::items::paper_item_data("BATTERY"),
+                ),
+            ] {
+                sand.set_components(Compound::from([(name.into(), value)]))
+                    .unwrap();
+                assert!(run(sand.clone()).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn electric_furnaces_capture_ordered_recipes_and_exact_outputs_at_registration() {
         let host = recipe_host([
             "minecraft:amethyst_shard",
@@ -3313,20 +3496,23 @@ mod tests {
         let restarted = FurnaceRecipes::resolve(&data, keys);
 
         let both = [Some(a.clone()), Some(b.clone())];
-        let first = registered.find(&both).unwrap();
+        let first = registered.find(&host, &both).unwrap();
         assert_eq!(first.inputs, [(INPUT[1], b, 1)]);
         assert_eq!(first.outputs, vec![blue.clone()]);
 
         let only_shard = [None, Some(a.clone())];
         assert_eq!(
-            registered.find(&only_shard).unwrap().outputs,
+            registered.find(&host, &only_shard).unwrap().outputs,
             vec![blue.clone()]
         );
-        assert_eq!(restarted.find(&only_shard).unwrap().outputs, vec![red]);
+        assert_eq!(
+            restarted.find(&host, &only_shard).unwrap().outputs,
+            vec![red]
+        );
         let mut renamed = a;
         renamed.apply_components(&name).unwrap();
         assert_eq!(registered.material_output(renamed.item()), Some(&blue));
-        assert!(registered.find(&[Some(renamed), None]).is_none());
+        assert!(registered.find(&host, &[Some(renamed), None]).is_none());
     }
 
     #[test]
@@ -5816,3 +6002,7 @@ mod tests {
         assert_eq!(event["operation"], "geo_mining");
     }
 }
+
+#[cfg(test)]
+#[path = "factory_swap_tests.rs"]
+mod swap_tests;

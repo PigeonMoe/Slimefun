@@ -373,6 +373,10 @@ pub(crate) fn protect_bee_sting(
     let wear = host.transaction(|host, _| -> Result<(), ()> {
         for (slot, item) in worn {
             let max = host.max_damage(item.item()).ok_or(())?;
+            // Dough reads Damageable.getDamage(), including the prototype,
+            // but compares against the material's original maximum.
+            let current =
+                crate::items::effective_damage(host, &mod_api::ItemResource::of(&item)).ok_or(())?;
             let enchants =
                 crate::enchantment_machines::levels(host, &item, "minecraft:enchantments")
                     .ok_or(())?;
@@ -389,7 +393,7 @@ pub(crate) fn protect_bee_sting(
             if damage == 0 {
                 continue;
             }
-            let replacement = sting_durability(item, max, damage);
+            let replacement = sting_durability(item, current, max, damage);
             player
                 .set_inventory_slot(host, slot, replacement)
                 .map_err(|_| ())?;
@@ -408,8 +412,13 @@ fn sting_wear_amount(unbreaking: u32, roll: u32) -> u32 {
     u32::from(roll >= chance_to_save)
 }
 
-fn sting_durability(mut item: ItemStack, maximum: u32, wear: u32) -> Option<ItemStack> {
-    let damage = item.damage().saturating_add(wear);
+fn sting_durability(
+    mut item: ItemStack,
+    current: u32,
+    maximum: u32,
+    wear: u32,
+) -> Option<ItemStack> {
+    let damage = current.saturating_add(wear);
     if damage > maximum {
         return None;
     }
@@ -729,12 +738,16 @@ mod tests {
             .unwrap();
         let mut item = cap.stack(&host, 1).unwrap();
         item.set_damage(54);
-        let last_point = sting_durability(item, 55, 1).unwrap();
+        let last_point = sting_durability(item, 54, 55, 1).unwrap();
         assert_eq!(last_point.damage(), 55);
         assert_eq!(
             crate::items::item_id(&last_point).as_deref(),
             Some("SCUBA_HELMET")
         );
-        assert!(sting_durability(last_point, 55, 1).is_none());
+        assert!(sting_durability(last_point, 55, 55, 1).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "radiation_protection_tests.rs"]
+mod protection_tests;

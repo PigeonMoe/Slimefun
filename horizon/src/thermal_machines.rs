@@ -539,7 +539,7 @@ pub(crate) fn dry_plant(host: &dyn Host, inputs: &[Option<ItemStack>]) -> Option
         .enumerate()
         .filter_map(|(slot, input)| {
             let input = input.as_ref()?;
-            if input.components().is_some() || input.damage_component().is_some() {
+            if !crate::auto_crafter::plain_ingredient(host, input) {
                 return None;
             }
             Some((slot, input, host.block_key(&input.item().id(host))?))
@@ -599,6 +599,9 @@ mod drier_tests {
     impl ItemsHost for Plants {
         fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
             self.0.item_key(id)
+        }
+        fn item_default_component(&self, item: ItemKey, component: &str) -> Option<Tag> {
+            self.0.item_default_component(item, component)
         }
     }
     impl KeysBackend for Plants {

@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use mod_api::{Host, ItemStack};
+use mod_api::{Host, ItemStack, ServerHost};
 
 use crate::{
     electric_processing::ELECTRIC_INGOT_FACTORY,
@@ -424,8 +424,7 @@ pub(crate) const LAVA_INPUTS: &[Meltable] = &[
 
 pub(crate) fn can_melt_leaves(host: &dyn Host, item: &ItemStack) -> bool {
     item.count() >= 16
-        && item.components().is_none()
-        && item.damage_component().is_none()
+        && crate::auto_crafter::plain_ingredient(host, item)
         && host
             .block_key(&item.item().id(host))
             .is_some_and(|block| host.block_in_tag(block, "minecraft:leaves") == Some(true))
@@ -437,8 +436,26 @@ pub(crate) struct Plan {
     pub work_ticks: u32,
 }
 
+// AContainer checks isItemSimilar before consuming the actual input. Keep
+// that stack intact for the operation, including any restored component patch.
+pub(crate) fn matches_input(host: &dyn ServerHost, kind: Kind, input: &ItemStack) -> bool {
+    match kind {
+        Kind::Vanilla(id) => {
+            input.item().id(host) == id && crate::auto_crafter::plain_ingredient(host, input)
+        }
+        Kind::Slimefun(item) if item.texture.is_some() => {
+            if matches!(item.id, "CAN" | "BUCKET_OF_OIL") || item.id.starts_with("ORGANIC_FOOD_") {
+                crate::android_machine::matches_head(host, kind, input)
+            } else {
+                kind.matches(host, input)
+            }
+        }
+        _ => kind.matches_ingredient(host, input),
+    }
+}
+
 pub(crate) fn plan(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     slots: &[Option<ItemStack>],
     ingredients: &[Stack],
     outputs: &[Stack],
@@ -449,7 +466,7 @@ pub(crate) fn plan(
         let (index, input) = slots.iter().enumerate().find_map(|(index, slot)| {
             let input = slot.as_ref()?;
             (input.count() >= ingredient.count
-                && ingredient.kind.matches(host, input)
+                && matches_input(host, ingredient.kind, input)
                 && !consumed.iter().any(|(used, _, _)| *used == index))
             .then_some((index, input))
         })?;
@@ -465,7 +482,7 @@ pub(crate) fn plan(
     })
 }
 
-fn crucible(host: &dyn Host, inputs: &[Option<ItemStack>], speed: u32) -> Option<Plan> {
+fn crucible(host: &dyn ServerHost, inputs: &[Option<ItemStack>], speed: u32) -> Option<Plan> {
     LAVA_INPUTS
         .iter()
         .find_map(|recipe| {
@@ -484,7 +501,7 @@ fn crucible(host: &dyn Host, inputs: &[Option<ItemStack>], speed: u32) -> Option
             })?;
             let (bucket_slot, bucket) = inputs.iter().enumerate().find_map(|(slot, item)| {
                 let item = item.as_ref()?;
-                EMPTY_BUCKET.matches(host, item).then_some((slot, item))
+                matches_input(host, EMPTY_BUCKET, item).then_some((slot, item))
             })?;
             Some(Plan {
                 consumed: vec![
@@ -498,7 +515,7 @@ fn crucible(host: &dyn Host, inputs: &[Option<ItemStack>], speed: u32) -> Option
 }
 
 pub(crate) fn next(
-    host: &dyn mod_api::ServerHost,
+    host: &dyn ServerHost,
     machine: &Machine,
     inputs: &[Option<ItemStack>],
     settings: crate::machine::Settings,

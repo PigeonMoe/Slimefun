@@ -418,6 +418,76 @@ impl UniversalStorage {
         Ok(())
     }
 
+    pub(crate) fn clicked(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mod_api::MenuClickedEvent,
+    ) -> bool {
+        if event.mode != 2 {
+            return false;
+        }
+        let view = self.0.lock().unwrap().open.iter().find_map(|(&key, view)| {
+            (view.player.uuid() == event.uuid && view.window == event.window)
+                .then(|| (key, view.clone()))
+        });
+        let Some((key, view)) = view else {
+            return false;
+        };
+        if host.player(event.uuid) != Some(view.player)
+            || view
+                .player
+                .permission_level(host)
+                .is_none_or(|level| level < 2)
+        {
+            host.close_menu(event.uuid);
+            return true;
+        }
+        let Some(menu) = host.menu(event.uuid, event.window) else {
+            return true;
+        };
+        let Some(size) = menu
+            .slot_count(host)
+            .and_then(|n| n.checked_sub(36))
+            .and_then(|n| u32::try_from(n).ok())
+        else {
+            return true;
+        };
+        // The visible contents can be stale when a second viewer is editing.
+        // Always fetch the current record inside the transaction.
+        crate::menu_swap::quick_swap(host, event, size, None, |host, _, slot, incoming| {
+            let expected = MenuSlotPlace::ModSlot {
+                provider: PROVIDER,
+                key: (key << SLOT_BITS) | u64::from(slot),
+            };
+            if !matches!(menu.slot_backing(host, slot as usize), Some(mod_api::MenuSlotBacking::Place(place)) if place == expected)
+            {
+                return Err(());
+            }
+            let mut current = live(host, &view.preset).map_err(|_| ())?.ok_or(())?;
+            if current.layout.size != size
+                || current.layout.slots != view.slots
+                || !current.layout.has(slot)
+            {
+                return Err(());
+            }
+            let old = current.items.remove(&slot);
+            if let Some(stack) = incoming
+                && insert_slot(
+                    host,
+                    &mut current.items,
+                    slot,
+                    &ItemResource::of(&stack),
+                    stack.count(),
+                ) != stack.count()
+            {
+                return Err(());
+            }
+            save(host, &view.preset, &current).map_err(|_| ())?;
+            Ok(old)
+        });
+        true
+    }
+
     fn target(&self, host: &mut dyn ServerHost, key: u64) -> Option<(View, u32)> {
         let id = key >> SLOT_BITS;
         let slot = (key & ((1 << SLOT_BITS) - 1)) as u32;
@@ -653,3 +723,7 @@ mod tests {
         assert_eq!(host.attachments.to_nbt(), damaged);
     }
 }
+
+#[cfg(test)]
+#[path = "universal_swap_tests.rs"]
+mod swap_tests;

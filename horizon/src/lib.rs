@@ -93,6 +93,7 @@ mod magic_weapons;
 #[cfg(test)]
 mod material_events_tests;
 mod medical;
+mod menu_swap;
 mod multi_tool;
 mod nether_goo;
 mod network_recipes;
@@ -2517,6 +2518,9 @@ impl Hooks for Slimefun {
             host.close_menu(event.uuid);
             return;
         }
+        if self.backpacks.clicked(host, event) || self.universal.clicked(host, event) {
+            return;
+        }
         self.guide.clicked(host, event);
         auto_crafter::clicked(&self.guide, host, event);
         factory::VIEWERS.clicked(&self.guide, host, event);
@@ -2786,6 +2790,11 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerBeeStingEvent,
     ) -> Flow {
+        // Paper's BeeListener and ElytraImpactListener require the protective
+        // armor cache populated only by the enabled SlimefunArmorTask.
+        if !self.armor_schedule.lock().unwrap().options.enabled {
+            return Flow::Continue;
+        }
         radiation::protect_bee_sting(host, event.player, &self.rolls)
     }
 
@@ -2810,6 +2819,9 @@ impl Hooks for Slimefun {
         _: &dyn mod_api::LoopContext,
         event: &mut mod_api::PlayerGlidingImpactEvent<'_>,
     ) -> Flow {
+        if !self.armor_schedule.lock().unwrap().options.enabled {
+            return Flow::Continue;
+        }
         armor_forge::gliding_impact(event, &self.guide.item_permissions)
     }
 

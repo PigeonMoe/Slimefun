@@ -22,6 +22,9 @@ struct MenuHost {
     refuse_edit: bool,
     swap_on_open: Option<ItemStack>,
     closed: bool,
+    hand: Option<Hand>,
+    shown: Vec<Option<ItemStack>>,
+    ignored_write: Option<u32>,
 }
 
 impl Host for MenuHost {
@@ -40,7 +43,10 @@ impl Backend for MenuHost {}
 impl BackendMut for MenuHost {}
 mod_api::impl_host_areas!(MenuHost, except(items, mod_state, players));
 mod_api::impl_server_host_areas!(MenuHost, except(menus, mod_state, players));
-mod_api::impl_backend_areas!(MenuHost, except(entities, item_entities, keys));
+mod_api::impl_backend_areas!(
+    MenuHost,
+    except(entities, item_entities, keys, menus, players)
+);
 mod_api::impl_backend_mut_areas!(MenuHost, except(item_entities, items, levels, players));
 
 impl ModStateHost for MenuHost {
@@ -60,6 +66,23 @@ impl ModStateServerHost for MenuHost {
     }
 }
 impl MenusServerHost for MenuHost {
+    fn menu(&self, uuid: u128, window: i32) -> Option<mod_api::MenuRef> {
+        self.hand?;
+        let player = self.game.player(uuid)?;
+        (!self.closed && window == 42)
+            .then(|| mod_api::__private::game::menu_ref(player, window, 1))
+    }
+    fn menu_set_items(
+        &mut self,
+        uuid: u128,
+        window: i32,
+        items: Vec<Option<ItemStack>>,
+    ) -> Result<(), mod_api::MenuItemsRefusal> {
+        assert!(self.menu(uuid, window).is_some());
+        assert!(self.game.transaction_current().is_none());
+        self.shown = items;
+        Ok(())
+    }
     fn open_menu(
         &mut self,
         uuid: u128,
@@ -157,6 +180,45 @@ impl ItemsHost for MenuHost {
     fn item_key(&self, id: &Identifier) -> Option<mod_api::ItemKey> {
         self.game.item_key(id)
     }
+    fn max_stack_size(&self, key: mod_api::ItemKey) -> Option<u32> {
+        self.game.max_stack_size(key)
+    }
+    fn item_default_component(&self, key: mod_api::ItemKey, component: &str) -> Option<Tag> {
+        self.game.item_default_component(key, component)
+    }
+}
+impl mod_api::prelude::MenusClientBackend for MenuHost {}
+impl mod_api::prelude::MenusBackend for MenuHost {
+    fn menu_slot_count(&self, _: mod_api::MenuRef) -> Option<usize> {
+        Some(self.shown.len() + 36)
+    }
+    fn menu_slot_backing(
+        &self,
+        _: mod_api::MenuRef,
+        slot: usize,
+    ) -> Option<mod_api::MenuSlotBacking> {
+        Some(mod_api::MenuSlotBacking::Place(MenuSlotPlace::HeldItem {
+            hand: self.hand?,
+            slot,
+        }))
+    }
+}
+impl mod_api::prelude::PlayersClientBackend for MenuHost {}
+impl mod_api::prelude::PlayersBackend for MenuHost {
+    fn player_selected_slot(&self, player: PlayerRef) -> Option<usize> {
+        Some(self.game.players.get(player.uuid())?.selected_slot)
+    }
+    fn player_inventory_slots(&self, player: PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
+        Some(
+            self.game
+                .players
+                .get(player.uuid())?
+                .slots
+                .iter()
+                .map(|(&slot, value)| (if slot == -106 { 40 } else { slot as u32 }, value.clone()))
+                .collect(),
+        )
+    }
 }
 impl EntitiesBackend for MenuHost {
     fn entity_level(&self, _: EntityRef) -> Option<LevelRef> {
@@ -196,6 +258,25 @@ impl LevelsBackendMut for MenuHost {
     }
 }
 impl PlayersBackendMut for MenuHost {
+    fn player_set_inventory_slot(
+        &mut self,
+        player: PlayerRef,
+        slot: u32,
+        stack: Option<ItemStack>,
+    ) -> Result<(), mod_api::PlayerDataRefusal> {
+        assert!(self.game.transaction_current().is_some());
+        assert!(matches!(slot, 0..=35 | 40));
+        if self.ignored_write != Some(slot) {
+            let index = if slot == 40 { -106 } else { slot as i32 };
+            let slots = &mut self.game.players.get_mut(player.uuid()).unwrap().slots;
+            if let Some(stack) = stack {
+                slots.insert(index, stack);
+            } else {
+                slots.remove(&index);
+            }
+        }
+        Ok(())
+    }
     fn player_back_mod_menu_slots(
         &mut self,
         _: PlayerRef,
@@ -230,6 +311,8 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
                 "minecraft:player_head",
                 "minecraft:shulker_box",
                 "minecraft:stone",
+                "minecraft:diamond",
+                "minecraft:potion",
             ]
             .map(|id| Identifier::parse(id).unwrap()),
         )
@@ -245,6 +328,9 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
         refuse_edit: false,
         swap_on_open: None,
         closed: false,
+        hand: None,
+        shown: Vec::new(),
+        ignored_write: None,
     };
     let toss = ItemTossEvent {
         player: uuid,
@@ -252,6 +338,179 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
         cancelled: false,
     };
     (host, player, toss)
+}
+
+fn swap_view(kind: Kind, hand: Hand, size: u32) -> (MenuHost, BackpackId) {
+    let owner = 0x5a71_25ba_0024;
+    let (mut host, player, _) = toss_fixture(owner, kind);
+    let id = BackpackId { owner, number: 6 };
+    let mut held = kind.stack(&host.game, 1).unwrap();
+    assign_item_id(&mut held, id).unwrap();
+    let p = host.game.players.get_mut(owner).unwrap();
+    p.selected_slot = 3;
+    p.creative = true;
+    p.slots
+        .insert(if hand == Hand::Main { 3 } else { -106 }, held);
+    let saved = Backpack {
+        size,
+        slots: BTreeMap::from([(
+            size - 1,
+            Kind::Vanilla("minecraft:stone").stack(&host, 11).unwrap(),
+        )]),
+        paper: true,
+    }
+    .to_nbt(&host)
+    .unwrap();
+    host.transaction(|host, tx| GlobalBackpacks.save(host, tx, id, saved))
+        .unwrap();
+    host.hand = Some(hand);
+    host.shown = vec![None; size as usize];
+    BackpackMenus.opened(
+        &mut host,
+        player,
+        OpenBackpack {
+            id,
+            window: 42,
+            generation: None,
+        },
+    );
+    (host, id)
+}
+
+#[test]
+fn backpack_swap_keys_use_real_slots_and_rollback_refused_writes() {
+    use mod_api::Hooks;
+
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = crate::Slimefun::default();
+    let (mut host, id) = swap_view(RESTORED_BACKPACK, Hand::Main, 9);
+    let player_slots = |host: &MenuHost| host.game.players.get(id.owner).unwrap().slots.clone();
+    let click = |host: &mut MenuHost, slot, button| {
+        plugin.menu_clicked(
+            host,
+            &mut mod_api::MenuClickedEvent {
+                uuid: id.owner,
+                window: 42,
+                slot,
+                button,
+                mode: 2,
+            },
+        );
+    };
+    let mut diamonds = Kind::Vanilla("minecraft:diamond").stack(&host, 4).unwrap();
+    diamonds
+        .set_components(Compound::from([(
+            "minecraft:custom_name".into(),
+            Tag::String("Test".into()),
+        )]))
+        .unwrap();
+    let stone = Kind::Vanilla("minecraft:stone").stack(&host, 11).unwrap();
+    let shulker = Kind::Vanilla("minecraft:shulker_box")
+        .stack(&host, 1)
+        .unwrap();
+    let nested = SMALL_BACKPACK.stack(&host, 1).unwrap();
+    host.game.players.get_mut(id.owner).unwrap().slots.extend([
+        (8, diamonds.clone()),
+        (2, shulker),
+        (-106, nested),
+    ]);
+    let copy = player_slots(&host)[&3].clone();
+    host.game
+        .players
+        .get_mut(id.owner)
+        .unwrap()
+        .slots
+        .insert(10, copy);
+    let before = player_slots(&host);
+    let bag = load_bag(&mut host, id).unwrap().unwrap();
+    for (slot, button) in [
+        (8, 2),
+        (8, 40),
+        (8, 3),
+        (39, 40),
+        (10, 40),
+        (9, 3),
+        (-999, 8),
+        (45, 8),
+        (8, 9),
+    ] {
+        click(&mut host, slot, button);
+        assert_eq!(player_slots(&host), before);
+        assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), bag);
+    }
+    host.ignored_write = Some(8);
+    click(&mut host, 8, 8);
+    assert_eq!(player_slots(&host), before);
+    assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), bag);
+    host.ignored_write = None;
+    click(&mut host, 8, 8);
+    assert_eq!(player_slots(&host)[&8], stone);
+    assert_eq!(host.shown[8].as_ref(), Some(&diamonds));
+    let saved = load_bag(&mut host, id).unwrap().unwrap();
+    assert_eq!(saved.slots[&8], diamonds);
+    assert!(saved.paper);
+    // The first player row starts at 9. Slot 44 is the last hotbar slot.
+    click(&mut host, 9, 40);
+    assert_eq!(player_slots(&host)[&9], before[&-106]);
+    click(&mut host, 8, 40);
+    assert_eq!(player_slots(&host)[&-106], diamonds);
+    assert!(host.shown[8].is_none());
+    click(&mut host, 44, 0);
+    assert_eq!(player_slots(&host)[&0], stone);
+    assert!(!player_slots(&host).contains_key(&8));
+    assert_eq!(player_slots(&host)[&3], before[&3]);
+    assert!(host.game.players.get(id.owner).unwrap().given.is_empty());
+    BackpackMenus.logout(id.owner);
+}
+
+#[test]
+fn cooler_swaps_only_juice_in_and_lets_legacy_items_out_without_moving_the_open_bag() {
+    use mod_api::Hooks;
+
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = crate::Slimefun::default();
+    let (mut host, id) = swap_view(COOLER, Hand::Off, 27);
+    let click = |host: &mut MenuHost, window, slot, button| {
+        plugin.menu_clicked(
+            host,
+            &mut mod_api::MenuClickedEvent {
+                uuid: id.owner,
+                window,
+                slot,
+                button,
+                mode: 2,
+            },
+        );
+    };
+    let juice = crate::items::GOLDEN_APPLE_JUICE.stack(&host, 1).unwrap();
+    let water = Kind::Vanilla("minecraft:potion").stack(&host, 1).unwrap();
+    let player = host.game.players.get_mut(id.owner).unwrap();
+    player.slots.extend([(1, water), (3, juice.clone())]);
+    let before = player.slots.clone();
+    for (window, slot, button) in [(41, 26, 3), (42, 26, 1), (42, 26, 40), (42, 57, 40)] {
+        click(&mut host, window, slot, button);
+        assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
+    }
+    click(&mut host, 42, 26, 3);
+    assert_eq!(load_bag(&mut host, id).unwrap().unwrap().slots[&26], juice);
+    let player = host.game.players.get(id.owner).unwrap();
+    assert_eq!(player.slots[&-106], before[&-106]);
+    assert_eq!(
+        player.slots[&3],
+        Kind::Vanilla("minecraft:stone").stack(&host, 11).unwrap()
+    );
+    click(&mut host, 42, 26, 0);
+    assert_eq!(host.game.players.get(id.owner).unwrap().slots[&0], juice);
+    assert!(load_bag(&mut host, id).unwrap().unwrap().slots.is_empty());
+    BackpackMenus.logout(id.owner);
 }
 
 #[test]

@@ -1493,22 +1493,7 @@ fn held_record(host: &mut dyn ServerHost, stack: &ItemStack) -> Option<(Backpack
 pub(crate) fn register(registrar: &mut dyn Registrar) {
     special::register(registrar);
     registrar.item_capability(&ITEM_ITEMS, "minecraft:player_head", |host, at| {
-        if !matches!(at, ItemPlace::PlayerHand { .. }) {
-            return None;
-        }
-        let stack = at.stack(host)?;
-        let ItemPlace::PlayerHand { player, .. } = *at else {
-            return None;
-        };
-        let (id, bag) = held_record(host, &stack)?;
-        let generation = accessible_generation(host, player, id.owner).ok()?;
-        Some(Box::new(BackpackInventory {
-            at: at.clone(),
-            id,
-            generation,
-            size: bag.size,
-            cooler: COOLER.matches(host, &stack),
-        }))
+        Some(Box::new(BackpackInventory::held(host, at)?))
     });
 }
 
@@ -1521,6 +1506,21 @@ struct BackpackInventory {
 }
 
 impl BackpackInventory {
+    fn held(host: &mut dyn ServerHost, at: &ItemPlace) -> Option<Self> {
+        let ItemPlace::PlayerHand { player, .. } = *at else {
+            return None;
+        };
+        let stack = at.stack(host)?;
+        let (id, bag) = held_record(host, &stack)?;
+        Some(Self {
+            at: at.clone(),
+            id,
+            generation: accessible_generation(host, player, id.owner).ok()?,
+            size: bag.size,
+            cooler: COOLER.matches(host, &stack),
+        })
+    }
+
     fn accepts(&self, host: &dyn Host, stack: &ItemStack) -> bool {
         if self.cooler {
             crate::juice::identify(host, stack).is_some()
@@ -1547,6 +1547,32 @@ impl BackpackInventory {
             return false;
         };
         GlobalBackpacks.save(host, tx, self.id, data).is_ok()
+    }
+
+    fn swap(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &Transaction,
+        slot: u32,
+        incoming: Option<ItemStack>,
+    ) -> Result<Option<ItemStack>, ()> {
+        let mut bag = self.read(host).ok_or(())?;
+        if slot >= bag.size {
+            return Err(());
+        }
+        // BackpackListener checks only what enters the top inventory on
+        // NUMBER_KEY / SWAP_OFFHAND. Old cooler contents may still leave.
+        let outgoing = if let Some(stack) = incoming {
+            if !self.accepts(host, &stack)
+                || stack.count() > max_slot(host, &ItemResource::of(&stack))
+            {
+                return Err(());
+            }
+            bag.slots.insert(slot, stack)
+        } else {
+            bag.slots.remove(&slot)
+        };
+        self.write(host, tx, &bag).then_some(outgoing).ok_or(())
     }
 
     fn current_generation(&self, host: &dyn ServerHost) -> bool {
@@ -1692,6 +1718,65 @@ impl BackpackMenus {
 
     pub(crate) fn logout(&self, player: u128) {
         VIEWERS.lock().unwrap().remove(&player);
+    }
+
+    pub(crate) fn clicked(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mod_api::MenuClickedEvent,
+    ) -> bool {
+        let view = VIEWERS.lock().unwrap().get(&event.uuid).copied();
+        let Some(view) = view.filter(|v| v.window == event.window) else {
+            return false;
+        };
+        if event.mode != 2 {
+            return true;
+        }
+        let Some(menu) = host.menu(event.uuid, event.window) else {
+            return true;
+        };
+        let Some(mod_api::MenuSlotBacking::Place(MenuSlotPlace::HeldItem { hand, slot: 0 })) =
+            menu.slot_backing(host, 0)
+        else {
+            return true;
+        };
+        let place = ItemPlace::PlayerHand {
+            player: event.uuid,
+            hand,
+        };
+        let Some(inventory) = BackpackInventory::held(host, &place) else {
+            return true;
+        };
+        if inventory.id != view.id
+            || inventory.generation != view.generation
+            || menu.slot_count(host) != Some(inventory.size as usize + 36)
+        {
+            return true;
+        }
+        let locked = match hand {
+            Hand::Off => 40,
+            Hand::Main => {
+                let Some(index @ 0..=8) =
+                    host.player(event.uuid).and_then(|p| p.selected_slot(host))
+                else {
+                    return true;
+                };
+                index as u32
+            }
+        };
+        if crate::menu_swap::quick_swap(
+            host,
+            event,
+            inventory.size,
+            Some(locked),
+            |host, tx, slot, stack| inventory.swap(host, tx, slot, stack),
+        ) && host.menu(event.uuid, event.window) == Some(menu)
+            && let Some(mut bag) = inventory.read(host)
+        {
+            let slots = (0..bag.size).map(|slot| bag.slots.remove(&slot)).collect();
+            let _ = host.menu_set_items(event.uuid, event.window, slots);
+        }
+        true
     }
 
     pub(crate) fn cancel_toss(
