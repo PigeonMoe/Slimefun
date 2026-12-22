@@ -80,6 +80,108 @@ fn guide_search_accepts_paper_buttons_without_dropping_or_swapping_the_hotbar() 
     }
 }
 
+#[test]
+fn guide_search_opens_a_compact_recipe_and_back_restores_the_search_window() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let slimefun = Slimefun::default();
+    let mut host = click_world();
+    let player = host.player(1).unwrap();
+    host.next_window = Some(20);
+    slimefun.guide.search(&mut host, player, "COPPER_WIRE");
+    assert_eq!(host.gps.items.len(), 54);
+    let results = host.gps.items.clone();
+    assert_eq!(
+        crate::items::item_id(results[9].as_ref().unwrap()).as_deref(),
+        Some("COPPER_WIRE")
+    );
+
+    host.next_window = Some(21);
+    activate(&slimefun, &mut host, 20, 9, 0, 0);
+    assert_eq!(host.active_window, Some(21));
+    assert_eq!(host.gps.items.len(), 27);
+    let output = host.gps.items[16].as_ref().unwrap();
+    assert_eq!(
+        crate::items::item_id(output).as_deref(),
+        Some("COPPER_WIRE")
+    );
+    assert_eq!(output.count(), 8);
+
+    host.next_window = Some(22);
+    // Slot 27 now belongs to the player. An old window's back button is stale.
+    activate(&slimefun, &mut host, 21, 27, 0, 0);
+    activate(&slimefun, &mut host, 20, 1, 0, 0);
+    assert_eq!(host.active_window, Some(21));
+    activate(&slimefun, &mut host, 21, 0, 0, 0);
+    assert_eq!(host.active_window, Some(22));
+    assert_eq!(host.gps.items, results);
+}
+
+#[test]
+fn guide_processing_pages_reset_on_back_and_reopen() {
+    use mod_api::prelude::MenusServerHost;
+
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let slimefun = Slimefun::default();
+    let mut host = click_world();
+    let player = host.player(1).unwrap();
+    let click = |host: &mut Fixture, slot| {
+        let window = host.active_window.unwrap();
+        host.next_window = Some(window + 1);
+        activate(&slimefun, host, window, slot, 0, 0);
+        assert_eq!(host.active_window, Some(window + 1));
+    };
+    host.next_window = Some(20);
+    slimefun.guide.search(&mut host, player, "AUTO_DRIER");
+    let results = host.gps.items.clone();
+    click(&mut host, 9);
+    let first = host.gps.items.clone();
+    assert_eq!(first.len(), 54);
+    assert_eq!(
+        first[45].as_ref().unwrap().item().id(&host),
+        "minecraft:leather"
+    );
+    click(&mut host, 34);
+    let second = host.gps.items.clone();
+    assert_eq!(second.len(), 54);
+    let jerky = second[45].as_ref().unwrap();
+    assert_eq!(
+        crate::items::item_id(jerky).as_deref(),
+        Some("CHICKEN_JERKY")
+    );
+    click(&mut host, 28);
+    assert_eq!(host.gps.items, first);
+    click(&mut host, 34);
+    assert_eq!(host.gps.items, second);
+    click(&mut host, 45);
+    assert_eq!(host.gps.items.len(), 27);
+    let output = host.gps.items[16].as_ref().unwrap();
+    assert_eq!(
+        crate::items::item_id(output).as_deref(),
+        Some("CHICKEN_JERKY")
+    );
+    click(&mut host, 0);
+    assert_eq!(host.gps.items, first);
+
+    click(&mut host, 34);
+    assert_eq!(host.gps.items, second);
+    let window = host.active_window.unwrap();
+    host.close_menu(1);
+    slimefun.menu_closed(&mut host, &mut mod_api::MenuClosedEvent { uuid: 1, window });
+    host.next_window = Some(window + 1);
+    slimefun.guide.open(&mut host, player);
+    assert_eq!(host.gps.items, first);
+    click(&mut host, 0);
+    assert_eq!(host.gps.items, results);
+}
+
 fn preview(slimefun: &Slimefun) -> Fixture {
     const BELOW: [i32; 3] = [0, 63, 0];
     let mut host = click_world();

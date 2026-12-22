@@ -345,7 +345,7 @@ struct View {
     window: i32,
     path: Vec<Page>,
     presentation: Presentation,
-    actions: [Option<Action>; 54],
+    actions: Vec<Option<Action>>,
     vanilla_rotation: Option<vanilla::Rotation>,
 }
 
@@ -913,11 +913,19 @@ impl Guide {
         if matches!(presentation, Presentation::Dashboard) {
             title.style.insertion = Some(DASHBOARD_STYLE.into());
         }
+        let rows = menu.rows();
         let vanilla_rotation = vanilla::Rotation::new(menu.vanilla_choices, &menu.slots);
         if let Ok(Some(window)) =
-            host.open_menu(player.uuid(), 6, title, menu.slots, MenuReplace::CloseFirst)
+            host.open_menu(player.uuid(), rows, title, menu.slots, MenuReplace::CloseFirst)
         {
             let settings = matches!(page, Page::Info | Page::Languages);
+            // Paper pages through a machine's processing list in place. Only
+            // the machine enters history, while vanilla recipes keep their index.
+            if let Some(current) = path.last_mut()
+                && let Page::ProcessingRecipes(entry, _) = current
+            {
+                *current = Page::Recipe(*entry);
+            }
             let len = path.iter().rposition(|page| !matches!(page, Page::Info | Page::Languages))
                 .map_or(0, |index| index + 1);
             let mut readers = self.readers.lock().unwrap();
@@ -1122,14 +1130,24 @@ impl Guide {
     }
 }
 
+#[derive(Default)]
 struct Menu {
     slots: Vec<Option<ItemStack>>,
-    actions: [Option<Action>; 54],
+    actions: Vec<Option<Action>>,
     vanilla_choices: Vec<vanilla::Choice>,
     vanilla_recipe_exists: bool,
 }
 
 impl Menu {
+    fn set_rows(&mut self, rows: usize) {
+        self.slots.resize(rows * 9, None);
+        self.actions.resize(rows * 9, None);
+    }
+
+    fn rows(&self) -> u8 {
+        (self.slots.len() / 9) as u8
+    }
+
     fn set(&mut self, slot: usize, item: Option<ItemStack>, action: Option<Action>) {
         self.actions[slot] = item.as_ref().and(action);
         self.slots[slot] = item;
@@ -1244,12 +1262,20 @@ fn render(
     let language = availability.language;
     let visible_entry = |entry: &&Entry| availability.allows(entry);
     let catalogued_entry = |entry: &&Entry| availability.lists(entry);
-    let mut menu = Menu {
-        slots: vec![None; 54],
-        actions: std::array::from_fn(|_| None),
-        vanilla_choices: Vec::new(),
-        vanilla_recipe_exists: false,
-    };
+    let mut menu = Menu::default();
+    // Paper sizes ChestMenu by the highest slot it writes, including empty
+    // ingredients. Even a single centered ingredient reserves the third row.
+    let recipe = matches!(
+        screen,
+        Page::Recipe(_) | Page::ProcessingRecipes(_, _) | Page::VanillaRecipe(_, _)
+    );
+    menu.set_rows(if recipe {
+        3
+    } else if matches!(screen, Page::Languages) {
+        (10 + Language::all().count()).div_ceil(9).min(6)
+    } else {
+        6
+    });
     let pane = icon(host, "minecraft:gray_stained_glass_pane", " ", &[]);
     if matches!(screen, Page::Languages) {
         menu.slots[..9].fill(pane.clone());
@@ -1260,10 +1286,7 @@ fn render(
         ] {
             menu.slots[slot] = pane.clone();
         }
-    } else if !matches!(
-        screen,
-        Page::Recipe(_) | Page::ProcessingRecipes(_, _) | Page::VanillaRecipe(_, _)
-    ) {
+    } else if !recipe {
         for slot in (0..9).chain(45..54) {
             menu.slots[slot] = pane.clone();
         }
@@ -1451,7 +1474,7 @@ fn render(
                     6,
                     "minecraft:comparator",
                     format!("&ePigeonMoe {}", language.message("title.source")),
-                    "https://github.com/PigeonMoe/Slimefun/tree/Horizon",
+                    "https://github.com/PigeonMoe/Slimefun/tree/codex/horizon-26.4.1/horizon",
                     language.message("credits.open"),
                 ),
                 (
@@ -1601,6 +1624,7 @@ fn paint_vanilla_recipe(
         menu.slots[INGREDIENT_SLOTS[4]] = icon(host, "minecraft:barrier", title, &[]);
     }
     if recipes.len() > 1 {
+        menu.set_rows(4);
         recipe_pages(host, menu, index, recipes.len(), " ", language, |page| {
             Page::VanillaRecipe(item.clone(), page)
         });
@@ -1665,6 +1689,9 @@ fn show_processing_recipes(
     page: usize,
     availability: Availability<'_>,
 ) {
+    // Display recipes always reserve both input and output rows, even on
+    // the last page when some or all of the output slots are empty.
+    menu.set_rows(6);
     let pages = recipes.len().div_ceil(PROCESSING_PAGE_SIZE);
     let page = page.min(pages - 1);
     let language = availability.language;
@@ -1979,7 +2006,7 @@ fn language_picker(host: &dyn Host, menu: &mut Menu, language: Language, default
     menu.set(9, locale::default_flag().and_then(|flag| language_icon(host, flag, &default_title, &["", &select])),
         Some(Action::SelectLanguage(None)));
     let select = format!("&7⇨ &e{}", language.message("languages.select"));
-    for (slot, choice) in (10..54).zip(Language::all()) {
+    for (slot, choice) in (10..menu.slots.len()).zip(Language::all()) {
         let name = format!("&a{}", language.name(choice));
         let progress = format!("&b{}%", choice.progress());
         menu.set(slot, choice.flag().and_then(|flag| language_icon(host, flag, &name, &[&progress, "", &select])),
@@ -2547,6 +2574,7 @@ mod tests {
                 .map(|id| Identifier::parse(id).unwrap()),
         ).unwrap();
         let first = render(&host, None, &Page::Recipe(entry), 1, false, available(), false);
+        assert_eq!((first.rows(), first.slots.len(), first.actions.len()), (6, 54, 54));
         let slot_id = |menu: &Menu, slot: usize| menu.slots[slot].as_ref().unwrap().item().id(&host);
         assert_eq!(slot_id(&first, RECIPE_OUTPUT_SLOT), "minecraft:smoker");
         assert_eq!(slot_id(&first, 36), "minecraft:rotten_flesh");
@@ -2565,6 +2593,7 @@ mod tests {
             panic!("the remaining processing pairs must have a second page");
         };
         let second = render(&host, None, next, 1, false, available(), false);
+        assert_eq!((second.rows(), second.slots.len(), second.actions.len()), (6, 54, 54));
         assert_eq!(slot_id(&second, 36), "minecraft:cooked_chicken");
         let jerky = second.slots[45].as_ref().unwrap();
         assert_eq!(jerky.item().id(&host), "minecraft:cooked_chicken");
@@ -2600,9 +2629,15 @@ mod tests {
         let mut shell = available();
         shell.show_vanilla_recipes = false;
         let page = Page::VanillaRecipe(item.clone(), 0);
+        let mut single = render(&host, None, &page, 1, false, shell, false);
+        paint_vanilla_recipe(&host, &mut single, &item, &recipes[..1], 0, Language::CHINESE);
+        assert_eq!((single.rows(), single.slots.len(), single.actions.len()), (3, 27, 27));
+        assert_eq!(single.slots[RECIPE_OUTPUT_SLOT].as_ref(), Some(&target));
+        assert!(single.slots[18..].iter().all(Option::is_none));
         let mut menu = render(&host, None, &page, 1, false, shell, false);
         paint_vanilla_recipe(&host, &mut menu, &item, &recipes, 0, Language::CHINESE);
-        for slot in [1, 3, 5, 7, 45, 53] {
+        assert_eq!((menu.rows(), menu.slots.len(), menu.actions.len()), (4, 36, 36));
+        for slot in [1, 3, 5, 7] {
             assert!(menu.slots[slot].is_none() && menu.actions[slot].is_none());
         }
         let id = |menu: &Menu, slot: usize| menu.slots[slot].as_ref().unwrap().item().id(&host);
@@ -2617,6 +2652,7 @@ mod tests {
         let page = Page::VanillaRecipe(item.clone(), *index);
         let mut next = render(&host, None, &page, 1, false, shell, false);
         paint_vanilla_recipe(&host, &mut next, item, &recipes, *index, Language::CHINESE);
+        assert_eq!((next.rows(), next.slots.len(), next.actions.len()), (4, 36, 36));
         assert_eq!(id(&next, RECIPE_METHOD_SLOT), "minecraft:smoker");
         assert!(matches!(next.actions[28], Some(Action::Replace(Page::VanillaRecipe(_, 0)))));
     }
@@ -2675,7 +2711,7 @@ mod tests {
         assert_eq!(shown(RECIPE_OUTPUT_SLOT).as_deref(), Some("minecraft:crafting_table"));
         assert_eq!(shown(INGREDIENT_SLOTS[7]).as_deref(), Some("minecraft:dispenser"));
         assert_eq!(shown(6), None);
-        assert_eq!(shown(45), None);
+        assert_eq!((recipe.rows(), recipe.slots.len(), recipe.actions.len()), (3, 27, 27));
     }
 
     #[test]
@@ -3414,6 +3450,9 @@ mod tests {
             assert_eq!(menu.actions[slot].is_some(), enabled);
         };
         let main = show(Page::Main);
+        assert_eq!((main.rows(), main.slots.len(), main.actions.len()), (6, 54, 54));
+        let languages = show(Page::Languages);
+        assert_eq!(languages.rows(), 6);
         for slot in [46, 52] {
             verify(&main, slot, "&7(1 / 1)", false);
         }
@@ -3599,7 +3638,7 @@ mod tests {
                     window: 3,
                     path: history,
                     presentation: Presentation::Book,
-                    actions: std::array::from_fn(|_| None),
+                    actions: vec![None; 54],
                     vanilla_rotation: None,
                 }),
                 pending: None,

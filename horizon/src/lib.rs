@@ -3498,7 +3498,7 @@ mod tests {
         impl BackendMut for Fixture {}
         mod_api::impl_host_areas!(
             Fixture,
-            except(block_entities, config, entities, items, keys, living, mod_state, players)
+            except(block_entities, config, entities, items, keys, living, mod_state, players, tags)
         );
         mod_api::impl_server_host_areas!(Fixture, except(config, entities, menus, mod_state, services, players));
         mod_api::impl_backend_areas!(Fixture, except(entities, items, keys, levels, living, players));
@@ -3540,6 +3540,9 @@ mod tests {
         impl ServicesServerHost for Fixture {
             fn players(&self) -> &dyn mod_api::Players { &self.game.players }
         }
+        impl mod_api::prelude::TagsHost for Fixture {
+            fn tags(&self) -> &dyn mod_api::Tags { &self.game.registries }
+        }
         impl ConfigHost for Fixture {
             fn dimension(&self) -> &'static str {
                 "minecraft:overworld"
@@ -3557,7 +3560,7 @@ mod tests {
             ) -> Result<Option<i32>, mod_api::StackWriteError> {
                 assert!(matches!(
                     (player, rows, items.len()),
-                    (1, 6, 54) | (1, 1, 9)
+                    (1, 6, 54) | (1, 4, 36) | (1, 3, 27) | (1, 1, 9)
                 ));
                 self.gps.title = title.plain();
                 self.gps.items = items;
@@ -3906,13 +3909,16 @@ mod tests {
                     "minecraft:iron_ingot", "minecraft:gold_ingot", "minecraft:diamond_pickaxe",
                     "minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(),
                     "minecraft:gray_stained_glass_pane", "minecraft:player_head",
-                    "minecraft:name_tag", "minecraft:comparator",
+                    "minecraft:name_tag", "minecraft:comparator", "minecraft:enchanted_book",
                     geology::GPS_MARKER_TOOL.material(), geology::PORTABLE_GEO_SCANNER.material(),
                     "minecraft:leather_boots", "minecraft:leather_chestplate",
                     gps_transport::PORTABLE_TELEPORTER.material(), backpacks::SMALL_BACKPACK.material(),
                     "minecraft:leather_helmet", "minecraft:leather_leggings",
                     items::OUTPUT_CHEST.material(), energy_gadgets::MULTIMETER.material(),
                     items::COPPER_WIRE.material(), medical::HEAVY_CREAM.material(),
+                    "minecraft:smoker", "minecraft:rotten_flesh", "minecraft:leather",
+                    "minecraft:cooked_chicken", "minecraft:lime_stained_glass_pane",
+                    "minecraft:black_stained_glass_pane",
                     factory::experience_collector::FLASK_OF_KNOWLEDGE.material(),
                     factory::experience_collector::FILLED_FLASK_OF_KNOWLEDGE.material(),
                 ]

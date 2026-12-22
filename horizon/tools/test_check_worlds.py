@@ -24,8 +24,9 @@ class WorldChecksTest(unittest.TestCase):
             (lists / "menu-toss.txt").write_text("horizon-client game::toss lib daily resources\n")
             seats = lists / "pigeon-passenger-travel.txt"
             seats.write_text("horizon-client game::seat lib daily resources\n")
+            (lists / "pigeon-menu-gestures.txt").write_text("horizon-client game::drag lib daily resources\n")
             self.assertEqual(worlds.cases(engine, "plugins")["horizon-client"],
-                             ["example::test", "game::toss", "game::seat"])
+                             ["example::test", "game::toss", "game::seat", "game::drag"])
             seats.write_text("horizon-client game::toss lib daily resources\n")
             with self.assertRaisesRegex(SystemExit, "Duplicate"):
                 worlds.cases(engine, "plugins")

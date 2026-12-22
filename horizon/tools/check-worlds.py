@@ -47,8 +47,8 @@ def cases(root, suite):
     result = {}
     for package in [CLIENT, "horizon-client-lib", "horizon-world"]:
         result[package] = manifest(root, f"daily-{package}-pigeon-plugins", package)
-    result[CLIENT].extend(manifest(root, "menu-toss", CLIENT))
-    result[CLIENT].extend(manifest(root, "pigeon-passenger-travel", CLIENT))
+    for name in ("menu-toss", "pigeon-passenger-travel", "pigeon-menu-gestures"):
+        result[CLIENT].extend(manifest(root, name, CLIENT))
     if len(result[CLIENT]) != len(set(result[CLIENT])):
         raise SystemExit("Duplicate plugin test")
     return result
