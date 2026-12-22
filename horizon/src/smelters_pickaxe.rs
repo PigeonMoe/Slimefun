@@ -91,18 +91,34 @@ pub(crate) fn ore(id: &str) -> bool {
     }
 }
 
-pub(crate) fn enchantment(host: &dyn Host, tool: &ItemStack, enchantment: &str) -> u32 {
-    let Some(component) = ComponentId::new("minecraft:enchantments") else {
-        return 0;
+pub(crate) fn enchantment(_host: &dyn Host, tool: &ItemStack, enchantment: &str) -> u32 {
+    // BlockListener uses ItemMeta, so only the tool's direct enchantments count.
+    // Horizon accepts integral NBT levels 1..=255 and defaults bare IDs to minecraft.
+    // Like horizon-items::read_levels, unwrap pre-1.21.5 stacks before the SDK read.
+    let mut legacy;
+    let tool = if let Some(patch) = tool.components().map(|data| data.as_nbt())
+        && !patch.contains_key(&"!minecraft:enchantments".into())
+        && let Some(Tag::Compound(levels)) = patch
+            .get(&"minecraft:enchantments".into())
+            .and_then(|value| value.get("levels"))
+    {
+        legacy = ItemStack::of(tool.item());
+        let patch = Compound::from([(
+            "minecraft:enchantments".into(),
+            Tag::Compound(levels.clone()),
+        )]);
+        if legacy.set_components(patch).is_err() {
+            return 0;
+        }
+        &legacy
+    } else {
+        tool
     };
-    ItemResource::of(tool)
-        .value(host, &component)
-        .and_then(|levels| match levels.get(enchantment) {
-            Some(Tag::Int(level)) => u32::try_from(*level).ok(),
-            _ => None,
-        })
-        .unwrap_or(0)
-        .min(255)
+    let bare = enchantment.strip_prefix("minecraft:");
+    tool.enchantments()
+        .into_iter()
+        .find(|(id, _)| id == enchantment || Some(id.as_str()) == bare)
+        .map_or(0, |(_, level)| level)
 }
 
 pub(crate) fn fortune_amount(
@@ -501,6 +517,91 @@ mod tests {
             24
         );
         assert!(samples.next().is_none());
+    }
+
+    fn enchanted_tool(levels: Tag) -> (FakeHost, ItemStack) {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse(SMELTERS_PICKAXE.material()).unwrap()])
+            .unwrap();
+        let mut tool = SMELTERS_PICKAXE.stack(&host, 1).unwrap();
+        tool.apply_components(&Compound::from([("minecraft:enchantments".into(), levels)]))
+            .unwrap();
+        (host, tool)
+    }
+
+    #[test]
+    fn mining_tools_use_integral_fortune_and_silk_touch_before_rolling_drops() {
+        for level in [Tag::Byte(3), Tag::Short(3), Tag::Int(3), Tag::Long(3)] {
+            let (host, tool) = enchanted_tool(Tag::compound([("minecraft:fortune", level)]));
+            let fortune = enchantment(&host, &tool, "minecraft:fortune");
+            assert_eq!(
+                fortune_amount(fortune, false, "minecraft:iron_ore", |bound| {
+                    assert_eq!(bound, 5);
+                    bound - 1
+                }),
+                4
+            );
+        }
+        let (host, tool) = enchanted_tool(Tag::compound([
+            ("fortune", Tag::Short(3)),
+            ("minecraft:silk_touch", Tag::Byte(1)),
+            ("minecraft:unbreaking", Tag::Long(2)),
+            ("efficiency", Tag::Int(5)),
+        ]));
+        let fortune = enchantment(&host, &tool, "minecraft:fortune");
+        let silk = enchantment(&host, &tool, "minecraft:silk_touch") > 0;
+        assert_eq!(fortune, 3);
+        assert!(silk);
+        assert_eq!(enchantment(&host, &tool, "minecraft:unbreaking"), 2);
+        assert_eq!(enchantment(&host, &tool, "minecraft:efficiency"), 5);
+        assert_eq!(
+            fortune_amount(fortune, silk, "minecraft:lapis_ore", |_| {
+                panic!("silk touch skips both fortune rolls")
+            }),
+            1
+        );
+    }
+
+    #[test]
+    fn invalid_fortune_never_grants_level_255_or_suppresses_valid_enchantments() {
+        for level in [
+            Tag::Int(256),
+            Tag::Int(i32::MAX),
+            Tag::Long(i64::MAX),
+            Tag::Short(-1),
+            Tag::Byte(0),
+            Tag::Float(2.0_f32.to_bits()),
+        ] {
+            let (host, tool) = enchanted_tool(Tag::compound([
+                ("minecraft:fortune", level),
+                ("other:fortune", Tag::Int(4)),
+                ("minecraft:efficiency", Tag::Int(255)),
+            ]));
+            let fortune = enchantment(&host, &tool, "minecraft:fortune");
+            assert_eq!(
+                fortune_amount(fortune, false, "minecraft:lapis_ore", |_| {
+                    panic!("an invalid entry cannot grant bonus drops")
+                }),
+                1
+            );
+            assert_eq!(enchantment(&host, &tool, "minecraft:efficiency"), 255);
+        }
+    }
+
+    #[test]
+    fn mining_tools_read_legacy_levels_without_reviving_removed_or_stored_enchants() {
+        let levels = Tag::compound([("fortune", Tag::Short(3))]);
+        let (host, mut tool) = enchanted_tool(Tag::compound([("levels", levels.clone())]));
+        assert_eq!(enchantment(&host, &tool, "minecraft:fortune"), 3);
+        let mut patch = tool.components().unwrap().as_nbt().clone();
+        patch.insert("minecraft:stored_enchantments".into(), levels);
+        patch.insert(
+            "!minecraft:enchantments".into(),
+            Tag::Compound(Compound::new()),
+        );
+        tool.set_components(patch).unwrap();
+        assert_eq!(enchantment(&host, &tool, "minecraft:fortune"), 0);
     }
 
     #[test]

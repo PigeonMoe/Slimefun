@@ -671,6 +671,51 @@ addon:
             self.assertFalse((research_output / f"{another}.txt").exists())
             self.assertEqual(research_file.read_bytes(), old)
 
+    def test_zipped_export_keeps_player_backpacks_and_empty_profiles_like_a_directory(self):
+        owner = "341da016-f646-4030-af46-6e652265fa34"
+        empty = "ff5bf3245cab475dacb4f7ac7e870658"
+        profile = yaml.safe_dump({"backpacks": {"1": {"size": 9, "contents": {"8": {
+            "==": IMPORT.PAPER_ITEM_CLASS, "schema_version": 1,
+            "id": "minecraft:diamond", "DataVersion": 5013, "count": 3,
+        }}}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            zipped = root / "snapshot.zip"
+            output = root / "storage-import"
+            for with_blocks in (True, False):
+                with self.subTest(with_blocks=with_blocks):
+                    with ZipFile(zipped, "w", compression=ZIP_DEFLATED) as archive:
+                        if with_blocks:
+                            archive.writestr("stored-blocks/world/OUTPUT_CHEST.sfb", yaml.safe_dump({
+                                "world;1;64;2": '{"id":"OUTPUT_CHEST"}',
+                            }))
+                        archive.writestr(f"Players/{owner}.yml", profile)
+                        archive.writestr(f"Players/{empty}.yml", "backpacks: {}\n")
+                        archive.writestr("Players/notes.yml", "unrelated")
+                    original = zipped.read_bytes()
+                    destination = output / str(with_blocks)
+                    result = subprocess.run([sys.executable, MODULE_PATH, zipped, destination],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(zipped.read_bytes(), original)
+                    archived = {file.stem: tomllib.loads(file.read_text())
+                                for file in (destination / "backpacks").glob("*.toml")}
+                    key = owner.replace("-", "")
+                    self.assertEqual(set(archived), {key, empty})
+                    self.assertEqual(archived[empty]["backpacks"], [])
+                    self.assertEqual(archived[key]["paper_profile"], profile)
+                    stack = archived[key]["backpacks"][0]["paper_items"][0]
+                    self.assertEqual((stack["slot"], stack["count"]), (8, 3))
+                    override = root / "Players"
+                    override.mkdir(exist_ok=True)
+                    (override / f"{owner}.yml").write_text("backpacks: {}\n")
+                    replacement = destination.with_name(destination.name + "-override")
+                    subprocess.run([sys.executable, MODULE_PATH, zipped, replacement,
+                                    "--player-profiles", override], check=True, capture_output=True)
+                    files = list((replacement / "backpacks").glob("*.toml"))
+                    self.assertEqual([file.stem for file in files], [key])
+                    self.assertEqual(tomllib.loads(files[0].read_text())["backpacks"], [])
+
     def test_a_paper_backup_with_an_escaping_entry_publishes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -716,6 +761,69 @@ addon:
             self.assertEqual([record["id"] for record in profile["backpacks"]], [4, 5])
             self.assertEqual(profile["backpacks"][0]["paper_item_issues"],
                              ["Invalid backpack inventory slot 'invalid_slot'."])
+
+    def test_machine_and_cargo_primitive_metadata_from_paper_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            zipped = root / "paper.zip"
+            with ZipFile(zipped, "w", compression=ZIP_DEFLATED) as archive:
+                archive.writestr("stored-blocks/world/IRON_GOLEM_ASSEMBLER.sfb", yaml.safe_dump({
+                    "world;1;64;2": ('{"id":"IRON_GOLEM_ASSEMBLER","energy-charge":37,'
+                                     '"enabled":false,"offset":2.50,"addon":9007199254740993,'
+                                     '"scale":1.2300e+4}'),
+                }))
+                archive.writestr("stored-blocks/world/CARGO_NODE_INPUT.sfb", yaml.safe_dump({
+                    "world;2;64;2": '{"id":"CARGO_NODE_INPUT","frequency":15,"filter-lore":true}',
+                }))
+            original = zipped.read_bytes()
+            output = root / "storage-import"
+            for _ in range(2):
+                result = subprocess.run([sys.executable, MODULE_PATH, zipped, output],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(zipped.read_bytes(), original)
+            file = output / "minecraft:overworld".encode().hex() / "0_0.toml"
+            assembler, cargo = tomllib.loads(file.read_text())["records"]
+            self.assertEqual(assembler["metadata"], {
+                "id": "IRON_GOLEM_ASSEMBLER", "energy-charge": "37", "enabled": "false",
+                "offset": "2.50", "addon": "9007199254740993", "scale": "1.2300e+4",
+            })
+            self.assertEqual(cargo["metadata"], {
+                "id": "CARGO_NODE_INPUT", "frequency": "15", "filter-lore": "true",
+            })
+
+    def test_rejects_invalid_machine_ids_and_structured_or_duplicate_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocks = root / "stored-blocks" / "world"
+            blocks.mkdir(parents=True)
+            for raw in ('{"id":12}', '{"id":true}', '{"id":"TEST","key":[1,2]}',
+                        '{"id":"TEST","key":{}}', '{"id":"TEST","key":NaN}',
+                        '{"id":"TEST","key":true,"key":false}'):
+                with self.subTest(raw=raw):
+                    (blocks / "TEST.sfb").write_text(yaml.safe_dump({"world;1;64;2": raw}))
+                    with self.assertRaises(ValueError):
+                        IMPORT.collect(root, IMPORT.WORLDS)
+
+    def test_numeric_paper_geo_supplies_include_depleted_chunks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chunks = root / "stored-chunks"
+            chunks.mkdir()
+            file = chunks / "chunks.sfc"
+            file.write_text(yaml.safe_dump({
+                "world;Chunk;-1;2": '{"slimefun-oil":0,"slimefun-uranium":13,"slimefun-salt":"7"}',
+            }))
+            self.assertEqual(IMPORT.collect_geo(root, IMPORT.WORLDS), {
+                ("minecraft:overworld", -1, 2): {
+                    "slimefun-oil": 0, "slimefun-uranium": 13, "slimefun-salt": 7,
+                },
+            })
+            for raw in ("false", "true", "-1", "2147483648", "0.0", "1e1"):
+                with self.subTest(raw=raw):
+                    file.write_text(yaml.safe_dump({"world;Chunk;-1;2": '{"slimefun-oil":' + raw + '}'}))
+                    with self.assertRaisesRegex(ValueError, "Invalid Paper GEO supply"):
+                        IMPORT.collect_geo(root, IMPORT.WORLDS)
 
     def test_archives_partial_and_depleted_paper_geo_reserves(self):
         with tempfile.TemporaryDirectory() as tmp:

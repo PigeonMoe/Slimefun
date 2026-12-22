@@ -443,8 +443,12 @@ pub(crate) fn restore_paper(
 
 fn recipe(selected: &str) -> Option<&'static CraftingRecipe> {
     let tickers = crate::ticker_policy::Tickers::current();
-    crate::recipes::crafting()
-        .find(|recipe| recipe.output.kind.id() == selected && tickers.allows_recipe(recipe))
+    // SlimefunItemRecipe persists the registered ID even for VanillaItem
+    // outputs such as ENCHANTED_GOLDEN_APPLE, whose result has no item PDC.
+    crate::recipes::crafting().find(|recipe| {
+        crate::availability::paper_id(recipe.output.kind) == selected
+            && tickers.allows_recipe(recipe)
+    })
 }
 
 fn storage_block(id: &str) -> bool {
@@ -1055,8 +1059,8 @@ fn candidates(host: &dyn Host, variant: Variant, item: &ItemStack) -> Option<Pag
             item_id(item)
                 .filter(|id| {
                     variant.static_recipe(id).is_some_and(|recipe| {
-                        // Paper's vanilla chainmail has no Slimefun ID when crafted. Older tagged
-                        // stacks can still select a recipe and receive the normal vanilla output.
+                        // VanillaItem results are untagged. Older tagged stacks can still
+                        // select a recipe if the material matches its registered output.
                         match recipe.output.kind {
                             Kind::Vanilla(material) => item.item().id(host) == material,
                             kind => kind.matches(host, item),
@@ -1787,6 +1791,81 @@ mod tests {
                 .map(|payment| (payment.slot, payment.amount))
                 .collect::<Vec<_>>(),
             vec![(0, 1), (2, 2)]
+        );
+    }
+
+    #[test]
+    fn enhanced_crafter_restores_paper_apple_key_and_spends_only_24k_gold_blocks() {
+        let mut host = FakeHost::new();
+        let gold = crate::items::GOLD_24K_BLOCK;
+        let apple = Kind::Vanilla("minecraft:apple");
+        let result = Kind::Vanilla("minecraft:enchanted_golden_apple");
+        let key = "ENCHANTED_GOLDEN_APPLE";
+        host.registries
+            .resolve_items(
+                [gold, apple, result].map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let saved = paper_selection(&Compound::from([(
+            "PublicBukkitValues".into(),
+            Tag::compound([("slimefun:recipe_key", Tag::String(key.into()))]),
+        )]))
+        .unwrap();
+        let selected = saved.recipe.as_deref().unwrap();
+        let recipe = selected_recipe(&host, Variant::Enhanced, selected).unwrap();
+        assert!(selected_recipe(&host, Variant::Armor, selected).is_none());
+        let mut sample = result.stack(&host, 1).unwrap();
+        assert!(candidates(&host, Variant::Enhanced, &sample).is_none());
+        let tag = Compound::from([(
+            "minecraft:custom_data".into(),
+            crate::items::paper_item_data(key),
+        )]);
+        sample.apply_components(&tag).unwrap();
+        assert_eq!(
+            candidates(&host, Variant::Enhanced, &sample)
+                .unwrap()
+                .active(),
+            key
+        );
+        let mut wrong = apple.stack(&host, 1).unwrap();
+        wrong.apply_components(&tag).unwrap();
+        assert!(candidates(&host, Variant::Enhanced, &wrong).is_none());
+
+        let ordinary = Kind::Vanilla("minecraft:gold_block")
+            .stack(&host, 8)
+            .unwrap();
+        let extra = gold.stack(&host, 1).unwrap();
+        let inputs = vec![
+            Some(ordinary.clone()),
+            apple.stack(&host, 1),
+            gold.stack(&host, 9),
+            None,
+        ];
+        let level = host.level.level();
+        let chest = [0, 65, 0];
+        let inventory = host
+            .level
+            .block_entity(chest)
+            .with_items(inputs.len())
+            .items
+            .as_mut()
+            .unwrap();
+        inventory.slots = inputs;
+        host.transaction(|host, tx| {
+            let storage = level.capability(host, &ITEMS, chest, None).unwrap();
+            run(host, tx, level, &storage, recipe, |_, _, _| true)
+        })
+        .unwrap();
+        let inventory = host
+            .level
+            .block_entity_at(chest)
+            .unwrap()
+            .items
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            inventory.slots,
+            [Some(ordinary), result.stack(&host, 1), Some(extra), None]
         );
     }
 

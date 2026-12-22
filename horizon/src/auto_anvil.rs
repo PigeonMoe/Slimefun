@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use mod_api::{Host, ItemStack, Tag};
+use mod_api::{ItemStack, ServerHost, Tag};
 
 use crate::{
     advanced_processing::{Family, Machine, Plan},
@@ -175,7 +175,7 @@ pub(crate) fn lore(id: &str) -> Option<Tag> {
 }
 
 pub(crate) fn next(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     machine: &Machine,
     inputs: &[Option<ItemStack>],
 ) -> Option<Plan> {
@@ -198,7 +198,9 @@ pub(crate) fn next(
             continue;
         };
         let tape = items[1 - slot];
-        if !DUCT_TAPE.matches(host, tape) {
+        // AutoAnvil checks isItemSimilar(..., true, false). Recognize an
+        // intact pre-PDC template, but never a renamed or conflicting head.
+        if !DUCT_TAPE.matches_ingredient(host, tape) {
             return None;
         }
         let mut repaired = item.clone();
@@ -225,6 +227,49 @@ pub(crate) fn next(
 mod tests {
     use super::*;
     use mod_api::{Compound, Identifier, testing::FakeHost};
+
+    #[test]
+    fn auto_anvil_repairs_with_legacy_tape_but_rejects_partial_or_conflicting_heads() {
+        let mut host = FakeHost::new();
+        let tool_id = "minecraft:shears";
+        host.registries
+            .resolve_items([tool_id, DUCT_TAPE.material()].map(|id| Identifier::parse(id).unwrap()))
+            .unwrap();
+        host.registries
+            .item_component(tool_id, "minecraft:max_damage", Tag::Int(238));
+        let mut tool = Kind::Vanilla(tool_id).stack(&host, 1).unwrap();
+        tool.set_damage(60);
+        let stock = DUCT_TAPE
+            .guide_stack(&host, 3, crate::guide::Language::ENGLISH)
+            .unwrap();
+        let mut legacy = stock.components().unwrap().as_nbt().clone();
+        legacy.remove(&"minecraft:custom_data".into());
+        let head = |parts| {
+            let mut tape = ItemStack::new(stock.item(), 3).unwrap();
+            tape.set_components(parts).unwrap();
+            tape
+        };
+        let tape = head(legacy.clone());
+        assert!(crate::items::item_id(&tape).is_none());
+        for (machine, remaining) in MACHINES.iter().zip([37, 1]) {
+            let inputs = [Some(tool.clone()), Some(tape.clone())];
+            let plan = next(&host, machine, &inputs).unwrap();
+            assert_eq!(plan.consumed, [(0, tool.clone(), 1), (1, tape.clone(), 1)]);
+            assert_eq!(plan.outputs[0].damage_component(), Some(remaining));
+            let mut wrong_id = legacy.clone();
+            wrong_id.insert(
+                "minecraft:custom_data".into(),
+                crate::items::paper_item_data("CARGO_MOTOR"),
+            );
+            let mut missing_lore = legacy.clone();
+            missing_lore.remove(&"minecraft:lore".into());
+            let mut model = legacy.clone();
+            model.insert("minecraft:custom_model_data".into(), Tag::Int(17));
+            for invalid in [wrong_id, missing_lore, model] {
+                assert!(next(&host, machine, &[Some(head(invalid)), Some(tool.clone())]).is_none());
+            }
+        }
+    }
 
     #[test]
     fn repair_uses_paper_material_durability_and_keeps_item_components() {

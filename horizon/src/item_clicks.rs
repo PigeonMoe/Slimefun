@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
     GameMode, Hand, HostTransaction, ItemKey, ItemPlace, ItemResource, ItemStack, PlayerRef,
-    ServerHost,
+    ServerHost, Transaction,
 };
 
 use crate::{factory::experience_collector, items::item_id, medical::HEAVY_CREAM};
@@ -143,6 +143,47 @@ impl ItemClicks {
     pub(crate) fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
+}
+
+// PlayerInventory.addItem fills matching stacks before the first free slot.
+// Only the hotbar and main storage participate, never armor or the off hand.
+pub(crate) fn insert_storage(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    player: PlayerRef,
+    stack: &ItemStack,
+    count: u32,
+) -> u32 {
+    let resource = ItemResource::of(stack);
+    let limit = crate::items::stack_limit(host, stack);
+    let mut remaining = count;
+    let mut free = Vec::new();
+    for slot in 0..36 {
+        let place = ItemPlace::PlayerSlot {
+            player: player.uuid(),
+            slot,
+        };
+        match place.stack(host) {
+            None => free.push(place),
+            Some(other) if resource.matches(&other) => {
+                let amount = remaining.min(limit.saturating_sub(other.count()));
+                if amount > 0 {
+                    remaining -= place.insert(host, tx, &resource, amount);
+                    if remaining == 0 {
+                        return count;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for place in free {
+        if remaining == 0 {
+            break;
+        }
+        remaining -= place.insert(host, tx, &resource, remaining.min(limit));
+    }
+    count - remaining
 }
 
 pub(crate) fn consume_one(

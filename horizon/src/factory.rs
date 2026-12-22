@@ -2288,7 +2288,7 @@ fn advanced_run(
 }
 
 fn find_recipe(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     data: &Compound,
     machine: ElectricMachine,
     settings: Settings,
@@ -3243,7 +3243,7 @@ mod tests {
     }
 
     fn find_recipe(
-        host: &dyn Host,
+        host: &dyn ServerHost,
         data: &Compound,
         machine: ElectricMachine,
         settings: Settings,
@@ -4619,7 +4619,7 @@ mod tests {
     }
 
     fn test_recipe(
-        host: &dyn Host,
+        host: &dyn ServerHost,
         id: &str,
         data: &Compound,
         settings: Settings,

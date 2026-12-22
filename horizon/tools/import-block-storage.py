@@ -56,6 +56,26 @@ def unique_json_keys(entries):
     return result
 
 
+class PaperNumber(str):
+    """Keep the original JSON number token distinct from a quoted block ID."""
+
+
+def invalid_constant(token):
+    raise ValueError(f"Invalid JSON number {token!r}.")
+
+
+def storage_metadata(raw):
+    # BlockStorage.parseJSON uses Gson's getAsString() for block and chunk
+    # properties. Avoid rounding large numbers or changing decimal notation.
+    data = json.loads(raw, object_pairs_hook=unique_json_keys, parse_int=PaperNumber,
+                      parse_float=PaperNumber, parse_constant=invalid_constant)
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key != "id" and isinstance(value, bool):
+                data[key] = "true" if value else "false"
+    return data
+
+
 def location(key, mappings, expected_world=None):
     if not isinstance(key, str):
         raise ValueError(f"Invalid Paper location {key!r}.")
@@ -169,11 +189,11 @@ def collect(source, mappings):
                     raise ValueError(f"More than one block record resolves to {address}.")
                 if not isinstance(raw, str):
                     raise ValueError(f"Block metadata for {key!r} must be a JSON string.")
-                data = json.loads(raw, object_pairs_hook=unique_json_keys)
-                if not isinstance(data, dict) or not isinstance(data.get("id"), str) or not data["id"]:
+                data = storage_metadata(raw)
+                if not isinstance(data, dict) or type(data.get("id")) is not str or not data["id"]:
                     raise ValueError(f"Block metadata for {key!r} has no Slimefun ID.")
                 if not all(value is None or isinstance(value, str) for value in data.values()):
-                    raise ValueError(f"Block metadata for {key!r} contains a non-string value.")
+                    raise ValueError(f"Block metadata for {key!r} contains a non-scalar value.")
                 records[address] = {"metadata": data}
         except (ValueError, TypeError, yaml.YAMLError) as error:
             raise ValueError(f"{file.relative_to(source)}: {error}") from error
@@ -636,7 +656,7 @@ def collect_geo(source, mappings):
         for key, raw in mapping(file.read_text(encoding="utf-8"), file).items():
             if not isinstance(raw, str):
                 raise ValueError(f"Chunk metadata for {key!r} must be a JSON string.")
-            data = json.loads(raw, object_pairs_hook=unique_json_keys)
+            data = storage_metadata(raw)
             if not isinstance(data, dict):
                 raise ValueError(f"Invalid Paper chunk metadata for {key!r}.")
             supplies = {}
@@ -852,6 +872,11 @@ def publish(output, records, universal=None, players=None, geo=None, geo_setting
 
 
 def paper_backup_file(parts):
+    # A zipped PaperStorageExporter snapshot can also contain Players.
+    # Use the same UUID file names the exporter normalizes.
+    if len(parts) == 2 and parts[0] == "Players":
+        return re.fullmatch(r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\.yml",
+                            parts[1]) is not None
     if len(parts) == 3 and parts[0] == "stored-blocks":
         return parts[2].endswith(".sfb")
     if len(parts) == 2 and parts[0] in {"stored-inventories", "universal-inventories"}:
@@ -867,7 +892,7 @@ def paper_snapshot(source):
         yield source
         return
     if not source.is_file() or source.suffix.lower() != ".zip":
-        raise ValueError("Use a Paper Slimefun storage directory or a block-backups ZIP.")
+        raise ValueError("Use a Paper Slimefun storage directory, snapshot ZIP or block-backups ZIP.")
     with ZipFile(source) as archive, tempfile.TemporaryDirectory(prefix="slimefun-paper-backup-") as temp:
         root = Path(temp)
         paths = set()
@@ -889,7 +914,7 @@ def paper_snapshot(source):
             with archive.open(entry) as src, path.open("xb") as dst:
                 shutil.copyfileobj(src, dst)
         if not paths - {root / WORLD_ENVIRONMENTS}:
-            raise ValueError("The ZIP does not contain any Slimefun block backup records.")
+            raise ValueError("The ZIP does not contain any Slimefun storage records.")
         yield root
 
 

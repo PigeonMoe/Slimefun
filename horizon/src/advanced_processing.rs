@@ -498,7 +498,7 @@ fn crucible(host: &dyn Host, inputs: &[Option<ItemStack>], speed: u32) -> Option
 }
 
 pub(crate) fn next(
-    host: &dyn Host,
+    host: &dyn mod_api::ServerHost,
     machine: &Machine,
     inputs: &[Option<ItemStack>],
     settings: crate::machine::Settings,

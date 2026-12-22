@@ -3480,6 +3480,10 @@ mod tests {
             }
         }
         impl PlayersBackend for Fixture {
+            fn player_selected_slot(&self, player: PlayerRef) -> Option<usize> {
+                Some(self.game.players.get(player.uuid())?.selected_slot as usize)
+            }
+
             fn player_is_secondary_use_active(&self, _: PlayerRef) -> Option<bool> {
                 Some(self.shift_key.unwrap_or(self.crouching))
             }
@@ -3507,6 +3511,14 @@ mod tests {
             }
         }
         impl ItemsHost for Fixture {
+            fn item_default_component(&self, item: ItemKey, id: &str) -> Option<mod_api::Tag> {
+                self.game.item_default_component(item, id)
+            }
+
+            fn max_stack_size(&self, item: ItemKey) -> Option<u32> {
+                self.game.max_stack_size(item)
+            }
+
             fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
                 self.game.item_key(id)
             }
@@ -4547,6 +4559,27 @@ mod tests {
         assert_eq!(slots.get(&-106), Some(&last));
         assert_eq!(slots.values().filter(|s| FILLED_FLASK_OF_KNOWLEDGE.matches(&host, s))
             .map(ItemStack::count).sum::<u32>(), 2);
+        host.game.players.get_mut(1).unwrap().slots.clear();
+
+        // A later tagged stack takes priority over an earlier free slot or
+        // an ordinary bottle of enchanting, even for a creative main hand.
+        let plain = ItemStack::of(FILLED_FLASK_OF_KNOWLEDGE.stack(&host, 1).unwrap().item());
+        let partial = FILLED_FLASK_OF_KNOWLEDGE.stack(&host, 63).unwrap();
+        host.mode = Some(GameMode::Creative);
+        host.xp_levels = 1;
+        host.game.players.get_mut(1).unwrap().selected_slot = 7;
+        let slots = &mut host.game.players.get_mut(1).unwrap().slots;
+        slots.insert(7, last.clone());
+        slots.insert(2, plain.clone());
+        slots.insert(29, partial);
+        assert_eq!(use_air(&mut host, Hand::Main, &last), consume);
+        let slots = &host.game.players.get(1).unwrap().slots;
+        assert_eq!(slots[&29].count(), 64);
+        assert_eq!(slots[&2], plain);
+        assert_eq!(slots.len(), 2);
+        assert_eq!((host.xp_levels, host.fills), (0, 3));
+        host.game.players.get_mut(1).unwrap().selected_slot = 0;
+        host.mode = Some(GameMode::Survival);
         host.game.players.get_mut(1).unwrap().slots.clear();
 
         // The pills would normally fail a block click. A marked Auto-Crafter

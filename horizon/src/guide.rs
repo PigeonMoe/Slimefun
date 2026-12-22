@@ -291,30 +291,11 @@ fn insert_guide(
 }
 
 fn give_cheat_item(host: &mut dyn ServerHost, player: PlayerRef, stack: &ItemStack, full_stack: bool) -> bool {
-    let resource = ItemResource::of(stack);
-    let limit = crate::items::stack_limit(host, stack);
-    let count = if full_stack { limit } else { stack.count() };
+    let count = if full_stack { crate::items::stack_limit(host, stack) } else { stack.count() };
     host.transaction(|host, tx| {
-        let mut remaining = count;
-        for slot in 0..36 {
-            let place = ItemPlace::PlayerSlot {
-                player: player.uuid(),
-                slot,
-            };
-            let room = match place.stack(host) {
-                Some(existing) if resource.matches(&existing) => limit.saturating_sub(existing.count()),
-                Some(_) => 0,
-                None => limit,
-            };
-            let amount = room.min(remaining);
-            if amount != 0 {
-                remaining -= place.insert(host, tx, &resource, amount);
-            }
-            if remaining == 0 {
-                break;
-            }
-        }
-        (remaining < count).then_some(()).ok_or(())
+        (crate::item_clicks::insert_storage(host, tx, player, stack, count) != 0)
+            .then_some(())
+            .ok_or(())
     })
     .is_ok()
 }
@@ -2751,6 +2732,38 @@ mod tests {
         };
         assert!(lore.contains(&colored_lore("&d在彩虹的各个颜色之间循环切换！")));
         assert!(!output_parts.contains_key(&"minecraft:tooltip_display".into()));
+    }
+
+    #[test]
+    fn cheat_grants_fill_matching_stacks_in_slot_order_before_empty_slots() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        host.players.join(1, 100, host.level.level());
+        let player = host.player(1).unwrap();
+        let item = lookup("PORTABLE_CRAFTER").unwrap().item.kind;
+        let stack = item.stack(&host, 1).unwrap();
+        let other = ItemStack::of(stack.item());
+        let first = item.stack(&host, 63).unwrap();
+        let last = item.stack(&host, 2).unwrap();
+        let slots = &mut host.players.get_mut(1).unwrap().slots;
+        slots.insert(1, other.clone());
+        slots.insert(5, first);
+        slots.insert(35, last);
+        slots.insert(-106, stack.clone());
+        assert!(give_cheat_item(&mut host, player, &stack, false));
+        let slots = &host.players.get(1).unwrap().slots;
+        assert_eq!(slots[&5].count(), 64);
+        assert!(!slots.contains_key(&0));
+        assert!(give_cheat_item(&mut host, player, &stack, true));
+        let slots = &host.players.get(1).unwrap().slots;
+        assert_eq!(slots[&1], other);
+        assert_eq!(slots[&35].count(), 64);
+        assert_eq!(slots[&0], item.stack(&host, 2).unwrap());
+        assert_eq!(slots[&-106], stack);
     }
 
     #[test]

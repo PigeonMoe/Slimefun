@@ -1,6 +1,13 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.45` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.46` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.46 更新
+
+- 使用知识之瓶或从指南领取物品时，会先补齐可堆叠的同类物品，再占用空格。创造模式装瓶也会消耗空瓶。背包已满时，装好的瓶子掉在玩家处。宿主拒绝生成掉落物时，撤销本次扣除的空瓶和经验。
+- 增强型自动合成器可恢复 Paper 存档里的附魔金苹果配方。原版自动合成器按服务端的配方顺序翻页，去掉图案四周的空白，保留内部空格。两种自动铁砧都能识别失去标识但模板完整的旧胶带。
+- 采矿工具兼容旧版附魔数据里的整数等级、无命名空间的原版附魔名称和 `levels` 格式。越界等级不再按 255 级时运计算掉落。
+- 导入工具兼容 Paper 用数字或布尔值保存的机器参数和数值型 GEO 储量。完整导出目录压缩成 ZIP 后也可恢复玩家背包与空档。
 
 ## dev.45 更新
 
@@ -356,7 +363,7 @@ python3 horizon/tools/import-block-storage.py \
   /path/to/horizon-world/horizon-mod-data/slimefun/storage-import
 ```
 
-工具默认识别 `world`、`world_nether` 和 `world_the_end`。使用 `--map-world survival=minecraft:overworld` 指定其他世界名。也可以直接传入 Paper `block-backups` 生成的 ZIP 作为输入。原始 ZIP、`.sfb` 和 `.sfi` 保持原样。导入目录已有不同数据时，工具会保留该目录并报错。使用旧版工具生成的目录需要先备份，再用新版工具重新生成。
+工具默认识别 `world`、`world_nether` 和 `world_the_end`。使用 `--map-world survival=minecraft:overworld` 指定其他世界名。也可以直接传入 Paper `block-backups` 生成的 ZIP，或压缩完整导出目录的内容，让 `Players/`、`stored-blocks/` 等位于 ZIP 根目录。完整快照中的玩家档案按 UUID 文件名读取，显式指定 `--player-profiles` 时只使用指定来源。原始 ZIP、`.sfb` 和 `.sfi` 保持原样。导入目录已有不同数据时，工具会保留该目录并报错。使用旧版工具生成的目录需要先备份，再用新版工具重新生成。
 
 二级及以上 OP 可用 `/sf storage` 查看统计，再使用 `/sf storage inspect minecraft:overworld -1 64 -17` 查看具体位置。对于已迁移且仍是普通箱子的输出箱，使用 `/sf storage restore-output minecraft:overworld -1 64 -17` 恢复路由标记，原有箱内物品保持原样。目标需位于当前维度的已加载区块。
 

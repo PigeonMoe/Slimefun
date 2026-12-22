@@ -167,9 +167,20 @@ fn bottles_for(previous: i32) -> u32 {
 }
 
 pub(crate) fn fill_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand) {
-    let held = ItemPlace::PlayerHand {
+    // ItemUtils.consumeItem(item, false) consumes a bottle even in creative.
+    // PlayerHand would expose an infinite stack, so use the actual slot.
+    let slot = match hand {
+        Hand::Main => {
+            let Some(slot) = player.selected_slot(host).filter(|slot| *slot < 9) else {
+                return;
+            };
+            slot as i32
+        }
+        Hand::Off => -106,
+    };
+    let held = ItemPlace::PlayerSlot {
         player: player.uuid(),
-        hand,
+        slot,
     };
     let Some(empty) = held
         .stack(host)
@@ -194,16 +205,17 @@ pub(crate) fn fill_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Han
         return;
     };
     let inserted = host.transaction(|host, tx| {
-        let resource = ItemResource::of(&filled);
-        let inserted = (0..36).any(|slot| {
-            ItemPlace::PlayerSlot {
-                player: player.uuid(),
-                slot,
-            }
-            .insert(host, tx, &resource, 1)
-                == 1
-        });
-        if !inserted {
+        // Paper adds the filled flask before consuming the empty one. The last
+        // empty bottle in a full bag must not create space for its own output.
+        let inserted = crate::item_clicks::insert_storage(host, tx, player, &filled, 1);
+        if held.extract(host, tx, &ItemResource::of(&empty), 1) != 1 {
+            return Err(());
+        }
+        player
+            .set_experience_levels(host, experience.level - 1)
+            .then_some(())
+            .ok_or(())?;
+        if inserted == 0 {
             let entity = player.entity();
             let level = entity.level(host).ok_or(())?;
             let [x, y, z] = entity.position(host).ok_or(())?;
@@ -212,13 +224,7 @@ pub(crate) fn fill_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Han
                 .map_err(|_| ())?
                 .ok_or(())?;
         }
-        if held.extract(host, tx, &ItemResource::of(&empty), 1) != 1 {
-            return Err(());
-        }
-        player
-            .set_experience_levels(host, experience.level - 1)
-            .then_some(())
-            .ok_or(())
+        Ok(())
     });
     if inserted.is_ok() {
         player.play_sound(
