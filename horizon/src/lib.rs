@@ -217,7 +217,7 @@ impl Default for Slimefun {
             beheading: beheading::Beheading::default(),
             ore_tools: ore_tools::OreTools::default(),
             nether_goo: nether_goo::NetherGoo::default(),
-            talismans: talismans::Talismans::new(guide.item_permissions.clone()),
+            talismans: talismans::Talismans::new(guide.clone()),
             anvil_repairs: talismans::anvil::Repairs::default(),
             teleposition_scroll: teleposition_scroll::Scroll::default(),
             explosive_tools: explosive_tools::ExplosiveTools::default(),
@@ -277,6 +277,41 @@ impl Slimefun {
             machine.activate(host, player, dispenser, pos, &self.delayed_crafts, settings, &self.rolls, &self.guide);
         }
         true
+    }
+
+    // Paper routes portable inventory items through the same ItemUseHandler
+    // for block and air clicks, including players in adventure mode.
+    fn use_portable_menu(
+        &self,
+        host: &mut dyn ServerHost,
+        player: mod_api::PlayerRef,
+        hand: Hand,
+        stack: &mod_api::ItemStack,
+        mode: Option<GameMode>,
+    ) -> bool {
+        if !matches!(mode, Some(GameMode::Survival | GameMode::Creative | GameMode::Adventure)) {
+            return false;
+        }
+        let Some(id) = items::item_id(stack) else { return false };
+        if !matches!(id.as_str(), "PORTABLE_CRAFTER" | "PORTABLE_DUSTBIN" | "PORTABLE_TELEPORTER")
+            && !backpacks::opens_menu(&id)
+        {
+            return false;
+        }
+        // Permission and research gates checked the event stack. Do not start
+        // a different operation if another listener has since changed the hand.
+        let held = mod_api::ItemPlace::PlayerHand { player: player.uuid(), hand };
+        if held.stack(host).as_ref() != Some(stack) {
+            return false;
+        }
+        match id.as_str() {
+            "PORTABLE_CRAFTER" => portable_crafter::use_held(host, player, stack),
+            "PORTABLE_DUSTBIN" => network_runtime::trash::portable(host, player, hand),
+            "PORTABLE_TELEPORTER" => {
+                self.transport.use_portable(&self.networks, host, player, hand, &self.guide)
+            }
+            _ => self.backpacks.use_held(host, player, hand, stack, &self.guide),
+        }
     }
 
     fn use_multi_tool(
@@ -1880,6 +1915,14 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
+        if *event.use_item != TriState::False
+            && let Some(held) = event.click.stack
+            && self.use_portable_menu(host, player, event.click.hand, held, mode)
+        {
+            self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
+            *event.cancellation_result = InteractionResult::Consume;
+            return Flow::Cancel;
+        }
         if !survival_or_creative {
             return Flow::Continue;
         }
@@ -1905,17 +1948,6 @@ impl Hooks for Slimefun {
             && refuses_placed_use(&self.guide, host, player, level, event.click.pos, dimension)
         {
             *event.cancellation_result = InteractionResult::Fail;
-            return Flow::Cancel;
-        }
-        if *event.use_item != TriState::False
-            && (event.click.stack.is_some_and(|stack| portable_crafter::use_held(host, player, stack))
-                || self.backpacks.use_held(host, player, event.click.hand)
-                || network_runtime::trash::portable(host, player, event.click.hand)
-                || self
-                    .transport
-                    .use_portable(&self.networks, host, player, event.click.hand))
-        {
-            *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
         let Some(level) = player.entity().level(host) else {
@@ -2096,17 +2128,11 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Fail;
             return Flow::Cancel;
         }
-        if matches!(
-            player.game_mode(host),
-            Some(GameMode::Survival | GameMode::Creative)
-        ) && (tape_measure::in_air(host, player, event.click.stack)
-                || portable_crafter::use_held(host, player, event.click.stack)
-                || self.backpacks.use_held(host, player, event.click.hand)
-                || network_runtime::trash::portable(host, player, event.click.hand)
-                || self
-                    .transport
-                    .use_portable(&self.networks, host, player, event.click.hand)
-                || geology::held_scanner_item(host, player, event.click.hand).is_some())
+        let mode = player.game_mode(host);
+        if self.use_portable_menu(host, player, event.click.hand, event.click.stack, mode)
+            || (matches!(mode, Some(GameMode::Survival | GameMode::Creative))
+                && (tape_measure::in_air(host, player, event.click.stack)
+                    || geology::held_scanner_item(host, player, event.click.hand).is_some()))
         {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
@@ -2128,6 +2154,11 @@ impl Hooks for Slimefun {
 
     fn item_toss(&self, host: &mut dyn ServerHost, event: &mut mod_api::ItemTossEvent) -> Flow {
         if player_sync::blocked(host, event.player) {
+            // Horizon has already deducted the thrown stack at this point.
+            let _ = event.item.return_on_cancel(host);
+            return Flow::Cancel;
+        }
+        if self.backpacks.cancel_toss(host, event) {
             return Flow::Cancel;
         }
         self.soulbound_rituals.tossed(host, event, &self.guide);
@@ -2246,6 +2277,7 @@ impl Hooks for Slimefun {
         self.gps.logout(event.player);
         self.guide.logout(event.player);
         self.androids.logout(event.player);
+        self.backpacks.logout(event.player);
         self.magnets.stop(event.player);
         self.holograms.logout(event.player);
         self.transport.logout(event.player);
@@ -2381,10 +2413,10 @@ impl Hooks for Slimefun {
         network_runtime::menu_click(&self.networks, host, event);
     }
 
-    fn menu_closed(&self, _: &mut dyn ServerHost, event: &mut mod_api::MenuClosedEvent) {
+    fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClosedEvent) {
         self.guide.closed(event);
         auto_crafter::closed(event);
-        self.backpacks.closed(event);
+        self.backpacks.closed(host, event);
         self.universal.closed(event);
         factory::VIEWERS.closed(event);
         self.gps.close(event);
@@ -2447,9 +2479,7 @@ impl Hooks for Slimefun {
             return Flow::Continue;
         }
         if let Some(player) = host.player(event.player) {
-            let mut warning = Text::literal("You cannot use Slimefun items in an anvil!");
-            warning.style.color = Some("dark_red".into());
-            let _ = player.tell(host, warning);
+            self.guide.tell_use_message(host, player, "anvil.not-working");
         }
         Flow::Cancel
     }
@@ -2762,8 +2792,8 @@ impl Hooks for Slimefun {
             self.magnets
                 .tick(host, event.level, &self.guide.item_permissions);
             self.bee_wings.tick(host, event.level, &self.guide);
-            self.transport.tick(&self.networks, host, event.level);
-            self.elevators.tick(host, event.level);
+            self.transport.tick(&self.networks, host, event.level, &self.guide);
+            self.elevators.tick(host, event.level, &self.guide);
         }
     }
 
@@ -3434,6 +3464,10 @@ mod tests {
                 EntitiesBackend::entity_level(&self.game, entity)
             }
 
+            fn entity_block_position(&self, _: EntityRef) -> Option<[i32; 3]> {
+                Some(POS)
+            }
+
             fn entity_is_crouching(&self, _: EntityRef) -> Option<bool> {
                 Some(self.crouching)
             }
@@ -3555,6 +3589,7 @@ mod tests {
                     "minecraft:iron_ingot", "minecraft:gold_ingot",
                     "minecraft:stick", zombie_pills::MAGICAL_ZOMBIE_PILLS.material(),
                     "minecraft:leather_boots", "minecraft:leather_chestplate",
+                    gps_transport::PORTABLE_TELEPORTER.material(), backpacks::SMALL_BACKPACK.material(),
                     "minecraft:leather_helmet", "minecraft:leather_leggings",
                     items::OUTPUT_CHEST.material(), energy_gadgets::MULTIMETER.material(),
                     items::COPPER_WIRE.material(), medical::HEAVY_CREAM.material(),
@@ -3656,6 +3691,94 @@ mod tests {
                 },
             );
             ((flow, result), (use_block, use_item))
+        }
+    }
+
+    #[test]
+    fn stacked_backpacks_do_not_open_bind_or_repeat_feedback_after_a_block_click() {
+        use click_fixture::POS;
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = Slimefun::default();
+        plugin.guide.configure_languages(Some(&toml::from_str(
+            "language = 'zh-CN'\nauto-detect-language = false\nchat-prefix = '[SF] '",
+        ).unwrap()));
+        let mut host = click_world();
+        host.game.players.acting = Some(1);
+        host.mode = Some(GameMode::Adventure);
+        host.blocks = &[(POS, "minecraft:chest")];
+        let stacked = backpacks::SMALL_BACKPACK.stack(&host, 2).unwrap();
+        let player = host.game.players.get_mut(1).unwrap();
+        player.persistent_data.insert(
+            "PlayerPersisted".into(),
+            mod_api::Tag::compound([("slimefun:backpacks", mod_api::Tag::Byte(1))]),
+        );
+        for (hand, slot) in [(Hand::Main, 0), (Hand::Off, -106)] {
+            let player = mod_api::prelude::PlayersHost::player(&host, 1).unwrap();
+            assert!(!plugin.use_portable_menu(&mut host, player, hand, &stacked, Some(GameMode::Adventure)));
+            host.game.players.get_mut(1).unwrap().slots.insert(slot, stacked.clone());
+            let ((flow, result), _) = host.block_click(
+                &plugin, hand, TriState::Default, TriState::Default, false, Some(&stacked),
+            );
+            assert_eq!((flow, result), (Flow::Cancel, InteractionResult::Consume));
+            assert!(plugin.item_clicks.consume_fallthrough(&host, 1, hand, &stacked));
+            assert_eq!(host.handler_messages.len(), 1);
+            assert_eq!(host.handler_messages.pop().unwrap().plain(), "[SF] 你不能同时手持两个背包");
+            assert_eq!(host.game.players.get(1).unwrap().slots[&slot], stacked);
+        }
+    }
+
+    #[test]
+    fn portable_teleporter_ignores_the_predicted_air_click_but_allows_the_next_use() {
+        use click_fixture::POS;
+        use mod_api::{ItemClick, LevelDimension, LogicalSide};
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = Slimefun::default();
+        plugin.guide.configure_languages(Some(&toml::from_str(
+            "language = 'zh-CN'\nauto-detect-language = false",
+        ).unwrap()));
+        for (mode, hand, slot) in [
+            (GameMode::Survival, Hand::Main, 0),
+            (GameMode::Creative, Hand::Off, -106),
+            (GameMode::Adventure, Hand::Main, 0),
+            (GameMode::Adventure, Hand::Off, -106),
+        ] {
+            let mut host = click_world();
+            host.game.players.acting = Some(1);
+            host.mode = Some(mode);
+            host.blocks = &[(POS, "minecraft:chest")];
+            let held = gps_transport::PORTABLE_TELEPORTER.stack(&host, 1).unwrap();
+            let player = host.game.players.get_mut(1).unwrap();
+            player.slots.insert(slot, held.clone());
+            player.persistent_data.insert(
+                "PlayerPersisted".into(),
+                mod_api::Tag::compound([("slimefun:portable_teleporter", mod_api::Tag::Byte(1))]),
+            );
+            let ((flow, result), _) = host.block_click(
+                &plugin, hand, TriState::Default, TriState::Default, false, Some(&held),
+            );
+            assert_eq!((flow, result), (Flow::Cancel, InteractionResult::Consume));
+            let air = ItemClick::from(mod_api::__private::built::ItemClick {
+                side: LogicalSide::Server, dimension: LevelDimension::Overworld, pos: POS,
+                hand, stack: &held, player: 1, player_entity_id: 1,
+            });
+            assert_eq!(host.handler_messages.len(), 1);
+            assert!(host.handler_messages[0].plain().contains("电量不足"));
+            for count in [1, 2] {
+                let mut result = InteractionResult::Pass;
+                let flow = plugin.right_click_item(HostSide::Server(&mut host), &mut RightClickItemEvent {
+                    click: &air, cancellation_result: &mut result, cancelled: false,
+                });
+                assert_eq!((flow, result), (Flow::Cancel, InteractionResult::Consume));
+                assert_eq!(host.handler_messages.len(), count);
+                assert_eq!(host.game.players.get(1).unwrap().slots[&slot], held);
+            }
+            host.mode = Some(GameMode::Spectator);
+            assert_eq!(host.block_click(&plugin, hand, TriState::Default, TriState::Default, false, Some(&held)).0.0, Flow::Continue);
+            host.mode = Some(mode);
+            assert_eq!(host.block_click(&plugin, hand, TriState::Default, TriState::False, false, Some(&held)).0.0, Flow::Continue);
+            assert_eq!(host.handler_messages.len(), 2);
         }
     }
 

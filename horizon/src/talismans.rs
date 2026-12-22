@@ -7,14 +7,15 @@ use std::{
 
 use mod_api::{
     ActiveEffect, BlockState, Hand, Host, HostSide, HostTransaction, InteractionResult, ItemDrop,
-    ItemPart, ItemStack, LevelRef, PlayerRef, Registrar, ServerHost, Tag, Text, UseOnEvent,
+    ItemPart, ItemStack, LevelRef, PlayerRef, Registrar, ServerHost, Tag, UseOnEvent,
 };
 
 use crate::{
     ancient_altar::ANCIENT_RUNE_EARTH,
     elemental_staves::{LAVA_CRYSTAL, STAFF_ELEMENTAL_WIND},
     factory::experience_collector::FILLED_FLASK_OF_KNOWLEDGE,
-    item_permissions::ItemPermissions,
+    guide::Guide,
+    hologram_projector::colored_label,
     items::{
         ENDER_LUMP_3, GOLD_8K, GOLD_DUST, Kind, MAGIC_LUMP_2, MAGIC_LUMP_3, SIFTED_ORE, item, text,
     },
@@ -601,7 +602,7 @@ const MAGICIAN: Talisman = Talisman {
     ender: ENDER_MAGICIAN_TALISMAN,
     research: &MAGICIAN_RESEARCH,
     chance: 80,
-    message: "Your Talisman gave you an additional Enchantment",
+    message_key: "talisman.magician",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it gives",
@@ -614,7 +615,7 @@ const WIZARD: Talisman = Talisman {
     ender: ENDER_WIZARD_TALISMAN,
     research: &WIZARD_RESEARCH,
     chance: 60,
-    message: "Your Talisman has given you a better Fortune Level but maybe also lowered some other Enchantment Levels",
+    message_key: "talisman.wizard",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it allows you to",
@@ -628,7 +629,7 @@ const WISE: Talisman = Talisman {
     ender: ENDER_WISE_TALISMAN,
     research: &WISE_RESEARCH,
     chance: 20,
-    message: "Your Talisman has doubled your experience drops",
+    message_key: "talisman.wise",
     lore: &[
         "While you have this Talisman",
         "in your inventory it gives",
@@ -642,7 +643,7 @@ const FIRE: Talisman = Talisman {
     ender: ENDER_FIRE_TALISMAN,
     research: &FIRE_RESEARCH,
     chance: 100,
-    message: "Your Talisman saved you from burning to death",
+    message_key: "talisman.fire",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it will",
@@ -657,7 +658,7 @@ const ANGEL: Talisman = Talisman {
     ender: ENDER_ANGEL_TALISMAN,
     research: &ANGEL_RESEARCH,
     chance: 75,
-    message: "Your Talisman saved you from taking fall damage",
+    message_key: "talisman.angel",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it has a",
@@ -671,7 +672,7 @@ const TRAVELLER: Talisman = Talisman {
     ender: ENDER_TRAVELLER_TALISMAN,
     research: &TRAVELLER_RESEARCH,
     chance: 60,
-    message: "Your Talisman gave you a Speed Boost",
+    message_key: "talisman.traveller",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it gives",
@@ -684,7 +685,7 @@ const WHIRLWIND: Talisman = Talisman {
     ender: ENDER_WHIRLWIND_TALISMAN,
     research: &WHIRLWIND_RESEARCH,
     chance: 60,
-    message: "Your Talisman reflected the Projectile",
+    message_key: "talisman.whirlwind",
     lore: &[
         "Having this Talisman",
         "in your Inventory will reflect",
@@ -700,7 +701,7 @@ const MINER: Talisman = Talisman {
     ender: ENDER_MINER_TALISMAN,
     research: &MINER_RESEARCH,
     chance: 20,
-    message: "Your Talisman just doubled your drops",
+    message_key: "talisman.miner",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it has",
@@ -713,7 +714,7 @@ const FARMER: Talisman = Talisman {
     ender: ENDER_FARMER_TALISMAN,
     research: &FARMER_RESEARCH,
     chance: 20,
-    message: "Your Talisman just doubled your drops",
+    message_key: "talisman.farmer",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it has",
@@ -726,7 +727,7 @@ const HUNTER: Talisman = Talisman {
     ender: ENDER_HUNTER_TALISMAN,
     research: &HUNTER_RESEARCH,
     chance: 20,
-    message: "Your Talisman just doubled your drops",
+    message_key: "talisman.hunter",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it has",
@@ -739,7 +740,7 @@ const CAVEMAN: Talisman = Talisman {
     ender: ENDER_CAVEMAN_TALISMAN,
     research: &CAVEMAN_RESEARCH,
     chance: 50,
-    message: "Your Talisman gave you haste",
+    message_key: "talisman.caveman",
     lore: &[
         "While you have this Talisman",
         "in your inventory it gives",
@@ -753,7 +754,7 @@ struct Talisman {
     ender: Kind,
     research: &'static Research,
     chance: u32,
-    message: &'static str,
+    message_key: &'static str,
     lore: &'static [&'static str],
 }
 
@@ -846,14 +847,25 @@ impl Default for Rules {
 #[derive(Default)]
 pub(crate) struct Talismans {
     rules: Mutex<Rules>,
-    permissions: Arc<ItemPermissions>,
+    guide: Arc<Guide>,
 }
 
 impl Talismans {
-    pub(crate) fn new(permissions: Arc<ItemPermissions>) -> Self {
+    pub(crate) fn new(guide: Arc<Guide>) -> Self {
         Self {
             rules: Mutex::default(),
-            permissions,
+            guide,
+        }
+    }
+
+    fn notify(&self, host: &mut dyn ServerHost, player: PlayerRef, spec: &Talisman) {
+        // Like Paper, both tiers share the same message. Only chat uses the prefix.
+        let language = self.guide.player_language(host, player);
+        let message = language.command_message(spec.message_key);
+        if self.rules.lock().unwrap().actionbar {
+            let _ = player.action_bar(host, colored_label(message));
+        } else {
+            let _ = player.tell(host, self.guide.prefixed_message(message));
         }
     }
 
@@ -869,10 +881,22 @@ impl Talismans {
         let (slot, current) = carried_talisman(host, player, spec)?;
         // The base permission controls both storage locations. Reject before
         // dispatching the activation event or consuming either variant.
-        if !self
-            .permissions
-            .allows_passive(host, player, spec.normal.id(), spec.research)
+        if crate::player_sync::blocked(host, player.uuid()) {
+            return None;
+        }
+        let dimension = player.dimension(host)?;
+        let id = spec.normal.id();
+        if let Some(denied) = crate::availability::use_paper_item_denial(&dimension.to_string(), id)
         {
+            self.guide
+                .tell_use_message(host, player, denied.message_key());
+            return None;
+        }
+        if self.guide.refuses_item_permission(host, player, id) {
+            return None;
+        }
+        if !research::can_use(host, player, spec.research) {
+            self.guide.refuses_item_research(host, player, id);
             return None;
         }
         let (kind, storage) = match slot {
@@ -949,8 +973,7 @@ impl Talismans {
             return false;
         }
         if approved {
-            let actionbar = self.rules.lock().unwrap().actionbar;
-            notify(host, player, &WHIRLWIND, actionbar);
+            self.notify(host, player, &WHIRLWIND);
         }
         approved
     }
@@ -978,8 +1001,7 @@ impl Talismans {
         };
         // Paper's listener adds drops outside the cancellable activation.
         if approved {
-            let actionbar = self.rules.lock().unwrap().actionbar;
-            notify(host, player, &HUNTER, actionbar);
+            self.notify(host, player, &HUNTER);
         }
         event.bonus_drops.extend(hunter_copies(
             host,
@@ -1014,8 +1036,7 @@ impl Talismans {
         }
         let effect = ActiveEffect::new(haste, 800, 2, true, true, true);
         if living.add_effect(host, &effect) {
-            let actionbar = self.rules.lock().unwrap().actionbar;
-            notify(host, player, &CAVEMAN, actionbar);
+            self.notify(host, player, &CAVEMAN);
         }
     }
 
@@ -1069,8 +1090,7 @@ impl Talismans {
                 }
             }
             if doubled {
-                let actionbar = self.rules.lock().unwrap().actionbar;
-                notify(host, player, talisman, actionbar);
+                self.notify(host, player, talisman);
             }
         }
     }
@@ -1160,7 +1180,7 @@ impl Talismans {
                 };
                 set_enchantment(output, selected);
                 if approved {
-                    notify(host, player, &MAGICIAN, rules.actionbar);
+                    self.notify(host, player, &MAGICIAN);
                 }
             }
         }
@@ -1177,7 +1197,7 @@ impl Talismans {
             if let Some(bonus) = rolls.next(host, level, 3) {
                 set_enchantment(enchants, ("minecraft:fortune".into(), bonus + 3));
                 if approved {
-                    notify(host, player, &WIZARD, rules.actionbar);
+                    self.notify(host, player, &WIZARD);
                 }
             }
         }
@@ -1192,7 +1212,7 @@ impl Talismans {
         let Some((spec, effect_id)) = environment_effect(damage_type) else {
             return false;
         };
-        if !learned(host, player, spec) {
+        if !present(host, player, spec) {
             return false;
         }
         let Some(living) = host.living(player.entity()) else {
@@ -1212,8 +1232,7 @@ impl Talismans {
             living.add_effect(host, &effect).then_some(()).ok_or(())
         });
         if activated.is_ok() {
-            let actionbar = self.rules.lock().unwrap().actionbar;
-            notify(host, player, spec, actionbar);
+            self.notify(host, player, spec);
             true
         } else {
             false
@@ -1234,8 +1253,7 @@ impl Talismans {
         {
             return false;
         }
-        let actionbar = self.rules.lock().unwrap().actionbar;
-        notify(host, player, &ANGEL, actionbar);
+        self.notify(host, player, &ANGEL);
         true
     }
 
@@ -1260,8 +1278,7 @@ impl Talismans {
         }
         let speed = ActiveEffect::new(speed, 3600, 2, true, true, true);
         let _ = living.add_effect(host, &speed);
-        let actionbar = self.rules.lock().unwrap().actionbar;
-        notify(host, player, &TRAVELLER, actionbar);
+        self.notify(host, player, &TRAVELLER);
     }
 
     pub(crate) fn orb_xp(
@@ -1276,8 +1293,7 @@ impl Talismans {
             && let Some(approved) = self.rolled_activation(host, player, level, &WISE, rolls)
         {
             if approved {
-                let actionbar = self.rules.lock().unwrap().actionbar;
-                notify(host, player, &WISE, actionbar);
+                self.notify(host, player, &WISE);
             }
             amount.saturating_mul(2)
         } else {
@@ -1324,7 +1340,7 @@ fn environment_effect(damage_type: &str) -> Option<(&'static Talisman, &'static 
 }
 
 fn present(host: &dyn ServerHost, player: PlayerRef, spec: &Talisman) -> bool {
-    carried_talisman(host, player, spec).is_some() && learned(host, player, spec)
+    carried_talisman(host, player, spec).is_some()
 }
 
 fn hunter_copies(
@@ -1381,18 +1397,6 @@ fn harvest_bonus(original: &ItemStack, amount: u32, is_block: bool) -> Option<It
     Some(stack)
 }
 
-fn learned(host: &dyn ServerHost, player: PlayerRef, spec: &Talisman) -> bool {
-    player
-        .persistent_data(host)
-        .is_some_and(|data| can_activate(host.dimension(), spec, &data))
-}
-
-fn can_activate(dimension: &str, spec: &Talisman, data: &mod_api::Compound) -> bool {
-    // Paper calls the base talisman's canUse even when it found the Ender item.
-    crate::availability::use_denial(dimension, spec.normal.id()).is_none()
-        && research::unlocked(data, spec.research)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StorageSlot {
     Inventory(u32),
@@ -1436,17 +1440,6 @@ fn chance(host: &dyn Host, level: LevelRef, spec: &Talisman, rolls: &Rolls) -> b
 fn roll_succeeds(spec: &Talisman, value: u32) -> bool {
     // Paper rejects when nextInt(100) > chance, so the boundary succeeds.
     value <= spec.chance
-}
-
-fn notify(host: &mut dyn ServerHost, player: PlayerRef, spec: &Talisman, actionbar: bool) {
-    let mut line = Text::literal(spec.message);
-    line.style.color = Some("green".into());
-    line.style.italic = Some(true);
-    if actionbar {
-        let _ = player.action_bar(host, line);
-    } else {
-        let _ = player.tell(host, line);
-    }
 }
 
 #[cfg(test)]
@@ -1720,41 +1713,6 @@ mod tests {
         assert!(first_matching(&host, [(4, normal)], 27, WISE.ender).is_none());
         assert!(first_matching(&host, [(4, ender.clone())], 36, WISE.normal).is_none());
         assert!(first_matching(&host, [(26, ender)], 27, WISE.ender).is_some());
-    }
-
-    #[test]
-    fn passive_talismans_use_the_base_items_availability_for_ender_copies() {
-        struct ResetAvailability;
-        impl Drop for ResetAvailability {
-            fn drop(&mut self) {
-                crate::availability::configure(&toml::Table::new());
-            }
-        }
-        let _reset = ResetAvailability;
-        crate::availability::configure(
-            &r#"
-                [worlds."fixture:disabled_base".items]
-                FIRE_TALISMAN = false
-                ENDER_FIRE_TALISMAN = true
-                [worlds."fixture:disabled_ender".items]
-                FIRE_TALISMAN = true
-                ENDER_FIRE_TALISMAN = false
-            "#
-            .parse()
-            .unwrap(),
-        );
-        let key = format!("slimefun:{}", FIRE.research.id);
-        let learned = mod_api::Compound::from([(
-            "PlayerPersisted".into(),
-            Tag::compound([(key.as_str(), Tag::Byte(1))]),
-        )]);
-        assert!(!can_activate("fixture:disabled_base", &FIRE, &learned));
-        assert!(can_activate("fixture:disabled_ender", &FIRE, &learned));
-        assert!(!can_activate(
-            "fixture:disabled_ender",
-            &FIRE,
-            &mod_api::Compound::new()
-        ));
     }
 
     #[test]

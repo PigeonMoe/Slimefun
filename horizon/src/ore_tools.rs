@@ -15,7 +15,7 @@ use mod_api::{
 };
 
 use crate::{
-    android_machine::Position,
+    android_machine::{Position, inside_border},
     items::{FERROSILICON, GILDED_IRON, Kind, SYNTHETIC_DIAMOND, item, text},
     network_runtime,
     random::{Rolls, natural_drop_position},
@@ -356,7 +356,8 @@ fn break_member(
     silk: bool,
     amount: u32,
 ) -> bool {
-    if level.block_state(host, pos) != Some(expected)
+    if !inside_border(host, level, pos)
+        || level.block_state(host, pos) != Some(expected)
         || network_runtime::has_block_marker(host, level, pos)
         || !level.allow_device_breaking(host, player.uuid(), pos)
     {
@@ -365,6 +366,19 @@ fn break_member(
     let Some(drops) = member_drops(host, level, tool, pos, expected, silk, amount) else {
         return false;
     };
+    break_with_drops(host, player, level, pos, expected, drops)
+}
+
+// Both Vein Mining and Lumber Axe spawn their own drops. Entity spawns can
+// roll back, while an ordinary terrain write cannot. Remove the block last.
+pub(crate) fn break_with_drops(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    level: LevelRef,
+    pos: Position,
+    expected: BlockState,
+    drops: Vec<ItemStack>,
+) -> bool {
     host.transaction(|host, _| {
         for drop in drops {
             let [x, y, z] = natural_drop_position(host, level, pos);

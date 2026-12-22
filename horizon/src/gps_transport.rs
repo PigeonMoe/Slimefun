@@ -9,16 +9,18 @@ use std::{
 };
 
 use mod_api::{
-    GameMode, Hand, Host, HostTransaction, ItemPlace, ItemResource, LevelRef, MenuClickedEvent,
-    MenuClosedEvent, MenuReplace, MenuSlotPlace, ParticleKey, ParticleOptions, PlayerRef,
-    PlayerTeleportStatus, Registrar, ServerHost, SoundSource, Text,
+    GameMode, Hand, Host, HostTransaction, ItemPlace, ItemResource, ItemStack, LevelRef,
+    MenuClickedEvent, MenuClosedEvent, MenuReplace, MenuSlotPlace, ParticleKey, ParticleOptions,
+    PlayerRef, PlayerTeleportStatus, Registrar, ServerHost, SoundSource, Text,
 };
 
 use crate::{
+    elevator::on_plate,
     factory::charging_bench,
     geology::{GPS_TRANSMITTER, GPS_TRANSMITTER_3},
     gps_controls::{self, GPS_CONTROL_PANEL, VISIBLE},
     gps_waypoints::{self, Location, Waypoint},
+    guide::{Guide, Language},
     items::{
         BILLON_INGOT, COBALT_INGOT, ELECTRO_MAGNET, HEATING_COIL, Kind, LEAD_INGOT,
         REINFORCED_ALLOY_INGOT, REINFORCED_PLATE, ZINC_INGOT, item,
@@ -260,6 +262,27 @@ pub(crate) struct Transport {
     standing: Mutex<BTreeMap<(String, u128), Position>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChargeError {
+    ZeroCost,
+    Insufficient,
+}
+
+impl ChargeError {
+    fn message(self, language: Language) -> &'static str {
+        match (self, language == Language::CHINESE) {
+            (Self::ZeroCost, true) => {
+                "&c便携传送器的费用设为 0 J，暂时无法使用。请联系管理员将费用设为 1–50 J。"
+            }
+            (Self::ZeroCost, false) => {
+                "&cThe Portable Teleporter cost is set to 0 J. Ask an administrator to set it to 1–50 J to enable teleportation."
+            }
+            (Self::Insufficient, true) => "&c便携传送器电量不足，请先充电。",
+            (Self::Insufficient, false) => "&cThe Portable Teleporter needs more charge.",
+        }
+    }
+}
+
 impl Default for Transport {
     fn default() -> Self {
         Self {
@@ -284,12 +307,28 @@ impl Transport {
         self.cost.store(cost as u32, Ordering::Relaxed);
     }
 
+    fn debit_portable(&self, host: &dyn Host, stack: &ItemStack) -> Result<ItemStack, ChargeError> {
+        let cost = self.cost.load(Ordering::Relaxed);
+        // PortableTeleporter's setting accepts zero, but Rechargeable.removeItemCharge
+        // requires a positive amount before the GUI can open.
+        if cost == 0 {
+            return Err(ChargeError::ZeroCost);
+        }
+        charging_bench::discharge(host, stack, cost as f32).ok_or(ChargeError::Insufficient)
+    }
+
+    fn active(&self, uuid: u128) -> bool {
+        self.journeys.lock().unwrap().contains_key(&uuid)
+            || self.viewers.lock().unwrap().contains_key(&uuid)
+    }
+
     pub fn use_portable(
         &self,
         networks: &Mutex<Networks>,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         hand: Hand,
+        guide: &Guide,
     ) -> bool {
         let held = ItemPlace::PlayerHand {
             player: player.uuid(),
@@ -301,6 +340,11 @@ impl Transport {
         else {
             return false;
         };
+        // A second use cannot open a new teleporter while this player's
+        // menu or journey is active. Do not charge for that rejected use.
+        if self.active(player.uuid()) {
+            return true;
+        }
         if !research::can_use(host, player, &PORTABLE_RESEARCH) {
             tell(
                 host,
@@ -315,10 +359,13 @@ impl Transport {
         let Some([x, y, z]) = player.entity().block_position(host) else {
             return true;
         };
-        let cost = self.cost.load(Ordering::Relaxed);
-        let Some(replacement) = charging_bench::discharge(host, &stack, cost as f32) else {
-            tell(host, player, "The Portable Teleporter needs more charge.");
-            return true;
+        let replacement = match self.debit_portable(host, &stack) {
+            Ok(stack) => stack,
+            Err(error) => {
+                let message = error.message(guide.player_language(host, player));
+                let _ = player.tell(host, guide.prefixed_message(message));
+                return true;
+            }
         };
         let paid = host.transaction(|host, tx| {
             if held.extract(host, tx, &ItemResource::of(&stack), 1) != 1
@@ -390,9 +437,7 @@ impl Transport {
         complexity: u32,
     ) {
         let uuid = player.uuid();
-        if self.journeys.lock().unwrap().contains_key(&uuid)
-            || self.viewers.lock().unwrap().contains_key(&uuid)
-        {
+        if self.active(uuid) {
             return;
         }
         let Some(dimension) = level.dimension().id(host) else {
@@ -534,7 +579,13 @@ impl Transport {
         progress(host, player, view.level, view.source, 0);
     }
 
-    pub fn tick(&self, networks: &Mutex<Networks>, host: &mut dyn ServerHost, level: LevelRef) {
+    pub fn tick(
+        &self,
+        networks: &Mutex<Networks>,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        guide: &Guide,
+    ) {
         let Some(now) = level.game_time(host) else {
             return;
         };
@@ -566,7 +617,7 @@ impl Transport {
             else {
                 continue;
             };
-            let Some((owner, origin)) = self.activate(host, player, level, plate) else {
+            let Some((owner, origin)) = self.activate(host, player, level, plate, guide) else {
                 continue;
             };
             self.standing
@@ -629,18 +680,16 @@ impl Transport {
         player: PlayerRef,
         level: LevelRef,
         plate: Position,
+        guide: &Guide,
     ) -> Option<(u128, Position)> {
         if !matches!(
             player.game_mode(host),
             Some(GameMode::Survival | GameMode::Creative | GameMode::Adventure)
-        ) || !research::can_use(host, player, &PLATE_RESEARCH)
-        {
+        ) {
             return None;
         }
         let (kind, owner) = network_runtime::gps_device_at(host, level, plate)?;
-        if kind != GPS_ACTIVATION_DEVICE_SHARED
-            && (kind != GPS_ACTIVATION_DEVICE_PERSONAL || owner != Some(player.uuid()))
-        {
+        if !can_use_device(guide, host, player, kind, owner) {
             return None;
         }
         let [x, y, z] = plate;
@@ -742,9 +791,18 @@ fn stays_near(host: &dyn Host, player: PlayerRef, level: LevelRef, source: [f64;
             .is_some_and(|position| distance_squared(source, position) < 2.0)
 }
 
-fn on_plate(host: &dyn Host, player: PlayerRef, level: LevelRef, plate: Position) -> bool {
-    player.entity().level(host) == Some(level)
-        && player.entity().block_position(host) == Some(plate)
+fn can_use_device(
+    guide: &Guide,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    kind: Kind,
+    owner: Option<u128>,
+) -> bool {
+    // TeleporterListener checks the stepped-on item's canUse before its
+    // hasAccess. The matrix owner supplies the waypoints, not the permission.
+    (kind == GPS_ACTIVATION_DEVICE_SHARED || kind == GPS_ACTIVATION_DEVICE_PERSONAL)
+        && !guide.refuses_activation(host, player, kind.id())
+        && (kind == GPS_ACTIVATION_DEVICE_SHARED || owner == Some(player.uuid()))
 }
 
 fn pylons([x, y, z]: Position) -> impl Iterator<Item = Position> {
@@ -824,6 +882,174 @@ fn play(host: &mut dyn ServerHost, player: PlayerRef, event: &str, pitch: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item_permissions::tests::World;
+    use mod_api::prelude::PlayersHost;
+
+    #[test]
+    fn existing_teleporter_menu_or_journey_never_charges_either_hand_again() {
+        use mod_api::{Identifier, Tag, testing::FakeHost};
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse(PORTABLE_TELEPORTER.material()).unwrap()])
+            .unwrap();
+        let empty = PORTABLE_TELEPORTER.stack(&host, 1).unwrap();
+        let charged = charging_bench::fully_charge(&host, &empty).unwrap();
+        let inventory = BTreeMap::from([(0, charged.clone()), (-106, charged)]);
+        let state = host.join(11, 1);
+        state.slots = inventory.clone();
+        state.persistent_data.insert(
+            "PlayerPersisted".into(),
+            Tag::compound([("slimefun:portable_teleporter", Tag::Byte(1))]),
+        );
+        let player = host.player(11).unwrap();
+        let guide = Guide::default();
+        let transport = Transport::default();
+        let networks = Mutex::new(Networks::default());
+        let level = host.level.level();
+        let check = |host: &mut FakeHost| {
+            assert!(transport.active(11));
+            assert!(!transport.active(12));
+            for hand in [Hand::Main, Hand::Off] {
+                assert!(transport.use_portable(&networks, host, player, hand, &guide));
+                assert_eq!(host.players.get(11).unwrap().slots, inventory);
+            }
+        };
+        transport.viewers.lock().unwrap().insert(
+            11,
+            View {
+                window: 5,
+                owner: 12,
+                level,
+                dimension: "minecraft:overworld".into(),
+                source: [0.0; 3],
+                complexity: 100,
+                entries: BTreeMap::new(),
+            },
+        );
+        transport.close(&MenuClosedEvent {
+            uuid: 11,
+            window: 4,
+        });
+        check(&mut host);
+        transport.close(&MenuClosedEvent {
+            uuid: 11,
+            window: 5,
+        });
+        assert!(!transport.active(11));
+        transport.journeys.lock().unwrap().insert(
+            11,
+            Journey {
+                location: Location {
+                    dimension: "minecraft:the_nether".into(),
+                    position: [0.0; 3],
+                    rotation: [0.0; 2],
+                },
+                origin: level,
+                source: [0.0; 3],
+                progress: 50,
+                step: 10,
+                due: 100,
+                waiting: false,
+            },
+        );
+        check(&mut host);
+        transport.logout(11);
+        assert!(!transport.active(11));
+    }
+
+    #[test]
+    fn portable_teleporter_requires_positive_cost_and_preserves_the_configured_charge() {
+        use mod_api::{Identifier, Tag, testing::FakeHost};
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse(PORTABLE_TELEPORTER.material()).unwrap()])
+            .unwrap();
+        let empty = PORTABLE_TELEPORTER.stack(&host, 1).unwrap();
+        let full = charging_bench::fully_charge(&host, &empty).unwrap();
+        let transport = Transport::default();
+        let configure = |cost: i32| {
+            transport.configure(
+                &format!("[portable-teleporter]\nteleportation-cost = {cost}")
+                    .parse()
+                    .unwrap(),
+            );
+        };
+        configure(0);
+        for stack in [&empty, &full] {
+            let error = transport.debit_portable(&host, stack).unwrap_err();
+            assert_eq!(error, ChargeError::ZeroCost);
+            assert!(error.message(Language::CHINESE).contains("管理员"));
+            assert!(error.message(Language::ENGLISH).contains("1–50 J"));
+        }
+        for (cost, remaining) in [(1, 49.0_f32), (17, 33.0), (50, 0.0), (-1, 40.0), (51, 40.0)] {
+            configure(cost);
+            let paid = transport.debit_portable(&host, &full).unwrap();
+            let patch = paid.components().unwrap().as_nbt();
+            let values = patch
+                .get(&"minecraft:custom_data".into())
+                .unwrap()
+                .get("PublicBukkitValues")
+                .unwrap();
+            assert_eq!(
+                values.get("slimefun:item_charge"),
+                Some(&Tag::Float(remaining.to_bits()))
+            );
+            assert_eq!(
+                transport.debit_portable(&host, &empty),
+                Err(ChargeError::Insufficient)
+            );
+        }
+    }
+
+    #[test]
+    fn plate_permissions_are_independent_and_the_personal_owner_must_also_qualify() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let guide = Guide::default();
+        let shared = GPS_ACTIVATION_DEVICE_SHARED;
+        let personal = GPS_ACTIVATION_DEVICE_PERSONAL;
+        let restrict = |kind: Kind| {
+            guide.item_permissions.configure(
+                &format!(
+                    "[item-permissions.{}]\npermission = 'test.teleport'",
+                    kind.id()
+                )
+                .parse()
+                .unwrap(),
+            );
+        };
+        restrict(shared);
+        let mut host = World::carrying(&guide.item_permissions, &[], vec![PLATE_RESEARCH.id]);
+        let player = host.player(11).unwrap();
+        let mut allowed = |kind, owner| can_use_device(&guide, &mut host, player, kind, owner);
+        assert!(!allowed(shared, None));
+        assert!(allowed(personal, Some(11)));
+        assert!(!allowed(personal, Some(12)));
+        assert!(!allowed(personal, None));
+        restrict(personal);
+        assert!(!allowed(personal, Some(11)));
+        assert!(allowed(shared, None));
+        // A matrix or another device cannot act as a plate after a block replacement.
+        restrict(GPS_TELEPORTATION_MATRIX);
+        assert!(allowed(personal, Some(11)));
+        assert!(allowed(shared, Some(12)));
+        assert!(!allowed(GPS_TELEPORTATION_MATRIX, Some(11)));
+        assert!(!allowed(crate::elevator::ELEVATOR_PLATE, Some(11)));
+    }
+
+    #[test]
+    fn neither_teleporter_plate_works_without_the_activation_research() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let guide = Guide::default();
+        let mut host = World::carrying(&guide.item_permissions, &[], vec![]);
+        let player = host.player(11).unwrap();
+        for kind in [GPS_ACTIVATION_DEVICE_SHARED, GPS_ACTIVATION_DEVICE_PERSONAL] {
+            assert!(!can_use_device(&guide, &mut host, player, kind, Some(11)));
+        }
+    }
 
     #[test]
     fn paper_progress_uses_500_ms_steps_with_distance_and_complexity() {

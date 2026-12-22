@@ -9,7 +9,7 @@ use mod_api::{
     AttachmentCodec, AttachmentType, ComponentId, Compound, ConfigFileError, ConfigPath, Hand,
     Holder, Host, HostTransaction, ITEM_ITEMS, Identifier, ItemPlace, ItemResource, ItemStack,
     MenuClosedEvent, MenuReplace, MenuSlotPlace, PermissionLevel, PlayerRef, Registrar,
-    ResourceHandler, ServerHost, Tag, Text, Transaction,
+    ResourceHandler, ServerHost, SoundSource, Tag, Text, Transaction,
 };
 
 use crate::{
@@ -24,6 +24,8 @@ use crate::{
 };
 
 mod cooler;
+#[cfg(test)]
+mod menu_tests;
 pub(crate) mod profile_edit;
 use cooler::COOLER;
 pub(crate) use cooler::CoolerFeed;
@@ -376,6 +378,20 @@ fn open_lore() -> Tag {
     ])
 }
 
+// Paper's SlimefunBackpack class includes Coolers and restored packs, but
+// EnderBackpack only opens the player's Ender Chest.
+fn storage_backpack_id(id: &str) -> bool {
+    tier(id).is_some() || id == RESTORED_BACKPACK.id()
+}
+
+pub(crate) fn opens_menu(id: &str) -> bool {
+    id == special::ENDER_BACKPACK.id() || storage_backpack_id(id)
+}
+
+fn storage_backpack(stack: &ItemStack) -> bool {
+    item_id(stack).as_deref().is_some_and(storage_backpack_id)
+}
+
 fn allowed_contents(host: &dyn Host, stack: &ItemStack) -> bool {
     let material = stack.item().id(host);
     if material.is_empty()
@@ -386,9 +402,7 @@ fn allowed_contents(host: &dyn Host, stack: &ItemStack) -> bool {
     {
         return false;
     }
-    // Paper rejects SlimefunBackpack instances. EnderBackpack is a portable
-    // Ender Chest opener with no backpack inventory of its own.
-    item_id(stack).is_none_or(|id| tier(&id).is_none() && id != RESTORED_BACKPACK.id())
+    !storage_backpack(stack)
 }
 
 pub(crate) fn validate_imported_slot(
@@ -867,11 +881,11 @@ fn check_workbench_access(
 ) -> Result<(), String> {
     let actor = player.uuid();
     let generation = available_generation(host, actor)?;
-    for stack in slots.iter().flatten().filter(|stack| {
-        item_id(stack)
-            .as_deref()
-            .is_some_and(|id| id == RESTORED_BACKPACK.id() || tier(id).is_some())
-    }) {
+    for stack in slots
+        .iter()
+        .flatten()
+        .filter(|stack| storage_backpack(stack))
+    {
         match binding(stack) {
             Ok(Binding::Named(id)) => {
                 check_owner(host, actor, generation, id.owner, strict)?;
@@ -1653,6 +1667,7 @@ struct OpenBackpack {
 }
 
 static VIEWERS: Mutex<BTreeMap<u128, OpenBackpack>> = Mutex::new(BTreeMap::new());
+const BACKPACK_SOUND: &str = "minecraft:entity.horse.armor";
 
 #[derive(Default)]
 pub(crate) struct BackpackMenus;
@@ -1663,13 +1678,50 @@ impl BackpackMenus {
         crate::pm_profile::clear_committed_cache();
     }
 
-    pub(crate) fn closed(&self, event: &MenuClosedEvent) {
-        let mut viewers = VIEWERS.lock().unwrap();
-        if viewers
-            .get(&event.uuid)
-            .is_some_and(|open| event.window == open.window)
+    pub(crate) fn logout(&self, player: u128) {
+        VIEWERS.lock().unwrap().remove(&player);
+    }
+
+    pub(crate) fn cancel_toss(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mod_api::ItemTossEvent,
+    ) -> bool {
+        if !VIEWERS.lock().unwrap().contains_key(&event.player) {
+            return false;
+        }
+        // BackpackListener.onItemDrop protects every storage backpack during
+        // a view. Horizon already removed the stack, so only veto once the
+        // engine has agreed to give it back.
+        event
+            .item
+            .stack(host)
+            .as_ref()
+            .is_some_and(storage_backpack)
+            && event.item.return_on_cancel(host)
+    }
+
+    fn opened(&self, host: &mut dyn ServerHost, player: PlayerRef, view: OpenBackpack) {
+        VIEWERS.lock().unwrap().insert(player.uuid(), view);
+        let entity = player.entity();
+        if let (Some(level), Some(pos)) = (entity.level(host), entity.position(host)) {
+            let _ = level.play_sound(host, BACKPACK_SOUND, pos, SoundSource::Players, 1.0, 1.0);
+        }
+    }
+
+    pub(crate) fn closed(&self, host: &mut dyn ServerHost, event: &MenuClosedEvent) {
         {
+            let mut viewers = VIEWERS.lock().unwrap();
+            if !viewers
+                .get(&event.uuid)
+                .is_some_and(|open| event.window == open.window)
+            {
+                return;
+            }
             viewers.remove(&event.uuid);
+        }
+        if let Some(player) = host.player(event.uuid) {
+            let _ = player.play_sound(host, BACKPACK_SOUND, SoundSource::Players, 1.0, 1.0);
         }
     }
 
@@ -1695,23 +1747,26 @@ impl BackpackMenus {
         host: &mut dyn ServerHost,
         player: PlayerRef,
         hand: Hand,
+        stack: &ItemStack,
+        guide: &crate::guide::Guide,
     ) -> bool {
         let place = ItemPlace::PlayerHand {
             player: player.uuid(),
             hand,
         };
-        let Some(stack) = place.stack(host) else {
-            return false;
-        };
-        if special::open_ender(host, player, &stack) {
+        if special::open_ender(host, player, stack) {
             return true;
         }
-        let Some(item) = item_id(&stack) else {
+        let Some(item) = item_id(stack) else {
             return false;
         };
+        if storage_backpack_id(&item) && stack.count() != 1 {
+            guide.tell_use_message(host, player, "backpack.no-stack");
+            return true;
+        }
         let missing = "Restore this Paper backpack with /sf restore-backpack while holding it in your main hand.";
         let target = if item == RESTORED_BACKPACK.id() {
-            restored_id(host, &stack)
+            restored_id(host, stack)
                 .map_err(str::to_owned)
                 .and_then(|id| {
                     accessible_generation(host, player.uuid(), id.owner)?;
@@ -1719,7 +1774,7 @@ impl BackpackMenus {
                     Ok((id, bag.size))
                 })
         } else if let Some((_, required)) = tier(&item) {
-            backpack_item(host, &stack)
+            backpack_item(host, stack)
                 .map_err(str::to_owned)
                 .and_then(|(binding, size)| {
                     if !research::can_use(host, player, required) {
@@ -1750,11 +1805,17 @@ impl BackpackMenus {
             let generation = accessible_generation(host, player.uuid(), id.owner)?;
             {
                 let mut viewers = VIEWERS.lock().unwrap();
-                viewers.retain(|uuid, open| host.menu(*uuid, open.window).is_some());
+                // The acting player's current menu can be hidden while their
+                // inventory is swapped in. CloseFirst will close it below.
+                viewers.retain(|uuid, open| {
+                    *uuid == player.uuid() || host.menu(*uuid, open.window).is_some()
+                });
                 if viewers.iter().any(|(&uuid, open)| {
                     open.id == id && open.generation == generation && uuid != player.uuid()
                 }) {
-                    return Err("Someone else is already using this backpack.".into());
+                    drop(viewers);
+                    guide.tell_use_message(host, player, "backpack.already-open");
+                    return Ok(());
                 }
             }
             let window = host
@@ -1774,8 +1835,9 @@ impl BackpackMenus {
                 host.close_menu(player.uuid());
                 return Err("The held backpack could not be bound to its menu.".into());
             }
-            VIEWERS.lock().unwrap().insert(
-                player.uuid(),
+            self.opened(
+                host,
+                player,
                 OpenBackpack {
                     id,
                     window,

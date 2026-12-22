@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    BlockState, BlockUpdateFlags, Flow, Hand, Host, HostBlockStates, HostTransaction, ItemPlace,
-    ItemStack, LevelRef, PlayerDestroyedBlockEvent, PlayerRef, ServerHost, SoundSource, Tag, Text,
+    BlockState, BlockUpdateFlags, Flow, Hand, Host, HostBlockStates, ItemPlace, ItemStack,
+    LevelRef, PlayerDestroyedBlockEvent, PlayerRef, ServerHost, SoundSource, Tag, Text,
 };
 
 use crate::{
@@ -120,10 +120,7 @@ pub(crate) fn destroyed(host: &mut dyn ServerHost, event: &PlayerDestroyedBlockE
     let Some(level) = player.level(host) else {
         return;
     };
-    let (Some(tool), Some(air)) = (
-        LUMBER_AXE.stack(host, 1),
-        host.block_state_id("minecraft:air"),
-    ) else {
+    let Some(tool) = LUMBER_AXE.stack(host, 1) else {
         return;
     };
     // The initiating block is already removed. It still counts toward Paper's limit.
@@ -146,33 +143,8 @@ pub(crate) fn destroyed(host: &mut dyn ServerHost, event: &PlayerDestroyedBlockE
         let Ok(Some(drops)) = level.block_drops(host, pos, Some(&tool), None) else {
             continue;
         };
-        if host
-            .transaction(|host, _| {
-                if level.block_state(host, pos) != Some(old)
-                    || !level
-                        .set_block(
-                            host,
-                            pos,
-                            air,
-                            BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS,
-                        )
-                        .map_err(|_| ())?
-                {
-                    return Err(());
-                }
-                for drop in drops {
-                    let [x, y, z] = crate::random::natural_drop_position(host, level, pos);
-                    level
-                        .spawn_item(host, x, y, z, drop, 10)
-                        .map_err(|_| ())?
-                        .ok_or(())?;
-                }
-                Ok(())
-            })
-            .is_ok()
-        {
-            let _ = level.block_break_effect(host, pos, old);
-        }
+        // Protected removal already plays the block break effect.
+        crate::ore_tools::break_with_drops(host, player, level, pos, old, drops);
     }
 }
 

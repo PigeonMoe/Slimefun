@@ -184,6 +184,15 @@ impl MinerChest {
 
     // Paper's Chest.getBlockInventory() returns just the half above this miner.
     fn consume_fuel(&self, host: &mut dyn ServerHost, advanced: bool) -> Result<u32, Stopped> {
+        host.transaction(|host, tx| self.take_fuel(host, tx, advanced))
+    }
+
+    fn take_fuel(
+        &self,
+        host: &mut dyn ServerHost,
+        tx: &Transaction,
+        advanced: bool,
+    ) -> Result<u32, Stopped> {
         let (slot, resource, fuel) = self
             .slots
             .clone()
@@ -193,16 +202,42 @@ impl MinerChest {
                 fuel_value(host, &stack, advanced).map(|fuel| (slot, resource, fuel))
             })
             .ok_or(Stopped::NoFuel)?;
+        if self.handler.extract(host, tx, slot, &resource, 1) != 1 {
+            return Err(Stopped::NoFuel);
+        }
+        if advanced {
+            let bucket = Kind::Vanilla("minecraft:bucket")
+                .stack(host, 1)
+                .ok_or(Stopped::Destroyed)?;
+            // Oil and fuel buckets stack. Taking one may not free an empty slot.
+            if self.deposit(host, tx, &bucket) != 0 {
+                return Err(Stopped::Full);
+            }
+        }
+        Ok(fuel)
+    }
+
+    fn mine(
+        &self,
+        host: &mut dyn ServerHost,
+        advanced: bool,
+        fuel: u32,
+        product: &ItemStack,
+        remove: impl FnOnce(&mut dyn ServerHost) -> Result<(), Stopped>,
+    ) -> Result<u32, Stopped> {
+        // Warm-up consumes its own fuel. A refill during mining commits only when
+        // the entire drop and any returned bucket fit and the ore was removed.
         host.transaction(|host, tx| {
-            if self.handler.extract(host, tx, slot, &resource, 1) != 1 {
-                return Err(Stopped::NoFuel);
+            let available = if fuel == 0 {
+                self.take_fuel(host, tx, advanced)?
+            } else {
+                fuel
+            };
+            if self.deposit(host, tx, product) != 0 {
+                return Err(Stopped::Full);
             }
-            if advanced
-                && let Some(bucket) = Kind::Vanilla("minecraft:bucket").stack(host, 1)
-            {
-                let _ = self.deposit(host, tx, &bucket);
-            }
-            Ok(fuel)
+            remove(host)?;
+            Ok(available - 1)
         })
     }
 
@@ -493,29 +528,22 @@ impl Job {
             .block_state(host, piston)
             .ok_or(Stopped::Destroyed)?;
         let name = state.block().id(host);
-        if name == "minecraft:moving_piston" {
-            return clear_piston_head(host, self.level, above);
-        }
-        if name != "minecraft:piston" {
+        let moving = name == "minecraft:moving_piston";
+        if !moving && name != "minecraft:piston" {
             return Err(Stopped::Destroyed);
         }
-        let top = self
-            .level
-            .block_state(host, above)
-            .ok_or(Stopped::PistonBlocked)?;
-        if !is_air(&top.block().id(host)) && top.block().id(host) != "minecraft:piston_head" {
-            return Err(Stopped::PistonBlocked);
-        }
         let metadata = host.block_states();
-        if state
-            .property(&metadata, "facing")
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some("up")
-        {
+        if state.property(&metadata, "facing").ok().flatten() != Some("up") {
             return Err(Stopped::PistonDirection);
         }
+        if moving {
+            if state.property(&metadata, "type").ok().flatten() != Some("normal") {
+                return Err(Stopped::Destroyed);
+            }
+            return clear_piston_head(host, self.level, above);
+        }
+        // Validate before changing the base and again after its block callbacks.
+        piston_head_at(host, self.level, above)?;
         let next = state
             .with(
                 &metadata,
@@ -528,13 +556,15 @@ impl Job {
             .set_block(host, piston, next, flags)
             .map_err(|_| Stopped::Destroyed)?;
         if extended {
-            let head = default_state(host, "minecraft:piston_head")
-                .ok_or(Stopped::Destroyed)?
-                .with(&host.block_states(), "facing", "up")
-                .map_err(|_| Stopped::Destroyed)?;
-            self.level
-                .set_block(host, above, head, flags)
-                .map_err(|_| Stopped::PistonBlocked)?;
+            if !piston_head_at(host, self.level, above)? {
+                let head = default_state(host, "minecraft:piston_head")
+                    .ok_or(Stopped::Destroyed)?
+                    .with(&host.block_states(), "facing", "up")
+                    .map_err(|_| Stopped::Destroyed)?;
+                if self.level.set_block(host, above, head, flags) != Ok(true) {
+                    return Err(Stopped::PistonBlocked);
+                }
+            }
         } else {
             clear_piston_head(host, self.level, above)?;
         }
@@ -580,6 +610,9 @@ impl Job {
             let Some((material, base, range)) = ore(&name, self.advanced, rules) else {
                 continue;
             };
+            if crate::network_runtime::has_block_marker(host, self.level, pos) {
+                continue;
+            }
             let count = base
                 + if range > 1 {
                     rolls
@@ -588,20 +621,14 @@ impl Job {
                 } else {
                     0
                 };
-            if crate::network_runtime::has_block_marker(host, self.level, pos) {
-                continue;
-            }
             let id = Identifier::parse(material).map_err(|_| Stopped::Destroyed)?;
             let key = host.item_key(&id).ok_or(Stopped::Destroyed)?;
             let product = ItemStack::new(key, count).ok_or(Stopped::Destroyed)?;
-            if self.fuel == 0 {
-                self.refuel(host)?;
-            }
             let chest = MinerChest::at(host, self.level, add(self.origin, UP))?;
             let air = default_state(host, "minecraft:air").ok_or(Stopped::Destroyed)?;
-            host.transaction(|host, tx| {
-                if chest.deposit(host, tx, &product) != 0 {
-                    return Err(Stopped::Full);
+            self.fuel = chest.mine(host, self.advanced, self.fuel, &product, |host| {
+                if !self.level.allow_device_breaking(host, self.owner, pos) {
+                    return Err(Stopped::Denied);
                 }
                 if self.level.block_state(host, pos) != Some(state)
                     || self.level.set_block(
@@ -624,7 +651,6 @@ impl Job {
                 0.2,
                 1.0,
             );
-            self.fuel -= 1;
             self.mined += 1;
             return Ok(true);
         }
@@ -665,6 +691,9 @@ pub(crate) fn fuel_value(host: &dyn Host, stack: &ItemStack, advanced: bool) -> 
         ]
         .into_iter()
         .find_map(|(kind, value)| kind.matches(host, stack).then_some(value))
+    } else if stack.components().is_some() || stack.damage_component().is_some() {
+        // Basic MachineFuel entries are plain vanilla items, including the logs tag.
+        None
     } else {
         match name.as_str() {
             "minecraft:coal" | "minecraft:charcoal" | "minecraft:blaze_rod" => Some(4),
@@ -711,10 +740,27 @@ fn ore(name: &str, advanced: bool, rules: Rules) -> Option<(&str, u32, u32)> {
 fn add(a: Pos, b: Pos) -> Pos {
     std::array::from_fn(|i| a[i] + b[i])
 }
-fn is_air(id: &str) -> bool {
-    matches!(
-        id,
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+// A moving_piston above the base can carry another block and its inventory.
+// Only a stationary head that belongs to a normal, upward piston may be cleared.
+fn piston_head_present(
+    id: &str,
+    facing: Option<&str>,
+    kind: Option<&str>,
+) -> Result<bool, Stopped> {
+    match (id, facing, kind) {
+        ("minecraft:air" | "minecraft:cave_air" | "minecraft:void_air", _, _) => Ok(false),
+        ("minecraft:piston_head", Some("up"), Some("normal")) => Ok(true),
+        _ => Err(Stopped::PistonBlocked),
+    }
+}
+
+fn piston_head_at(host: &dyn Host, level: LevelRef, pos: Pos) -> Result<bool, Stopped> {
+    let top = level.block_state(host, pos).ok_or(Stopped::PistonBlocked)?;
+    let metadata = host.block_states();
+    piston_head_present(
+        &top.block().id(host),
+        top.property(&metadata, "facing").ok().flatten(),
+        top.property(&metadata, "type").ok().flatten(),
     )
 }
 fn is_block(host: &dyn Host, level: LevelRef, pos: Pos, id: &str) -> bool {
@@ -726,16 +772,16 @@ fn default_state(host: &dyn Host, id: &str) -> Option<BlockState> {
     host.block_state_default(host.block_key(id)?)
 }
 fn clear_piston_head(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Result<(), Stopped> {
+    if !piston_head_at(host, level, pos)? {
+        return Ok(());
+    }
     let air = default_state(host, "minecraft:air").ok_or(Stopped::Destroyed)?;
-    level
-        .set_block(
-            host,
-            pos,
-            air,
-            BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS,
-        )
-        .map_err(|_| Stopped::Destroyed)?;
-    Ok(())
+    let flags = BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS;
+    if level.set_block(host, pos, air, flags) == Ok(true) {
+        Ok(())
+    } else {
+        Err(Stopped::PistonBlocked)
+    }
 }
 
 pub(crate) fn recipe_description(id: &str) -> Option<String> {
@@ -903,6 +949,182 @@ mod tests {
                 assert!(stored[partner_slot + 1].is_none(), "a full local half cannot overflow into its partner");
             }
         }
+    }
+
+    #[test]
+    fn miner_piston_animation_clears_only_an_upward_normal_head() {
+        for air in ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"] {
+            assert_eq!(piston_head_present(air, None, None), Ok(false));
+        }
+        let head = "minecraft:piston_head";
+        let up = Some("up");
+        let normal = Some("normal");
+        assert_eq!(piston_head_present(head, up, normal), Ok(true));
+        for (id, facing, kind) in [
+            ("minecraft:chest", Some("east"), Some("single")),
+            ("minecraft:barrel", up, None),
+            ("minecraft:stone", None, None),
+            ("minecraft:moving_piston", up, normal),
+            (head, Some("north"), normal),
+            (head, Some("down"), normal),
+            (head, up, Some("sticky")),
+            (head, None, normal),
+            (head, up, None),
+        ] {
+            assert_eq!(
+                piston_head_present(id, facing, kind),
+                Err(Stopped::PistonBlocked),
+                "{id} facing={facing:?} type={kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn advanced_refills_never_lose_a_bucket_or_spend_fuel_on_a_failed_break() {
+        use mod_api::{
+            __private::{ModPhase, PhaseOwner},
+            testing::FakeHost,
+        };
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let pos = [0, 65, 0];
+        let bucket = Kind::Vanilla("minecraft:bucket");
+        let ore = Kind::Vanilla("minecraft:iron_ore");
+        let dirt = Kind::Vanilla("minecraft:dirt");
+        host.registries
+            .resolve_items(
+                [BUCKET_OF_OIL, bucket, ore, dirt]
+                    .map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let fuel = BUCKET_OF_OIL.stack(&host, 2).unwrap();
+        let filler = dirt.stack(&host, 64).unwrap();
+        let product = ore.stack(&host, 1).unwrap();
+        let stored = &mut host
+            .level
+            .block_entity(pos)
+            .with_items(27)
+            .items
+            .as_mut()
+            .unwrap()
+            .slots;
+        stored.fill(Some(filler.clone()));
+        stored[2] = Some(fuel.clone());
+        let chest = MinerChest {
+            level,
+            pos,
+            handler: level.capability(&mut host, &ITEMS, pos, None).unwrap(),
+            slots: 0..27,
+        };
+        let snapshot = |host: &FakeHost| {
+            host.level
+                .block_entity_at(pos)
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap()
+                .slots
+                .clone()
+        };
+        let before = snapshot(&host);
+        assert_eq!(chest.consume_fuel(&mut host, true), Err(Stopped::Full));
+        assert_eq!(snapshot(&host), before);
+
+        // The empty bucket now fits, but there is no room for the mined ore.
+        let one_bucket = bucket.stack(&host, 1);
+        host.level.block_entity(pos).items.as_mut().unwrap().slots[5] = one_bucket;
+        let before = snapshot(&host);
+        assert_eq!(
+            chest.mine(&mut host, true, 0, &product, |_| panic!("full chest")),
+            Err(Stopped::Full)
+        );
+        assert_eq!(snapshot(&host), before);
+        host.level.block_entity(pos).items.as_mut().unwrap().slots[8] = None;
+        let before = snapshot(&host);
+        for error in [Stopped::Denied, Stopped::Destroyed] {
+            assert_eq!(
+                chest.mine(&mut host, true, 0, &product, |_| Err(error)),
+                Err(error)
+            );
+            assert_eq!(snapshot(&host), before);
+        }
+        assert_eq!(
+            chest.mine(&mut host, true, 0, &product, |_| Ok(())),
+            Ok(127)
+        );
+        let mut expected = before;
+        expected[2] = BUCKET_OF_OIL.stack(&host, 1);
+        expected[5] = bucket.stack(&host, 2);
+        expected[8] = Some(product);
+        assert_eq!(snapshot(&host), expected);
+
+        // The last fuel frees its own slot even if every other slot is full.
+        host.level.block_entity(pos).items.as_mut().unwrap().slots[5] = Some(filler);
+        assert_eq!(chest.consume_fuel(&mut host, true), Ok(128));
+        assert_eq!(snapshot(&host)[2], bucket.stack(&host, 1));
+    }
+
+    #[test]
+    fn basic_refills_skip_custom_fuel_and_roll_back_partial_ore_deposits() {
+        use mod_api::{
+            __private::{ModPhase, PhaseOwner},
+            Compound, Tag,
+            testing::FakeHost,
+        };
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let pos = [2, 65, 0];
+        let coal = Kind::Vanilla("minecraft:coal");
+        let lapis = Kind::Vanilla("minecraft:lapis_lazuli");
+        host.registries
+            .resolve_items([coal, lapis].map(|kind| Identifier::parse(kind.material()).unwrap()))
+            .unwrap();
+        let mut named = coal.stack(&host, 1).unwrap();
+        named
+            .apply_components(&Compound::from([(
+                "minecraft:custom_name".into(),
+                Tag::String("Keepsake".into()),
+            )]))
+            .unwrap();
+        let product = lapis.stack(&host, 4).unwrap();
+        let mut expected = vec![lapis.stack(&host, 64); 27];
+        expected[0] = Some(named);
+        expected[1] = coal.stack(&host, 2);
+        expected[2] = lapis.stack(&host, 63);
+        host.level
+            .block_entity(pos)
+            .with_items(27)
+            .items
+            .as_mut()
+            .unwrap()
+            .slots = expected.clone();
+        let chest = MinerChest {
+            level,
+            pos,
+            handler: level.capability(&mut host, &ITEMS, pos, None).unwrap(),
+            slots: 0..27,
+        };
+        assert_eq!(
+            chest.mine(&mut host, false, 0, &product, |_| panic!("partial deposit")),
+            Err(Stopped::Full)
+        );
+        let stored = &mut host.level.block_entity(pos).items.as_mut().unwrap().slots;
+        assert_eq!(*stored, expected);
+        stored[3] = None;
+        assert_eq!(chest.mine(&mut host, false, 0, &product, |_| Ok(())), Ok(7));
+        expected[1] = coal.stack(&host, 1);
+        expected[2] = lapis.stack(&host, 64);
+        expected[3] = lapis.stack(&host, 3);
+        assert_eq!(
+            host.level.block_entity(pos).items.as_ref().unwrap().slots,
+            expected
+        );
     }
 
     #[test]

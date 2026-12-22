@@ -95,7 +95,7 @@ pub(super) const LAVA: Talisman = Talisman {
     ender: ENDER_LAVA_TALISMAN,
     research: &LAVA_RESEARCH,
     chance: 100,
-    message: "Your Talisman saved you from burning to death",
+    message_key: "talisman.lava",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it will",
@@ -109,7 +109,7 @@ pub(super) const WATER: Talisman = Talisman {
     ender: ENDER_WATER_TALISMAN,
     research: &WATER_RESEARCH,
     chance: 100,
-    message: "Your Talisman saved you from drowning",
+    message_key: "talisman.water",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it will",

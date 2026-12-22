@@ -2,7 +2,7 @@
 
 use mod_api::{ActiveEffect, HostTransaction, PlayerEntityDamagePreEvent, ServerHost};
 
-use super::{COMMON_TALISMAN, LUMP_3, Talisman, Talismans, chance, infused, notify, recipe};
+use super::{COMMON_TALISMAN, LUMP_3, Talisman, Talismans, chance, infused, recipe};
 use crate::{
     items::{GILDED_IRON, REINFORCED_ALLOY_INGOT, item},
     random::Rolls,
@@ -95,7 +95,7 @@ pub(super) const WARRIOR: Talisman = Talisman {
     ender: ENDER_WARRIOR_TALISMAN,
     research: &WARRIOR_RESEARCH,
     chance: 100,
-    message: "Your Talisman has improved your Strength for a While",
+    message_key: "talisman.warrior",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it gives",
@@ -108,7 +108,7 @@ pub(super) const KNIGHT: Talisman = Talisman {
     ender: ENDER_KNIGHT_TALISMAN,
     research: &KNIGHT_RESEARCH,
     chance: 30,
-    message: "Your Talisman gave you 5 Seconds of Regeneration",
+    message_key: "talisman.knight",
     lore: &[
         "While you have this Talisman",
         "in your Inventory it gives",
@@ -177,8 +177,7 @@ pub(crate) fn react(
             living.add_effect(host, &effect).then_some(()).ok_or(())
         });
         if granted.is_ok() {
-            let actionbar = talismans.rules.lock().unwrap().actionbar;
-            notify(host, player, talisman, actionbar);
+            talismans.notify(host, player, talisman);
             canceled = true;
         }
     }

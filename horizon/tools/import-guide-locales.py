@@ -71,6 +71,9 @@ def main():
             command_pack["fortune-cookie"] = fortunes
         command_pack["actionbar.radiation"] = messages.get("actionbar", {}).get("radiation")
         command_pack["brewing_stand.not-working"] = messages.get("brewing_stand", {}).get("not-working")
+        for key in ("no-stack", "already-open"):
+            command_pack[f"backpack.{key}"] = messages.get("backpack", {}).get(key)
+        command_pack["anvil.not-working"] = messages.get("anvil", {}).get("not-working")
         command_pack["cauldron.no-discoloring"] = messages.get("cauldron", {}).get("no-discoloring")
         gps = messages.get("gps", {})
         command_pack["gps.deathpoint"] = gps.get("deathpoint")
@@ -79,6 +82,8 @@ def main():
         command_pack["research.reset"] = commands.get("research", {}).get("reset")
         command_pack["villagers.no-trading"] = messages.get("villagers", {}).get("no-trading")
         for item, keys_to_import in [
+            ("talisman", ("anvil", "miner", "farmer", "hunter", "lava", "water", "angel", "fire",
+                          "magician", "traveller", "warrior", "knight", "whirlwind", "wizard", "caveman", "wise")),
             ("tape-measure", ("no-anchor", "wrong-world", "distance", "anchor-set")),
             ("pickaxe-of-the-seeker", ("no-ores",)),
             ("auto-crafting", ("recipe-set", "recipe-removed", "temporarily-disabled",

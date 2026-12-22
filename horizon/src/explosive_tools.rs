@@ -217,31 +217,32 @@ impl ExplosiveTools {
 
         let rules = self.rules.lock().unwrap()[tool.index()];
         let positions = neighbors(event.pos);
+        let allowed = |host: &dyn ServerHost, pos| {
+            inside_border(host, level, pos) && level.allow_device_breaking(host, player.uuid(), pos)
+        };
+        let included = |host: &dyn ServerHost, pos| {
+            level
+                .block_state(host, pos)
+                .is_some_and(|state| tool.includes(host, state))
+        };
         let positions = if rules.call_explosion_event {
             // Paper announces the original list before checking each position's normal
             // permissions. A removed position cannot be restored by the tool.
-            let mut positions = level
+            let positions = level
                 .filter_block_explosion(host, event.pos, &positions)
                 .unwrap_or_default();
-            positions.retain(|&pos| {
+            filter_targets(host, positions, allowed, |host, pos| {
                 !crate::inventory_destruction::break_without_shell(host, level, pos)
                     && !crate::ancient_altar::break_marked_device(host, level, pos)
                     && !crate::factory::break_marked_machine(host, level, pos)
-            });
-            positions
+                    && included(host, pos)
+            })
         } else {
             positions
+                .into_iter()
+                .filter(|&pos| included(host, pos) && allowed(host, pos))
+                .collect()
         };
-        let positions: Vec<_> = positions
-            .into_iter()
-            .filter(|&pos| {
-                level
-                    .block_state(host, pos)
-                    .is_some_and(|state| tool.includes(host, state))
-                    && inside_border(host, level, pos)
-                    && level.allow_device_breaking(host, player.uuid(), pos)
-            })
-            .collect();
         let Some(approved) =
             edit_additional_blocks(host, level, player, event.pos, tool, &stack, &positions)
         else {
@@ -279,6 +280,18 @@ impl ExplosiveTools {
         }
         Flow::Continue
     }
+}
+
+// The synthetic blast has no player. Even a machine consumed by the blast
+// listener must pass the player's break check before its inventory is touched.
+fn filter_targets(
+    host: &mut dyn ServerHost,
+    mut positions: Vec<Position>,
+    allowed: impl Fn(&dyn ServerHost, Position) -> bool,
+    mut process: impl FnMut(&mut dyn ServerHost, Position) -> bool,
+) -> Vec<Position> {
+    positions.retain(|&pos| allowed(host, pos) && process(host, pos));
+    positions
 }
 
 fn edit_additional_blocks(
@@ -389,6 +402,27 @@ fn shovel_material(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blast_never_processes_a_protected_machine_or_off_border_position() {
+        let mut host = mod_api::testing::FakeHost::new();
+        let protected = [0, 63, 0];
+        let machine = [1, 63, 0];
+        let stone = [2, 63, 0];
+        let outside = [3, 63, 0];
+        let mut touched = Vec::new();
+        let targets = filter_targets(
+            &mut host,
+            vec![protected, machine, stone, outside],
+            |_, pos| pos != protected && pos != outside,
+            |_, pos| {
+                touched.push(pos);
+                pos == stone
+            },
+        );
+        assert_eq!(touched, [machine, stone]);
+        assert_eq!(targets, [stone]);
+    }
 
     #[test]
     fn surrounding_positions_follow_paper_order_and_never_include_the_root() {

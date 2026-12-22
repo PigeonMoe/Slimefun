@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{Host, HostTransaction, ItemStack, PlayerRef, ServerHost, Tag, TaskId};
 
-use super::{COMMON_TALISMAN, LUMP_3, Talisman, Talismans, infused, notify, recipe};
+use super::{COMMON_TALISMAN, LUMP_3, Talisman, Talismans, infused, recipe};
 use crate::{
     hologram_projector::colored_lore,
     items::{Kind, item},
@@ -60,7 +60,7 @@ const TALISMAN: Talisman = Talisman {
     ender: ENDER_ANVIL_TALISMAN,
     research: &RESEARCH,
     chance: 100,
-    message: "Your Talisman saved your tool from breaking",
+    message_key: "talisman.anvil",
     lore: &[],
 };
 
@@ -143,8 +143,7 @@ impl Repairs {
             self.0.lock().unwrap().insert(id, repair);
         }
         if approved {
-            let actionbar = talismans.rules.lock().unwrap().actionbar;
-            notify(host, player, &TALISMAN, actionbar);
+            talismans.notify(host, player, &TALISMAN);
         }
     }
 
@@ -224,7 +223,10 @@ mod tests {
         online: bool,
         selected: usize,
         scheduled: Vec<u32>,
-        messages: usize,
+        actionbars: Vec<String>,
+        chat: Vec<String>,
+        language: Option<&'static str>,
+        dimension: Option<&'static str>,
         activation_edit: Option<Option<String>>,
         activations: Vec<(Value, Value)>,
     }
@@ -288,7 +290,16 @@ mod tests {
 
     impl PlayersBackend for AnvilHost {
         fn player_dimension(&self, _: PlayerRef) -> Option<Identifier> {
-            Identifier::parse("minecraft:overworld").ok()
+            Identifier::parse(self.dimension.unwrap_or("minecraft:overworld")).ok()
+        }
+
+        fn player_client_language(&self, _: PlayerRef) -> Option<String> {
+            Some("en_us".into())
+        }
+
+        fn player_paper_persistent_value(&self, _: PlayerRef, key: &Identifier) -> Option<Tag> {
+            assert_eq!(key.to_string(), "slimefun:language");
+            self.language.map(|code| Tag::String(code.into()))
         }
 
         fn player_selected_slot(&self, _: PlayerRef) -> Option<usize> {
@@ -336,8 +347,17 @@ mod tests {
             Ok(())
         }
 
-        fn player_action_bar(&mut self, _: PlayerRef, _: Text) -> Result<bool, TextFormError> {
-            self.messages += 1;
+        fn player_tell(&mut self, _: PlayerRef, message: Text) -> Result<bool, TextFormError> {
+            self.chat.push(message.plain());
+            Ok(true)
+        }
+
+        fn player_action_bar(
+            &mut self,
+            _: PlayerRef,
+            message: Text,
+        ) -> Result<bool, TextFormError> {
+            self.actionbars.push(message.plain());
             Ok(true)
         }
     }
@@ -437,7 +457,7 @@ mod tests {
         assert_eq!(host.scheduled, [1]);
         assert_eq!(host.slots[&0].count(), 1);
         assert_eq!(host.ender[&0], ender);
-        assert_eq!(host.messages, 1);
+        assert_eq!(host.actionbars.len(), 1);
 
         host.selected = 2;
         host.slots.insert(4, ender.clone());
@@ -453,6 +473,96 @@ mod tests {
         host.slots.remove(&4);
         repairs.due(&mut host, "slimefun", TASK);
         assert!(!host.slots.contains_key(&4));
+    }
+
+    #[test]
+    fn repairs_share_the_players_language_and_only_chat_has_a_prefix() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = crate::Slimefun::default();
+        plugin.guide.configure_languages(Some(
+            &toml::from_str("language = 'en'\nauto-detect-language = true\nchat-prefix = '[SF] '")
+                .unwrap(),
+        ));
+        for (kind, actionbar) in [(ANVIL_TALISMAN, true), (ENDER_ANVIL_TALISMAN, false)] {
+            let (mut host, snapshot) = fixture();
+            host.language = Some("zh-CN");
+            let item = kind.stack(&host, 2).unwrap();
+            if actionbar {
+                host.slots.insert(0, item);
+            } else {
+                host.ender.insert(0, item);
+            }
+            plugin.talismans.configure(
+                &format!("[talismans]\nuse-actionbar = {actionbar}")
+                    .parse()
+                    .unwrap(),
+            );
+            plugin
+                .anvil_repairs
+                .broke(&mut host, &plugin.talismans, PLAYER, 4, &snapshot);
+            let expected = "你的护身符使你的工具免于损坏";
+            if actionbar {
+                assert_eq!(host.actionbars, [expected]);
+                assert!(host.chat.is_empty());
+                assert_eq!(host.slots[&0].count(), 1);
+            } else {
+                assert_eq!(host.chat, [format!("[SF] {expected}")]);
+                assert!(host.actionbars.is_empty());
+                assert_eq!(host.ender[&0].count(), 1);
+            }
+            assert_eq!(host.activations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn passive_talismans_use_the_base_items_availability_in_the_players_current_world() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        crate::availability::configure(
+            &r#"
+                [worlds."fixture:disabled_base".items]
+                ANVIL_TALISMAN = false
+                ENDER_ANVIL_TALISMAN = true
+                [worlds."fixture:disabled_ender".items]
+                ANVIL_TALISMAN = true
+                ENDER_ANVIL_TALISMAN = false
+            "#
+            .parse()
+            .unwrap(),
+        );
+        let (mut host, snapshot) = fixture();
+        let plugin = crate::Slimefun::default();
+        host.ender
+            .insert(3, ENDER_ANVIL_TALISMAN.stack(&host, 2).unwrap());
+        let repair = |host: &mut AnvilHost| {
+            plugin
+                .anvil_repairs
+                .broke(host, &plugin.talismans, PLAYER, 4, &snapshot);
+        };
+        host.dimension = Some("fixture:disabled_base");
+        repair(&mut host);
+        assert!(host.activations.is_empty());
+        assert!(host.scheduled.is_empty());
+        assert_eq!(host.ender[&3].count(), 2);
+        assert_eq!(host.chat.len(), 1);
+        assert!(host.actionbars.is_empty());
+        host.dimension = Some("fixture:disabled_ender");
+        host.learned = false;
+        repair(&mut host);
+        assert_eq!(host.ender[&3].count(), 2);
+        assert_eq!(host.chat.len(), 2);
+        assert!(host.activations.is_empty());
+        host.learned = true;
+        repair(&mut host);
+        assert_eq!(host.ender[&3].count(), 1);
+        assert_eq!(host.chat.len(), 2);
+        assert_eq!(host.actionbars.len(), 1);
+        assert_eq!(host.activations.len(), 1);
+        assert_eq!(host.scheduled, [1]);
     }
 
     #[test]
@@ -484,6 +594,8 @@ mod tests {
             repair(&mut host);
             assert!(host.scheduled.is_empty());
             assert!(host.activations.is_empty());
+            assert_eq!(host.chat.len(), 1);
+            assert!(host.chat[0].contains("permission"));
             let held = |host: &AnvilHost| {
                 if slot == 0 {
                     host.slots[&slot].clone()
@@ -528,7 +640,7 @@ mod tests {
         repairs.broke(&mut host, &talismans, PLAYER, 38, &snapshot);
         assert!(host.scheduled.is_empty());
         assert_eq!(host.ender[&1].count(), 2);
-        assert_eq!(host.messages, 0);
+        assert_eq!(host.actionbars.len(), 0);
 
         host.refuse_task = false;
         repairs.broke(&mut host, &talismans, PLAYER, 38, &snapshot);
@@ -581,7 +693,7 @@ mod tests {
             host.activation_edit = Some(response);
             repairs.broke(&mut host, &talismans, PLAYER, 4, &snapshot);
             assert_eq!(host.ender[&1].count(), 2);
-            assert_eq!(host.messages, notices);
+            assert_eq!(host.actionbars.len(), notices);
             assert_eq!(host.scheduled, [1]);
             let [(context, proposal)] = host.activations.as_slice() else {
                 panic!("expected one activation");

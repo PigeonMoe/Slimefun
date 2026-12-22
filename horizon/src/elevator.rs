@@ -11,6 +11,7 @@ use mod_api::{
 };
 
 use crate::{
+    guide::Guide,
     hologram_projector::{colored_label, colored_lore},
     items::{ALUMINUM_BRONZE_INGOT, ELECTRIC_MOTOR, Kind, item},
     network_runtime,
@@ -136,7 +137,14 @@ impl Elevators {
             .or_insert(pos);
     }
 
-    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef) {
+    fn should_open(&self, guide: &Guide, host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+        // Paper checks canUse in TeleporterListener before openInterface
+        // consumes the one-shot suppression for an arriving player.
+        !guide.refuses_activation(host, player, ELEVATOR_PLATE.id())
+            && !self.0.lock().unwrap().arrived.remove(&player.uuid())
+    }
+
+    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef, guide: &Guide) {
         let Some(dimension) = level.dimension().id(host) else {
             return;
         };
@@ -155,11 +163,9 @@ impl Elevators {
                 continue;
             };
             let anchor = Anchor { level, pos };
-            if network_runtime::elevator_floor(host, level, pos).is_none() || !can_use(host, player)
+            if network_runtime::elevator_floor(host, level, pos).is_none()
+                || !self.should_open(guide, host, player)
             {
-                continue;
-            }
-            if self.0.lock().unwrap().arrived.remove(&uuid) {
                 continue;
             }
             let floors = floors(host, anchor);
@@ -512,15 +518,21 @@ fn icon(
     Some(item)
 }
 
-fn on_plate(host: &dyn Host, player: PlayerRef, level: LevelRef, pos: Position) -> bool {
+pub(crate) fn on_plate(host: &dyn Host, player: PlayerRef, level: LevelRef, pos: Position) -> bool {
     if player.entity().level(host) != Some(level)
         || player.game_mode(host) == Some(GameMode::Spectator)
     {
         return false;
     }
-    let Some([min, max]) = player.entity().bounding_box(host) else {
-        return false;
-    };
+    player
+        .entity()
+        .bounding_box(host)
+        .is_some_and(|bounds| touches_plate(bounds, pos))
+}
+
+// Horizon's plate_signal_strength tests the player's bounding box. Its
+// center can be over the neighboring block or above the actual sensor.
+fn touches_plate([min, max]: [[f64; 3]; 2], pos: Position) -> bool {
     let [x, y, z] = pos.map(f64::from);
     let plate_min = [x + 0.0625, y, z + 0.0625];
     let plate_max = [x + 0.9375, y + 0.25, z + 0.9375];
@@ -563,9 +575,44 @@ pub(crate) fn decorate(id: &str, components: &mut Compound) {
 
 #[cfg(test)]
 mod tests {
-    use mod_api::{Identifier, testing::FakeHost};
+    use crate::item_permissions::tests::World;
+    use mod_api::{Identifier, prelude::PlayersHost, testing::FakeHost};
 
     use super::*;
+
+    #[test]
+    fn elevator_checks_permission_before_consuming_the_arrival_suppression() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let guide = Guide::default();
+        guide.item_permissions.configure(
+            &"[item-permissions.ELEVATOR_PLATE]\npermission = 'test.elevator'"
+                .parse()
+                .unwrap(),
+        );
+        let mut host = World::carrying(&guide.item_permissions, &[], vec![RESEARCH.id]);
+        let player = host.player(11).unwrap();
+        let elevators = Elevators::default();
+        assert!(!elevators.should_open(&guide, &mut host, player));
+        elevators.0.lock().unwrap().arrived.insert(11);
+        assert!(!elevators.should_open(&guide, &mut host, player));
+        guide.item_permissions.configure(&toml::Table::new());
+        assert!(!elevators.should_open(&guide, &mut host, player));
+        assert!(elevators.should_open(&guide, &mut host, player));
+    }
+
+    #[test]
+    fn gps_and_elevator_plates_detect_body_overlap_but_not_a_jump_above_the_sensor() {
+        let pos = [-2, 64, 3];
+        // The player's center is on x = -2.1 in block -3, but a foot is on the plate.
+        assert!(touches_plate([[-2.4, 64.0, 3.2], [-1.8, 65.8, 3.8]], pos));
+        assert!(!touches_plate([[-2.6, 64.0, 3.2], [-2.0, 65.8, 3.8]], pos));
+        assert!(!touches_plate(
+            [[-1.8, 64.25, 3.2], [-1.2, 66.05, 3.8]],
+            pos
+        ));
+        assert!(touches_plate([[-1.8, 64.24, 3.2], [-1.2, 66.04, 3.8]], pos));
+    }
 
     #[test]
     fn the_lowest_floor_is_zero_and_the_selector_shows_the_highest_floor_first() {
