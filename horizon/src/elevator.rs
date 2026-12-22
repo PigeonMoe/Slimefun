@@ -11,7 +11,7 @@ use mod_api::{
 };
 
 use crate::{
-    guide::Guide,
+    guide::{ChatInput, Guide, Language},
     hologram_projector::{colored_label, colored_lore},
     items::{ALUMINUM_BRONZE_INGOT, ELECTRIC_MOTOR, Kind, item},
     network_runtime,
@@ -64,16 +64,15 @@ pub(crate) struct Elevators(Mutex<State>);
 struct State {
     activations: BTreeMap<(String, u128), Position>,
     viewers: BTreeMap<u128, View>,
-    naming: BTreeMap<u128, Anchor>,
     journeys: BTreeMap<TaskId, Journey>,
     ready: Vec<Journey>,
     arrived: BTreeSet<u128>,
 }
 
 #[derive(Clone, Copy)]
-struct Anchor {
-    level: LevelRef,
-    pos: Position,
+pub(crate) struct Anchor {
+    pub(crate) level: LevelRef,
+    pub(crate) pos: Position,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -170,15 +169,22 @@ impl Elevators {
             }
             let floors = floors(host, anchor);
             if floors.len() < 2 {
-                let _ = player.tell(host, colored_label("&4No destinations found"));
+                guide.tell_use_message(host, player, "machines.ELEVATOR.no-destinations");
             } else {
-                self.open(host, player, anchor, Menu::Selector { floors, page: 1 });
+                self.open(
+                    guide,
+                    host,
+                    player,
+                    anchor,
+                    Menu::Selector { floors, page: 1 },
+                );
             }
         }
     }
 
     pub(crate) fn editor(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         level: LevelRef,
@@ -187,16 +193,27 @@ impl Elevators {
         let Some((owner, _)) = network_runtime::elevator_floor(host, level, pos) else {
             return false;
         };
+        if guide.refuses_activation(host, player, ELEVATOR_PLATE.id()) {
+            return true;
+        }
         if owner != player.uuid() {
             return false;
         }
         if can_use(host, player) {
-            self.open(host, player, Anchor { level, pos }, Menu::Editor);
+            self.open(guide, host, player, Anchor { level, pos }, Menu::Editor);
         }
         true
     }
 
-    fn open(&self, host: &mut dyn ServerHost, player: PlayerRef, anchor: Anchor, menu: Menu) {
+    fn open(
+        &self,
+        guide: &Guide,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        anchor: Anchor,
+        menu: Menu,
+    ) {
+        let language = guide.player_language(host, player);
         let (rows, title, items) = match &menu {
             Menu::Editor => {
                 let Some(name) = anchor.owned_name(host, player) else {
@@ -209,12 +226,16 @@ impl Elevators {
                     "&7Floor Name &e(Click to edit)",
                     &[String::new(), format!("&f{name}")],
                 );
-                (1, Text::literal("Configure this elevator"), items)
+                (
+                    1,
+                    colored_label(language.command_message("machines.ELEVATOR.editor-title")),
+                    items,
+                )
             }
             Menu::Selector { floors, page } => (
                 4,
-                colored_label("&3- Pick a floor -"),
-                selector(host, floors, *page, anchor.pos[1]),
+                colored_label(language.command_message("machines.ELEVATOR.pick-a-floor")),
+                selector(host, language, floors, *page, anchor.pos[1]),
             ),
         };
         if let Ok(Some(window)) =
@@ -231,7 +252,12 @@ impl Elevators {
         }
     }
 
-    pub(crate) fn clicked(&self, host: &mut dyn ServerHost, event: &MenuClickedEvent) {
+    pub(crate) fn clicked(
+        &self,
+        guide: &Guide,
+        host: &mut dyn ServerHost,
+        event: &MenuClickedEvent,
+    ) {
         if !matches!(event.mode, 0 | 1) || !matches!(event.button, 0 | 1) {
             return;
         }
@@ -255,19 +281,24 @@ impl Elevators {
         let Ok(slot) = usize::try_from(event.slot) else {
             return;
         };
+        if guide.refuses_activation(host, player, ELEVATOR_PLATE.id()) {
+            return;
+        }
         match view.menu {
             Menu::Editor if slot == NAME && view.anchor.owned_name(host, player).is_some() => {
                 host.close_menu(event.uuid);
-                self.0
-                    .lock()
-                    .unwrap()
-                    .naming
-                    .insert(event.uuid, view.anchor);
-                let _ = player.tell(host, colored_label("&7Please enter your desired floor name into your Chat. &f(Color Codes are supported!)"));
+                guide.prompt(event.uuid, ChatInput::Floor(view.anchor));
+                guide.tell_use_message(host, player, "machines.ELEVATOR.enter-name");
             }
             Menu::Selector { floors, page } => {
                 if let Some(page) = page_for_click(floors.len(), page, slot) {
-                    self.open(host, player, view.anchor, Menu::Selector { floors, page });
+                    self.open(
+                        guide,
+                        host,
+                        player,
+                        view.anchor,
+                        Menu::Selector { floors, page },
+                    );
                 } else if slot < PAGE_SIZE
                     && let Some(floor) = floors
                         .get((page - 1) * PAGE_SIZE + slot)
@@ -288,19 +319,30 @@ impl Elevators {
         }
     }
 
-    pub(crate) fn chat(&self, host: &mut dyn ServerHost, uuid: u128, input: &str) -> Option<Text> {
-        let anchor = self.0.lock().unwrap().naming.remove(&uuid)?;
-        let player = host.player(uuid)?;
+    pub(crate) fn chat(
+        &self,
+        guide: &Guide,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        anchor: Anchor,
+        input: &str,
+    ) -> Option<Text> {
+        if guide.refuses_activation(host, player, ELEVATOR_PLATE.id()) {
+            return None;
+        }
+        let uuid = player.uuid();
         let name = input.replace('§', "&");
         if anchor.owned_name(host, player).is_none()
             || !network_runtime::rename_elevator(host, anchor.level, anchor.pos, uuid, &name)
         {
             return Some(colored_label("&cThis elevator is no longer available."));
         }
-        self.open(host, player, anchor, Menu::Editor);
-        Some(colored_label(&format!(
-            "&2Successfully named this floor: &f{name}"
-        )))
+        self.open(guide, host, player, anchor, Menu::Editor);
+        let named = guide
+            .player_language(host, player)
+            .command_message("machines.ELEVATOR.named")
+            .replace("%floor%", &name);
+        Some(guide.prefixed_message(&named))
     }
 
     pub(crate) fn due(&self, host: &mut dyn ServerHost, event: &ScheduledTaskEvent<'_>) {
@@ -382,7 +424,6 @@ impl Elevators {
     pub(crate) fn logout(&self, player: u128) {
         let mut state = self.0.lock().unwrap();
         state.viewers.remove(&player);
-        state.naming.remove(&player);
         state.arrived.remove(&player);
         state.activations.retain(|(_, uuid), _| *uuid != player);
         state.journeys.retain(|_, journey| journey.player != player);
@@ -395,7 +436,6 @@ impl Elevators {
         state
             .viewers
             .retain(|_, view| still_open(view.anchor.level));
-        state.naming.retain(|_, anchor| still_open(anchor.level));
         state
             .journeys
             .retain(|_, journey| still_open(journey.anchor.level));
@@ -451,6 +491,7 @@ fn page_for_click(count: usize, page: usize, slot: usize) -> Option<usize> {
 
 fn selector(
     host: &dyn Host,
+    language: Language,
     floors: &[Floor],
     page: usize,
     current: i32,
@@ -465,10 +506,13 @@ fn selector(
         let (material, detail) = if floor.y == current {
             (
                 "minecraft:compass",
-                "&eThis is the floor you are currently on:",
+                language.command_message("machines.ELEVATOR.current-floor"),
             )
         } else {
-            ("minecraft:paper", "&eClick &7to teleport to this floor:")
+            (
+                "minecraft:paper",
+                language.command_message("machines.ELEVATOR.click-to-teleport"),
+            )
         };
         items[slot] = icon(
             host,
@@ -642,7 +686,7 @@ mod tests {
                 .map(|id| Identifier::parse(id).unwrap()),
             )
             .unwrap();
-        let items = selector(&host, &floors, 1, 20);
+        let items = selector(&host, Language::ENGLISH, &floors, 1, 20);
         assert_eq!(items.len(), 36);
         assert_eq!(
             items[0].as_ref().unwrap().item().id(&host),
@@ -652,6 +696,20 @@ mod tests {
             items[1].as_ref().unwrap().item().id(&host),
             "minecraft:compass"
         );
+        let chinese = selector(&host, Language::CHINESE, &floors, 1, 20);
+        for (slot, message) in [
+            (0, "&e单击 &7传送至楼层: &f&aRoof"),
+            (1, "&e你现在所在的楼层: &f&fLobby"),
+        ] {
+            let item = chinese[slot].as_ref().unwrap();
+            assert_eq!(
+                item.components()
+                    .unwrap()
+                    .as_nbt()
+                    .get(&"minecraft:lore".into()),
+                Some(&Tag::List(vec![colored_lore(message)])),
+            );
+        }
         assert!(items[3].is_none());
         assert_eq!(
             items[NEXT].as_ref().unwrap().item().id(&host),

@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    Compound, Host, InventoryTransferEndpoint, ItemResource, ItemStack, SavedBlockReadError,
-    ServerHost, Tag,
+    Compound, Host, InventoryTransferEndpoint, ItemStack, SavedBlockReadError, ServerHost, Tag,
 };
 
 use super::{
-    COOLANT_SLOTS, FUEL_SLOTS, OUTPUT, REACTOR_ACCESS_PORT, Reactor, Storage, max_stack,
-    output_space, port_storage, restock_candidate, stack_in, write_stack,
+    COOLANT_SLOTS, FUEL_SLOTS, OUTPUT, REACTOR_ACCESS_PORT, Reactor, Storage, plan_push,
+    port_storage, restock_candidate, stack_in, write_stack,
 };
 use crate::{
     items::Kind,
@@ -71,7 +70,7 @@ impl<'a> LinkedPort<'a> {
 
     pub(super) fn restock_fuel(
         &mut self,
-        host: &dyn Host,
+        host: &dyn ServerHost,
         reactor: &mut Compound,
         spec: &Reactor,
     ) -> Result<bool, ()> {
@@ -90,7 +89,7 @@ impl<'a> LinkedPort<'a> {
 
     pub(super) fn restock_coolant(
         &mut self,
-        host: &dyn Host,
+        host: &dyn ServerHost,
         reactor: &mut Compound,
         coolant: Kind,
     ) -> Result<(), ()> {
@@ -113,7 +112,7 @@ impl<'a> LinkedPort<'a> {
 
     pub(super) fn forward_output(
         &mut self,
-        host: &dyn Host,
+        host: &dyn ServerHost,
         reactor: &mut Compound,
     ) -> Result<(), ()> {
         if let Some(stack) = stack_in(host, reactor, OUTPUT) {
@@ -124,7 +123,7 @@ impl<'a> LinkedPort<'a> {
 
     fn move_stack(
         &mut self,
-        host: &dyn Host,
+        host: &dyn ServerHost,
         reactor: &mut Compound,
         direction: Direction,
         slot: usize,
@@ -135,22 +134,13 @@ impl<'a> LinkedPort<'a> {
             Direction::IntoReactor => (&mut self.inventory, reactor),
             Direction::IntoPort => (reactor, &mut self.inventory),
         };
-        let resource = ItemResource::of(&stack);
-        let limit = max_stack(host, &resource);
         let mut left = stack.count();
         let mut inserts = Vec::new();
         for &target in targets {
-            let held = stack_in(host, destination, target);
-            // An unreadable saved stack is not an empty destination slot.
-            if held.is_none() && destination.contains_key(&super::super::SLOTS[target].into()) {
-                return Err(());
-            }
-            let accepted = left.min(output_space(limit, &resource, held.as_ref()));
-            if accepted == 0 {
+            let Some((next, accepted)) = plan_push(host, destination, target, &stack, left)? else {
                 continue;
-            }
-            let count = held.map_or(accepted, |held| held.count() + accepted);
-            inserts.push((target, resource.to_stack(count).ok_or(())?));
+            };
+            inserts.push((target, next));
             left -= accepted;
             if left == 0 {
                 break;
@@ -439,6 +429,87 @@ mod tests {
         assert!(
             level.block_state(&host, CORE).is_none() && level.block_state(&host, PORT).is_none()
         );
+    }
+
+    #[test]
+    fn paper_profiles_stack_in_the_core_and_port_without_replacing_the_resident_head() {
+        let mut host = setup();
+        let level = host.level.level();
+        let core = storage(level, CORE, &NUCLEAR);
+        let port = port_storage(level, PORT);
+        let legacy = |host: &FakeHost, kind: Kind, count| {
+            let mut stack = kind.stack(host, count).unwrap();
+            stack
+                .apply_components(&Compound::from([(
+                    "minecraft:profile".into(),
+                    Tag::compound([("name", Tag::String("Paper".into()))]),
+                )]))
+                .unwrap();
+            stack
+        };
+        let mut stored = Compound::new();
+        for (slot, kind, count) in [
+            (0, URANIUM, 63),
+            (1, URANIUM, 64),
+            (2, URANIUM, 64),
+            (3, REACTOR_COLLANT_CELL, 62),
+            (4, REACTOR_COLLANT_CELL, 64),
+            (5, REACTOR_COLLANT_CELL, 64),
+            (OUTPUT, NEPTUNIUM, 62),
+        ] {
+            assert!(write_stack(
+                &host,
+                &mut stored,
+                slot,
+                Some(legacy(&host, kind, count))
+            ));
+        }
+        assert!(save(&mut host, core, stored));
+        let mut incoming = data_at(&mut host, port).unwrap();
+        assert!(write_stack(
+            &host,
+            &mut incoming,
+            OUTPUT,
+            NEPTUNIUM.stack(&host, 63)
+        ));
+        assert!(save(&mut host, port, incoming));
+
+        let advance = |host: &mut FakeHost, tick| {
+            let mut allow = |_: &dyn Host,
+                             _: &InventoryTransferEndpoint,
+                             _: &InventoryTransferEndpoint,
+                             _: &ItemStack| Ok(true);
+            let mut paired = link(host, &mut allow);
+            round(host, tick, &mut paired).unwrap()
+        };
+        let read = |host: &mut FakeHost, storage, slot| {
+            let data = data_at(host, storage).unwrap();
+            stack_in(host, &data, slot)
+        };
+        // Only one unit fits before ignition consumes one from the same stack.
+        assert_eq!(advance(&mut host, 149).energy, 0);
+        assert_eq!(read(&mut host, core, 0), Some(legacy(&host, URANIUM, 63)));
+        assert_eq!(read(&mut host, port, 0), URANIUM.stack(&host, 1));
+        set_progress(&mut host, 49);
+        assert_eq!(advance(&mut host, 649).energy, 250);
+        assert_eq!(
+            read(&mut host, core, 3),
+            Some(legacy(&host, REACTOR_COLLANT_CELL, 63))
+        );
+        assert_eq!(read(&mut host, port, 3), None);
+        assert_eq!(
+            read(&mut host, port, 4),
+            REACTOR_COLLANT_CELL.stack(&host, 3)
+        );
+
+        // Make the new byproduct first, then move only one into the near-full port.
+        set_progress(&mut host, 2400);
+        assert!(advance(&mut host, 24_159).finished.is_some());
+        assert_eq!(
+            read(&mut host, core, OUTPUT),
+            Some(legacy(&host, NEPTUNIUM, 62))
+        );
+        assert_eq!(read(&mut host, port, OUTPUT), NEPTUNIUM.stack(&host, 64));
     }
 
     #[test]

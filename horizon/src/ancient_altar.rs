@@ -771,6 +771,7 @@ fn hand(player: PlayerRef) -> ItemPlace {
 }
 
 fn use_pedestal(
+    guide: &crate::guide::Guide,
     host: &mut dyn ServerHost,
     player: PlayerRef,
     level: LevelRef,
@@ -812,7 +813,13 @@ fn use_pedestal(
                 .map_err(|_| "The pedestal inventory is unavailable.")?;
             Ok(())
         })?;
-        sound(host, level, pos, "minecraft:entity.item.pickup", 1.0, 1.0);
+        let _ = player.play_sound(
+            host,
+            "minecraft:entity.item.pickup",
+            SoundSource::Players,
+            1.0,
+            1.0,
+        );
         return Ok(());
     }
     let held = hand(player);
@@ -830,7 +837,8 @@ fn use_pedestal(
             .any(|id| host.block_key(id) == Some(state.block()))
     });
     if !is_air {
-        return Err("The top of the Ancient Pedestal is obstructed.");
+        guide.tell_use_message(host, player, "machines.ANCIENT_PEDESTAL.obstructed");
+        return Ok(());
     }
     stack
         .set_count(1)
@@ -1010,28 +1018,44 @@ fn start_ritual(
     if !research::can_use(host, player, &ALTAR_RESEARCH) {
         return Err("Unlock the Ancient Altar with /sf research ancient_altar.");
     }
-    let held = hand(player);
-    let catalyst = use_item
-        .then(|| held.stack(host))
-        .flatten()
-        .ok_or("Hold the Ancient Altar catalyst in your main hand.")?;
+    // AncientAltarListener checks the structure before the catalyst and
+    // counts real pedestal blocks even if no offering has been placed yet.
     let ring = pedestals(altar).ok_or("Invalid Ancient Altar position.")?;
-    let mut items = Vec::with_capacity(8);
+    let mut markers = Vec::with_capacity(8);
     for pos in ring {
         if locked(&active, pos)? {
             return Err("An Ancient Pedestal is in use.");
         }
-        let (_, marker) = device(host, level, pos)
-            .filter(|(kind, _)| *kind == ANCIENT_PEDESTAL)
-            .ok_or("The Ancient Altar requires all eight pedestals.")?;
-        items.push(
-            ingredient(host, &marker)
-                .ok_or("The Ancient Altar requires one item on each pedestal.")?,
-        );
+        if let Some((kind, marker)) = device(host, level, pos)
+            && kind == ANCIENT_PEDESTAL
+        {
+            markers.push(marker);
+        }
     }
-    let items: [ItemStack; 8] = items.try_into().map_err(|_| "Incomplete pedestal ring.")?;
-    let recipe =
-        ritual_recipe(host, &catalyst, &items).ok_or("No Ancient Altar recipe matched.")?;
+    if markers.len() != ring.len() {
+        let message = guide
+            .player_language(host, player)
+            .command_message("machines.ANCIENT_ALTAR.not-enough-pedestals")
+            .replace("%pedestals%", &markers.len().to_string());
+        let _ = player.tell(host, guide.prefixed_message(&message));
+        return Ok(());
+    }
+    let held = hand(player);
+    let Some(catalyst) = use_item.then(|| held.stack(host)).flatten() else {
+        guide.tell_use_message(host, player, "machines.ANCIENT_ALTAR.unknown-catalyst");
+        return Ok(());
+    };
+    let items: Option<[ItemStack; 8]> = markers
+        .iter()
+        .map(|marker| ingredient(host, marker))
+        .collect::<Option<Vec<_>>>()
+        .and_then(|items| items.try_into().ok());
+    let Some((items, recipe)) = items
+        .and_then(|items| ritual_recipe(host, &catalyst, &items).map(|recipe| (items, recipe)))
+    else {
+        guide.tell_use_message(host, player, "machines.ANCIENT_ALTAR.unknown-recipe");
+        return Ok(());
+    };
     let dimension = host.dimension();
     if matches!(recipe.output.kind, Kind::Slimefun(_))
         && guide.refuses_item_use(host, player, dimension, recipe.output.kind.id())
@@ -1128,7 +1152,7 @@ pub(crate) fn use_at(
         if kind == ANCIENT_ALTAR {
             start_ritual(guide, host, player, level, pos, use_item, all, active)
         } else {
-            use_pedestal(host, player, level, pos, marker, use_item)
+            use_pedestal(guide, host, player, level, pos, marker, use_item)
         }
     };
     if let Err(message) = activate(host) {

@@ -607,13 +607,30 @@ pub(crate) fn similar(
     if a.item() != b.item() {
         return false;
     }
-    if let (Some(a), Some(b)) = (item_id(a), item_id(b)) {
-        // Paper's registered-item shortcut compares the registry templates. Two
-        // bags of the same tier match even when their live ownership lore differs.
-        return a == b;
-    }
     let has_meta =
         |stack: &ItemStack| stack.components().is_some() || stack.damage_component().is_some();
+    let template = match (item_id(a), item_id(b)) {
+        // Two bags of the same tier match even when their live ownership lore differs.
+        (Some(a), Some(b)) => return a == b,
+        // SlimefunUtils.isItemSimilar compares a vanilla subject with the registered
+        // template of the second argument (filter sample or shipment). In particular,
+        // renaming a shipment must not merge it into ordinary items of that name.
+        (None, Some(id)) if has_meta(a) => match crate::guide::command_item(&id) {
+            Some(Ok(kind @ crate::items::Kind::Slimefun(_))) => {
+                let Some(template) = kind.guide_stack(host, 1, crate::guide::Language::ENGLISH)
+                else {
+                    return false;
+                };
+                if template.item() != b.item() {
+                    return false;
+                }
+                Some(template)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let b = template.as_ref().unwrap_or(b);
     let same_name = match (
         component(a, "minecraft:custom_name"),
         component(b, "minecraft:custom_name"),
@@ -669,6 +686,7 @@ enum InventoryKind {
     Unavailable,
     Ordinary,
     Chest,
+    Shulker,
     TrashCan,
     ReactorPort,
     ExperienceCollector,
@@ -691,14 +709,19 @@ impl InventoryKind {
             | "minecraft:hopper"
             | "minecraft:dispenser"
             | "minecraft:dropper" => Self::Ordinary,
-            id if id.starts_with("minecraft:") && id.ends_with("shulker_box") => Self::Ordinary,
+            id if Self::is_shulker(id) => Self::Shulker,
             _ => return None,
         })
     }
 
+    fn is_shulker(id: &str) -> bool {
+        id == "minecraft:shulker_box"
+            || (id.starts_with("minecraft:") && id.ends_with("_shulker_box"))
+    }
+
     fn extract(self, size: usize) -> Range<usize> {
         match self {
-            Self::Ordinary | Self::Chest => 0..size,
+            Self::Ordinary | Self::Chest | Self::Shulker => 0..size,
             Self::Unavailable | Self::TrashCan => 0..0,
             Self::ReactorPort => 6.min(size)..7.min(size),
             Self::ExperienceCollector => 0..3.min(size),
@@ -713,7 +736,10 @@ impl InventoryKind {
 
     fn insert(self, host: &dyn ServerHost, size: usize, stack: &ItemStack) -> Range<usize> {
         match self {
-            Self::Ordinary | Self::Chest | Self::TrashCan => 0..size,
+            // CargoUtils checks InvUtils.isItemAllowed before scanning any destination
+            // slots, even when a block's ITEMS handler would accept another box.
+            Self::Shulker if Self::is_shulker(&stack.item().id(host)) => 0..0,
+            Self::Ordinary | Self::Chest | Self::Shulker | Self::TrashCan => 0..size,
             Self::Factory { smeltery: true } | Self::HeatedPressure => 0..0,
             Self::Factory { smeltery: false } => 0..2.min(size),
             Self::ReactorPort => {
@@ -1271,6 +1297,7 @@ fn restore_withdrawal(
         kind,
         InventoryKind::Ordinary
             | InventoryKind::Chest
+            | InventoryKind::Shulker
             | InventoryKind::Smelter
             | InventoryKind::Brewer
     ) {
@@ -2011,11 +2038,21 @@ mod tests {
     }
 
     fn round_robin_fixture<'a>() -> (FakeHost, ItemKey, Terminal<'a>, [Option<Terminal<'a>>; 3]) {
+        cargo_fixture(&[])
+    }
+
+    fn cargo_fixture<'a>(
+        extra: &[&str],
+    ) -> (FakeHost, ItemKey, Terminal<'a>, [Option<Terminal<'a>>; 3]) {
         let mut host = FakeHost::new();
         let material = Identifier::parse("minecraft:stone").unwrap();
         let dirt = Identifier::parse("minecraft:dirt").unwrap();
         host.registries
-            .resolve_items([material.clone(), dirt])
+            .resolve_items(
+                [material.clone(), dirt]
+                    .into_iter()
+                    .chain(extra.iter().map(|id| Identifier::parse(id).unwrap())),
+            )
             .unwrap();
         let item = host.item_key(&material).unwrap();
         let mut terminal = |x| {
@@ -2034,7 +2071,7 @@ mod tests {
         (host, item, input, outputs)
     }
 
-    fn cargo_test_count(host: &FakeHost, pos: Position) -> u32 {
+    fn cargo_test_slot(host: &FakeHost, pos: Position) -> Option<&ItemStack> {
         host.level
             .block_entity_at(pos)
             .unwrap()
@@ -2043,7 +2080,61 @@ mod tests {
             .unwrap()
             .slots[0]
             .as_ref()
-            .map_or(0, ItemStack::count)
+    }
+
+    fn cargo_test_count(host: &FakeHost, pos: Position) -> u32 {
+        cargo_test_slot(host, pos).map_or(0, ItemStack::count)
+    }
+
+    fn stock_cargo_slot(host: &mut FakeHost, pos: Position, stack: ItemStack) {
+        host.level.block_entity(pos).items.as_mut().unwrap().slots[0] = Some(stack);
+    }
+
+    #[test]
+    fn cargo_skips_nested_shulkers_before_transfer_and_preserves_the_box_on_retry() {
+        let boxes = ["minecraft:shulker_box", "minecraft:magenta_shulker_box"];
+        for (incoming, target) in [(boxes[0], boxes[1]), (boxes[1], boxes[0])] {
+            let (mut host, stone, source, mut outputs) = cargo_fixture(&boxes);
+            let level = host.level.level();
+            let first = outputs[0].as_mut().unwrap();
+            first.kind = InventoryKind::from_block(target).unwrap();
+            let shulker = first.inventory;
+            let fallback = outputs[1].as_ref().unwrap().inventory;
+            let mut shipment = ItemStack::of(item_key(&host, incoming).unwrap());
+            shipment
+                .apply_components(&Compound::from([(
+                    "minecraft:custom_name".into(),
+                    crate::items::text("Supplies", "yellow", false),
+                )]))
+                .unwrap();
+            stock_cargo_slot(&mut host, source.inventory, shipment.clone());
+
+            // An unrestricted ITEMS handler still must not create a nested shulker box.
+            assert_eq!(
+                route(&mut host, level, &source, &outputs[..1], 0, |_, _, _, _| {
+                    panic!("Paper rejects nesting before the transfer")
+                }),
+                None
+            );
+            assert_eq!(cargo_test_slot(&host, source.inventory), Some(&shipment));
+            assert_eq!(cargo_test_slot(&host, shulker), None);
+            assert_eq!(
+                route(&mut host, level, &source, &outputs, 0, |_, _, to, _| {
+                    assert_eq!(to, fallback);
+                    true
+                }),
+                Some(2)
+            );
+            assert_eq!(cargo_test_slot(&host, source.inventory), None);
+            assert_eq!(cargo_test_slot(&host, fallback), Some(&shipment));
+
+            stock_cargo_slot(&mut host, source.inventory, ItemStack::of(stone));
+            assert_eq!(
+                route(&mut host, level, &source, &outputs, 0, |_, _, _, _| true),
+                Some(1)
+            );
+            assert_eq!(cargo_test_count(&host, shulker), 1);
+        }
     }
 
     #[test]
@@ -2807,6 +2898,81 @@ mod tests {
             assert!(!filter.accepts(&host, &make("minecraft:strong_poison", 0)));
             assert!(!filter.accepts(&host, &make("minecraft:water", 0)));
         }
+    }
+
+    #[test]
+    fn cargo_compares_vanilla_subjects_with_the_registered_sample_after_reload() {
+        use crate::items::{TIN_DUST, text};
+
+        let (host, _, _, _) = cargo_fixture(&[TIN_DUST.material()]);
+        let mut sample = TIN_DUST.stack(&host, 1).unwrap();
+        let renamed = Compound::from([(
+            "minecraft:custom_name".into(),
+            text("Warehouse", "gold", false),
+        )]);
+        sample.apply_components(&renamed).unwrap();
+        let mut vanilla = ItemStack::of(sample.item());
+        vanilla.apply_components(&renamed).unwrap();
+        let mut canonical = ItemStack::of(sample.item());
+        canonical
+            .apply_components(&Compound::from([(
+                "minecraft:custom_name".into(),
+                text("Tin Dust", "gold", false),
+            )]))
+            .unwrap();
+        let stock = TIN_DUST.stack(&host, 1).unwrap();
+        let mut filter = restored_filter(&host, &sample);
+        for lore in [false, true] {
+            filter.lore = lore;
+            for blacklist in [false, true] {
+                filter.blacklist = blacklist;
+                assert_eq!(filter.accepts(&host, &vanilla), blacklist);
+                assert_eq!(filter.accepts(&host, &canonical), !blacklist);
+                assert_eq!(filter.accepts(&host, &stock), !blacklist);
+            }
+        }
+        // A vanilla sample has no registered template. Paper uses the live
+        // metadata in this direction, even when the subject is registered.
+        let reverse = restored_filter(&host, &vanilla);
+        assert!(reverse.accepts(&host, &sample));
+        assert!(!reverse.accepts(&host, &stock));
+    }
+
+    #[test]
+    fn renamed_dust_does_not_turn_into_sugar_when_other_outputs_are_full() {
+        use crate::items::{TIN_DUST, text};
+
+        let (mut host, stone, source, outputs) = cargo_fixture(&[TIN_DUST.material()]);
+        let level = host.level.level();
+        let [sugar_bin, full, fallback] = outputs
+            .each_ref()
+            .map(|out| out.as_ref().unwrap().inventory);
+        let renamed = Compound::from([(
+            "minecraft:custom_name".into(),
+            text("Warehouse", "gold", false),
+        )]);
+        let mut dust = TIN_DUST.stack(&host, 6).unwrap();
+        dust.apply_components(&renamed).unwrap();
+        let mut sugar = ItemStack::new(dust.item(), 61).unwrap();
+        sugar.apply_components(&renamed).unwrap();
+        stock_cargo_slot(&mut host, source.inventory, dust.clone());
+        stock_cargo_slot(&mut host, sugar_bin, sugar.clone());
+        stock_cargo_slot(&mut host, full, ItemStack::new(stone, 64).unwrap());
+        assert_eq!(
+            route(&mut host, level, &source, &outputs[..2], 0, |_, _, _, _| {
+                true
+            }),
+            None
+        );
+        assert_eq!(cargo_test_slot(&host, sugar_bin), Some(&sugar));
+        assert_eq!(cargo_test_slot(&host, source.inventory), Some(&dust));
+        assert_eq!(
+            route(&mut host, level, &source, &outputs, 0, |_, _, _, _| true),
+            Some(0)
+        );
+        assert_eq!(cargo_test_slot(&host, sugar_bin), Some(&sugar));
+        assert_eq!(cargo_test_slot(&host, fallback), Some(&dust));
+        assert_eq!(cargo_test_slot(&host, source.inventory), None);
     }
 
     #[test]

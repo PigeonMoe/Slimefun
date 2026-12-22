@@ -257,7 +257,7 @@ impl<'a> PaperFit<'a> {
     }
 }
 
-fn paper_can_stack(host: &dyn ServerHost, a: &ItemStack, b: &ItemStack) -> bool {
+pub(crate) fn paper_can_stack(host: &dyn ServerHost, a: &ItemStack, b: &ItemStack) -> bool {
     let has_meta =
         |item: &ItemStack| item.components().is_some() || item.damage_component().is_some();
     if a.item() != b.item() || has_meta(a) != has_meta(b) || a.damage() != b.damage() {

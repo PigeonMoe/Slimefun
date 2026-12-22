@@ -372,7 +372,22 @@ struct View {
 struct Reader {
     history: Vec<Page>,
     view: Option<View>,
-    waiting_for_search: Option<(Vec<Page>, Presentation)>,
+    pending: Option<ChatInput>,
+}
+
+// Paper uses the same ChatInput callback for all of these interactions.
+// Starting a second prompt replaces the first, even across different menus.
+pub(crate) enum ChatInput {
+    Search(SearchPrompt),
+    Waypoint(crate::gps_waypoints::Location),
+    Upload(crate::android_ui::Upload),
+    Projector(crate::hologram_projector::Editor),
+    Floor(crate::elevator::Anchor),
+}
+
+pub(crate) struct SearchPrompt {
+    path: Vec<Page>,
+    presentation: Presentation,
 }
 
 pub(crate) struct Guide {
@@ -685,21 +700,42 @@ impl Guide {
         self.show(host, player, history, Presentation::Book);
     }
 
-    pub(crate) fn chat(&self, host: &mut dyn ServerHost, player: u128, query: &str) -> bool {
-        let path = self
-            .readers
+    pub(crate) fn prompt(&self, player: u128, input: ChatInput) {
+        self.readers.lock().unwrap().entry(player).or_default().pending = Some(input);
+    }
+
+    pub(crate) fn take_prompt(&self, player: u128) -> Option<ChatInput> {
+        self.readers
             .lock()
             .unwrap()
-            .get_mut(&player)
-            .and_then(|reader| reader.waiting_for_search.take());
-        if let Some((mut path, presentation)) = path {
-            if let Some(player) = host.player(player) {
-                path.push(Page::Search(Arc::from(query)));
-                self.show(host, player, path, presentation);
+            .get_mut(&player)?
+            .pending
+            .take()
+    }
+
+    pub(crate) fn unload_prompts(&self, host: &dyn Host, dimension: &str) {
+        for reader in self.readers.lock().unwrap().values_mut() {
+            let level = match &reader.pending {
+                Some(ChatInput::Upload(upload)) => upload.level(),
+                Some(ChatInput::Projector(editor)) => editor.level,
+                Some(ChatInput::Floor(anchor)) => anchor.level,
+                _ => continue,
+            };
+            if level.dimension().id(host).as_deref() == Some(dimension) {
+                reader.pending = None;
             }
-            return true;
         }
-        false
+    }
+
+    pub(crate) fn search_input(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        mut prompt: SearchPrompt,
+        query: &str,
+    ) {
+        prompt.path.push(Page::Search(Arc::from(query)));
+        self.show(host, player, prompt.path, prompt.presentation);
     }
 
     pub(crate) fn right_click(
@@ -912,7 +948,9 @@ impl Guide {
                 actions: menu.actions,
                 vanilla_rotation,
             });
-            reader.waiting_for_search = None;
+            if matches!(reader.pending, Some(ChatInput::Search(_))) {
+                reader.pending = None;
+            }
             drop(readers);
             let (sound, volume, pitch) = if settings {
                 ("minecraft:block.note_block.harp", 0.7, 0.7)
@@ -1050,12 +1088,7 @@ impl Guide {
             }
             Action::SearchPrompt => {
                 host.close_menu(event.uuid);
-                self.readers
-                    .lock()
-                    .unwrap()
-                    .entry(event.uuid)
-                    .or_default()
-                    .waiting_for_search = Some((path, presentation));
+                self.prompt(event.uuid, ChatInput::Search(SearchPrompt { path, presentation }));
                 let prompt = self.player_language(host, player).message("search.message");
                 let _ = player.tell(host, colored_label(prompt));
                 return;
@@ -3491,7 +3524,7 @@ mod tests {
                     actions: std::array::from_fn(|_| None),
                     vanilla_rotation: None,
                 }),
-                waiting_for_search: None,
+                pending: None,
             },
         );
         guide.closed(&MenuClosedEvent { uuid: 7, window: 2 });

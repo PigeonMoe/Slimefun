@@ -1691,10 +1691,17 @@ fn stack_in(host: &dyn Host, data: &Compound, index: usize) -> Option<ItemStack>
 }
 
 fn read_slot(host: &dyn Host, data: &Compound, key: &str) -> Option<ItemStack> {
-    let Tag::Compound(saved) = data.get(&key.into())? else {
-        return None;
-    };
-    ItemStack::from_nbt(host, saved)
+    checked_slot(host, data, key).ok().flatten()
+}
+
+// An item from an unavailable add-on can become readable again on a later
+// server start. Never reserve or overwrite its slot as if it were empty.
+fn checked_slot(host: &dyn Host, data: &Compound, key: &str) -> Result<Option<ItemStack>, ()> {
+    match data.get(&key.into()) {
+        None => Ok(None),
+        Some(Tag::Compound(saved)) => ItemStack::from_nbt(host, saved).map(Some).ok_or(()),
+        Some(_) => Err(()),
+    }
 }
 
 fn write_stack(
@@ -1776,10 +1783,10 @@ impl ResourceHandler<ItemResource> for MachineInventory {
         let Some(mut data) = data_at(host, self.storage) else {
             return 0;
         };
-        let held = match read_slot(host, &data, self.slot_keys[index]) {
-            Some(stack) if resource.matches(&stack) => stack.count(),
-            Some(_) => return 0,
-            None => 0,
+        let held = match checked_slot(host, &data, self.slot_keys[index]) {
+            Ok(Some(stack)) if resource.matches(&stack) => stack.count(),
+            Ok(None) => 0,
+            _ => return 0,
         };
         let accepted = amount.min(capacity.saturating_sub(held));
         if accepted == 0 {
@@ -1846,7 +1853,8 @@ fn fits(host: &dyn Host, data: &Compound, output: &ItemStack) -> bool {
     let resource = ItemResource::of(output);
     let limit = max_stack(host, &resource);
     OUTPUT.into_iter().any(|index| {
-        output_space(limit, &resource, stack_in(host, data, index).as_ref()) >= output.count()
+        checked_slot(host, data, SLOTS[index])
+            .is_ok_and(|slot| output_space(limit, &resource, slot.as_ref()) >= output.count())
     })
 }
 
@@ -1862,13 +1870,14 @@ fn fits_all(host: &dyn Host, data: &Compound, outputs: &[ItemStack]) -> bool {
     if let [output] = outputs {
         return fits(host, data, output);
     }
-    let mut slots = OUTPUT.map(|index| stack_in(host, data, index));
+    let mut slots = OUTPUT.map(|index| checked_slot(host, data, SLOTS[index]));
     for output in outputs {
         let resource = ItemResource::of(output);
         let limit = max_stack(host, &resource);
         // Paper's preflight reserves each whole result in the first slot that fits it.
         let Some(slot) = slots
             .iter_mut()
+            .flatten()
             .find(|slot| output_space(limit, &resource, slot.as_ref()) >= output.count())
         else {
             return false;
@@ -1885,24 +1894,37 @@ fn fits_all(host: &dyn Host, data: &Compound, outputs: &[ItemStack]) -> bool {
 }
 
 struct RecipeRun {
-    inputs: [Option<(ItemStack, u32)>; SLOTS.len()],
+    // Keep recipe order for CraftingOperation.getIngredients(). The virtual
+    // slot indices of the six-input smeltery do not even follow menu order.
+    inputs: Vec<(usize, ItemStack, u32)>,
     outputs: Vec<ItemStack>,
     work_override: Option<u32>,
 }
 
 impl RecipeRun {
     fn single(index: usize, input: ItemStack, amount: u32, output: ItemStack) -> Self {
-        let mut inputs = std::array::from_fn(|_| None);
-        inputs[index] = Some((input, amount));
         Self {
-            inputs,
+            inputs: vec![(index, input, amount)],
             outputs: vec![output],
             work_override: None,
         }
     }
 
     fn quantity(&self) -> u32 {
-        self.inputs.iter().flatten().map(|(_, amount)| amount).sum()
+        self.inputs.iter().map(|(_, _, amount)| amount).sum()
+    }
+
+    fn ingredients(&self, host: &dyn Host) -> Option<Tag> {
+        let ingredients = self
+            .inputs
+            .iter()
+            .map(|(_, item, amount)| {
+                let mut snapshot = item.clone();
+                snapshot.set_count(*amount).ok()?;
+                Some(snapshot)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        encode_pending(host, &ingredients)
     }
 
     fn with_work_ticks(mut self, ticks: u32) -> Self {
@@ -2066,21 +2088,17 @@ fn heated_recipe(
     speed: u32,
 ) -> Option<RecipeRun> {
     crate::heated_pressure::RECIPES.iter().find_map(|recipe| {
-        let mut consumed = std::array::from_fn(|_| None);
-        for ingredient in recipe.inputs {
-            let (slot, item) = INPUT.into_iter().zip(inputs).find_map(|(slot, item)| {
-                let item = item.as_ref()?;
-                (consumed[slot].is_none()
-                    && item.count() >= ingredient.count
-                    && ingredient.kind.matches(host, item))
-                .then_some((slot, item))
-            })?;
-            consumed[slot] = Some((item.clone(), ingredient.count));
-        }
+        let plan = advanced_processing::plan(
+            host,
+            inputs,
+            recipe.inputs,
+            &[recipe.output],
+            recipe.seconds * 2 / speed,
+        )?;
         Some(RecipeRun {
-            inputs: consumed,
-            outputs: vec![recipe.output.kind.stack(host, recipe.output.count)?],
-            work_override: Some(recipe.seconds * 2 / speed),
+            inputs: plan.consumed,
+            outputs: plan.outputs,
+            work_override: Some(plan.work_ticks),
         })
     })
 }
@@ -2100,7 +2118,7 @@ fn processing_recipe(
         }),
         Family::IngotFactory => single_recipe(host, inputs, dust_to_ingot_recipes(), false),
         Family::GoldPan => {
-            if !settings.gold_pan_override_output_limit[spec.tier - 1] && !free_output(host, data) {
+            if !settings.gold_pan_override_output_limit[spec.tier - 1] && !free_output(data) {
                 return None;
             }
             INPUT.into_iter().zip(inputs).find_map(|(slot, input)| {
@@ -2127,7 +2145,7 @@ fn processing_recipe(
                     continue;
                 };
                 let kind = if SIFTED_ORE.matches(host, input) {
-                    if !settings.legacy_dust_washer && !free_output(host, data) {
+                    if !settings.legacy_dust_washer && !free_output(data) {
                         return None;
                     }
                     *WASHER_DUSTS.get(roll(WASHER_DUSTS.len() as u32)? as usize)?
@@ -2153,10 +2171,10 @@ fn processing_recipe(
     }
 }
 
-fn free_output(host: &dyn Host, data: &Compound) -> bool {
+fn free_output(data: &Compound) -> bool {
     OUTPUT
         .into_iter()
-        .any(|index| stack_in(host, data, index).is_none())
+        .any(|index| !data.contains_key(&SLOTS[index].into()))
 }
 
 fn advanced_run(
@@ -2168,9 +2186,9 @@ fn advanced_run(
     if !fits_all(host, data, &plan.outputs) {
         return None;
     }
-    let mut inputs = std::array::from_fn(|_| None);
-    for (slot, stack, count) in plan.consumed {
-        inputs[layout[slot]] = Some((stack, count));
+    let mut inputs = plan.consumed;
+    for (slot, _, _) in &mut inputs {
+        *slot = *layout.get(*slot)?;
     }
     Some(RecipeRun {
         inputs,
@@ -2274,9 +2292,13 @@ fn encode_pending(host: &dyn Host, outputs: &[ItemStack]) -> Option<Tag> {
 }
 
 fn decode_pending(host: &dyn Host, saved: &Tag) -> Option<Vec<ItemStack>> {
+    decode_stacks(host, saved, OUTPUT.len())
+}
+
+fn decode_stacks(host: &dyn Host, saved: &Tag, limit: usize) -> Option<Vec<ItemStack>> {
     match saved {
         Tag::Compound(stack) => Some(vec![ItemStack::from_nbt(host, stack)?]),
-        Tag::List(stacks) if (1..=OUTPUT.len()).contains(&stacks.len()) => stacks
+        Tag::List(stacks) if (1..=limit).contains(&stacks.len()) => stacks
             .iter()
             .map(|tag| match tag {
                 Tag::Compound(stack) => ItemStack::from_nbt(host, stack),
@@ -2333,7 +2355,7 @@ fn generator_finished(host: &dyn Host, data: &Compound) -> FinishedOperation {
 
 fn operation_ingredients(host: &dyn Host, data: &Compound) -> Vec<ItemStack> {
     data.get(&OPERATION_INGREDIENTS.into())
-        .and_then(|saved| decode_pending(host, saved))
+        .and_then(|saved| decode_stacks(host, saved, SMELTERY_INPUT.len()))
         .unwrap_or_default()
 }
 
@@ -2456,11 +2478,6 @@ pub(crate) fn tick(
             |bound| rolls.next(host, level, bound),
         )
     }?;
-    let RecipeRun {
-        inputs,
-        outputs,
-        work_override,
-    } = run;
     let pumping_oil = matches!(furnace.family, RecipeFamily::OilPump);
     if pumping_oil
         && geo_deposits::supply(host, level, pos, Resource::Oil)
@@ -2468,43 +2485,28 @@ pub(crate) fn tick(
             .unwrap_or(0)
             == 0
     {
-        let (index, (bucket, _)) = inputs
-            .iter()
-            .enumerate()
-            .find_map(|(index, input)| input.as_ref().map(|input| (index, input)))?;
+        let (index, bucket, _) = run.inputs.first()?;
         // Paper clears the entire input even when some of these empty buckets will not fit.
-        return move_input_to_output(host, level, pos, index, bucket, OutputOverflow::Discard)
+        return move_input_to_output(host, level, pos, *index, bucket, OutputOverflow::Discard)
             .then_some(MachineTick::running(charge));
     }
-    let saved_result = encode_pending(host, &outputs)?;
-    let consumed = inputs
-        .iter()
-        .flatten()
-        .filter_map(|(item, amount)| {
-            let mut snapshot = item.clone();
-            snapshot.set_count(*amount).ok()?;
-            Some(snapshot)
-        })
-        .collect::<Vec<_>>();
-    let saved_ingredients = encode_pending(host, &consumed);
-    let work_ticks = i32::try_from(work_override.unwrap_or(furnace.work_ticks)).ok()?;
+    let saved_result = encode_pending(host, &run.outputs)?;
+    let saved_ingredients = run.ingredients(host)?;
+    let work_ticks = i32::try_from(run.work_override.unwrap_or(furnace.work_ticks)).ok()?;
     host.transaction(|host, tx| {
         if pumping_oil {
             geo_deposits::reserve_one(host, level, pos, Resource::Oil)?;
         }
-        for (index, consumed) in inputs.into_iter().enumerate() {
-            if let Some((input, amount)) = consumed
-                && place(level, pos, index).extract(host, tx, &ItemResource::of(&input), amount)
-                    != amount
+        for (index, input, amount) in run.inputs {
+            if place(level, pos, index).extract(host, tx, &ItemResource::of(&input), amount)
+                != amount
             {
                 return Err(());
             }
         }
         let mut next = data_at(host, storage).ok_or(())?;
         set_pending(&mut next, furnace.id, saved_result, work_ticks);
-        if let Some(ingredients) = saved_ingredients {
-            next.insert(OPERATION_INGREDIENTS.into(), ingredients);
-        }
+        next.insert(OPERATION_INGREDIENTS.into(), saved_ingredients);
         save(host, storage, next)
             .then_some(MachineTick::running(charge))
             .ok_or(())
@@ -2559,9 +2561,10 @@ fn miner_fits(host: &dyn Host, data: &Compound, output: &ItemStack) -> bool {
     let limit = max_stack(host, &resource);
     geology::MINER_SLOT_KEYS
         .iter()
-        .any(|key| match read_slot(host, data, key) {
-            None => true,
-            Some(stack) => resource.matches(&stack) && stack.count() < limit,
+        .any(|key| match checked_slot(host, data, key) {
+            Ok(None) => true,
+            Ok(Some(stack)) => resource.matches(&stack) && stack.count() < limit,
+            Err(()) => false,
         })
 }
 
@@ -3175,8 +3178,7 @@ mod tests {
 
         let both = [Some(a.clone()), Some(b.clone())];
         let first = registered.find(&both).unwrap();
-        assert_eq!(first.inputs[INPUT[0]], None);
-        assert_eq!(first.inputs[INPUT[1]], Some((b, 1)));
+        assert_eq!(first.inputs, [(INPUT[1], b, 1)]);
         assert_eq!(first.outputs, vec![blue.clone()]);
 
         let only_shard = [None, Some(a.clone())];
@@ -3456,7 +3458,7 @@ mod tests {
         assert!(milk.matches(&host, &run.outputs[0]));
         let run = find_produce(&host, &data, |recipe| recipe.output == stew).unwrap();
         assert!(stew.matches(&host, &run.outputs[0]));
-        assert!(run.inputs[0].is_none() && run.inputs[1].is_some());
+        assert!(matches!(run.inputs.as_slice(), [(1, _, 1)]));
 
         for slot in OUTPUT {
             assert!(write_stack(
@@ -3502,6 +3504,155 @@ mod tests {
         assert!(find_recipe(&host, &data, freezer, Settings::default(), false, |_| None).is_none());
         assert!(write_stack(&host, &mut data, OUTPUT[1], Some(ice.clone())));
         assert!(find_recipe(&host, &data, freezer, Settings::default(), false, |_| None).is_some());
+    }
+
+    #[test]
+    fn an_unreadable_saved_stack_is_not_free_space_for_recipes_or_inventory_writes() {
+        let mut host = recipe_host(["minecraft:bucket", "minecraft:ice", "minecraft:stone"]);
+        let level = host.level.level();
+        let pos = [3, 64, 5];
+        let machine = ElectricMachine::for_item("FREEZER").unwrap();
+        let storage = machine.storage(level, pos);
+        let inventory = MachineInventory {
+            storage,
+            slot_keys: machine.slot_keys(),
+            size: machine.slot_count(),
+        };
+        let ice = Kind::Vanilla("minecraft:ice").stack(&host, 1).unwrap();
+        let bucket = Kind::Vanilla("minecraft:bucket").stack(&host, 1).unwrap();
+        let resource = ItemResource::of(&ice);
+        let mut data = Compound::new();
+        let unreadable = Tag::Compound(Compound::from([("count".into(), Tag::Int(8))]));
+        data.insert(SLOTS[OUTPUT[0]].into(), unreadable.clone());
+        assert!(free_output(&data));
+        assert!(fits(&host, &data, &ice));
+        assert!(!fits_all(&host, &data, &[bucket, ice.clone()]));
+        assert!(write_stack(
+            &host,
+            &mut data,
+            OUTPUT[1],
+            Kind::Vanilla("minecraft:stone").stack(&host, 64)
+        ));
+        assert!(!free_output(&data));
+        assert!(!fits(&host, &data, &ice));
+        assert!(save(&mut host, storage, data.clone()));
+        host.transaction(|host, tx| {
+            assert_eq!(inventory.insert(host, tx, OUTPUT[0], &resource, 1), 0);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(data_at(&mut host, storage), Some(data.clone()));
+
+        // An unaffected slot still works. Only the unreadable slot is reserved.
+        assert!(write_stack(&host, &mut data, OUTPUT[1], None));
+        assert!(save(&mut host, storage, data));
+        host.transaction(|host, tx| {
+            assert_eq!(inventory.insert(host, tx, OUTPUT[1], &resource, 1), 1);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        let saved = data_at(&mut host, storage).unwrap();
+        assert_eq!(saved.get(&SLOTS[OUTPUT[0]].into()), Some(&unreadable));
+        assert_eq!(stack_in(&host, &saved, OUTPUT[1]), Some(ice));
+    }
+
+    #[test]
+    fn a_freezer_waits_for_power_and_delivers_both_outputs_only_once_after_a_blockage() {
+        use mod_api::__private::{ModPhase, PhaseOwner};
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = recipe_host([
+            "minecraft:water_bucket",
+            "minecraft:bucket",
+            "minecraft:ice",
+            "minecraft:stone",
+        ]);
+        let level = host.level.level();
+        let pos = [3, 64, 5];
+        let machine = ElectricMachine::for_item("FREEZER").unwrap();
+        let storage = machine.storage(level, pos);
+        let input = Kind::Vanilla("minecraft:water_bucket")
+            .stack(&host, 1)
+            .unwrap();
+        let mut data = Compound::new();
+        assert!(write_stack(&host, &mut data, INPUT[0], Some(input.clone())));
+        let run = test_recipe(&host, machine.id, &data, Settings::default(), |_| None).unwrap();
+        assert!(write_stack(&host, &mut data, INPUT[0], None));
+        set_pending(
+            &mut data,
+            machine.id,
+            encode_pending(&host, &run.outputs).unwrap(),
+            4,
+        );
+        data.insert(
+            OPERATION_INGREDIENTS.into(),
+            run.ingredients(&host).unwrap(),
+        );
+        assert!(save(&mut host, storage, data.clone()));
+        // FakeHost exposes a real insertable container separately from the
+        // attachment holding the operation. The second slot fills mid-job.
+        host.level.block_entity(pos).with_items(4);
+        let step = |host: &mut dyn ServerHost, charge| {
+            tick(
+                host,
+                level,
+                Settings::default(),
+                &Rolls::default(),
+                pos,
+                machine.id,
+                charge,
+                &FurnaceRecipes::default(),
+            )
+        };
+        let cost = machine.cost;
+        for left in (0..4).rev() {
+            assert!(step(&mut host, cost - 1).is_none());
+            assert_eq!(data_at(&mut host, storage), Some(data.clone()));
+            let outcome = step(&mut host, cost).unwrap();
+            assert_eq!(outcome.charge, 0);
+            assert!(outcome.completed.is_none());
+            data.insert(REMAINING.into(), Tag::Int(left));
+            assert_eq!(data_at(&mut host, storage), Some(data.clone()));
+        }
+        let blocker = Kind::Vanilla("minecraft:stone").stack(&host, 64);
+        let slots = &mut host.level.block_entity(pos).items.as_mut().unwrap().slots;
+        slots[OUTPUT[1]] = blocker;
+        let blocked = slots.clone();
+        assert!(step(&mut host, cost).is_none());
+        assert_eq!(
+            host.level.block_entity(pos).items.as_ref().unwrap().slots,
+            blocked
+        );
+        assert_eq!(data_at(&mut host, storage), Some(data.clone()));
+        host.level.block_entity(pos).items.as_mut().unwrap().slots[OUTPUT[1]] = None;
+        assert!(step(&mut host, cost - 1).is_none());
+        let denied = host.transaction(|host, _| {
+            assert!(step(host, cost).unwrap().completed.is_some());
+            Err::<(), ()>(())
+        });
+        assert_eq!(denied, Err(()));
+        assert_eq!(data_at(&mut host, storage), Some(data));
+        assert!(
+            host.level
+                .block_entity(pos)
+                .items
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .all(Option::is_none)
+        );
+        let outcome = step(&mut host, cost).unwrap();
+        assert_eq!(outcome.charge, 0);
+        let done = outcome.completed.unwrap();
+        assert_eq!(done.ingredients, [input]);
+        assert_eq!(done.results, run.outputs);
+        assert_eq!(done.total_ticks, Some(4));
+        assert!(step(&mut host, cost).is_none());
+        let slots = &host.level.block_entity(pos).items.as_ref().unwrap().slots;
+        assert_eq!(slots[OUTPUT[0]].as_ref(), Some(&done.results[0]));
+        assert_eq!(slots[OUTPUT[1]].as_ref(), Some(&done.results[1]));
     }
 
     #[test]
@@ -4435,7 +4586,7 @@ mod tests {
             ),
             (6, 1, Some(2))
         );
-        assert!(cobble.inputs[0].is_none());
+        assert!(matches!(cobble.inputs.as_slice(), [(1, _, _)]));
         assert!(write_stack(
             &host,
             &mut data,
@@ -4520,7 +4671,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 1);
-        assert!(nether.inputs[0].is_none());
+        assert!(matches!(nether.inputs.as_slice(), [(1, _, _)]));
         assert!(Kind::Vanilla("minecraft:quartz").matches(&host, &nether.outputs[0]));
         assert_eq!(nether.work_override, Some(0));
     }
@@ -4589,8 +4740,7 @@ mod tests {
         ));
         for id in ids {
             let recipe = test_recipe(&host, id, &data, settings, |bound| Some(bound - 1)).unwrap();
-            assert!(recipe.inputs[0].is_none());
-            assert_eq!(recipe.inputs[1].as_ref().unwrap().1, 1);
+            assert!(matches!(recipe.inputs.as_slice(), [(1, _, 1)]));
             assert!(Kind::Vanilla("minecraft:ghast_tear").matches(&host, &recipe.outputs[0]));
         }
     }
@@ -4762,7 +4912,7 @@ mod tests {
             assert!(write_stack(&host, &mut data, index, Some(archived.clone())));
             let plan =
                 find_recipe(&host, &data, machine, Settings::default(), false, |_| None).unwrap();
-            assert_eq!(plan.inputs[index], Some((archived.clone(), 1)));
+            assert_eq!(plan.inputs, [(index, archived.clone(), 1)]);
             assert_eq!(plan.outputs.len(), 1);
             assert_eq!(plan.outputs[0].count(), 1);
             assert!(CHRISTMAS_HOT_CHOCOLATE.matches(&host, &plan.outputs[0]));
@@ -4814,9 +4964,33 @@ mod tests {
         .unwrap();
         assert!(reinforced.output.kind.matches(&host, &recipe.outputs[0]));
         assert_eq!((recipe.quantity(), recipe.work_override), (6, Some(8)));
-        for (slot, input) in recipe.inputs.iter().enumerate() {
-            assert_eq!(input.is_some(), SMELTERY_INPUT.contains(&slot));
+        assert!(
+            recipe
+                .inputs
+                .iter()
+                .map(|(slot, _, _)| *slot)
+                .eq(SMELTERY_INPUT.into_iter().rev())
+        );
+        let ingredients = recipe.ingredients(&host).unwrap();
+        // Output decoding remains bounded to two stacks, even for this machine.
+        assert!(decode_pending(&host, &ingredients).is_none());
+        let mut operation = Compound::new();
+        set_pending(
+            &mut operation,
+            machine.id,
+            encode_pending(&host, &recipe.outputs).unwrap(),
+            8,
+        );
+        operation.insert(OPERATION_INGREDIENTS.into(), ingredients);
+        assert!(removed_completion(&host, machine, &operation).is_none());
+        operation.insert(REMAINING.into(), Tag::Int(0));
+        let finished = removed_completion(&host, machine, &operation).unwrap();
+        assert_eq!(finished.ingredients.len(), 6);
+        for (actual, required) in finished.ingredients.iter().zip(reinforced.inputs) {
+            assert!(required.kind.matches(&host, actual));
+            assert_eq!(actual.count(), required.count);
         }
+        assert_eq!(finished.results, recipe.outputs);
 
         assert!(write_stack(&host, &mut data, SMELTERY_INPUT[0], None));
         assert!(
@@ -5014,7 +5188,9 @@ mod tests {
         let run = plan(&host, &data).unwrap();
         assert!(bucket_of_oil.matches(&host, &run.outputs[0]));
         assert_eq!((run.quantity(), pump.work_ticks, pump.cost), (1, 52, 14));
-        let (buckets, _) = run.inputs[INPUT[0]].as_ref().unwrap();
+        let [(0, buckets, 1)] = run.inputs.as_slice() else {
+            panic!("the pump must consume a bucket from its first input");
+        };
         let items = host
             .level
             .block_entity(pos)

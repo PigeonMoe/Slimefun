@@ -11,7 +11,7 @@ use mod_api::{
 
 use super::{
     ElectricMachine, INVENTORY, Position, RecipeFamily, Storage, VIEWERS, data_at, display_item,
-    max_stack, output_space, paper_progress_item, place, save, stack_in, write_stack,
+    max_stack, paper_progress_item, place, save, stack_in, write_stack,
 };
 use crate::{
     elemental_staves::LAVA_CRYSTAL,
@@ -181,6 +181,69 @@ pub(crate) fn coolant(host: &dyn Host, stack: &ItemStack) -> bool {
     [REACTOR_COLLANT_CELL, NETHER_ICE_COOLANT_CELL]
         .iter()
         .any(|item| item.matches(host, stack))
+}
+
+// DirtyChestMenu.pushItem grows the resident stack, retaining its metadata.
+// Old Paper skull profiles can differ from the current template. Limit this
+// exception to known reactor materials with the same Slimefun ID: the output
+// slot can also hold arbitrary player items.
+fn reactor_stackable(host: &dyn ServerHost, incoming: &ItemStack, held: &ItemStack) -> bool {
+    if ItemResource::of(incoming).matches(held) {
+        return true;
+    }
+    let Some(id) = crate::items::item_id(incoming) else {
+        return false;
+    };
+    let known = [
+        URANIUM,
+        NEPTUNIUM,
+        BOOSTED_URANIUM,
+        PLUTONIUM,
+        REACTOR_COLLANT_CELL,
+        NETHER_ICE_COOLANT_CELL,
+    ]
+    .into_iter()
+    .any(|kind| kind.id() == id && kind.matches(host, held));
+    if !known || !crate::output_chest::paper_can_stack(host, incoming, held) {
+        return false;
+    }
+    // Do not copy or erase other payloads (e.g. a soulbound marker) just
+    // because their display text is the same.
+    let (Some(a), Some(b)) = (incoming.components(), held.components()) else {
+        return false;
+    };
+    let (a, b) = (a.as_nbt(), b.as_nbt());
+    a.keys().chain(b.keys()).all(|key| {
+        a.get(key) == b.get(key)
+            || matches!(
+                key.to_string().as_deref(),
+                Ok("minecraft:profile" | "minecraft:custom_name" | "minecraft:lore")
+            )
+    })
+}
+
+// A failed decode is not an empty slot. Return an error so that a pending
+// completion or paired port write can be retried without overwriting the save.
+fn plan_push(
+    host: &dyn ServerHost,
+    data: &Compound,
+    slot: usize,
+    incoming: &ItemStack,
+    amount: u32,
+) -> Result<Option<(ItemStack, u32)>, ()> {
+    let (base, count) = match stack_in(host, data, slot) {
+        Some(held) if reactor_stackable(host, incoming, &held) => {
+            (ItemResource::of(&held), held.count())
+        }
+        Some(_) => return Ok(None),
+        None if data.contains_key(&super::SLOTS[slot].into()) => return Err(()),
+        None => (ItemResource::of(incoming), 0),
+    };
+    let accepted = amount.min(max_stack(host, &base).saturating_sub(count));
+    if accepted == 0 {
+        return Ok(None);
+    }
+    Ok(Some((base.to_stack(count + accepted).ok_or(())?, accepted)))
 }
 
 const fn craft(
@@ -1275,11 +1338,7 @@ fn advance_cold(
     if operation.progress == fuel.ticks {
         if let Some(product) = fuel.byproduct {
             let product = product.stack(host, 1).ok_or(())?;
-            let resource = ItemResource::of(&product);
-            let output = stack_in(host, &data, OUTPUT);
-            if output_space(max_stack(host, &resource), &resource, output.as_ref()) > 0 {
-                let count = output.map_or(1, |stack| stack.count() + 1);
-                let next = resource.to_stack(count).ok_or(())?;
+            if let Some((next, _)) = plan_push(host, &data, OUTPUT, &product, 1)? {
                 write_stack(host, &mut data, OUTPUT, Some(next))
                     .then_some(())
                     .ok_or(())?;
@@ -1467,13 +1526,20 @@ pub(crate) fn poll(
     if operation.progress == fuel.ticks {
         if let Some(product) = fuel.byproduct {
             let output = product.stack(host, 1).ok_or(())?;
-            let _ = place(level, pos, OUTPUT).insert(host, tx, &ItemResource::of(&output), 1);
+            push_loaded(host, tx, storage, &initial, OUTPUT, &output, 1)?;
         }
         if let Some(port) = port {
             let from = place(level, pos, OUTPUT);
-            let to = place(level, port, OUTPUT);
             if let Some(stack) = from.stack(host) {
-                move_stack(host, tx, level, pos, port, from, [to], &stack)?;
+                move_stack(
+                    host,
+                    tx,
+                    storage,
+                    port_storage(level, port),
+                    OUTPUT,
+                    &[OUTPUT],
+                    &stack,
+                )?;
             }
         }
         let mut next = data_at(host, storage).ok_or(())?;
@@ -1537,24 +1603,13 @@ fn restock_fuel(
     let incoming = data_at(host, port).ok_or(())?;
     let stored = data_at(host, reactor).ok_or(())?;
     if let Some((slot, stack)) = restock_candidate(host, spec, &incoming, &stored) {
-        let from = place(port.level, port.pos, slot);
-        let slots = FUEL_SLOTS.map(|slot| place(reactor.level, reactor.pos, slot));
-        move_stack(
-            host,
-            tx,
-            reactor.level,
-            port.pos,
-            reactor.pos,
-            from,
-            slots,
-            &stack,
-        )?;
+        move_stack(host, tx, port, reactor, slot, &FUEL_SLOTS, &stack)?;
     }
     Ok(())
 }
 
 fn restock_candidate(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     spec: &Reactor,
     incoming: &Compound,
     stored: &Compound,
@@ -1570,13 +1625,9 @@ fn restock_candidate(
         }
         // Paper fits one item before pushing the stack. A non-fitting first fuel
         // must not block a later compatible stack in the access port.
-        let resource = ItemResource::of(&stack);
-        let limit = max_stack(host, &resource);
-        let fits = limit > 0
-            && FUEL_SLOTS.into_iter().any(|target| {
-                stack_in(host, stored, target)
-                    .is_none_or(|item| resource.matches(&item) && item.count() < limit)
-            });
+        let fits = FUEL_SLOTS
+            .into_iter()
+            .any(|target| matches!(plan_push(host, stored, target, &stack, 1), Ok(Some(_))));
         fits.then_some((slot, stack))
     })
 }
@@ -1593,46 +1644,57 @@ fn restock_coolant(
         if let Some(stack) =
             stack_in(host, &data, slot).filter(|stack| coolant.matches(host, stack))
         {
-            let from = place(port.level, port.pos, slot);
-            let slots = COOLANT_SLOTS.map(|slot| place(reactor.level, reactor.pos, slot));
-            move_stack(
-                host,
-                tx,
-                reactor.level,
-                port.pos,
-                reactor.pos,
-                from,
-                slots,
-                &stack,
-            )?;
+            move_stack(host, tx, port, reactor, slot, &COOLANT_SLOTS, &stack)?;
         }
     }
     Ok(())
 }
 
+fn push_loaded(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    to: Storage,
+    data: &Compound,
+    slot: usize,
+    stack: &ItemStack,
+    amount: u32,
+) -> Result<u32, ()> {
+    let Some((updated, moved)) = plan_push(host, data, slot, stack, amount)? else {
+        return Ok(0);
+    };
+    let target = place(to.level, to.pos, slot);
+    // A full output is discarded by Paper, a rejected write is not.
+    (target.insert(host, tx, &ItemResource::of(&updated), moved) == moved)
+        .then_some(moved)
+        .ok_or(())
+}
+
 fn move_stack(
     host: &mut dyn ServerHost,
     tx: &Transaction,
-    level: LevelRef,
-    from_pos: Position,
-    to_pos: Position,
-    from: mod_api::ItemPlace,
-    to: impl IntoIterator<Item = mod_api::ItemPlace>,
-    stack: &mod_api::ItemStack,
+    from: Storage,
+    to: Storage,
+    slot: usize,
+    targets: &[usize],
+    stack: &ItemStack,
 ) -> Result<(), ()> {
-    if !level.allow_inventory_transfer(host, from_pos, to_pos, stack) {
+    if !from
+        .level
+        .allow_inventory_transfer(host, from.pos, to.pos, stack)
+    {
         return Ok(());
     }
-    let item = ItemResource::of(stack);
+    let data = data_at(host, to).ok_or(())?;
     let mut left = stack.count();
-    for target in to {
-        left -= target.insert(host, tx, &item, left);
+    for &target in targets {
+        left -= push_loaded(host, tx, to, &data, target, stack, left)?;
         if left == 0 {
             break;
         }
     }
     let moved = stack.count() - left;
-    (moved == 0 || from.extract(host, tx, &item, moved) == moved)
+    let source = place(from.level, from.pos, slot);
+    (moved == 0 || source.extract(host, tx, &ItemResource::of(stack), moved) == moved)
         .then_some(())
         .ok_or(())
 }
@@ -2698,6 +2760,59 @@ mod tests {
                 Ok(still_burning.then_some(operation))
             );
         }
+    }
+
+    #[test]
+    fn a_byproduct_cannot_merge_into_a_different_id_or_overwrite_unreadable_slots() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let product = NEPTUNIUM.stack(&host, 1).unwrap();
+        let mut same_name = product.clone();
+        same_name
+            .apply_components(&Compound::from([(
+                "minecraft:custom_data".into(),
+                crate::items::paper_item_data(URANIUM.id()),
+            )]))
+            .unwrap();
+        assert!(crate::output_chest::paper_can_stack(
+            &host, &product, &same_name
+        ));
+        let mut extra_data = product.clone();
+        extra_data
+            .apply_components(&Compound::from([(
+                "minecraft:custom_data".into(),
+                Tag::compound([(
+                    "PublicBukkitValues",
+                    Tag::compound([
+                        (crate::items::ID_KEY, Tag::String(NEPTUNIUM.id().into())),
+                        ("other:marker", Tag::Byte(1)),
+                    ]),
+                )]),
+            )]))
+            .unwrap();
+        assert!(NEPTUNIUM.matches(&host, &extra_data));
+        let mut renamed = product.clone();
+        renamed
+            .apply_components(&Compound::from([(
+                "minecraft:custom_name".into(),
+                Tag::String("Renamed".into()),
+            )]))
+            .unwrap();
+        let mut data = Compound::new();
+        for blocked in [
+            same_name,
+            extra_data,
+            renamed,
+            NEPTUNIUM.stack(&host, 64).unwrap(),
+        ] {
+            assert!(write_stack(&host, &mut data, OUTPUT, Some(blocked.clone())));
+            assert_eq!(plan_push(&host, &data, OUTPUT, &product, 1), Ok(None));
+            assert_eq!(stack_in(&host, &data, OUTPUT), Some(blocked));
+        }
+        data.insert(super::super::SLOTS[OUTPUT].into(), Tag::Int(17));
+        assert!(plan_push(&host, &data, OUTPUT, &product, 1).is_err());
     }
 
     #[test]

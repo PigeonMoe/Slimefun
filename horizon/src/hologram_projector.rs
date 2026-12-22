@@ -16,6 +16,7 @@ use mod_api::{
 };
 
 use crate::{
+    guide::{ChatInput, Guide},
     items::{Kind, text},
     network_recipes::HOLOGRAM_PROJECTOR,
     network_runtime,
@@ -387,8 +388,8 @@ fn sync_projection(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, state: 
 }
 
 #[derive(Clone, Copy)]
-struct Editor {
-    level: LevelRef,
+pub(crate) struct Editor {
+    pub(crate) level: LevelRef,
     pos: Pos,
     generation: i64,
 }
@@ -396,12 +397,12 @@ struct Editor {
 #[derive(Default)]
 pub(crate) struct Editors {
     active: Mutex<BTreeMap<u128, (i32, Editor)>>,
-    waiting: Mutex<BTreeMap<u128, Editor>>,
 }
 
 impl Editors {
     pub(crate) fn use_at(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         level: LevelRef,
@@ -410,9 +411,12 @@ impl Editors {
         let Some(record) = state(host, level, pos) else {
             return false;
         };
-        if record.owner == player.uuid() {
+        if !guide.refuses_activation(host, player, HOLOGRAM_PROJECTOR.id())
+            && record.owner == player.uuid()
+        {
             sync_projection(host, level, pos, &record);
             self.open(
+                guide,
                 host,
                 player,
                 Editor {
@@ -428,6 +432,7 @@ impl Editors {
 
     fn open(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         editor: Editor,
@@ -454,7 +459,10 @@ impl Editors {
         if let Ok(Some(window)) = host.open_menu(
             player.uuid(),
             1,
-            Text::literal("Hologram Editor"),
+            colored_label(
+                guide.player_language(host, player)
+                    .command_message("machines.HOLOGRAM_PROJECTOR.inventory-title"),
+            ),
             items,
             MenuReplace::CloseFirst,
         ) {
@@ -465,7 +473,12 @@ impl Editors {
         }
     }
 
-    pub(crate) fn clicked(&self, host: &mut dyn ServerHost, event: &MenuClickedEvent) {
+    pub(crate) fn clicked(
+        &self,
+        guide: &Guide,
+        host: &mut dyn ServerHost,
+        event: &MenuClickedEvent,
+    ) {
         if !matches!(event.mode, 0 | 1)
             || !matches!(event.button, 0 | 1)
             || !matches!(event.slot, 0 | 1)
@@ -485,20 +498,23 @@ impl Editors {
         let Some(player) = host.player(event.uuid) else {
             return;
         };
+        if guide.refuses_activation(host, player, HOLOGRAM_PROJECTOR.id()) {
+            return;
+        }
         let Some(mut record) = editor.read(host, player) else {
             return;
         };
         if event.slot == 0 {
             host.close_menu(event.uuid);
-            self.waiting.lock().unwrap().insert(event.uuid, editor);
-            let _ = player.tell(host, Text::literal("Please enter your desired Hologram Text into your Chat. (Color Codes are supported!)"));
+            guide.prompt(event.uuid, ChatInput::Projector(editor));
+            guide.tell_use_message(host, player, "machines.HOLOGRAM_PROJECTOR.enter-text");
         } else {
             record.offset = record
                 .offset
                 .saturating_add(if event.button == 1 { -10 } else { 10 });
             if save(host, editor.pos, Some(&record)) {
                 sync_projection(host, editor.level, editor.pos, &record);
-                self.open(host, player, editor, &record);
+                self.open(guide, host, player, editor, &record);
             }
         }
     }
@@ -506,18 +522,20 @@ impl Editors {
     pub(crate) fn take_chat(
         &self,
         host: &mut dyn ServerHost,
-        player: u128,
+        guide: &Guide,
+        player: PlayerRef,
+        editor: Editor,
         input: &str,
     ) -> Option<Text> {
-        let editor = self.waiting.lock().unwrap().remove(&player)?;
-        if let Some(player) = host.player(player)
-            && let Some(mut record) = editor.read(host, player)
-        {
+        if guide.refuses_activation(host, player, HOLOGRAM_PROJECTOR.id()) {
+            return None;
+        }
+        if let Some(mut record) = editor.read(host, player) {
             record.label = input.to_owned();
             if save(host, editor.pos, Some(&record)) {
                 sync_projection(host, editor.level, editor.pos, &record);
-                self.open(host, player, editor, &record);
-                return Some(Text::literal(""));
+                self.open(guide, host, player, editor, &record);
+                return None;
             }
         }
         Some(Text::literal(
@@ -537,12 +555,10 @@ impl Editors {
 
     pub(crate) fn logout(&self, uuid: u128) {
         self.active.lock().unwrap().remove(&uuid);
-        self.waiting.lock().unwrap().remove(&uuid);
     }
 
     pub(crate) fn clear(&self) {
         self.active.lock().unwrap().clear();
-        self.waiting.lock().unwrap().clear();
         RETIRED.lock().unwrap().clear();
     }
 }

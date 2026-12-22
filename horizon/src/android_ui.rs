@@ -89,15 +89,20 @@ struct View {
 #[derive(Default)]
 pub(crate) struct Menus {
     views: Mutex<BTreeMap<u128, View>>,
-    names: Mutex<BTreeMap<u128, Upload>>,
     library: Library,
 }
 
 #[derive(Clone)]
-struct Upload {
+pub(crate) struct Upload {
     anchor: Anchor,
     page: usize,
     script: Script,
+}
+
+impl Upload {
+    pub(crate) fn level(&self) -> LevelRef {
+        self.anchor.level
+    }
 }
 
 const PAGE_SIZE: usize = 45;
@@ -250,7 +255,12 @@ impl Menus {
         }
     }
 
-    pub fn clicked(&self, host: &mut dyn ServerHost, event: &MenuClickedEvent) {
+    pub fn clicked(
+        &self,
+        guide: &crate::guide::Guide,
+        host: &mut dyn ServerHost,
+        event: &MenuClickedEvent,
+    ) {
         let Some(view) = self
             .views
             .lock()
@@ -403,13 +413,13 @@ impl Menus {
                             return;
                         }
                         host.close_menu(event.uuid);
-                        self.names.lock().unwrap().insert(
+                        guide.prompt(
                             event.uuid,
-                            Upload {
+                            crate::guide::ChatInput::Upload(Upload {
                                 anchor: view.anchor,
                                 page,
                                 script: machine.script,
-                            },
+                            }),
                         );
                         tell(
                             host,
@@ -478,8 +488,8 @@ impl Menus {
         host: &mut dyn ServerHost,
         player_id: u128,
         title: &str,
+        pending: Upload,
     ) -> Option<Text> {
-        let pending = self.names.lock().unwrap().remove(&player_id)?;
         let player = host.player(player_id)?;
         let Anchor {
             level,
@@ -523,12 +533,10 @@ impl Menus {
 
     pub fn logout(&self, player: u128) {
         self.views.lock().unwrap().remove(&player);
-        self.names.lock().unwrap().remove(&player);
     }
 
     pub fn clear(&self) {
         self.views.lock().unwrap().clear();
-        self.names.lock().unwrap().clear();
     }
 }
 

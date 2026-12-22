@@ -279,6 +279,21 @@ impl Slimefun {
         true
     }
 
+    fn use_editor(
+        &self,
+        host: &mut dyn ServerHost,
+        player: mod_api::PlayerRef,
+        level: mod_api::LevelRef,
+        pos: [i32; 3],
+        id: Option<&str>,
+    ) -> bool {
+        match id {
+            Some("HOLOGRAM_PROJECTOR") => self.holograms.use_at(&self.guide, host, player, level, pos),
+            Some("ELEVATOR_PLATE") => self.elevators.editor(&self.guide, host, player, level, pos),
+            _ => false,
+        }
+    }
+
     // Paper routes portable inventory items through the same ItemUseHandler
     // for block and air clicks, including players in adventure mode.
     fn use_portable_menu(
@@ -1747,7 +1762,9 @@ impl Hooks for Slimefun {
         {
             let handled = if crafter_target {
                 auto_crafter::use_at(&self.guide, host, player, level, event)
-            } else if survival_or_creative && ancient_altar::paper_device(id).is_some() {
+            } else if matches!(mode, Some(GameMode::Survival | GameMode::Creative | GameMode::Adventure))
+                && ancient_altar::paper_device(id).is_some()
+            {
                 let use_item = *event.use_item != TriState::False;
                 ancient_altar::use_at(&self.guide, host, player, level, event.click.pos, use_item)
             } else {
@@ -1923,7 +1940,18 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
+        // Opening an existing editor does not require permission to place
+        // a block. Keep the item and block vetoes independent in Adventure.
         if !survival_or_creative {
+            if mode == Some(GameMode::Adventure)
+                && event.click.hand == Hand::Main
+                && *event.use_block != TriState::False
+                && let Some(level) = target_level
+                && self.use_editor(host, player, level, event.click.pos, clicked_id)
+            {
+                *event.cancellation_result = InteractionResult::Consume;
+                return Flow::Cancel;
+            }
             return Flow::Continue;
         }
         if *event.use_item != TriState::False
@@ -2013,11 +2041,7 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if self.holograms.use_at(host, player, level, event.click.pos) {
-            *event.cancellation_result = InteractionResult::Consume;
-            return Flow::Cancel;
-        }
-        if self.elevators.editor(host, player, level, event.click.pos) {
+        if self.use_editor(host, player, level, event.click.pos, clicked_id) {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
@@ -2290,26 +2314,40 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::ServerChatEvent<'_>,
     ) -> Flow {
-        if player_sync::blocked(host, event.player) {
+        use guide::ChatInput;
+        let Some(input) = self.guide.take_prompt(event.player) else {
             return Flow::Continue;
-        }
-        if self.gps.take_chat(&self.guide, host, event.player, event.raw_text) {
+        };
+        // A reply to a prompt is private even if the player went offline or
+        // their cross-server profile stopped being writable in the meantime.
+        if player_sync::blocked(host, event.player) {
             return Flow::Cancel;
         }
-        if let Some(reply) = self
-            .androids
-            .take_chat(host, event.player, event.raw_text)
-            .or_else(|| self.holograms.take_chat(host, event.player, event.raw_text))
-            .or_else(|| self.elevators.chat(host, event.player, event.raw_text))
-        {
+        let Some(player) = host.player(event.player) else {
+            return Flow::Cancel;
+        };
+        let text = event.raw_text;
+        let reply = match input {
+            ChatInput::Search(prompt) => {
+                self.guide.search_input(host, player, prompt, text);
+                None
+            }
+            ChatInput::Waypoint(location) => {
+                gps_waypoints::create(&self.guide, host, player, text, location);
+                None
+            }
+            ChatInput::Upload(upload) => self.androids.take_chat(host, event.player, text, upload),
+            ChatInput::Projector(editor) => {
+                self.holograms.take_chat(host, &self.guide, player, editor, text)
+            }
+            ChatInput::Floor(anchor) => {
+                self.elevators.chat(&self.guide, host, player, anchor, text)
+            }
+        };
+        if let Some(reply) = reply {
             event.replies.push(reply);
-            return Flow::Cancel;
         }
-        if self.guide.chat(host, event.player, event.raw_text) {
-            Flow::Cancel
-        } else {
-            Flow::Continue
-        }
+        Flow::Cancel
     }
 
     #[listener(priority = -100)]
@@ -2406,10 +2444,10 @@ impl Hooks for Slimefun {
         auto_crafter::clicked(&self.guide, host, event);
         factory::VIEWERS.clicked(&self.guide, host, event);
         self.gps.click(&self.networks, host, event);
-        self.holograms.clicked(host, event);
-        self.androids.clicked(host, event);
+        self.holograms.clicked(&self.guide, host, event);
+        self.androids.clicked(&self.guide, host, event);
         self.transport.clicked(host, event);
-        self.elevators.clicked(host, event);
+        self.elevators.clicked(&self.guide, host, event);
         network_runtime::menu_click(&self.networks, host, event);
     }
 
@@ -2849,6 +2887,7 @@ impl Hooks for Slimefun {
         self.debug_fish.unload(host, event.dimension);
         self.soulbound_rituals.unload(host, event.dimension);
         self.elevators.unload(host, event.dimension);
+        self.guide.unload_prompts(host, event.dimension);
         rainbow::placed::unload_level(event.dimension);
         self.networks.lock().unwrap().unload_level(event.dimension);
         self.block_placers.unload(host, event.dimension);
@@ -3271,6 +3310,7 @@ mod tests {
             "minecraft:player_head", "minecraft:player_wall_head",
             "minecraft:hopper", "minecraft:furnace", "minecraft:smoker", "minecraft:dropper",
             "minecraft:cauldron", "minecraft:water_cauldron", "minecraft:lava_cauldron",
+            "minecraft:enchanting_table", "minecraft:quartz_slab",
         ];
         pub(super) const WORKBENCH: &[([i32; 3], &str)] = &[
             (POS, "minecraft:crafting_table"),
@@ -3401,7 +3441,7 @@ mod tests {
             fn permission_query_read(
                 &self, node: &mod_api::PermissionNode, _: u128, _: &[mod_api::PermissionContext],
             ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
-                assert_eq!(node.name, "test.crafter");
+                assert!(matches!(node.name.as_str(), "test.crafter" | "test.projector"));
                 Ok(mod_api::PermissionRead {
                     value: mod_api::PermissionValue::Boolean(false), builtin: false,
                 })
@@ -3638,6 +3678,7 @@ mod tests {
     }
 
     mod cargo_damage;
+    mod machine_dialogs;
 
     impl click_fixture::Fixture {
         fn mark_crafter(&mut self, id: &str) {

@@ -98,7 +98,6 @@ struct View {
 
 #[derive(Default)]
 pub(crate) struct Controls {
-    naming: Mutex<BTreeMap<u128, Location>>,
     views: Mutex<BTreeMap<u128, View>>,
 }
 
@@ -145,7 +144,7 @@ impl Controls {
             position: std::array::from_fn(|axis| f64::from(pos[axis]) + f64::from(face[axis])),
             rotation: [yaw, 0.0],
         };
-        self.naming.lock().unwrap().insert(player.uuid(), location);
+        guide.prompt(player.uuid(), crate::guide::ChatInput::Waypoint(location));
         let message = guide
             .player_language(host, player)
             .command_message("gps.waypoint.new");
@@ -157,22 +156,6 @@ impl Controls {
             0.5,
             1.0,
         );
-    }
-
-    pub fn take_chat(
-        &self,
-        guide: &Guide,
-        host: &mut dyn ServerHost,
-        uuid: u128,
-        name: &str,
-    ) -> bool {
-        let Some(location) = self.naming.lock().unwrap().remove(&uuid) else {
-            return false;
-        };
-        if let Some(player) = host.player(uuid) {
-            gps_waypoints::create(guide, host, player, name, location);
-        }
-        true
     }
 
     pub fn use_panel(
@@ -372,12 +355,10 @@ impl Controls {
     }
 
     pub fn logout(&self, uuid: u128) {
-        self.naming.lock().unwrap().remove(&uuid);
         self.views.lock().unwrap().remove(&uuid);
     }
 
     pub fn clear(&self) {
-        self.naming.lock().unwrap().clear();
         self.views.lock().unwrap().clear();
     }
 }

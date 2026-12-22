@@ -97,6 +97,11 @@ def main():
             for key in keys_to_import:
                 command_pack[f"{item}.{key}"] = outcomes.get(key)
         for machine, keys_to_import in [
+            ("ANCIENT_ALTAR", ("not-enough-pedestals", "unknown-catalyst", "unknown-recipe")),
+            ("ANCIENT_PEDESTAL", ("obstructed",)),
+            ("HOLOGRAM_PROJECTOR", ("enter-text", "inventory-title")),
+            ("ELEVATOR", ("no-destinations", "pick-a-floor", "current-floor", "click-to-teleport",
+                          "enter-name", "named", "editor-title")),
             ("CARGO_NODES", ("connected", "not-connected", "must-be-placed")),
             ("INDUSTRIAL_MINER", ("already-running", "no-fuel", "no-permission", "full-chest",
                                   "destroyed", "piston-facing", "piston-space", "finished")),
