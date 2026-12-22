@@ -805,7 +805,14 @@ pub(crate) fn decorate(id: &str, components: &mut Compound) {
             .chain(description.iter().copied())
             .chain(is_hazmat.then_some(hazard).into_iter().flatten());
         let lore = lines
-            .map(|(line, color, italic)| text(line, color, italic))
+            .map(|(line, color, italic)| {
+                if line.is_empty() && id.starts_with("ENDER_") {
+                    // MagicEyeOfEnder compares Paper's unformatted blank lines.
+                    Tag::String("".into())
+                } else {
+                    text(line, color, italic)
+                }
+            })
             .collect();
         components.insert("minecraft:lore".into(), Tag::List(lore));
     }

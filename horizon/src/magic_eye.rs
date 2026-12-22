@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    Compound, EquipmentSlot, GameMode, Host, Identifier, ItemStack, LivingRef, PlayerRef,
-    ServerHost, SoundSource, Tag, Text,
+    Compound, EquipmentSlot, GameMode, Identifier, ItemStack, LivingRef, PlayerRef, ServerHost,
+    SoundSource, Tag, Text,
 };
 
 use crate::{
@@ -85,12 +85,44 @@ pub(crate) fn decorate(id: &str, data: &mut Compound) {
 }
 
 fn has_full_armor(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     mut equipped: impl FnMut(EquipmentSlot) -> Option<ItemStack>,
 ) -> bool {
-    ARMOR
-        .into_iter()
-        .all(|(slot, kind)| equipped(slot).is_some_and(|stack| kind.matches(host, &stack)))
+    // MagicEyeOfEnder checks isItemSimilar(..., true), unlike the boots'
+    // independent damage listener which requires a registered Slimefun ID.
+    ARMOR.into_iter().all(|(slot, kind)| {
+        let Some(mut stack) = equipped(slot) else {
+            return false;
+        };
+        if kind.matches_ingredient(host, &stack) {
+            return true;
+        }
+        // Early Horizon templates styled blank separators gray. Convert
+        // only those exact separators on this copy, keeping IDs intact.
+        let Some(Tag::List(lines)) = stack
+            .components()
+            .and_then(|patch| patch.as_nbt().get(&"minecraft:lore".into()))
+        else {
+            return false;
+        };
+        let gray = text("", "gray", false);
+        if !lines.contains(&gray) {
+            return false;
+        }
+        let mut lines = lines.clone();
+        for line in &mut lines {
+            if *line == gray {
+                *line = Tag::String("".into());
+            }
+        }
+        stack
+            .apply_components(&Compound::from([(
+                "minecraft:lore".into(),
+                Tag::List(lines),
+            )]))
+            .is_ok()
+            && kind.matches_ingredient(host, &stack)
+    })
 }
 
 pub(crate) fn use_held(host: &mut dyn ServerHost, player: PlayerRef, stack: &ItemStack) -> bool {
@@ -191,6 +223,110 @@ mod tests {
             } else {
                 real(slot)
             }));
+        }
+    }
+
+    #[test]
+    fn magic_eye_accepts_legacy_ender_armor_only_with_papers_name_lore_and_model() {
+        use crate::hologram_projector::colored_lore;
+        use mod_api::__private::{ModPhase, PhaseOwner, initialize};
+
+        initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(ARMOR.map(|(_, kind)| Identifier::parse(kind.material()).unwrap()))
+            .unwrap();
+
+        // SlimefunItems.java legacy data, independent of the Horizon templates.
+        let legacy = |slot| {
+            let (material, name) = match slot {
+                EquipmentSlot::Head => (ENDER_HELMET, "&5&lEnder Helmet"),
+                EquipmentSlot::Chest => (ENDER_CHESTPLATE, "&5&lEnder Chestplate"),
+                EquipmentSlot::Legs => (ENDER_LEGGINGS, "&5&lEnder Leggings"),
+                EquipmentSlot::Feet => (ENDER_BOOTS, "&5&lEnder Boots"),
+                _ => return None,
+            };
+            let mut stack = Kind::Vanilla(material.material()).stack(&host, 1)?;
+            let mut lore = vec![
+                colored_lore(""),
+                colored_lore("&a&oSometimes its here, sometimes there!"),
+            ];
+            if slot == EquipmentSlot::Feet {
+                lore.extend([colored_lore(""), colored_lore("&9+ No Enderpearl Damage")]);
+            }
+            stack
+                .set_components(Compound::from([
+                    ("minecraft:custom_name".into(), colored_lore(name)),
+                    ("minecraft:lore".into(), Tag::List(lore)),
+                    (
+                        "minecraft:custom_data".into(),
+                        Tag::compound([(
+                            "PublicBukkitValues",
+                            Tag::compound([("other:marker", Tag::Byte(1))]),
+                        )]),
+                    ),
+                ]))
+                .unwrap();
+            Some(stack)
+        };
+        assert!(has_full_armor(&host, legacy));
+
+        let mixed = |boots: &ItemStack| {
+            has_full_armor(&host, |slot| {
+                if slot == EquipmentSlot::Feet {
+                    return Some(boots.clone());
+                }
+                ARMOR
+                    .iter()
+                    .find(|(candidate, _)| *candidate == slot)?
+                    .1
+                    .stack(&host, 1)
+            })
+        };
+        let mut boots = legacy(EquipmentSlot::Feet).unwrap();
+        boots.set_damage(13);
+        boots
+            .apply_components(&Compound::from([(
+                "minecraft:trim".into(),
+                Tag::compound([
+                    ("pattern", Tag::String("minecraft:coast".into())),
+                    ("material", Tag::String("minecraft:gold".into())),
+                ]),
+            )]))
+            .unwrap();
+        assert!(mixed(&boots));
+        assert!(crate::items::item_id(&boots).is_none());
+
+        let mut parts = boots.components().unwrap().as_nbt().clone();
+        let Some(Tag::List(lines)) = parts.get_mut(&"minecraft:lore".into()) else {
+            panic!()
+        };
+        lines[0] = text("", "gray", false);
+        lines[2] = text("", "gray", false);
+        boots.set_components(parts).unwrap();
+        assert!(mixed(&boots));
+        for (key, value) in [
+            ("minecraft:custom_name", colored_lore("&5Ender Boots")),
+            ("minecraft:lore", Tag::List(Vec::new())),
+            (
+                "minecraft:lore",
+                Tag::List(vec![colored_lore("&9+ No Enderpearl Damage")]),
+            ),
+            (
+                "minecraft:custom_model_data",
+                Tag::compound([("floats", Tag::List(vec![Tag::Float(1.0f32.to_bits())]))]),
+            ),
+            (
+                "minecraft:custom_data",
+                crate::items::paper_item_data("FARMER_SHOES"),
+            ),
+        ] {
+            let mut invalid = boots.clone();
+            invalid
+                .apply_components(&Compound::from([(key.into(), value)]))
+                .unwrap();
+            assert!(!mixed(&invalid), "accepted mismatched {key}");
         }
     }
 }

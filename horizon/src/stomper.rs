@@ -41,7 +41,7 @@ pub(crate) fn select(
 }
 
 pub(crate) fn apply(host: &mut dyn ServerHost, event: &PlayerFallReactionPostEvent) {
-    if event.reaction != STOMP {
+    if event.reaction != STOMP || crate::player_sync::blocked(host, event.player.uuid()) {
         return;
     }
     let player = event.player.entity();
@@ -326,6 +326,30 @@ pub(crate) mod tests {
             self.hits.push((target.id(), amount));
             Some(true)
         }
+    }
+
+    #[test]
+    fn a_stomp_queued_before_a_transfer_cannot_hit_after_logout() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = Landing::new();
+        let player = host.player(1).unwrap();
+        crate::player_sync::configure(Some(&toml::from_str("enabled = true").unwrap()));
+        crate::player_sync::ready(player, 7);
+        let landing = PlayerFallReactionPostEvent {
+            player,
+            reaction: STOMP,
+            origin: [0.0; 3],
+            bounds: [[0.0; 3], [1.0; 3]],
+            damage: 8.0,
+        };
+        crate::player_sync::forget(player.uuid());
+        apply(&mut host, &landing);
+        assert!(host.velocities.is_empty());
+        assert!(host.hits.is_empty());
     }
 
     #[test]

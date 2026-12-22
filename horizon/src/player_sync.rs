@@ -87,8 +87,8 @@ fn session(host: &dyn Host, owner: u128) -> Option<u128> {
     (host.player(owner) == Some(player)).then_some(generation)
 }
 
-// The level's physical trigger hook only supplies a UUID. The engine already
-// suppresses held and frozen players before they can trigger a block.
+// Physical triggers and equipment reactions only have a UUID, no server host.
+// The engine suppresses held and frozen players before they can trigger a block.
 pub(crate) fn physical_blocked(owner: u128) -> bool {
     strict() && !READY.lock().unwrap().contains_key(&owner)
 }

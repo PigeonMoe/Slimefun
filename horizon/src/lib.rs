@@ -2470,6 +2470,18 @@ impl Hooks for Slimefun {
         }
     }
 
+    fn player_teleport_cause(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerTeleportCauseEvent<'_>,
+    ) {
+        if event.cause == "ender_pearl" {
+            self.guide
+                .item_permissions
+                .pearl_landed(host, event.player, event.dimension);
+        }
+    }
+
     fn player_teleported(
         &self,
         host: &mut dyn ServerHost,
@@ -2798,7 +2810,9 @@ impl Hooks for Slimefun {
     ) -> Flow {
         // Paper's BeeListener and ElytraImpactListener require the protective
         // armor cache populated only by the enabled SlimefunArmorTask.
-        if !self.armor_schedule.lock().unwrap().options.enabled {
+        if !self.armor_schedule.lock().unwrap().options.enabled
+            || player_sync::blocked(host, event.player.uuid())
+        {
             return Flow::Continue;
         }
         radiation::protect_bee_sting(host, event.player, &self.rolls)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
 };
@@ -39,7 +40,7 @@ struct ReactionChecks {
 }
 
 struct ReactionSnapshot {
-    dimension: &'static str,
+    dimension: Cow<'static, str>,
     denied: BTreeSet<&'static str>,
 }
 
@@ -52,6 +53,24 @@ struct Rule {
 #[derive(Clone)]
 pub(crate) struct BlockedItem {
     pub(crate) lore: Arc<[String]>,
+}
+
+impl ReactionChecks {
+    fn refresh(&self, host: &dyn ServerHost, player: PlayerRef, dimension: Cow<'static, str>) {
+        let mut snapshot = ReactionSnapshot {
+            dimension,
+            denied: BTreeSet::new(),
+        };
+        for (node, items) in &self.nodes {
+            if !valid_name(node) || !command_permissions::allowed(host, player, node) {
+                snapshot.denied.extend(items.iter().copied());
+            }
+        }
+        self.players
+            .write()
+            .unwrap()
+            .insert(player.uuid(), snapshot);
+    }
 }
 
 impl ItemPermissions {
@@ -110,20 +129,20 @@ impl ItemPermissions {
         let Some(checks) = self.reactions.read().unwrap().clone() else {
             return;
         };
-        let mut snapshot = ReactionSnapshot {
-            dimension: host.dimension(),
-            denied: BTreeSet::new(),
+        checks.refresh(host, player, Cow::Borrowed(host.dimension()));
+    }
+
+    // Pearl damage can run before PlayerChangedDimension and the next tick.
+    // Use the committed destination, even if the host is still in the old level.
+    pub(crate) fn pearl_landed(&self, host: &dyn ServerHost, owner: u128, dimension: &str) {
+        let Some(checks) = self.reactions.read().unwrap().clone() else {
+            return;
         };
-        for (node, items) in &checks.nodes {
-            if !valid_name(node) || !command_permissions::allowed(host, player, node) {
-                snapshot.denied.extend(items.iter().copied());
-            }
+        if let Some(player) = host.player(owner) {
+            checks.refresh(host, player, Cow::Owned(dimension.to_owned()));
+        } else {
+            checks.players.write().unwrap().remove(&owner);
         }
-        checks
-            .players
-            .write()
-            .unwrap()
-            .insert(player.uuid(), snapshot);
     }
 
     pub(crate) fn forget_reactions(&self, player: u128) {
@@ -139,6 +158,9 @@ impl ItemPermissions {
     }
 
     pub(crate) fn allows_reaction(&self, player: u128, id: &str) -> bool {
+        if crate::player_sync::physical_blocked(player) {
+            return false;
+        }
         let checks = self.reactions.read().unwrap();
         let Some(checks) = checks.as_ref() else {
             // No per-player policy: do not allocate or perform any tick-time queries.
@@ -147,7 +169,7 @@ impl ItemPermissions {
         let players = checks.players.read().unwrap();
         players.get(&player).is_some_and(|snapshot| {
             !snapshot.denied.contains(id)
-                && crate::availability::use_denial(snapshot.dimension, id).is_none()
+                && crate::availability::use_denial(&snapshot.dimension, id).is_none()
         })
     }
 
@@ -741,6 +763,139 @@ pub(crate) mod tests {
         task.toggle(&mut world, player, false, guide);
         task.toggle(&mut world, player, true, guide);
         assert_eq!(world.tasks, [0, 0]);
+    }
+
+    fn teleport(plugin: &crate::Slimefun, world: &mut World, cause: &str, dimension: &str) {
+        mod_api::Hooks::player_teleport_cause(
+            plugin,
+            world,
+            &mut mod_api::PlayerTeleportCauseEvent {
+                player: 11,
+                name: "Pearl",
+                from: [1.0; 3],
+                to: [5.0; 3],
+                dimension,
+                cause,
+            },
+        );
+    }
+
+    #[test]
+    fn pearl_damage_uses_the_landing_world_before_the_dimension_change_notification() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = crate::Slimefun::default();
+        let rules = &plugin.guide.item_permissions;
+        let config = r#"
+            [worlds."example:sky".items]
+            ENDER_BOOTS = false
+        "#
+        .parse()
+        .unwrap();
+        crate::availability::configure(&config);
+        rules.configure(&config);
+        let mut world = World::default();
+        let player = world.player(11).unwrap();
+        let mut items = mod_api::testing::FakeHost::new();
+        items
+            .registries
+            .resolve_items([mod_api::Identifier::parse("minecraft:leather_boots").unwrap()])
+            .unwrap();
+        let boots = crate::armor_forge::ENDER_BOOTS.stack(&items, 1).unwrap();
+        let saved = Compound::from([("slimefun:ender_armor".into(), Tag::Byte(1))]);
+        let check = |expected, persisted: Option<&Compound>| {
+            let mut sound = None;
+            assert_eq!(
+                crate::armor_forge::footwear(
+                    &mut mod_api::PlayerFootwearReactionEvent {
+                        actor: (11, mod_api::GameMode::Survival),
+                        action: "ender_pearl_damage",
+                        boots: &boots,
+                        persisted,
+                        sound: &mut sound,
+                        cancelled: false,
+                    },
+                    rules
+                ),
+                expected
+            );
+            assert!(sound.is_none());
+        };
+        rules.refresh_reactions(&world, player);
+        check(mod_api::Flow::Cancel, Some(&saved));
+        teleport(&plugin, &mut world, "ender_pearl", "example:sky");
+        check(mod_api::Flow::Continue, Some(&saved));
+        assert!(rules.allows_reaction(11, "BEE_BOOTS"));
+        world.dimension = Some("example:sky");
+        rules.refresh_reactions(&world, player);
+        teleport(&plugin, &mut world, "ender_pearl", "minecraft:overworld");
+        check(mod_api::Flow::Continue, None);
+        check(mod_api::Flow::Cancel, Some(&saved));
+        assert!(world.queries.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_pearl_rechecks_same_tick_permission_changes_only_on_its_own_teleport() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = crate::Slimefun::default();
+        let rules = &plugin.guide.item_permissions;
+        let mut world = World::default();
+        let dimension = "minecraft:overworld";
+        teleport(&plugin, &mut world, "ender_pearl", dimension);
+        assert!(world.queries.borrow().is_empty());
+        rules.configure(
+            &r#"
+            [item-permissions.ENDER_BOOTS]
+            permission = "example.gear"
+            [item-permissions.SLIME_BOOTS]
+            permission = "example.gear"
+        "#
+            .parse()
+            .unwrap(),
+        );
+        world.service = registered(rules, None);
+        rules.refresh_reactions(&world, world.player(11).unwrap());
+        assert!(!rules.allows_reaction(11, "ENDER_BOOTS"));
+        world.permission_level = 2;
+        teleport(&plugin, &mut world, "command", dimension);
+        assert_eq!(world.queries.borrow().len(), 1);
+        teleport(&plugin, &mut world, "ender_pearl", dimension);
+        assert!(rules.allows_reaction(11, "ENDER_BOOTS"));
+        assert!(rules.allows_reaction(11, "SLIME_BOOTS"));
+        world.permission_level = 0;
+        teleport(&plugin, &mut world, "ender_pearl", dimension);
+        assert!(!rules.allows_reaction(11, "ENDER_BOOTS"));
+        assert_eq!(world.queries.borrow().len(), 3);
+    }
+
+    #[test]
+    fn cached_or_default_reactions_require_an_admitted_transfer_session() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let world = World::default();
+        let player = world.player(11).unwrap();
+        let rules = ItemPermissions::default();
+        crate::player_sync::configure(Some(&toml::from_str("enabled = true").unwrap()));
+        for config in ["", "[worlds.test]"] {
+            rules.configure(&config.parse().unwrap());
+            rules.refresh_reactions(&world, player);
+            for item in REACTION_ITEMS {
+                assert!(!rules.allows_reaction(11, item));
+            }
+            crate::player_sync::ready(player, 47);
+            for item in REACTION_ITEMS {
+                assert!(rules.allows_reaction(11, item));
+            }
+            crate::player_sync::forget(11);
+            assert!(!rules.allows_reaction(11, "ENDER_BOOTS"));
+        }
     }
 
     #[test]
