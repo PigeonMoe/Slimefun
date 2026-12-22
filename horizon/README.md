@@ -1,6 +1,16 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.41` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.42` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.42 更新
+
+- 生物反应堆改用 Slimefun 堆肥机，共享 GPS 传送踏板左右各用一份红石，垃圾桶底排中间改用铅锭。测试会将增强工作台、魔法工作台、盔甲锻造台和古代祭坛共 320 张原版固定配方的九个槽位、产物和数量与 Rust 注册表逐一核对。
+- 修正高级农夫、屠夫机器人的配方。顶排中间使用基础 GPS 发射器。矿工机器人会跳过已放置的有机食物、肥料和修复刷怪笼，避免误挖带独立存档的方块。
+- 机器人脚本编辑器和指令选择器按内容调整行数。脚本库按原版规则翻页，编辑、下载、评分和上传前复核当前脚本或所选记录，避免覆盖另一位操作者的改动或把评分给错脚本。
+- 机器人属主可直接管理设备。编辑或拆除他人的机器人需要 `slimefun.android.bypass`，默认为 OP，可单独授予或撤销。重新检查机器人、货运节点、装配机和反应堆菜单的控制按钮权限。
+- 冒险模式下可使用普通机器菜单、机器人、多方块结构、万用表与卷尺，沿用研究和交互限制。手持物品潜行时不会强制打开机器库存。修复机器人输入输出接口被误当成货运节点的问题。
+- 七档多功能工具保留不可损坏属性，旧工具在切换模式或更新电量时补齐缺失属性。切换模式不会覆盖同名自定义说明。异常电量在放电后仍超出容量时拒绝操作，管理员可用 `/sf charge` 修复。
+- 机器人指令、脚本提示、多功能工具和充电命令共接入 40 个原版语言键。多行提示按玩家、服务器和英文的顺序选用整组译文，保留空行。
 
 ## dev.41 更新
 
@@ -76,6 +86,7 @@
 | `stats <玩家名>` | `slimefun.stats.others` | OP |
 | `backpack <玩家名> <编号>` 补发背包 | `slimefun.command.backpack` | OP |
 | `charge` | `slimefun.command.charge` | OP |
+| 编辑或拆除其他玩家的机器人 | `slimefun.android.bypass` | OP |
 | `teleporter` | `slimefun.command.teleporter` | OP |
 | `timings` | `slimefun.command.timings` | OP |
 | `versions` | `slimefun.command.versions` | OP |
@@ -169,7 +180,7 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 rustup toolchain install "$(cat ../horizon/tools/ci/rust-version)" --profile minimal --component rust-src --target wasm32-unknown-unknown
 ```
 
-从同一目录运行测试并打包。
+从同一目录运行测试并打包。测试已包含 `horizon/tools/fixtures/paper-recipes.tsv`，独立源码包无需 Java 环境。完整仓库可用 `python3 horizon/tools/import-paper-recipes.py --check` 核对 Paper 源码，去掉 `--check` 可重新生成快照。仅提取 `SlimefunItemSetup.java` 中直接声明的四类九格配方。动态生成的配方和其他机器配方需另行验证。
 
 ```sh
 ./horizon/build.sh ../horizon test

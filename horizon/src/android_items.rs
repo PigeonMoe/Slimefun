@@ -6,7 +6,7 @@ use crate::{
     android_program::{self, Mode, Tier},
     factory::reactors::NUCLEAR_REACTOR,
     fuel_generators::{COAL_GENERATOR, COMBUSTION_REACTOR},
-    geology::{GPS_TRANSMITTER, GPS_TRANSMITTER_2, GPS_TRANSMITTER_3},
+    geology::{GPS_TRANSMITTER, GPS_TRANSMITTER_3},
     heated_pressure::PLASTIC_SHEET,
     hologram_projector::colored_lore,
     items::{BASIC_CIRCUIT_BOARD, ELECTRIC_MOTOR, HeadTexture, Kind, STEEL_INGOT, item},
@@ -430,7 +430,7 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
     CraftingRecipe {
         inputs: [
             None,
-            None,
+            Some(GPS_TRANSMITTER),
             None,
             Some(HOE),
             Some(PROGRAMMABLE_ANDROID_2),
@@ -476,7 +476,7 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
     ),
     butcher(
         PROGRAMMABLE_ANDROID_2,
-        GPS_TRANSMITTER_2,
+        GPS_TRANSMITTER,
         PROGRAMMABLE_ANDROID_2_BUTCHER,
         &ADVANCED_BUTCHER,
     ),
@@ -568,4 +568,42 @@ pub(crate) fn lore(id: &str) -> Option<Tag> {
         lore.push(colored_lore("&8⇨ &7Can also harvest Plants from ExoticGarden"));
     }
     Some(Tag::List(lore))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advanced_farmer_and_butcher_both_require_the_basic_gps_in_the_top_middle_slot() {
+        use crate::{geology::GPS_TRANSMITTER_2, recipes::crafting};
+
+        let sword = Kind::Vanilla("minecraft:diamond_sword");
+        for (tool, output, research) in [
+            (HOE, PROGRAMMABLE_ANDROID_2_FARMER, ADVANCED_FARMER),
+            (sword, PROGRAMMABLE_ANDROID_2_BUTCHER, ADVANCED_BUTCHER),
+        ] {
+            let mut grid = [
+                None,
+                Some(GPS_TRANSMITTER),
+                None,
+                Some(tool),
+                Some(PROGRAMMABLE_ANDROID_2),
+                Some(tool),
+                None,
+                Some(ELECTRIC_MOTOR),
+                None,
+            ];
+            let mut matches = crafting().filter(move |recipe| recipe.inputs == grid);
+            let recipe = matches.next().expect("Paper advanced android recipe");
+            assert_eq!(recipe.output.kind, output);
+            assert_eq!(recipe.output.count, 1);
+            assert_eq!(recipe.research.id, research.id);
+            assert!(matches.next().is_none());
+            for wrong in [None, Some(GPS_TRANSMITTER_2)] {
+                grid[1] = wrong;
+                assert!(!crafting().any(|recipe| recipe.inputs == grid));
+            }
+        }
+    }
 }

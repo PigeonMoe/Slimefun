@@ -143,6 +143,16 @@ impl Language {
         self.messages(key).find_map(Value::as_str).unwrap_or("")
     }
 
+    // Select one complete translation. Blank lines are part of the prompt.
+    pub(crate) fn command_lines(self, key: &str) -> impl Iterator<Item = &'static str> + use<> {
+        self.messages(key)
+            .filter_map(Value::as_array)
+            .find(|lines| !lines.is_empty() && lines.iter().all(Value::is_string))
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
     fn messages(self, key: &str) -> impl Iterator<Item = &'static Value> {
         [Some(self.code), self.fallback, Some(Self::ENGLISH.code)]
             .into_iter()
@@ -694,6 +704,22 @@ mod tests {
             assert_eq!(finnish_on_chinese_server.command_message(key), chinese);
             assert_eq!(finnish.command_message(key), english);
         }
+    }
+
+    #[test]
+    fn android_script_prompts_keep_blank_lines_and_use_one_fallback_per_message() {
+        let fallback = Language { fallback: Some(Language::CHINESE.code), ..Language::new("fi") };
+        assert_eq!(
+            fallback.command_lines("android.scripts.enter-name").collect::<Vec<_>>(),
+            ["", "&e给你的脚本起个名字吧", ""]
+        );
+        assert_eq!(
+            Language::new("fi").command_lines("android.scripts.uploaded").collect::<Vec<_>>(),
+            ["&bUploading...", "&aSuccessfully uploaded your script!"]
+        );
+        assert_eq!(fallback.command_message("android.scripts.instructions.WAIT"), "&e等待 0.5s");
+        assert_eq!(fallback.command_message("commands.charge.charge-success"), "充电完成!");
+        assert!(fallback.command_message("multi-tool.mode-change").contains("%mode%"));
     }
 
     #[test]

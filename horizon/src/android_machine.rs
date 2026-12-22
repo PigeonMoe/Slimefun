@@ -1140,6 +1140,25 @@ mod tests {
         fn block_entity(&self, level: LevelRef, pos: Position) -> Option<BlockEntityRef> {
             self.game.block_entity(level, pos)
         }
+
+        fn block_entity_saved_attachment(
+            &self,
+            entity: BlockEntityRef,
+            namespace: &str,
+            name: &str,
+        ) -> Option<Compound> {
+            let level = self.game.level.level();
+            if namespace != "slimefun"
+                || self.game.block_entity(level, self.target_at) != Some(entity)
+            {
+                return None;
+            }
+            let target = self.game.level.block_entity_at(self.target_at)?;
+            match target.data.get(&name.into())? {
+                Tag::Compound(marker) => Some(marker.clone()),
+                _ => None,
+            }
+        }
     }
 
     impl BlockStatesHost for AndroidHost {
@@ -1218,6 +1237,10 @@ mod tests {
                 "minecraft:lava".into()
             } else if block == block_key(5) {
                 "minecraft:water".into()
+            } else if block == block_key(6) {
+                "minecraft:player_head".into()
+            } else if block == block_key(7) {
+                "minecraft:spawner".into()
             } else if block == block_key(2) {
                 "minecraft:wheat".into()
             } else {
@@ -1302,12 +1325,18 @@ mod tests {
             self.trace.get_mut().push("drops");
             assert_eq!(pos, self.target_at);
             assert!(Kind::Vanilla("minecraft:diamond_pickaxe").matches(self, tool.unwrap()));
-            let drops = (self.target.block() == block_key(1))
-                .then(|| {
-                    Kind::Vanilla("minecraft:cobblestone")
-                        .stack(self, 1)
-                        .unwrap()
-                })
+            let drop = if self.target.block() == block_key(1) {
+                Some("minecraft:cobblestone")
+            } else if self.target.block() == block_key(6) {
+                Some("minecraft:player_head")
+            } else if self.target.block() == block_key(7) {
+                // A server data pack can supply a nonempty spawner loot table.
+                Some("minecraft:spawner")
+            } else {
+                None
+            };
+            let drops = drop
+                .map(|id| Kind::Vanilla(id).stack(self, 1).unwrap())
                 .into_iter()
                 .collect();
             Ok(Some(drops))
@@ -1402,7 +1431,7 @@ mod tests {
             assert_eq!(topic, "slimefun:android_block_form");
             assert_eq!(
                 serde_json::from_str::<Value>(payload).unwrap(),
-                mine_context()
+                mine_context("minecraft:stone")
             );
             assert!(self.game.transaction_current().is_none());
             let level = self.game.level.level();
@@ -1417,7 +1446,7 @@ mod tests {
             assert_eq!(topic, "slimefun:android_mine");
             assert_eq!(
                 serde_json::from_str::<Value>(payload).unwrap(),
-                mine_context()
+                mine_context(&self.block_key_id(self.target.block()))
             );
             let level = self.game.level.level();
             let state = data(self, level, MINER_POS).unwrap();
@@ -1427,7 +1456,7 @@ mod tests {
         }
     }
 
-    fn mine_context() -> Value {
+    fn mine_context(block: &str) -> Value {
         json!({
             "dimension": "minecraft:overworld",
             "android": {
@@ -1435,7 +1464,7 @@ mod tests {
                 "position": MINER_POS,
                 "owner": "00000000-0000-0000-0000-000000000001",
             },
-            "target": {"block": "minecraft:stone", "position": MINING_TARGET},
+            "target": {"block": block, "position": MINING_TARGET},
         })
     }
 
@@ -1443,8 +1472,13 @@ mod tests {
         let mut game = FakeHost::new();
         game.registries
             .resolve_items(
-                ["minecraft:diamond_pickaxe", "minecraft:cobblestone"]
-                    .map(|id| Identifier::parse(id).unwrap()),
+                [
+                    "minecraft:diamond_pickaxe",
+                    "minecraft:cobblestone",
+                    "minecraft:player_head",
+                    "minecraft:spawner",
+                ]
+                .map(|id| Identifier::parse(id).unwrap()),
             )
             .unwrap();
         game.level.block_entity(MINER_POS);
@@ -1639,6 +1673,61 @@ mod tests {
                 mined.then_some(1)
             );
             assert_eq!(host.target.block(), block_key(u32::from(stone && !mined)));
+        }
+    }
+
+    #[test]
+    fn miners_skip_standalone_slimefun_markers_after_the_event_but_can_dig_vanilla_heads() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let product = |id: &str| {
+            (
+                "placed_produce",
+                Tag::compound([("id", Tag::String(id.into()))]),
+            )
+        };
+        for (block, marker) in [
+            (6, Some(product("ORGANIC_FOOD_WHEAT"))),
+            (6, Some(product("FERTILIZER_CARROT"))),
+            (
+                7,
+                Some((
+                    "reinforced_spawner",
+                    Tag::compound([("repaired", Tag::Byte(1))]),
+                )),
+            ),
+            (6, None),
+        ] {
+            let mut host = miner("MOVE_AND_DIG_FORWARD", false, true, false);
+            host.target = BlockStateRecord::new(block_key(block), 0).into();
+            let target = host.game.level.block_entity(MINING_TARGET);
+            let protected = marker.is_some();
+            if let Some((name, data)) = marker {
+                target.data.insert(name.into(), data);
+            }
+            let level = host.game.level.level();
+            let movement = tick(
+                &mut host,
+                level,
+                MINER_POS,
+                MINER,
+                &Rolls::default(),
+                android_mining::GeneratorMode::Break,
+                &Butchers::default(),
+            );
+            let state = data(&mut host, level, MINER_POS).unwrap();
+            let output = slot(&host, &state, 0);
+            assert_eq!((state.index, state.fuel), (1, 2.0));
+            if protected {
+                assert_eq!(&*host.trace.borrow(), &["drops", "protection", "event"]);
+                assert!(movement.is_none());
+                assert!(output.is_none());
+                assert_eq!(host.target.block(), block_key(block));
+            } else {
+                assert_eq!(movement.unwrap().to, MINING_TARGET);
+                assert_eq!(output.unwrap().item().id(&host), "minecraft:player_head");
+                assert_eq!(host.target.block(), block_key(0));
+            }
         }
     }
 

@@ -44,12 +44,16 @@ fn waypoint_owner(
         .ok_or_else(|| format!("未知玩家：{name}"))
 }
 
-pub(crate) fn charge(host: &mut dyn ServerHost, source: &CommandSource) -> &'static str {
+pub(crate) fn charge(
+    host: &mut dyn ServerHost,
+    source: &CommandSource,
+    language: guide::Language,
+) -> &'static str {
     let CommandSource::Player { player, .. } = *source else {
-        return "只有玩家可以为手中的物品充电。";
+        return language.command_message("only-players");
     };
     if !permissions::allowed(host, player, permissions::CHARGE) {
-        return "你没有权限使用此命令。";
+        return language.command_message("no-permission");
     }
     let Some(slot) = player.selected_slot(host).filter(|slot| *slot < 9) else {
         return "无法读取主手物品。";
@@ -59,10 +63,10 @@ pub(crate) fn charge(host: &mut dyn ServerHost, source: &CommandSource) -> &'sta
         charging_bench::fully_charge(host, &held)
     });
     let Some(charged) = charged else {
-        return "主手物品无法充电。";
+        return language.command_message("commands.charge.not-rechargeable");
     };
     match player.set_inventory_slot(host, slot as u32, Some(charged)) {
-        Ok(()) => "已将主手物品充满电。",
+        Ok(()) => language.command_message("commands.charge.charge-success"),
         Err(_) => "远古工艺无法更新主手物品。",
     }
 }
@@ -409,7 +413,7 @@ mod tests {
             }
 
             for (subcommand, arguments, source, feedback) in [
-                ("charge", vec![], &console, "只有玩家可以为手中的物品充电。"),
+                ("charge", vec![], &console, "Slimefun 5> This command is only for Players"),
                 ("give", vec![], &function, "你没有权限使用此命令。"),
                 ("versions", vec![], &function, "你没有权限使用此命令。"),
                 ("teleporter", vec![], &console, "这个指令只能在游戏内使用。"),

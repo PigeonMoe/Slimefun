@@ -75,6 +75,20 @@ def main():
             command_pack[f"backpack.{key}"] = messages.get("backpack", {}).get(key)
         command_pack["anvil.not-working"] = messages.get("anvil", {}).get("not-working")
         command_pack["cauldron.no-discoloring"] = messages.get("cauldron", {}).get("no-discoloring")
+        command_pack["inventory.no-access"] = messages.get("inventory", {}).get("no-access")
+        android = messages.get("android", {})
+        scripts = android.get("scripts", {})
+        for group, labels, mapping in [
+            ("android", ("started", "stopped"), android),
+            ("android.scripts", ("already-uploaded", "editor", "too-long", "enter-name", "uploaded"), scripts),
+            ("android.scripts.rating", ("own", "already"), scripts.get("rating", {})),
+            ("android.scripts.instructions",
+             sources["en"]["messages"]["android"]["scripts"]["instructions"],
+             scripts.get("instructions", {})),
+            ("commands.charge", ("charge-success", "not-rechargeable"), commands.get("charge", {})),
+        ]:
+            for key in labels:
+                command_pack[f"{group}.{key}"] = mapping.get(key)
         gps = messages.get("gps", {})
         for key in ("deathpoint", "status-online", "status-offline"):
             command_pack[f"gps.{key}"] = gps.get(key)
@@ -88,6 +102,7 @@ def main():
         for item, keys_to_import in [
             ("talisman", ("anvil", "miner", "farmer", "hunter", "lava", "water", "angel", "fire",
                           "magician", "traveller", "warrior", "knight", "whirlwind", "wizard", "caveman", "wise")),
+            ("multi-tool", ("mode-change", "not-shears")),
             ("tape-measure", ("no-anchor", "wrong-world", "distance", "anchor-set")),
             ("pickaxe-of-the-seeker", ("no-ores",)),
             ("auto-crafting", ("recipe-set", "recipe-removed", "temporarily-disabled",

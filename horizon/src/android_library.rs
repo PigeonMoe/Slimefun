@@ -26,7 +26,44 @@ pub(crate) struct Entry {
     category: String,
 }
 
+// Paper captures the displayed Script in each click handler. A numeric row in
+// the reloaded registry alone could now refer to a different upload.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub id: usize,
+    author: u128,
+    name: String,
+    category: String,
+    code: String,
+}
+
+impl Selection {
+    pub fn resolve(&self, entries: &Entries, mode: Mode) -> Result<usize, String> {
+        entries
+            .get(self.id)
+            .filter(|entry| {
+                matches_category(entry, category(mode))
+                    && entry.author == self.author
+                    && entry.name == self.name
+                    && entry.category == self.category
+                    && entry.code == self.code
+            })
+            .map(|_| self.id)
+            .ok_or_else(|| "The script library changed. Reopen the list.".into())
+    }
+}
+
 impl Entry {
+    pub fn selection(&self, id: usize) -> Selection {
+        Selection {
+            id,
+            author: self.author,
+            name: self.name.clone(),
+            category: self.category.clone(),
+            code: self.code.clone(),
+        }
+    }
+
     pub fn can_rate(&self, player: u128) -> bool {
         player != self.author
             && !self.positive.contains(&player)
@@ -334,6 +371,26 @@ fn encode(library: &Entries) -> String {
 mod tests {
     use super::*;
     use crate::android_program::Tier;
+
+    #[test]
+    fn a_displayed_script_survives_votes_but_never_targets_a_replacement_upload() {
+        let mut entries = Entries::default();
+        let mode = Mode::Farmer;
+        let script = Script::parse("START-FARM_DOWN-REPEAT").unwrap();
+        entries.upload(mode, 1, "A", "Farm", &script).unwrap();
+        let row = entries.get(0).unwrap().selection(0);
+        entries.rate(0, 2, true).unwrap();
+        entries.download(0, mode).unwrap();
+        assert_eq!(row.resolve(&entries, mode), Ok(0));
+        assert!(row.resolve(&entries, Mode::Miner).is_err());
+        entries.entries[0].code = Script::default().source();
+        assert!(row.resolve(&entries, mode).is_err());
+        entries.entries[0].code = script.source();
+        entries.entries[0].author = 3;
+        assert!(row.resolve(&entries, mode).is_err());
+        entries.entries.clear();
+        assert!(row.resolve(&entries, mode).is_err());
+    }
 
     #[test]
     fn library_shares_normal_scripts_and_keeps_paper_vote_rules() {

@@ -1393,7 +1393,7 @@ pub(crate) fn protect_fluid_flow(
     sensitive && protected_block(level, dimension, pos)
 }
 
-pub(crate) fn protect_bucket(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {
+pub(crate) fn has_slimefun_block(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {
     has_block_marker(host, level, pos)
         || host.block_entity(level, pos).is_some_and(|entity| {
             crate::food_machines::live_marker(host, entity)

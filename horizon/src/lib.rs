@@ -351,7 +351,7 @@ impl Slimefun {
         if !multi_tool::is_tool(host, stack) {
             return false;
         }
-        let Some((mode, charged)) = self.multi_tools.use_held(host, player, hand, stack) else {
+        let Some((mode, charged)) = self.multi_tools.use_held(host, player, hand, stack, &self.guide) else {
             return true;
         };
         match mode {
@@ -771,14 +771,11 @@ impl Hooks for Slimefun {
         if !multi_tool::is_pan_break(player, level, event.pos)
             && multi_tool::main_hand_has_tool(host, player)
         {
-            multi_tool::refuse_shears(host, player);
+            multi_tool::refuse_shears(host, player, &self.guide);
             return Flow::Cancel;
         }
         if let Some(android) = android_machine::data(host, level, event.pos)
-            && android.owner != player.uuid()
-            && !player
-                .permission_level(host)
-                .is_some_and(|level| level >= 2)
+            && !android_ui::can_manage(host, player, android.owner)
         {
             return Flow::Cancel;
         }
@@ -1010,7 +1007,7 @@ impl Hooks for Slimefun {
             && event.stack.is_some_and(|stack| multi_tool::is_tool(host, stack))
             && let Some(player) = host.players().acting_player()
         {
-            multi_tool::refuse_shears(host, player);
+            multi_tool::refuse_shears(host, player, &self.guide);
             return Some(InteractionResult::Consume);
         }
         (matches!(event.kind, "minecraft:cow" | "minecraft:mooshroom")
@@ -1190,7 +1187,7 @@ impl Hooks for Slimefun {
         else {
             return Flow::Continue;
         };
-        if network_runtime::protect_bucket(host, level, event.pos) {
+        if network_runtime::has_slimefun_block(host, level, event.pos) {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -1444,7 +1441,12 @@ impl Hooks for Slimefun {
             return Flow::Cancel;
         }
         let lines = match action {
-            Some("charge") => vec![admin_commands::charge(host, event.source).into()],
+            Some("charge") => {
+                let language = self.guide.command_language(host, event.source);
+                let message = admin_commands::charge(host, event.source, language);
+                self.guide.command_feedback(host, event.source, message);
+                return Flow::Cancel;
+            }
             Some("give") => {
                 let drop_excess = self.settings.lock().unwrap().drop_excess_command_items;
                 vec![admin_commands::give(host, event.source, event.command, drop_excess)]
@@ -1762,6 +1764,7 @@ impl Hooks for Slimefun {
         }
         let mode = player.game_mode(host);
         let survival_or_creative = matches!(mode, Some(GameMode::Survival | GameMode::Creative));
+        let interactive = survival_or_creative || mode == Some(GameMode::Adventure);
         let crafter_target = clicked_id.is_some_and(auto_crafter::is_machine)
             && auto_crafter::permits_interaction(mode);
         if let Some(id) = clicked_id
@@ -1771,9 +1774,7 @@ impl Hooks for Slimefun {
         {
             let handled = if crafter_target {
                 auto_crafter::use_at(&self.guide, host, player, level, event)
-            } else if matches!(mode, Some(GameMode::Survival | GameMode::Creative | GameMode::Adventure))
-                && ancient_altar::paper_device(id).is_some()
-            {
+            } else if interactive && ancient_altar::paper_device(id).is_some() {
                 let use_item = *event.use_item != TriState::False;
                 ancient_altar::use_at(&self.guide, host, player, level, event.click.pos, use_item)
             } else {
@@ -1930,14 +1931,14 @@ impl Hooks for Slimefun {
                     .record_block_use(host, event.click.player, event.click.hand, held);
             }
         }
-        // A non-sneaking multimeter is the exception to AutoCrafterListener.
-        // Keep that exception available in the same modes as the machine.
-        if (survival_or_creative || crafter_target)
+        // Paper runs the held tool's handler before the ordinary machine menu.
+        if interactive
             && *event.use_item != TriState::False
             && let Some(held) = event.click.stack
             && let Some(level) = target_level
             && energy_gadgets::measure(&self.guide, host, player, level, event.click.pos, held)
         {
+            self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
@@ -1949,7 +1950,7 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if (survival_or_creative || mode == Some(GameMode::Adventure))
+        if interactive
             && *event.use_item != TriState::False
             && let Some(level) = target_level
             && let Some(held) = event.click.stack
@@ -1975,21 +1976,11 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        // Opening an existing device does not require permission to place
-        // a block. Keep the item and block vetoes independent in Adventure.
-        if !survival_or_creative {
-            if mode == Some(GameMode::Adventure)
-                && event.click.hand == Hand::Main
-                && *event.use_block != TriState::False
-                && let Some(level) = target_level
-                && self.use_device_menu(host, player, level, event.click.pos, clicked_id)
-            {
-                *event.cancellation_result = InteractionResult::Consume;
-                return Flow::Cancel;
-            }
+        if !interactive {
             return Flow::Continue;
         }
-        if *event.use_item != TriState::False
+        if survival_or_creative
+            && *event.use_item != TriState::False
             && let Some(held) = event.click.stack
             && lumber_axe::strip(host, player, held, event.click.pos) == Flow::Cancel
         {
@@ -1997,10 +1988,12 @@ impl Hooks for Slimefun {
             return Flow::Cancel;
         }
         if *event.use_item != TriState::False
-            && event.click.stack.is_some()
-            && let Some(level) = player.entity().level(host)
+            && let Some(held) = event.click.stack
+            && tape_measure::TAPE_MEASURE.matches(host, held)
+            && let Some(level) = target_level
             && tape_measure::use_at(&self.guide, host, player, level, event.click.hand, event.click.pos)
         {
+            self.item_clicks.record_block_use(host, event.click.player, event.click.hand, held);
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
@@ -2039,7 +2032,11 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if self.androids.use_at(host, player, level, event.click.pos) {
+        // SlimefunItemInteractListener leaves inventory blocks to vanilla when
+        // sneaking with an item. Direct block handlers still run in that case.
+        let bypass_inventory =
+            event.click.stack.is_some() && player.entity().is_shift_key_down(host) == Some(true);
+        if !bypass_inventory && self.androids.use_at(&self.guide, host, player, level, event.click.pos) {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
@@ -2054,7 +2051,9 @@ impl Hooks for Slimefun {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
-        if network_runtime::use_node(&self.networks, host, player, level, event.click.pos, dimension, &self.guide) {
+        if network_runtime::use_node(
+            &self.networks, host, player, level, event.click.pos, dimension, &self.guide, bypass_inventory,
+        ) {
             *event.cancellation_result = InteractionResult::Consume;
             return Flow::Cancel;
         }
@@ -2148,7 +2147,7 @@ impl Hooks for Slimefun {
         }
         let mode = player.game_mode(host);
         if self.use_portable_menu(host, player, event.click.hand, event.click.stack, mode)
-            || (matches!(mode, Some(GameMode::Survival | GameMode::Creative))
+            || (matches!(mode, Some(GameMode::Survival | GameMode::Creative | GameMode::Adventure))
                 && tape_measure::in_air(host, player, event.click.stack))
             || (matches!(mode, Some(GameMode::Survival | GameMode::Creative | GameMode::Adventure))
                 && geology::held_scanner_item(host, player, event.click.hand)
@@ -2332,7 +2331,7 @@ impl Hooks for Slimefun {
                 gps_waypoints::create(&self.guide, host, player, text, location);
                 None
             }
-            ChatInput::Upload(upload) => self.androids.take_chat(host, event.player, text, upload),
+            ChatInput::Upload(upload) => self.androids.take_chat(&self.guide, host, event.player, text, upload),
             ChatInput::Projector(editor) => {
                 self.holograms.take_chat(host, &self.guide, player, editor, text)
             }
@@ -2444,7 +2443,7 @@ impl Hooks for Slimefun {
         self.androids.clicked(&self.guide, host, event);
         self.transport.clicked(&self.guide, host, event);
         self.elevators.clicked(&self.guide, host, event);
-        network_runtime::menu_click(&self.networks, host, event);
+        network_runtime::menu_click(&self.networks, &self.guide, host, event);
     }
 
     fn menu_closed(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClosedEvent) {
@@ -3425,7 +3424,11 @@ mod tests {
             ) -> Result<Option<i32>, mod_api::StackWriteError> {
                 assert_eq!(player.uuid(), 1);
                 assert_eq!(Some(body), self.game.block_entity(self.level, POS));
-                assert_eq!((rows, items.len()), (6, 54));
+                match title.plain().as_str() {
+                    "Trash Can" => assert_eq!((rows, items.len()), (3, 27)),
+                    "脚本编辑器" => assert_eq!((rows, items.len()), (1, 9)),
+                    _ => assert_eq!((rows, items.len()), (6, 54)),
+                }
                 self.gps.items = items;
                 self.gps.title = title.plain();
                 self.menu_attempts += 1;
@@ -3461,6 +3464,10 @@ mod tests {
             }
         }
         impl PlayersBackend for Fixture {
+            fn player_is_secondary_use_active(&self, _: PlayerRef) -> Option<bool> {
+                Some(self.shift_key.unwrap_or(self.crouching))
+            }
+
             fn player_game_mode(&self, _: PlayerRef) -> Option<GameMode> {
                 self.mode
             }
@@ -3624,8 +3631,33 @@ mod tests {
                 &mut self, _: PlayerRef, window: i32, places: Vec<mod_api::MenuSlotPlace>,
             ) -> Result<(), mod_api::MenuSlotBackRefusal> {
                 assert_eq!(Some(window), self.active_window);
-                assert_eq!(places.len(), 54);
-                assert!(places.iter().all(|slot| matches!(slot, mod_api::MenuSlotPlace::Decoration)));
+                if self.gps.title == "Programmable Android" {
+                    assert_eq!(places.len(), 54);
+                    for (slot, place) in places.iter().enumerate() {
+                        if let Some(index) = crate::android_machine::PAPER_SLOTS.iter().position(|&s| s == slot) {
+                            assert!(matches!(place, mod_api::MenuSlotPlace::BlockEntityItems { slot, allow_insert, .. }
+                                if *slot == index && *allow_insert == (index == crate::android_machine::FUEL)));
+                        } else {
+                            assert!(matches!(place, mod_api::MenuSlotPlace::Decoration));
+                        }
+                    }
+                } else if self.gps.title == "Trash Can" {
+                    assert_eq!(places.len(), 27);
+                    for (slot, place) in places.iter().enumerate() {
+                        match (slot, place) {
+                            (10..=16, mod_api::MenuSlotPlace::BlockEntityItems { entity, slot: index, allow_insert: true }) => {
+                                assert_eq!(Some(*entity), self.game.block_entity(self.level, POS));
+                                assert_eq!(*index, slot - 10);
+                            }
+                            (_, mod_api::MenuSlotPlace::Decoration) if !(10..=16).contains(&slot) => {}
+                            _ => panic!("invalid trash slot {slot}"),
+                        }
+                    }
+                } else {
+                    let size = if self.gps.title == "脚本编辑器" { 9 } else { 54 };
+                    assert_eq!(places.len(), size);
+                    assert!(places.iter().all(|slot| matches!(slot, mod_api::MenuSlotPlace::Decoration)));
+                }
                 Ok(())
             }
 
@@ -3735,6 +3767,8 @@ mod tests {
     mod cargo_damage;
     mod machine_dialogs;
     mod gps_journeys;
+    mod machine_interactions;
+    mod paper_recipes;
 
     impl click_fixture::Fixture {
         fn mark_crafter(&mut self, id: &str) {

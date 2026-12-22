@@ -184,7 +184,7 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
             None,
             Some(Kind::Vanilla("minecraft:redstone")),
             Some(GPS_TRANSMITTER),
-            None,
+            Some(Kind::Vanilla("minecraft:redstone")),
             Some(BILLON_INGOT),
             Some(BILLON_INGOT),
             Some(BILLON_INGOT),

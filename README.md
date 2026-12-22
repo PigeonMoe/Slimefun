@@ -10,11 +10,11 @@
 | `1.21.11` | Slimefun4 4.9.1 | Paper 1.21.11 | Java 21+ |
 | `26.2` | Slimefun5 5.0.1 | Paper 26.2 | Java 25+ |
 | `Horizon` | Slimefun 已发布预览 | Horizon 26.3 | 服务端 WebAssembly |
-| `codex/horizon-26.4.1` | Slimefun 0.1.0-dev.41 候选 | Horizon 26.4.1 | 服务端 WebAssembly |
+| `codex/horizon-26.4.1` | Slimefun 0.1.0-dev.42 候选 | Horizon 26.4.1 | 服务端 WebAssembly |
 
 每个 Minecraft 版本独立维护。不要把新版本的世界降级，也不要在现有生产存档上直接测试开发构建。支持范围与验收记录见 [兼容性记录](docs/COMPATIBILITY.md)。
 
-Horizon 分支的安装、构建与当前覆盖范围见 [Horizon 移植预览](horizon/README.md)。[原始交付目录](horizon/distribution/26.4.1/README.md)保留了 `dev.33` 的独立插件示例、兼容补丁和验收记录。当前 `dev.41` 请从此分支构建。
+Horizon 分支的安装、构建与当前覆盖范围见 [Horizon 移植预览](horizon/README.md)。[原始交付目录](horizon/distribution/26.4.1/README.md)保留了 `dev.33` 的独立插件示例、兼容补丁和验收记录。当前 `dev.42` 请从此分支构建。
 
 ## 玩家档案同步
 

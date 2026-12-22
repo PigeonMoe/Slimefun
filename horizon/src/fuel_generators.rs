@@ -570,7 +570,7 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
         None, Some(ELECTRIC_MOTOR), None
     ),
     craft!(BIO_REACTOR, BIO;
-        Some(HEATING_COIL), v("minecraft:composter"), Some(HEATING_COIL),
+        Some(HEATING_COIL), Some(crate::composter::COMPOSTER), Some(HEATING_COIL),
         Some(ALUMINUM_BRASS_INGOT), Some(ELECTRIC_MOTOR), Some(ALUMINUM_BRASS_INGOT),
         None, Some(ALUMINUM_BRASS_INGOT), None
     ),

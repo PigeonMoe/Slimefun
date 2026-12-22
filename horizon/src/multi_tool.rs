@@ -8,7 +8,8 @@ use mod_api::{
 
 use crate::{
     factory::charging_bench,
-    hologram_projector::{colored_label, colored_lore},
+    guide::Guide,
+    hologram_projector::colored_lore,
     items::{
         BILLON_INGOT, CARBONADO, DAMASCUS_STEEL_INGOT, DURALUMIN_INGOT, Kind,
         REINFORCED_ALLOY_INGOT, SMALL_CAPACITOR, SOLDER_INGOT, STEEL_INGOT, item, item_id,
@@ -24,7 +25,7 @@ const CUSTOM_DATA: &str = "minecraft:custom_data";
 const PUBLIC_VALUES: &str = "PublicBukkitValues";
 const MODE_KEY: &str = "slimefun:multitool_mode";
 const LORE: &str = "minecraft:lore";
-const MODE_LINE: &str = "⇨ Mode: ";
+const MODE_LINE: &str = "§8⇨ §7Mode: ";
 
 pub(crate) const RESEARCH: Research = Research {
     id: "multitools",
@@ -212,8 +213,19 @@ pub(crate) fn charge_spec(id: &str) -> Option<(&'static str, f32)> {
     Some((tier.item.material(), tier.capacity))
 }
 
+// SlimefunItems makes all seven tools unbreakable. Restore the missing
+// component on earlier Horizon tools when they are next updated in place.
+pub(crate) fn ensure_unbreakable(patch: &mut Compound) {
+    if !patch.contains_key(&"!minecraft:unbreakable".into()) {
+        patch
+            .entry("minecraft:unbreakable".into())
+            .or_insert_with(|| Tag::Compound(Compound::new()));
+    }
+}
+
 pub(crate) fn decorate(id: &str, patch: &mut Compound) {
     let Some(tier) = tool(id) else { return };
+    ensure_unbreakable(patch);
     patch.insert(
         "minecraft:custom_name".into(),
         colored_lore(&format!("&9Multi Tool &7- &e{}", tier.level)),
@@ -223,7 +235,7 @@ pub(crate) fn decorate(id: &str, patch: &mut Compound) {
         Tag::List(vec![
             Tag::String("".into()),
             colored_lore(&format!("&8⇨ &7Material: &b{}", tier.material)),
-            charging_bench::charge_lore(0.0, tier.capacity),
+            colored_lore(&format!("&8⇨ &e⚡ &70 / {} J", tier.capacity as u32)),
             Tag::String("".into()),
             colored_lore("&eRight Click&7 to use"),
             colored_lore("&eCrouch & Right Click&7 to switch modes"),
@@ -376,8 +388,10 @@ fn with_mode(stack: &ItemStack, index: usize, name: &str) -> Option<ItemStack> {
         None => Vec::new(),
     };
     let previous = lore.iter_mut().find(|line| {
-        let mut plain = String::new();
-        charging_bench::literal(line, &mut plain, 0).is_some() && plain.starts_with(MODE_LINE)
+        charging_bench::legacy_lore(line).is_some_and(|text| {
+            text.strip_prefix(MODE_LINE)
+                .is_some_and(|name| !name.is_empty() && !name.contains(['\n', '\r']))
+        })
     });
     if let Some(previous) = previous {
         *previous = replacement;
@@ -386,6 +400,7 @@ fn with_mode(stack: &ItemStack, index: usize, name: &str) -> Option<ItemStack> {
     }
     components.remove(&"!minecraft:lore".into());
     components.insert(LORE.into(), Tag::List(lore));
+    ensure_unbreakable(&mut components);
     let mut result = stack.clone();
     result.set_components(components).ok()?;
     Some(result)
@@ -400,6 +415,7 @@ impl MultiTools {
         player: PlayerRef,
         hand: Hand,
         clicked: &ItemStack,
+        guide: &Guide,
     ) -> Option<(Mode, ItemStack)> {
         let tier = held_tool(host, clicked)?;
         if !research::can_use(host, player, tier.recipe.research) {
@@ -442,13 +458,12 @@ impl MultiTools {
         })
         .ok()?;
         if sneaking {
-            let _ = player.tell(
-                host,
-                colored_label(&format!(
-                    "&bMulti Tool mode changed to: &9{}",
-                    result.map_or("Unknown", Mode::name)
-                )),
-            );
+            let message = guide
+                .player_language(host, player)
+                .command_message("multi-tool.mode-change")
+                .replace("%device%", "Multi Tool")
+                .replace("%mode%", result.map_or("Unknown", Mode::name));
+            let _ = player.tell(host, guide.prefixed_message(&message));
             None
         } else {
             result.map(|action| (action, replacement))
@@ -456,11 +471,8 @@ impl MultiTools {
     }
 }
 
-pub(crate) fn refuse_shears(host: &mut dyn ServerHost, player: PlayerRef) {
-    let _ = player.tell(
-        host,
-        colored_label("&cA Multi Tool cannot be used as shears!"),
-    );
+pub(crate) fn refuse_shears(host: &mut dyn ServerHost, player: PlayerRef, guide: &Guide) {
+    guide.tell_use_message(host, player, "multi-tool.not-shears");
 }
 
 pub(crate) fn main_hand_has_tool(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
@@ -576,6 +588,79 @@ mod tests {
     }
 
     #[test]
+    fn all_tiers_are_unbreakable_and_old_tools_gain_the_flag_on_first_update() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:shears").unwrap()])
+            .unwrap();
+        let key = "minecraft:unbreakable".into();
+        let marker = Tag::Compound(Compound::new());
+        for tier in &TIERS {
+            let mut stack = tier.item.stack(&host, 1).unwrap();
+            let mut patch = stack.components().unwrap().as_nbt().clone();
+            assert_eq!(patch.remove(&key), Some(marker.clone()));
+            let Tag::List(lines) = &patch[&LORE.into()] else {
+                panic!("missing Multi Tool lore");
+            };
+            assert_eq!(
+                charging_bench::legacy_lore(&lines[2]),
+                Some(format!("§8⇨ §e⚡ §70 / {} J", tier.capacity as u32))
+            );
+            stack.set_components(patch).unwrap();
+            stack.set_damage(7);
+            for updated in [
+                with_mode(&stack, 1, Mode::Eye.name()).unwrap(),
+                charging_bench::recharge(&host, &stack, USE_COST).unwrap(),
+            ] {
+                assert_eq!(updated.damage(), 7);
+                assert_eq!(updated.components().unwrap().as_nbt()[&key], marker);
+            }
+        }
+    }
+
+    #[test]
+    fn switching_modes_only_replaces_the_first_styled_paper_line() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:shears").unwrap()])
+            .unwrap();
+        let mut stack = CARBONADO_MULTI_TOOL.stack(&host, 1).unwrap();
+        let mut patch = stack.components().unwrap().as_nbt().clone();
+        let preserved = vec![
+            Tag::String("⇨ Mode: Custom".into()),
+            colored_lore("&7⇨ &7Mode: Custom"),
+            colored_lore("&8⇨ &7Mode: "),
+            charging_bench::charge_lore(1.0, 100.0),
+        ];
+        for previous in [
+            None,
+            Some(Tag::String("§c§o§8⇨ §7Mode: Portable Crafter".into())),
+            Some(colored_lore("&8⇨ &7Mode: Portable Crafter")),
+        ] {
+            let mut before = preserved.clone();
+            let mut expected = preserved.clone();
+            let mode = colored_lore("&8⇨ &7Mode: Magic Eye of Ender");
+            if let Some(previous) = previous {
+                before.push(previous);
+                expected.push(mode);
+                let duplicate = colored_lore("&8⇨ &7Mode: Duplicate");
+                before.push(duplicate.clone());
+                expected.push(duplicate);
+            } else {
+                expected.insert(2, mode);
+            }
+            patch.insert(LORE.into(), Tag::List(before));
+            stack.set_components(patch.clone()).unwrap();
+            let updated = with_mode(&stack, 1, Mode::Eye.name()).unwrap();
+            assert_eq!(mode_index(&updated), 1);
+            assert_eq!(
+                updated.components().unwrap().as_nbt()[&LORE.into()],
+                Tag::List(expected)
+            );
+        }
+    }
+
+    #[test]
     fn cycling_and_paying_preserves_the_paper_mode_lore_and_charge() {
         let mut host = FakeHost::new();
         host.registries
@@ -600,9 +685,7 @@ mod tests {
         else {
             panic!("missing charge and mode lore");
         };
-        let mut lore = String::new();
-        assert!(charging_bench::literal(&lines[2], &mut lore, 0).is_some());
-        assert_eq!(lore, "⇨ Mode: Grappling Hook");
+        assert_eq!(lines[2], colored_lore("&8⇨ &7Mode: Grappling Hook"));
         let spent = charging_bench::discharge(&host, &paid, USE_COST).unwrap();
         assert!(charging_bench::discharge(&host, &spent, USE_COST).is_none());
         assert_eq!(

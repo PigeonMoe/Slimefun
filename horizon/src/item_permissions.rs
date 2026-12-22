@@ -443,6 +443,7 @@ pub(crate) mod tests {
             let default = self.rules.get(node).ok_or(PermissionError::Unregistered)?;
             let grant = match self.policy.as_deref() {
                 Some("fixture.give") => node.name == "slimefun.cheat.items",
+                Some("fixture.robots") => node.name == "slimefun.android.bypass",
                 Some(_) => return Err(PermissionError::HandlerFailed),
                 None => match default {
                     NodeDefault::Level(level) => player
@@ -495,7 +496,7 @@ pub(crate) mod tests {
         );
         let mut declarations = Vec::new();
         rules.register(&mut declarations);
-        assert_eq!(declarations.len(), 13);
+        assert_eq!(declarations.len(), 14);
         let mut world = World {
             service: registered(&rules, None),
             ..Default::default()
@@ -539,6 +540,32 @@ pub(crate) mod tests {
                 "{node}"
             );
         }
+    }
+
+    #[test]
+    fn android_owners_keep_access_and_only_the_live_bypass_grant_allows_other_players() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let rules = ItemPermissions::default();
+        let mut world = World {
+            service: registered(&rules, None),
+            ..Default::default()
+        };
+        let player = world.player(11).unwrap();
+        let access = crate::android_ui::can_manage;
+        assert!(access(&world, player, 11));
+        assert!(world.queries.borrow().is_empty());
+        assert!(!access(&world, player, 12));
+        world.service = registered(&rules, Some("fixture.robots"));
+        assert!(access(&world, player, 12));
+        world.permission_level = 4;
+        for provider in ["fixture.give", "fixture.policy"] {
+            world.service = registered(&rules, Some(provider));
+            assert!(!access(&world, player, 12));
+            assert!(access(&world, player, 11));
+        }
+        world.service = registered(&rules, None);
+        assert!(access(&world, player, 12));
     }
 
     #[test]

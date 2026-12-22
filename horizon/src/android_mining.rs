@@ -10,7 +10,7 @@ use mod_api::{
 use crate::{
     android_machine::{self, Position},
     items::Kind,
-    network_runtime,
+    network_runtime::has_slimefun_block,
 };
 
 const CONNECTED: [[i32; 3]; 4] = [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]];
@@ -83,8 +83,10 @@ pub(crate) fn dig(
         return Flow::Cancel;
     };
     let payload = mine_payload(&dimension, from, target, android, owner, &kind);
+    // MinerAndroid checks BlockStorage after AndroidMineEvent. The complete
+    // guard also covers placed produce and repaired spawners with their own markers.
     if host.mod_action_cancelled("slimefun:android_mine", &payload)
-        || network_runtime::has_block_marker(host, level, target)
+        || has_slimefun_block(host, level, target)
     {
         return Flow::Cancel;
     }

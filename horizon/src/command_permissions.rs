@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Paper's player command gates. Item configuration can reference these same nodes.
+//! Paper's built-in player permission gates. Item configuration can reference these same nodes.
 use mod_api::{PlayerRef, ServerHost};
 
 pub(crate) const GUIDE: &str = "slimefun.command.guide";
@@ -15,6 +15,7 @@ pub(crate) const VERSIONS: &str = "slimefun.command.versions";
 pub(crate) const BACKPACK: &str = "slimefun.command.backpack";
 pub(crate) const CHARGE: &str = "slimefun.command.charge";
 pub(crate) const DEBUG: &str = "slimefun.command.debug";
+pub(crate) const ANDROID_BYPASS: &str = "slimefun.android.bypass";
 pub(crate) const DEBUGGING: &str = "slimefun.debugging";
 
 pub(crate) const NODES: &[&str] = &[
@@ -31,6 +32,7 @@ pub(crate) const NODES: &[&str] = &[
     CHARGE,
     DEBUG,
     DEBUGGING,
+    ANDROID_BYPASS,
 ];
 
 pub(crate) fn allowed(host: &dyn ServerHost, player: PlayerRef, node: &str) -> bool {

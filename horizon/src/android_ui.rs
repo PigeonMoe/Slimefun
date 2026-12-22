@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use mod_api::{
-    BlockEntityRef, Host, ItemStack, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuReplace,
-    MenuSlotPlace, PlayerRef, ServerHost, SoundSource, Text,
+    BlockEntityRef, Compound, Host, ItemStack, LevelRef, MenuClickedEvent, MenuClosedEvent,
+    MenuReplace, MenuSlotPlace, PlayerRef, ServerHost, SoundSource, Tag, Text,
 };
 
 use crate::{
     android_items,
-    android_library::{Entries, Library},
+    android_library::{Entries, Library, Selection},
     android_machine::{self, FUEL, PAPER_SLOTS, Position},
     android_program::{self, Instruction, MAX_LENGTH, Mode, Script, Tier},
     gps_controls::{head_icon, icon},
+    guide::{Guide, Language},
+    hologram_projector::{colored_label, colored_lore},
     items::{HeadTexture, Kind},
     network_runtime, research,
 };
@@ -31,7 +36,7 @@ enum Screen {
     Memory,
     Script(Script),
     Choices { script: Script, index: usize },
-    Library { page: usize, rows: Vec<usize> },
+    Library { page: usize, rows: Arc<[Selection]> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +48,17 @@ enum Click {
 }
 
 impl Screen {
+    fn stale_edit(&self, slot: usize, saved: &Script, current: &Script) -> bool {
+        // Opening the picker takes another machine snapshot. Don't let an old
+        // draft inherit a new snapshot and overwrite a concurrent edit.
+        saved != current
+            && match self {
+                Self::Script(script) => (1..script_return_slot(script)).contains(&slot),
+                Self::Choices { .. } => true,
+                _ => false,
+            }
+    }
+
     fn click(&self, event: &MenuClickedEvent) -> Option<(usize, Click)> {
         if !matches!(event.mode, 0 | 1) || !matches!(event.button, 0 | 1) {
             return None;
@@ -107,23 +123,31 @@ impl Upload {
 
 const PAGE_SIZE: usize = 45;
 
+fn script_return_slot(script: &Script) -> usize {
+    let length = script.tokens().len();
+    length - 1 + usize::from(length < MAX_LENGTH)
+}
+
 fn library_screen(page: usize) -> Screen {
     Screen::Library {
         page,
-        rows: Vec::new(),
+        rows: Arc::default(),
     }
 }
 
-fn can_manage(host: &dyn Host, player: PlayerRef, owner: u128) -> bool {
+pub(crate) fn can_manage(host: &dyn ServerHost, player: PlayerRef, owner: u128) -> bool {
     player.uuid() == owner
-        || player
-            .permission_level(host)
-            .is_some_and(|level| level >= 2)
+        || crate::command_permissions::allowed(
+            host,
+            player,
+            crate::command_permissions::ANDROID_BYPASS,
+        )
 }
 
 impl Menus {
     pub fn use_at(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         level: LevelRef,
@@ -144,10 +168,10 @@ impl Menus {
             return true;
         };
         if !can_manage(host, player, machine.owner) {
-            tell(
+            let language = guide.player_language(host, player);
+            let _ = player.tell(
                 host,
-                player,
-                "Only the Android's owner can open its controls.",
+                guide.prefixed_message(language.command_message("inventory.no-access")),
             );
             return true;
         }
@@ -161,6 +185,7 @@ impl Menus {
             return true;
         }
         self.open(
+            guide,
             host,
             player,
             Anchor {
@@ -176,6 +201,7 @@ impl Menus {
 
     fn open(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         anchor: Anchor,
@@ -184,14 +210,21 @@ impl Menus {
         let Some(machine) = android_machine::data(host, anchor.level, anchor.pos) else {
             return;
         };
+        let language = guide.player_language(host, player);
+        let editor = || {
+            colored_label(&format!(
+                "&3{}",
+                language.command_message("android.scripts.editor")
+            ))
+        };
         let (title, items) = match &mut screen {
             Screen::Main => (
-                "Programmable Android",
+                Text::literal("Programmable Android"),
                 main_items(host, anchor.mode, &machine),
             ),
-            Screen::Memory => ("Script Editor", memory_items(host)),
-            Screen::Script(script) => ("Script Editor", script_items(host, script)),
-            Screen::Choices { .. } => ("Script Editor", choice_items(host, anchor.mode)),
+            Screen::Memory => (editor(), memory_items(host)),
+            Screen::Script(script) => (editor(), script_items(host, script, language)),
+            Screen::Choices { .. } => (editor(), choice_items(host, anchor.mode, language)),
             Screen::Library { page, rows } => {
                 let entries = match self.library.load(host) {
                     Ok(entries) => entries,
@@ -204,10 +237,22 @@ impl Menus {
                 let last = ids.len() / PAGE_SIZE;
                 *page = (*page).min(last);
                 let start = *page * PAGE_SIZE;
-                *rows = ids[start..ids.len().min(start + PAGE_SIZE)].to_vec();
+                *rows = ids[start..ids.len().min(start + PAGE_SIZE)]
+                    .iter()
+                    .filter_map(|&id| entries.get(id).map(|entry| entry.selection(id)))
+                    .collect();
                 (
-                    "Android Scripts",
-                    library_items(host, player, anchor.mode, &entries, rows, *page, last),
+                    Text::literal("Android Scripts"),
+                    library_items(
+                        host,
+                        player,
+                        anchor.mode,
+                        &entries,
+                        rows,
+                        *page,
+                        last,
+                        language,
+                    ),
                 )
             }
         };
@@ -226,7 +271,7 @@ impl Menus {
             player,
             anchor.entity,
             rows,
-            Text::literal(title),
+            title,
             items,
             MenuReplace::CloseFirst,
         ) {
@@ -285,6 +330,8 @@ impl Menus {
         } = view.anchor;
         if player.entity().level(host) != Some(level)
             || host.block_entity(level, pos) != Some(entity)
+            || network_runtime::android_at(host, level, pos) != Some(mode)
+            || guide.refuses_activation(host, player, android_items::kind_and_research(mode).0.id())
         {
             host.close_menu(event.uuid);
             return;
@@ -295,6 +342,11 @@ impl Menus {
             host.close_menu(event.uuid);
             return;
         };
+        if view.screen.stale_edit(slot, &view.saved, &machine.script) {
+            tell(host, player, "The Android script changed in another menu.");
+            return;
+        }
+        let language = guide.player_language(host, player);
         let mut changed = false;
         let mut pause_notice = None;
         let next = match view.screen {
@@ -306,7 +358,7 @@ impl Menus {
                         player,
                         pos,
                         machine,
-                        "Your Android is running its script.",
+                        guide.prefixed_message(language.command_message("android.started")),
                     );
                     host.close_menu(event.uuid);
                     return;
@@ -318,14 +370,15 @@ impl Menus {
                         player,
                         pos,
                         machine,
-                        "Your Android has paused its script.",
+                        guide.prefixed_message(language.command_message("android.stopped")),
                     );
                     return;
                 }
                 16 => {
                     machine.paused = true;
                     changed = true;
-                    pause_notice = Some("Your Android has paused its script.");
+                    pause_notice =
+                        Some(guide.prefixed_message(language.command_message("android.stopped")));
                     Screen::Memory
                 }
                 _ => return,
@@ -339,8 +392,7 @@ impl Menus {
             },
             Screen::Script(mut script) => {
                 let last = script.tokens().len() - 1;
-                let add = script.tokens().len() < MAX_LENGTH;
-                if slot == 0 || slot == last + usize::from(add) {
+                if slot == 0 || slot == script_return_slot(&script) {
                     Screen::Main
                 } else if slot > last {
                     return;
@@ -392,11 +444,10 @@ impl Menus {
                                 return;
                             }
                         };
-                        let pages = entries.available(mode).len() / PAGE_SIZE + 1;
-                        let next = if slot == 46 {
-                            (page + pages - 1) % pages
-                        } else {
-                            (page + 1) % pages
+                        let Some(next) =
+                            library_page(page, entries.available(mode).len(), slot == 46)
+                        else {
+                            return;
                         };
                         library_screen(next)
                     }
@@ -409,7 +460,12 @@ impl Menus {
                             }
                         };
                         if entries.has_code(mode, &machine.script.source()) {
-                            tell(host, player, "This script was already uploaded.");
+                            let _ = player.tell(
+                                host,
+                                guide.prefixed_message(
+                                    language.command_message("android.scripts.already-uploaded"),
+                                ),
+                            );
                             return;
                         }
                         host.close_menu(event.uuid);
@@ -421,22 +477,35 @@ impl Menus {
                                 script: machine.script,
                             }),
                         );
-                        tell(
-                            host,
-                            player,
-                            "Type the name of your Android script in chat.",
-                        );
+                        for line in language.command_lines("android.scripts.enter-name") {
+                            let _ = player.tell(host, colored_label(line));
+                        }
                         return;
                     }
                     53 => Screen::Memory,
                     _ => {
-                        let Some(&id) = rows.get(slot) else {
+                        let Some(selection) = rows.get(slot) else {
                             return;
                         };
                         let result = self.library.update(host, |host, entries| {
+                            let id = selection.resolve(entries, mode)?;
                             if let Click::Vote(positive) = click {
+                                if let Some(entry) =
+                                    entries.get(id).filter(|entry| !entry.can_rate(event.uuid))
+                                {
+                                    let key = if entry.author == event.uuid {
+                                        "android.scripts.rating.own"
+                                    } else {
+                                        "android.scripts.rating.already"
+                                    };
+                                    return Err(format!(
+                                        "{}{}",
+                                        guide.chat_prefix(),
+                                        language.command_message(key)
+                                    ));
+                                }
                                 entries.rate(id, event.uuid, positive)?;
-                                Ok(Screen::Library { page, rows })
+                                Ok(library_screen(page))
                             } else {
                                 if machine.script != view.saved {
                                     return Err(
@@ -460,7 +529,7 @@ impl Menus {
                         }
                     }
                 };
-                self.open(host, player, view.anchor, next);
+                self.open(guide, host, player, view.anchor, next);
                 return;
             }
         };
@@ -477,14 +546,15 @@ impl Menus {
                 return;
             }
             if let Some(message) = pause_notice {
-                tell(host, player, message);
+                let _ = player.tell(host, message);
             }
         }
-        self.open(host, player, view.anchor, next);
+        self.open(guide, host, player, view.anchor, next);
     }
 
     pub fn take_chat(
         &self,
+        guide: &Guide,
         host: &mut dyn ServerHost,
         player_id: u128,
         title: &str,
@@ -499,8 +569,11 @@ impl Menus {
         } = pending.anchor;
         if player.entity().level(host) != Some(level)
             || host.block_entity(level, pos) != Some(entity)
-            || !android_machine::data(host, level, pos)
-                .is_some_and(|machine| can_manage(host, player, machine.owner))
+            || network_runtime::android_at(host, level, pos) != Some(mode)
+            || guide.refuses_activation(host, player, android_items::kind_and_research(mode).0.id())
+            || !android_machine::data(host, level, pos).is_some_and(|machine| {
+                machine.script == pending.script && can_manage(host, player, machine.owner)
+            })
         {
             return Some(Text::literal(
                 "Your Android's script menu is no longer available.",
@@ -512,13 +585,23 @@ impl Menus {
         let upload = self.library.update(host, |_, entries| {
             entries.upload(mode, player_id, &name, title, &pending.script)
         });
-        Some(Text::literal(match upload {
+        match upload {
             Ok(()) => {
-                self.open(host, player, pending.anchor, library_screen(pending.page));
-                "Your script was uploaded.".to_owned()
+                let language = guide.player_language(host, player);
+                for line in language.command_lines("android.scripts.uploaded") {
+                    let _ = player.tell(host, colored_label(line));
+                }
+                self.open(
+                    guide,
+                    host,
+                    player,
+                    pending.anchor,
+                    library_screen(pending.page),
+                );
+                None
             }
-            Err(error) => error,
-        }))
+            Err(error) => Some(Text::literal(error)),
+        }
     }
 
     pub fn closed(&self, event: &MenuClosedEvent) {
@@ -545,17 +628,17 @@ fn save_or_close(
     player: PlayerRef,
     pos: Position,
     machine: android_machine::Machine,
-    message: &str,
+    message: Text,
 ) {
     if android_machine::save(host, pos, machine) {
-        tell(host, player, message);
+        let _ = player.tell(host, message);
     } else {
         tell(host, player, "The Android's changes could not be saved.");
     }
 }
 
 fn tell(host: &mut dyn ServerHost, player: PlayerRef, message: &str) {
-    let _ = player.tell(host, Text::literal(message));
+    let _ = player.tell(host, colored_label(message));
 }
 
 fn main_items(
@@ -611,12 +694,89 @@ fn main_items(
 }
 
 fn memory_items(host: &dyn Host) -> Vec<Option<ItemStack>> {
-    let mut items = vec![None; 54];
-    items[1] = head(host, "GO_FORWARD", "> Edit Script", &[]);
-    items[3] = head(host, "NEW", "> Create new Script", &[]);
-    items[5] = head(host, "GO_DOWN", "> Download a Script", &[]);
-    items[8] = head(host, "TURN_LEFT", "> Back", &[]);
+    let mut items = vec![None; 9];
+    items[1] = head(
+        host,
+        "GO_FORWARD",
+        "&2> Edit Script",
+        &["Edits your current Script".into()],
+    );
+    items[3] = head(
+        host,
+        "NEW",
+        "&4> Create new Script",
+        &[
+            "Deletes your current Script".into(),
+            "and creates a blank one".into(),
+        ],
+    );
+    items[5] = head(
+        host,
+        "GO_DOWN",
+        "&6> Download a Script",
+        &[
+            "Download a Script from the Server".into(),
+            "You can edit or simply use it".into(),
+        ],
+    );
+    items[8] = head(
+        host,
+        "TURN_LEFT",
+        "&6> Back",
+        &["Return to the Android's interface".into()],
+    );
     items
+}
+
+// ChestMenuUtils dims the outer buttons, but the downloader still wraps
+// around. Paper also has an extra empty page at exact multiples of 45.
+fn library_page(page: usize, total: usize, previous: bool) -> Option<usize> {
+    let pages = total / PAGE_SIZE + 1;
+    let next = if previous {
+        (page + pages - 1) % pages
+    } else {
+        (page + 1) % pages
+    };
+    (next != page).then_some(next)
+}
+
+fn page_button(
+    host: &dyn Host,
+    language: Language,
+    page: usize,
+    last: usize,
+    previous: bool,
+) -> Option<ItemStack> {
+    let (active, label) = if previous {
+        (
+            page > 0,
+            format!("⇦ {}", language.message("pages.previous")),
+        )
+    } else {
+        (page < last, format!("{} ⇨", language.message("pages.next")))
+    };
+    let (material, color) = if active {
+        ("minecraft:lime_stained_glass_pane", "&f")
+    } else {
+        ("minecraft:black_stained_glass_pane", "&8")
+    };
+    let mut stack = Kind::Vanilla(material).stack(host, 1)?;
+    stack
+        .apply_components(&Compound::from([
+            (
+                "minecraft:custom_name".into(),
+                colored_lore(&format!("{color}{label}")),
+            ),
+            (
+                "minecraft:lore".into(),
+                Tag::List(vec![
+                    colored_lore(""),
+                    colored_lore(&format!("&7({} / {})", page + 1, last + 1)),
+                ]),
+            ),
+        ]))
+        .ok()?;
+    Some(stack)
 }
 
 fn library_items(
@@ -624,9 +784,10 @@ fn library_items(
     player: PlayerRef,
     mode: Mode,
     library: &Entries,
-    rows: &[usize],
+    rows: &[Selection],
     page: usize,
     last: usize,
+    language: Language,
 ) -> Vec<Option<ItemStack>> {
     let mut items = vec![None; 54];
     items[PAGE_SIZE..].fill(icon(
@@ -635,18 +796,21 @@ fn library_items(
         " ",
         &[],
     ));
-    let pages = [format!("Page {} / {}", page + 1, last + 1)];
-    items[46] = head(host, "TURN_LEFT", "Previous page", &pages);
+    items[46] = page_button(host, language, page, last, true);
     items[48] = head(
         host,
         "GO_UP",
         "Upload a Script",
         &["Click to share your current script".into()],
     );
-    items[50] = head(host, "GO_FORWARD", "Next page", &pages);
+    items[50] = page_button(host, language, page, last, false);
     items[53] = head(host, "TURN_LEFT", "> Back", &[]);
     let (kind, _) = android_items::kind_and_research(mode);
-    for (slot, entry) in rows.iter().filter_map(|&id| library.get(id)).enumerate() {
+    for (slot, entry) in rows
+        .iter()
+        .filter_map(|row| library.get(row.id))
+        .enumerate()
+    {
         let author = host
             .player(entry.author)
             .and_then(|player| player.name(host));
@@ -672,16 +836,37 @@ fn library_items(
     items
 }
 
-fn script_items(host: &dyn Host, script: &Script) -> Vec<Option<ItemStack>> {
-    let mut items = vec![None; 54];
+fn instruction_name(language: Language, instruction: Instruction) -> &'static str {
+    let key = format!("android.scripts.instructions.{}", instruction.id());
+    let name = language.command_message(&key);
+    if name.is_empty() {
+        instruction.label()
+    } else {
+        name
+    }
+}
+
+fn script_items(host: &dyn Host, script: &Script, language: Language) -> Vec<Option<ItemStack>> {
+    // ChestMenu rounds up the last populated slot to a whole row.
+    let repeat = script_return_slot(script);
+    let mut items = vec![None; (repeat + 1).next_multiple_of(9)];
     let back = ["Left Click to return to the Android's interface".into()];
-    items[0] = head(host, "START", "Start Script", &back);
+    items[0] = head(
+        host,
+        "START",
+        instruction_name(language, Instruction::Start),
+        &back,
+    );
     let last = script.tokens().len() - 1;
-    let add = usize::from(script.tokens().len() < MAX_LENGTH);
-    if add == 1 {
+    if last < repeat {
         items[last] = head(host, "NEW", "> Add new Command", &[]);
     }
-    items[last + add] = head(host, "REPEAT", "Repeat Script", &back);
+    items[repeat] = head(
+        host,
+        "REPEAT",
+        instruction_name(language, Instruction::Repeat),
+        &back,
+    );
     let lore = [
         "Left Click to edit".into(),
         "Right Click to delete".into(),
@@ -689,7 +874,7 @@ fn script_items(host: &dyn Host, script: &Script) -> Vec<Option<ItemStack>> {
     ];
     for (index, token) in script.tokens().iter().enumerate().take(last).skip(1) {
         let name = match Instruction::parse(token) {
-            Some(instruction) => instruction.label(),
+            Some(instruction) => instruction_name(language, instruction),
             None => token.as_str(),
         };
         items[index] = head(host, token, name, &lore);
@@ -697,8 +882,8 @@ fn script_items(host: &dyn Host, script: &Script) -> Vec<Option<ItemStack>> {
     items
 }
 
-fn choice_items(host: &dyn Host, mode: Mode) -> Vec<Option<ItemStack>> {
-    let mut items = vec![None; 54];
+fn choice_items(host: &dyn Host, mode: Mode, language: Language) -> Vec<Option<ItemStack>> {
+    let mut items = vec![None; (10 + android_program::choices(mode).count()).next_multiple_of(9)];
     items[..9].fill(icon(
         host,
         Kind::Vanilla("minecraft:gray_stained_glass_pane"),
@@ -707,7 +892,7 @@ fn choice_items(host: &dyn Host, mode: Mode) -> Vec<Option<ItemStack>> {
     ));
     items[9] = head(host, "PAUSE", "Do nothing", &[]);
     for (index, choice) in (10..).zip(android_program::choices(mode)) {
-        items[index] = head(host, choice.id(), choice.label(), &[]);
+        items[index] = head(host, choice.id(), instruction_name(language, choice), &[]);
     }
     items
 }
@@ -719,11 +904,20 @@ fn head(host: &dyn Host, key: &str, name: &str, lore: &[String]) -> Option<ItemS
         key if key.starts_with("ATTACK_") => "ATTACK",
         _ => key.strip_prefix("MOVE_AND_").unwrap_or(key),
     };
-    if let Some((_, texture)) = SKINS.iter().find(|(id, _)| *id == key) {
+    let mut stack = if let Some((_, texture)) = SKINS.iter().find(|(id, _)| *id == key) {
         head_icon(host, texture, name, lore)
     } else {
         icon(host, Kind::Vanilla("minecraft:paper"), name, lore)
+    }?;
+    if name.contains('&') || name.contains('§') {
+        stack
+            .apply_components(&Compound::from([(
+                "minecraft:custom_name".into(),
+                colored_lore(name),
+            )]))
+            .ok()?;
     }
+    Some(stack)
 }
 
 const SKINS: &[(&str, HeadTexture)] = &[
@@ -886,6 +1080,105 @@ const SKINS: &[(&str, HeadTexture)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mod_api::{Identifier, testing::FakeHost};
+
+    #[test]
+    fn downloader_buttons_dim_at_the_edges_but_wrap_like_paper() {
+        let mut host = FakeHost::new();
+        let dark = "minecraft:black_stained_glass_pane";
+        let bright = "minecraft:lime_stained_glass_pane";
+        host.registries
+            .resolve_items([dark, bright].map(|id| Identifier::parse(id).unwrap()))
+            .unwrap();
+        for (page, previous, block, title) in [
+            (0, true, dark, "&8⇦ 上一页"),
+            (0, false, bright, "&f下一页 ⇨"),
+            (1, true, bright, "&f⇦ 上一页"),
+            (1, false, dark, "&8下一页 ⇨"),
+        ] {
+            let button = page_button(&host, Language::CHINESE, page, 1, previous).unwrap();
+            assert_eq!(button.item().id(&host), block);
+            let parts = button.components().unwrap().as_nbt();
+            assert_eq!(
+                parts.get(&"minecraft:custom_name".into()),
+                Some(&colored_lore(title))
+            );
+            assert_eq!(
+                parts.get(&"minecraft:lore".into()),
+                Some(&Tag::List(vec![
+                    colored_lore(""),
+                    colored_lore(&format!("&7({} / 2)", page + 1))
+                ]))
+            );
+            assert_eq!(library_page(page, 45, previous), Some(1 - page));
+        }
+        assert_eq!(library_page(0, 44, false), None);
+        assert_eq!(library_page(0, 0, true), None);
+        assert_eq!(library_page(0, 90, true), Some(2));
+        assert_eq!(library_page(2, 90, false), Some(0));
+    }
+
+    #[test]
+    fn a_stale_script_cannot_be_rebased_by_opening_the_instruction_picker() {
+        let saved = Script::parse("START-WAIT-REPEAT").unwrap();
+        let changed = Script::parse("START-GO_FORWARD-REPEAT").unwrap();
+        for draft in [saved.clone(), Script::default()] {
+            let editor = Screen::Script(draft.clone());
+            let picker = Screen::Choices {
+                script: draft.clone(),
+                index: 1,
+            };
+            assert!(!editor.stale_edit(1, &saved, &saved));
+            assert!(editor.stale_edit(1, &saved, &changed));
+            assert!(editor.stale_edit(draft.tokens().len() - 1, &saved, &changed));
+            assert!(!editor.stale_edit(0, &saved, &changed));
+            assert!(!editor.stale_edit(script_return_slot(&draft), &saved, &changed));
+            assert!(picker.stale_edit(10, &saved, &changed));
+            assert!(!picker.stale_edit(10, &saved, &saved));
+        }
+    }
+
+    #[test]
+    fn editor_rows_follow_papers_last_slot_and_the_instruction_uses_the_players_language() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [
+                    "minecraft:player_head",
+                    "minecraft:paper",
+                    "minecraft:gray_stained_glass_pane",
+                ]
+                .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(memory_items(&host).len(), 9);
+        for (length, size, repeat) in [(2, 9, 2), (8, 9, 8), (9, 18, 9), (53, 54, 53), (54, 54, 53)]
+        {
+            let code = format!("START-{}REPEAT", "WAIT-".repeat(length - 2));
+            let script = Script::parse(&code).unwrap();
+            let items = script_items(&host, &script, Language::CHINESE);
+            assert_eq!(items.len(), size);
+            assert_eq!(script_return_slot(&script), repeat);
+            assert!(items[repeat].is_some());
+            assert_eq!(items.iter().flatten().count(), repeat + 1);
+        }
+        let normal = Mode::Normal(Tier::Solid);
+        let choices = choice_items(&host, normal, Language::CHINESE);
+        assert_eq!(choices.len(), 18);
+        assert_eq!(
+            choice_items(&host, Mode::Miner, Language::ENGLISH).len(),
+            27
+        );
+        let wait = choices[10].as_ref().unwrap().components().unwrap().as_nbt();
+        assert_eq!(
+            wait.get(&"minecraft:custom_name".into()),
+            Some(&colored_lore("&e等待 0.5s"))
+        );
+        assert_eq!(
+            instruction_name(Language::ENGLISH, Instruction::Wait),
+            "&eWait 0.5s"
+        );
+    }
 
     #[test]
     fn shift_activates_android_controls_and_leaves_inventory_slots_to_the_host() {
@@ -894,10 +1187,7 @@ mod tests {
             script: script.clone(),
             index: 1,
         };
-        let library = Screen::Library {
-            page: 0,
-            rows: (0..PAGE_SIZE).collect(),
-        };
+        let library = library_screen(0);
         for mode in [0, 1] {
             for button in [0, 1] {
                 let event = |slot| MenuClickedEvent {
@@ -935,9 +1225,24 @@ mod tests {
     #[test]
     fn only_existing_instructions_and_library_entries_have_special_shift_actions() {
         let script = Screen::Script(Script::parse("START-WAIT-REPEAT").unwrap());
+        let mut entries = Entries::default();
+        entries
+            .upload(Mode::Farmer, 1, "Test", "Turn", &Script::default())
+            .unwrap();
+        entries
+            .upload(
+                Mode::Farmer,
+                2,
+                "Test",
+                "Wait",
+                &Script::parse("START-WAIT-REPEAT").unwrap(),
+            )
+            .unwrap();
         let library = Screen::Library {
             page: 0,
-            rows: vec![17, 42],
+            rows: (0..2)
+                .map(|id| entries.get(id).unwrap().selection(id))
+                .collect(),
         };
         for (mode, button, instruction, entry) in [
             (0, 0, Some(Click::Activate), Some(Click::Activate)),

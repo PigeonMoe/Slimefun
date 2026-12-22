@@ -24,6 +24,7 @@ pub(super) struct Session {
     pos: Position,
     window: i32,
     filters_items: bool,
+    component: Component,
 }
 
 pub(crate) fn use_node(
@@ -34,6 +35,7 @@ pub(crate) fn use_node(
     pos: Position,
     dimension: &str,
     guide: &crate::guide::Guide,
+    bypass_inventory: bool,
 ) -> bool {
     let Some(mut data) = block_data(host, level, pos) else {
         return false;
@@ -42,6 +44,8 @@ pub(crate) fn use_node(
         return false;
     };
     match component {
+        Component::TrashCan | Component::CargoInput | Component::CargoOutput { .. }
+            if bypass_inventory => return false,
         Component::TrashCan => {
             trash::open(host, player, level, pos);
             return true;
@@ -70,11 +74,6 @@ pub(crate) fn use_node(
             return false;
         }
         Component::SolarGenerator { .. } => return true,
-        Component::ElectricMachine { .. }
-        | Component::FuelGenerator { .. }
-        | Component::EnergyRegulator
-        | Component::Capacitor(_)
-        | Component::EnhancedFurnace => return false,
         Component::CargoManager => {
             data.cargo_visualizer_disabled = !data.cargo_visualizer_disabled;
             let disabled = data.cargo_visualizer_disabled;
@@ -86,7 +85,10 @@ pub(crate) fn use_node(
             }
             return true;
         }
-        _ => {}
+        Component::CargoInput | Component::CargoOutput { .. } => {}
+        // Other registered network devices, in particular Android interfaces,
+        // must never acquire a cargo menu or filter settings on right click.
+        _ => return false,
     }
     let Some(block) = host.block_entity(level, pos) else {
         return false;
@@ -151,6 +153,7 @@ pub(crate) fn use_node(
                 pos,
                 window,
                 filters_items: node.filters_items(),
+                component: node.component,
             },
         );
     }
@@ -159,6 +162,7 @@ pub(crate) fn use_node(
 
 pub(crate) fn menu_click(
     networks: &Mutex<Networks>,
+    guide: &crate::guide::Guide,
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
 ) {
@@ -173,20 +177,26 @@ pub(crate) fn menu_click(
         pos,
         ..
     } = session;
-    let active = host
-        .player(event.uuid)
-        .is_some_and(|player| player.entity().level(host) == Some(level));
-    if !active || host.block_entity(level, pos) != Some(block) {
+    let Some(player) = host.player(event.uuid) else {
+        return;
+    };
+    let Some(mut data) = block_data(host, level, pos).filter(|data| {
+        player.entity().level(host) == Some(level)
+            && host.block_entity(level, pos) == Some(block)
+            && Component::for_item(&data.id) == Some(session.component)
+    }) else {
+        host.close_menu(event.uuid);
+        return;
+    };
+    if guide.refuses_activation(host, player, &data.id) {
         host.close_menu(event.uuid);
         return;
     }
-    let Some(mut data) = block_data(host, level, pos) else {
-        return;
-    };
     let Ok(nodes) = networks.lock().unwrap().nodes(host, &dimension) else {
         return;
     };
     let Some(node) = nodes.get(&pos).filter(|node| node.id == data.id) else {
+        host.close_menu(event.uuid);
         return;
     };
     let cargo = data
@@ -950,6 +960,7 @@ mod paper_archive_tests {
             let session = Session {
                 dimension: dimension.into(), level, block, pos, window: 27,
                 filters_items: node.filters_items(),
+                component: node.component,
             };
             networks.lock().unwrap().menus.insert(1, session.clone());
             menu_closed(&networks, &MenuClosedEvent { uuid: 1, window: 26 });
@@ -974,6 +985,39 @@ mod paper_archive_tests {
             discovery.discover(&BTreeMap::from([(root, (&manager, 0))]), 200, |_| true);
             discovery.discover(&active, 200, |_| true);
             assert_eq!(discovery.cargo_target(root, pos, reloaded, || None), None);
+        }
+    }
+
+    #[test]
+    fn interfaces_are_not_output_nodes_and_sneak_placement_does_not_create_cargo_settings() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let pos = [2, 64, 0];
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        host.level.block_entity(pos);
+        host.players.join(1, 10, level);
+        let player = (&host as &dyn ServerHost).player(1).unwrap();
+        let guide = crate::guide::Guide::default();
+        let dimension = "minecraft:overworld";
+        for id in [
+            "ANDROID_INTERFACE_ITEMS", "ANDROID_INTERFACE_FUEL", "CARGO_NODE_INPUT",
+            "CARGO_NODE_OUTPUT", "CARGO_NODE_OUTPUT_ADVANCED",
+        ] {
+            let mut runtime = Networks::default();
+            let node = Node {
+                id: id.into(), component: Component::for_item(id).unwrap(),
+                channel: 0, passes_unfiltered: true,
+            };
+            runtime.levels.insert(dimension.into(), std::sync::Arc::new(BTreeMap::from([(pos, node)])));
+            let runtime = Mutex::new(runtime);
+            NETWORK_STATE.set(&mut host.attachments, Holder::BlockEntity(pos), super::super::BlockData {
+                id: id.into(), ..Default::default()
+            }).unwrap();
+            let sneak = id.starts_with("CARGO_");
+            assert!(!use_node(&runtime, &mut host, player, level, pos, dimension, &guide, sneak));
+            assert!(block_data(&mut host, level, pos).unwrap().cargo.is_none());
+            assert!(runtime.lock().unwrap().menus.is_empty());
         }
     }
 
@@ -1006,7 +1050,7 @@ mod paper_archive_tests {
             ]),
         );
         assert!(!crate::refuses_placed_use(&guide, &mut host, player, level, pos, dimension));
-        assert!(!use_node(&networks, &mut host, player, level, pos, dimension, &guide));
+        assert!(!use_node(&networks, &mut host, player, level, pos, dimension, &guide, false));
         let root = Node {
             id: "CARGO_MANAGER".into(),
             component: Component::CargoManager,
@@ -1017,7 +1061,7 @@ mod paper_archive_tests {
             .entry(dimension.to_owned())
             .or_default()
             .discover(&BTreeMap::from([(manager, (&root, 0))]), 1, |_| true);
-        assert!(!use_node(&networks, &mut host, player, level, pos, dimension, &guide));
+        assert!(!use_node(&networks, &mut host, player, level, pos, dimension, &guide, false));
         assert_eq!(host.players.get(1).unwrap().action_bar, [
             colored_label("&4未连接！"),
             colored_label("&2已连接！"),

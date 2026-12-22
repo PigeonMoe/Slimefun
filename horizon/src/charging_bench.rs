@@ -78,33 +78,6 @@ pub(crate) enum Action {
     ReturnOther,
 }
 
-// A migrated literal may be an NBT string, a component with "extra", or
-// a list of components. Resolve none of the dynamic text forms.
-pub(crate) fn literal(tag: &Tag, output: &mut String, depth: u32) -> Option<()> {
-    if depth > 32 {
-        return None;
-    }
-    match tag {
-        Tag::String(text) => output.push_str(&text.to_string().ok()?),
-        Tag::List(children) => {
-            for child in children {
-                literal(child, output, depth + 1)?;
-            }
-        }
-        Tag::Compound(node) => {
-            let Tag::String(text) = node.get(&"text".into())? else {
-                return None;
-            };
-            output.push_str(&text.to_string().ok()?);
-            if let Some(extra) = node.get(&"extra".into()) {
-                literal(extra, output, depth + 1)?;
-            }
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
 fn number(text: &str) -> Option<f32> {
     if !text
         .bytes()
@@ -115,7 +88,7 @@ fn number(text: &str) -> Option<f32> {
     text.parse::<f32>().ok().filter(|value| value.is_finite())
 }
 
-fn charge_color(tag: &Tag) -> Option<char> {
+fn legacy_color(tag: &Tag) -> Option<char> {
     let Tag::String(color) = tag else { return None };
     let color = color.to_string().ok()?;
     let rgb = color
@@ -134,7 +107,7 @@ fn charge_color(tag: &Tag) -> Option<char> {
 
 // Paper's CraftChatMessage.fromComponent emits each literal node's own
 // formatting, including colors on empty nodes and resets before plain text.
-fn charge_component(tag: &Tag, output: &mut String, styled: &mut bool, depth: u32) -> Option<()> {
+fn legacy_component(tag: &Tag, output: &mut String, styled: &mut bool, depth: u32) -> Option<()> {
     if depth > 32 {
         return None;
     }
@@ -142,7 +115,7 @@ fn charge_component(tag: &Tag, output: &mut String, styled: &mut bool, depth: u3
         Tag::String(text) => (text, None),
         Tag::List(children) => {
             for child in children {
-                charge_component(child, output, styled, depth + 1)?;
+                legacy_component(child, output, styled, depth + 1)?;
             }
             return Some(());
         }
@@ -157,7 +130,7 @@ fn charge_component(tag: &Tag, output: &mut String, styled: &mut bool, depth: u3
     let text = text.to_string().ok()?;
     if let Some(color) = node.and_then(|node| node.get(&"color".into())) {
         output.push('§');
-        output.push(charge_color(color)?);
+        output.push(legacy_color(color)?);
         *styled = true;
     } else if !text.is_empty() && *styled {
         output.push_str("§r");
@@ -185,18 +158,25 @@ fn charge_component(tag: &Tag, output: &mut String, styled: &mut bool, depth: u3
     output.push_str(&text);
     if let Some(extra) = node.and_then(|node| node.get(&"extra".into())) {
         let Tag::List(_) = extra else { return None };
-        charge_component(extra, output, styled, depth + 1)?;
+        legacy_component(extra, output, styled, depth + 1)?;
     }
     Some(())
 }
 
-fn legacy_charge(tag: &Tag) -> Option<f32> {
+// Both ChargeUtils and MultiTool accept an optional red italic prefix.
+pub(crate) fn legacy_lore(tag: &Tag) -> Option<String> {
     let mut text = String::new();
     let mut styled = false;
-    charge_component(tag, &mut text, &mut styled, 0)?;
+    legacy_component(tag, &mut text, &mut styled, 0)?;
+    if text.starts_with("§c§o") {
+        text.drain(.."§c§o".len());
+    }
+    Some(text)
+}
+
+fn legacy_charge(tag: &Tag) -> Option<f32> {
+    let text = legacy_lore(tag)?;
     let (charge, capacity) = text
-        .strip_prefix("§c§o")
-        .unwrap_or(&text)
         .strip_prefix(CHARGE_PREFIX)?
         .strip_suffix(" J")?
         .split_once(" / ")?;
@@ -333,6 +313,11 @@ fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change) -> Option<A
             Change::Fill => unreachable!(),
         }
     };
+    // ChargeUtils.setCharge validates the result before rounding. Migrated
+    // equipment with an out-of-range balance cannot power a device indefinitely.
+    if charge > maximum {
+        return None;
+    }
     // Paper rounds the f32 charge and writes the same value to PDC and lore.
     let charge = ((f64::from(charge) * 100.0).round() / 100.0) as f32;
     values.insert(CHARGE_KEY.into(), Tag::Float(charge.to_bits()));
@@ -344,6 +329,9 @@ fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change) -> Option<A
     }
     patch.remove(&"!minecraft:lore".into());
     patch.insert(LORE.into(), Tag::List(lines));
+    if crate::multi_tool::charge_spec(&id).is_some() {
+        crate::multi_tool::ensure_unbreakable(&mut patch);
+    }
     let mut result = stack.clone();
     result.set_components(patch).ok()?;
     Some(Action::Charge(result))
@@ -518,6 +506,26 @@ mod tests {
         assert_charge(&debited, 5.25, 50.0);
         assert!(discharge(&host, &debited, 10.0).is_none());
         assert_charge(&discharge(&host, &debited, 0.0).unwrap(), 5.25, 50.0);
+    }
+
+    #[test]
+    fn migrated_equipment_cannot_spend_a_balance_still_above_capacity_before_rounding() {
+        let host = host();
+        for pdc in [Some(20.081), None] {
+            let stack = paper_stack(
+                &host,
+                "DURALUMIN_JETPACK",
+                "minecraft:leather_chestplate",
+                pdc,
+                charge_lore(20.081, 20.0),
+            );
+            assert!(discharge(&host, &stack, 0.08).is_none());
+            assert!(matches!(action(&host, &stack), Some(Action::ReturnFull)));
+            let repaired = fully_charge(&host, &stack).unwrap();
+            assert_charge(&repaired, 20.0, 20.0);
+            assert_charge(&discharge(&host, &repaired, 0.08).unwrap(), 19.92, 20.0);
+            assert_charge(&discharge(&host, &stack, 0.1).unwrap(), 19.98, 20.0);
+        }
     }
 
     #[test]

@@ -263,7 +263,7 @@ impl FactoryViewers {
         host: &mut dyn ServerHost,
         event: &mod_api::MenuClickedEvent,
     ) {
-        if event.mode != 0
+        if !matches!(event.mode, 0 | 1)
             || !matches!(event.button, 0 | 1)
             || !matches!(event.slot, 4 | 22 | 31 | 49)
         {
@@ -285,6 +285,7 @@ impl FactoryViewers {
             || network_runtime::factory_identity(host, level, pos).as_deref()
                 != Some(viewer.furnace.id)
             || host.block_entity(level, pos) != viewer.entity
+            || guide.refuses_activation(host, player, viewer.furnace.id)
         {
             host.close_menu(event.uuid);
             return;
@@ -299,7 +300,10 @@ impl FactoryViewers {
                 save(host, viewer.storage, current).then_some(()).ok_or(())
             });
         } else if event.slot == 49 {
-            if let Some(link) = reactors::link(host, level, pos, viewer.furnace) {
+            if let Some(link) = reactors::link(host, level, pos, viewer.furnace)
+                && let Some(id) = network_runtime::factory_identity(host, level, link)
+                && !guide.refuses_activation(host, player, &id)
+            {
                 open(guide, host, player, level, link, None);
             }
         } else if event.slot == 4 && matches!(viewer.furnace.family, RecipeFamily::Reactor(_)) {

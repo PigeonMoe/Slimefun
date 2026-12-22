@@ -8,7 +8,7 @@ use mod_api::{
 use std::collections::BTreeMap;
 
 use crate::{
-    items::{ALUMINUM_INGOT, ELECTRIC_MOTOR, HeadTexture, Kind, LEAD_INGOT, item},
+    items::{ALUMINUM_INGOT, HeadTexture, Kind, LEAD_INGOT, item},
     network_recipes::CARGO_MOTOR,
     recipes::{CraftingRecipe, Research, Stack},
     research,
@@ -68,7 +68,7 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
             Some(CARGO_MOTOR),
             Some(LEAD_INGOT),
             Some(ALUMINUM_INGOT),
-            Some(ELECTRIC_MOTOR),
+            Some(LEAD_INGOT),
             Some(ALUMINUM_INGOT),
         ],
         output: Stack {
