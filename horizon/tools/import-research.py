@@ -13,6 +13,10 @@ from uuid import UUID
 import yaml
 
 
+# Keep this metadata separate from namespaced unlocks and numeric aliases.
+GUIDE_ISSUED = "pm-guide-issued=true"
+
+
 def read_research_ids(path):
     catalog = json.loads(path.read_text(encoding="utf-8"))
     if catalog.get("format") != 1:
@@ -54,14 +58,18 @@ def collect(players, keys):
             raise ValueError(f"{source.name} must contain research IDs as a mapping.")
 
         unlocked = set()
-        if "pm-research-keys" in profile:
+        if "pm-research-keys" in profile or "pm-guide-issued" in profile:
             revision = profile.get("pm-snapshot-revision")
-            keys_in_snapshot = profile["pm-research-keys"]
+            keys_in_snapshot = profile.get("pm-research-keys")
+            guide_issued = profile.get("pm-guide-issued", False)
             if (type(revision) is not int or revision < 1 or not isinstance(keys_in_snapshot, list)
+                    or type(guide_issued) is not bool
                     or any(not isinstance(key, str) or re.fullmatch(r"[a-z0-9._-]+:[a-z0-9/._-]+", key) is None
                            for key in keys_in_snapshot)
                     or len(set(keys_in_snapshot)) != len(keys_in_snapshot)):
                 raise ValueError(f"{source.name} contains invalid PM-Sync research metadata.")
+            if guide_issued:
+                unlocked.add(GUIDE_ISSUED)
             for identifier in keys_in_snapshot:
                 if identifier in namespaced or identifier in stock:
                     unlocked.add(identifier)
@@ -88,8 +96,13 @@ def write_imports(path, exports):
     path.mkdir(parents=True, exist_ok=True)
     rows = {}
     for player_id, ids in exports.items():
-        version = 2 if any(key.startswith("legacy:") for key in ids) else 1
-        rows[f"{player_id}.txt"] = "\n".join([f"slimefun-research-import-v{version}", player_id, *sorted(ids), ""])
+        if GUIDE_ISSUED in ids:
+            version = 3
+            lines = [GUIDE_ISSUED, *sorted(ids - {GUIDE_ISSUED})]
+        else:
+            version = 2 if any(key.startswith("legacy:") for key in ids) else 1
+            lines = sorted(ids)
+        rows[f"{player_id}.txt"] = "\n".join([f"slimefun-research-import-v{version}", player_id, *lines, ""])
     for filename, text in rows.items():
         destination = path / filename
         if destination.is_symlink() or (destination.exists() and destination.read_text(encoding="utf-8") != text):

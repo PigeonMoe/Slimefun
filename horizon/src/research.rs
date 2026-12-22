@@ -369,7 +369,7 @@ pub(crate) fn import_legacy(host: &mut dyn ServerHost, player: PlayerRef) {
     let Some(data) = player.persistent_data(host) else {
         return;
     };
-    if data.get(&PERSISTED.into()).and_then(|saved| saved.get(SKIP_LEGACY_IMPORT)) == Some(&Tag::Byte(1)) {
+    if has_synchronized_replacement(&data) {
         return;
     }
     let Ok(Some(text)) = read_legacy(host, &uuid) else {
@@ -519,13 +519,18 @@ pub(crate) fn update_capture(
 }
 
 fn legacy_research_ids(uuid: &str, text: &str) -> Option<Vec<String>> {
+    parse_legacy_import(uuid, text).map(|(_, keys)| keys)
+}
+
+fn parse_legacy_import(uuid: &str, text: &str) -> Option<(bool, Vec<String>)> {
     let mut lines = text.lines();
-    let has_numbers = match lines.next()? {
-        "slimefun-research-import-v1" => false,
-        "slimefun-research-import-v2" => true,
+    let (has_numbers, guide_issued) = match lines.next()? {
+        "slimefun-research-import-v1" => (false, false),
+        "slimefun-research-import-v2" => (true, false),
+        "slimefun-research-import-v3" => (true, true),
         _ => return None,
     };
-    if lines.next()? != uuid {
+    if lines.next()? != uuid || (guide_issued && lines.next()? != "pm-guide-issued=true") {
         return None;
     }
     let mut keys = Vec::new();
@@ -550,21 +555,14 @@ fn legacy_research_ids(uuid: &str, text: &str) -> Option<Vec<String>> {
             .filter(|(id, legacy)| numbers.contains(legacy) && policy::registered(id))
             .map(|(id, _)| format!("slimefun:{id}")));
     }
-    Some(keys)
+    Some((guide_issued, keys))
 }
 
-fn merge_import(mut data: Compound, uuid: &str, text: &str) -> Option<Compound> {
-    let keys = legacy_research_ids(uuid, text)?;
-    let saved = saved_data(&mut data)?;
-    if saved.get(&SKIP_LEGACY_IMPORT.into()) == Some(&Tag::Byte(1)) {
-        return None;
-    }
-    let mut changed = false;
-    for line in keys {
-        let old = saved.insert(line.as_str().into(), Tag::Byte(1));
-        changed |= old != Some(Tag::Byte(1));
-    }
-    changed.then_some(data)
+fn merge_import(data: Compound, uuid: &str, text: &str) -> Option<Compound> {
+    let (guide_issued, keys) = parse_legacy_import(uuid, text)?;
+    // Use the same owner-local merge as SFP1. A manual research reset leaves
+    // guide initialization intact, while a committed transfer owns both.
+    merge_synchronized_profile(data, guide_issued, &keys.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -633,6 +631,55 @@ mod tests {
             Some(&Tag::Byte(1))
         );
         assert!(merge_import(merged, ID, IMPORT).is_none());
+    }
+
+    #[test]
+    fn normalized_guide_state_is_owner_bound_and_never_a_research_unlock() {
+        let header = format!("slimefun-research-import-v3\n{ID}\n");
+        let guide = format!("{header}pm-guide-issued=true\n");
+        let mixed = format!("{guide}slimefun:lumps\nlegacy:269\n");
+        assert!(legacy_research_ids(ID, &guide).unwrap().is_empty());
+        assert_eq!(
+            legacy_research_ids(ID, &mixed),
+            legacy_research_ids(
+                ID,
+                &format!("slimefun-research-import-v2\n{ID}\nslimefun:lumps\nlegacy:269\n")
+            )
+        );
+        let imported = merge_import(Compound::new(), ID, &guide).unwrap();
+        assert!(learned_key(&imported, SYNC_GUIDE_ISSUED));
+        assert!(!unlocked(&imported, &LUMPS));
+        assert!(merge_import(imported.clone(), ID, &guide).is_none());
+        let mut granted = merge_import(imported, ID, &mixed).unwrap();
+        assert!(unlocked(&granted, &LUMPS));
+        apply_bulk_change(&mut granted, BulkChange::Clear, |_| true).unwrap();
+        assert!(merge_import(granted.clone(), ID, &mixed).is_none());
+        let replaced = stage_replacement(&granted, &BTreeSet::new(), false).unwrap();
+        assert!(merge_import(replaced, ID, &mixed).is_none());
+        assert!(merge_import(Compound::new(), "different", &guide).is_none());
+        assert!(merge_import(Compound::new(), ID, &header).is_none());
+        assert!(
+            merge_import(Compound::new(), ID, &format!("{header}pm-guide-issued=1\n")).is_none()
+        );
+        assert!(
+            merge_import(
+                Compound::new(),
+                ID,
+                &format!("{guide}pm-guide-issued=true\n")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn normalized_paper_unlock_settles_the_same_pending_paid_study_as_sync() {
+        let mut data = Compound::new();
+        store_payment(&mut data, &LUMPS, true).unwrap();
+        assert!(pending(&data).is_some());
+        let learned = merge_import(data, ID, IMPORT).unwrap();
+        assert!(unlocked(&learned, &LUMPS));
+        assert!(pending(&learned).is_none());
+        assert!(!learned_key(&learned, SYNC_GUIDE_ISSUED));
     }
 
     #[test]

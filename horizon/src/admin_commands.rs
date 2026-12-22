@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
     CommandArgumentValue, CommandInvocation, CommandSource, HostTransaction, ItemStack, PlayerRef,
-    Players, ServerHost, Text,
+    Players, ServerHost,
 };
 
 use crate::{
@@ -19,29 +19,36 @@ pub(crate) fn teleporter(
     command: &CommandInvocation,
     transport: &crate::gps_transport::Transport,
 ) -> Result<(), String> {
+    let language = guide.command_language(host, source);
     let CommandSource::Player { player, .. } = *source else {
-        return Err("这个指令只能在游戏内使用。".into());
+        return Err(language.command_message("only-players").into());
     };
     if !permissions::allowed(host, player, permissions::TELEPORTER) {
-        return Err("你没有权限使用此命令。".into());
+        return Err(language.command_message("no-permission").into());
     }
-    let owner = waypoint_owner(host.players(), player.uuid(), command.argument("target"))?;
+    let owner = waypoint_owner(host.players(), player.uuid(), command.argument("target")).map_err(
+        |name| {
+            language
+                .command_message("unknown-player")
+                .replace("%player%", name)
+        },
+    )?;
     transport
         .open_admin(guide, host, player, owner)
         .map_err(str::to_owned)
 }
 
-fn waypoint_owner(
+fn waypoint_owner<'a>(
     players: &dyn Players,
     caller: u128,
-    target: Option<&CommandArgumentValue>,
-) -> Result<u128, String> {
+    target: Option<&'a CommandArgumentValue>,
+) -> Result<u128, &'a str> {
     let Some(CommandArgumentValue::String(name)) = target else {
         return Ok(caller);
     };
     players
         .known_player_uuid(name)
-        .ok_or_else(|| format!("未知玩家：{name}"))
+        .ok_or(name.as_str())
 }
 
 pub(crate) fn charge(
@@ -71,12 +78,53 @@ pub(crate) fn charge(
     }
 }
 
+fn give_amount(argument: Option<&CommandArgumentValue>) -> Result<u32, String> {
+    // The word form lets the plugin return Paper's localized invalid-amount
+    // error for malformed input. Accept typed invocations as well.
+    match argument {
+        None => Ok(1),
+        Some(CommandArgumentValue::Integer(n)) if *n > 0 => Ok(*n as u32),
+        Some(CommandArgumentValue::Integer(n)) => Err(n.to_string()),
+        Some(CommandArgumentValue::String(raw)) => raw
+            .parse::<i32>()
+            .ok()
+            .filter(|n| *n > 0 && raw.bytes().all(|b| b.is_ascii_digit()))
+            .map(|n| n as u32)
+            .ok_or_else(|| raw.clone()),
+        _ => Err(String::new()),
+    }
+}
+
+fn give_message(language: guide::Language, id: &str, amount: u32, target: Option<&str>) -> String {
+    let key = if target.is_some() {
+        "give-item"
+    } else {
+        "given-item"
+    };
+    let template = language.command_message(key);
+    let mut message = template
+        .replace("%item%", language.item_name(id).unwrap_or(id))
+        .replace("%amount%", &amount.to_string());
+    if let Some(target) = target {
+        if template.contains("%player%") {
+            message = message.replace("%player%", target);
+        } else {
+            // Some stock translations omit the recipient placeholder.
+            message.push_str(&format!(" &7({target})"));
+        }
+    }
+    message
+}
+
 pub(crate) fn give(
+    guide: &guide::Guide,
     host: &mut dyn ServerHost,
     source: &CommandSource,
     command: &CommandInvocation,
     drop_excess: bool,
 ) -> String {
+    let language = guide.command_language(host, source);
+    let chinese = language == guide::Language::CHINESE;
     let authorized = match *source {
         CommandSource::Player { player, .. } => {
             permissions::allowed(host, player, permissions::CHEAT_ITEMS)
@@ -84,57 +132,93 @@ pub(crate) fn give(
         _ => source.permission().level() >= 2,
     };
     if !authorized {
-        return "你没有权限使用此命令。".into();
+        return language.command_message("no-permission").into();
     }
-    let (Some(CommandArgumentValue::String(target)), Some(CommandArgumentValue::String(id))) =
+    let (Some(CommandArgumentValue::String(target)), Some(CommandArgumentValue::String(raw_id))) =
         (command.argument("target"), command.argument("item"))
     else {
-        return "用法：/sf give <玩家名> <物品 ID> [数量]".into();
+        return language
+            .command_message("usage")
+            .replace("%usage%", "/sf give <Player> <Slimefun Item> [Amount]");
     };
     let Some(player) = host.players().player_by_name(target) else {
-        return format!("玩家 {target} 当前不在线。");
+        return language
+            .command_message("not-online")
+            .replace("%player%", target);
     };
     if crate::player_sync::blocked(host, player.uuid()) {
-        return format!("玩家 {target} 的同步档案尚未就绪。");
+        return if chinese {
+            format!("玩家 {target} 的同步档案尚未就绪。")
+        } else {
+            format!("The synced profile for {target} is not ready.")
+        };
     }
-    let id = id.to_ascii_uppercase();
+    let id = raw_id.to_ascii_uppercase();
     let kind = match guide::command_item(&id) {
         Some(Ok(kind)) => kind,
-        Some(Err(message)) => return message.into(),
-        None => return format!("没有找到远古工艺物品 {id}。"),
+        Some(Err(_)) => return language.message("cheat.no-multiblocks").into(),
+        None => {
+            return language
+                .command_message("invalid-item")
+                .replace("%item%", raw_id);
+        }
     };
-    let count = match command.argument("amount") {
-        None => 1,
-        Some(CommandArgumentValue::Integer(count)) if *count > 0 => *count as u32,
-        _ => return "物品数量必须是大于零的整数。".into(),
+    let count = match give_amount(command.argument("amount")) {
+        Ok(n) => n,
+        Err(value) => {
+            return language
+                .command_message("invalid-amount")
+                .replace("%amount%", &value);
+        }
     };
     let Some(mut stack) = kind.stack(host, 1) else {
-        return format!("当前服务器无法生成物品 {id}。");
+        return if chinese {
+            format!("当前服务器无法生成物品 {id}。")
+        } else {
+            format!("Could not create {id} on this server.")
+        };
     };
-    let name = guide::localized_plain_item_name(&id).unwrap_or(id);
     let Ok(remaining) = insert(host, player, &stack, count) else {
-        return format!("无法写入玩家 {target} 的背包。");
+        return if chinese {
+            format!("无法写入玩家 {target} 的背包。")
+        } else {
+            format!("Could not update {target}'s inventory.")
+        };
     };
     let stored = count - remaining;
     if stored > 0 {
-        let _ = player.tell(host, Text::literal(format!("收到 {stored} 个{name}。")));
+        let recipient = guide.player_language(host, player);
+        let message = give_message(recipient, &id, stored, None);
+        let _ = player.tell(host, guide.prefixed_message(&message));
     }
+    let mut feedback = if stored > 0 {
+        give_message(language, &id, stored, Some(target))
+    } else {
+        String::new()
+    };
     if remaining == 0 {
-        return format!("已发给 {target} {stored} 个{name}。");
+        return feedback;
     }
-    if drop_excess
-        && let Some((level, [x, y, z])) = player
+    let dropped = drop_excess
+        && stack.set_count(remaining).is_ok()
+        && player
             .entity()
             .level(host)
             .zip(player.entity().position(host))
-        && stack.set_count(remaining).is_ok()
-        && matches!(level.spawn_item(host, x, y, z, stack, 10), Ok(Some(_)))
-    {
-        return format!(
-            "已发给 {target} {stored} 个{name}，其余 {remaining} 个掉落在玩家所在位置。"
-        );
+            .is_some_and(|(level, [x, y, z])| {
+                matches!(level.spawn_item(host, x, y, z, stack, 10), Ok(Some(_)))
+            });
+    let name = language.item_name(&id).unwrap_or(&id);
+    if !feedback.is_empty() {
+        feedback.push(' ');
     }
-    format!("已发给 {target} {stored} 个{name}，其余 {remaining} 个未发放。")
+    feedback.push_str(&match (dropped, chinese) {
+        (true, true) => format!("&e已在 {target} 所在位置掉落 {remaining} 个{name}。"),
+        (false, true) => format!("&c未向 {target} 发放 {remaining} 个{name}。"),
+        (true, false) => format!("&eDropped {remaining} {name} &eat {target}'s location."),
+        (false, false) => format!("&cCould not deliver {remaining} {name} &cto {target}."),
+    });
+    feedback
 }
 
 pub(crate) fn insert(
@@ -370,7 +454,7 @@ mod tests {
     use crate::Slimefun;
     use mod_api::{
         Command, CommandArgument, Flow, Hooks, Identifier, PermissionLevel, RegisterCommandsEvent,
-        RunModCommandEvent, testing::FakeHost,
+        RunModCommandEvent, Text, testing::FakeHost,
     };
 
     #[test]
@@ -401,27 +485,32 @@ mod tests {
                 "search [query:text]",
                 "cheat",
                 "charge",
-                "give <target:word> <item:word> [amount:integer]",
+                "give [target:word] [item:word] [amount:word]",
                 "stats",
                 "stats <target:word>",
                 "versions",
                 "teleporter [target:word]",
                 "timings [flags:text]",
-                "backpack <owner:word> <id:word>",
+                "backpack [owner:word] [id:word]",
             ] {
                 assert!(commands.contains(&Command::new(&format!("{alias} {syntax}"))));
             }
 
             for (subcommand, arguments, source, feedback) in [
                 ("charge", vec![], &console, "Slimefun 5> This command is only for Players"),
-                ("give", vec![], &function, "你没有权限使用此命令。"),
+                ("give", vec![], &function, "Slimefun 5> You do not have the required permission to do this"),
                 ("versions", vec![], &function, "你没有权限使用此命令。"),
-                ("teleporter", vec![], &console, "这个指令只能在游戏内使用。"),
+                (
+                    "teleporter",
+                    vec![],
+                    &console,
+                    "Slimefun 5> This command is only for Players",
+                ),
                 (
                     "give",
                     vec![],
                     &console,
-                    "用法：/sf give <玩家名> <物品 ID> [数量]",
+                    "Slimefun 5> Usage: /sf give <Player> <Slimefun Item> [Amount]",
                 ),
             ] {
                 let command = CommandInvocation::new(
@@ -482,6 +571,88 @@ mod tests {
     }
 
     #[test]
+    fn give_and_recovery_aliases_use_the_configured_language_and_prefix_for_console_errors() {
+        let plugin = Slimefun::default();
+        let mut host = FakeHost::new();
+        let options = toml::Value::Table("language='fr'\nchat-prefix='&a[SF] &r'".parse().unwrap());
+        plugin.guide.configure_languages(Some(&options));
+        let console = CommandSource::Console {
+            permission: PermissionLevel::Owners,
+        };
+        let language = plugin.guide.command_language(&host, &console);
+        for alias in ["sf", "slimefun"] {
+            for action in ["give", "backpack", "teleporter"] {
+                let expected = if action == "give" {
+                    language
+                        .command_message("usage")
+                        .replace("%usage%", "/sf give <Player> <Slimefun Item> [Amount]")
+                } else {
+                    language.command_message("only-players").to_owned()
+                };
+                assert!(!expected.is_empty());
+                let command = CommandInvocation::new(
+                    vec![alias.into(), action.into()],
+                    vec![],
+                    host.level.level().dimension(),
+                    [0.0; 3],
+                );
+                let mut event = RunModCommandEvent {
+                    source: &console,
+                    command: &command,
+                    cancelled: false,
+                };
+                assert_eq!(plugin.run_mod_command(&mut host, &mut event), Flow::Cancel);
+                let expected = crate::hologram_projector::plain_label(&format!("[SF] {expected}"));
+                assert_eq!(host.commands.feedback.pop(), Some(Text::literal(expected)));
+                assert!(host.commands.feedback.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn give_feedback_preserves_the_sender_recipient_and_amount_placeholders() {
+        for language in [guide::Language::ENGLISH, guide::Language::CHINESE] {
+            for (key, placeholders) in [
+                ("give-item", &["%item%", "%amount%", "%player%"][..]),
+                ("given-item", &["%item%", "%amount%"][..]),
+                ("invalid-amount", &["%amount%"][..]),
+                ("invalid-item", &["%item%"][..]),
+                ("unknown-player", &["%player%"][..]),
+            ] {
+                let message = language.command_message(key);
+                assert!(
+                    placeholders.iter().all(|key| message.contains(key)),
+                    "{key}: {message}"
+                );
+            }
+            for key in [
+                "commands.backpack.invalid-id",
+                "commands.backpack.player-never-joined",
+                "commands.backpack.backpack-does-not-exist",
+                "commands.backpack.restored-backpack-given",
+            ] {
+                assert!(!language.command_message(key).is_empty(), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn give_amount_is_a_positive_paper_integer_and_defaults_to_one() {
+        assert_eq!(give_amount(None), Ok(1));
+        assert_eq!(give_amount(Some(&CommandArgumentValue::Integer(6))), Ok(6));
+        for (value, count) in [("0003", 3), ("2147483647", i32::MAX as u32)] {
+            assert_eq!(
+                give_amount(Some(&CommandArgumentValue::String(value.into()))),
+                Ok(count)
+            );
+        }
+        for value in ["0", "-1", "+2", "2.5", "3m", "2147483648", ""] {
+            let argument = CommandArgumentValue::String(value.into());
+            assert_eq!(give_amount(Some(&argument)), Err(value.to_owned()));
+        }
+    }
+
+    #[test]
     fn a_named_teleporter_loads_the_existing_offline_account_uuid() {
         struct AccountCache;
         impl Players for AccountCache {
@@ -496,7 +667,7 @@ mod tests {
         let unknown = CommandArgumentValue::String("NoMatchingAccount".into());
         assert_eq!(
             waypoint_owner(&AccountCache, 15, Some(&unknown)),
-            Err("未知玩家：NoMatchingAccount".into())
+            Err("NoMatchingAccount")
         );
     }
 

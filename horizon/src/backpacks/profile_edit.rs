@@ -70,7 +70,11 @@ impl Snapshot {
                     slots.iter().map(std::borrow::Cow::as_ref),
                     |bytes| host.item_from_saved_gzip_nbt(bytes.to_vec()),
                 )?;
-                add(id, Backpack::from_nbt(host, &record)?)?;
+                // A local SFP1 archive is recoverable like a normalized Paper
+                // bag. Only the committed generation is an authoritative transfer.
+                let mut bag = Backpack::from_nbt(host, &record)?;
+                bag.paper = generation.is_none();
+                add(id, bag)?;
             }
             Ok(())
         };
@@ -176,6 +180,100 @@ mod tests {
     use super::*;
     use crate::hand_machine::craft_tests::CraftHost;
     use serde_json::json;
+
+    #[test]
+    fn editing_a_lazy_sfp1_archive_keeps_manual_recovery_idempotent() {
+        use mod_api::{ConfigEntry, ConfigFiles, ConfigStat, TransferProfileReadError};
+
+        struct Archive(Vec<u8>);
+        impl Host for Archive {
+            fn backend(&self) -> Option<mod_api::BackendRef<'_>> {
+                None
+            }
+        }
+        impl ServerHost for Archive {}
+        mod_api::impl_host_areas!(Archive);
+        mod_api::impl_server_host_areas!(Archive, except(config, mod_state, players));
+        impl mod_api::prelude::PlayersServerHost for Archive {
+            fn player_frozen_handover(&self, _: u128) -> Option<u128> {
+                None
+            }
+            fn player_transfer_profile_generation(
+                &self,
+                _: u128,
+                _: &Identifier,
+            ) -> Result<Option<u128>, TransferProfileReadError> {
+                Ok(None)
+            }
+        }
+        impl mod_api::prelude::ModStateServerHost for Archive {
+            fn server_attachment_entries(
+                &self,
+                _: &Identifier,
+                _: &str,
+                _: u32,
+            ) -> Result<Compound, mod_api::AttachmentError> {
+                Ok(Compound::new())
+            }
+        }
+        impl mod_api::prelude::ConfigServerHost for Archive {
+            fn world_data_files(&self) -> &dyn ConfigFiles {
+                self
+            }
+        }
+        impl ConfigFiles for Archive {
+            fn read(&self, path: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
+                if path.as_str() == format!("pm-sync-import/{:032x}.sfp1", 1) {
+                    Ok(self.0.clone())
+                } else {
+                    Err(ConfigFileError::NotFound)
+                }
+            }
+            fn write(&self, _: &ConfigPath, _: &[u8]) -> Result<(), ConfigFileError> {
+                unreachable!()
+            }
+            fn delete(&self, _: &ConfigPath) -> Result<(), ConfigFileError> {
+                unreachable!()
+            }
+            fn list(
+                &self,
+                _: &ConfigPath,
+                _: Option<&str>,
+                _: u32,
+            ) -> Result<Vec<ConfigEntry>, ConfigFileError> {
+                unreachable!()
+            }
+            fn stat(&self, _: &ConfigPath) -> Result<Option<ConfigStat>, ConfigFileError> {
+                unreachable!()
+            }
+        }
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let id = BackpackId {
+            owner: 1,
+            number: 3,
+        };
+        let mut profile = pm_profile::Profile::default();
+        profile
+            .backpacks
+            .insert(id.number, vec![Default::default(); 9]);
+        let archive = Archive(profile.encode(id.owner).unwrap());
+        let (snapshot, before) = Snapshot::capture(&archive, id.owner).unwrap();
+        let mut after = before.clone();
+        after.get_mut(&id.number).unwrap()[8] = json!({"id":"minecraft:diamond","count":2});
+        let changes = snapshot.stage(&mut host, &before, &after).unwrap();
+        host.transaction(|host, tx| changes.apply(host, tx))
+            .unwrap();
+        let restored = host.transaction(|host, tx| {
+            bind_paper(host, tx, &GlobalBackpacks, id, Some(9), |_, _, _| {
+                panic!("reloading the archive would overwrite the edit")
+            })
+        });
+        assert_eq!(restored, Ok(Restored::AlreadyInstalled));
+        let bag = load_bag(&mut host, id).unwrap().unwrap();
+        assert_eq!(bag.slots[&8].count(), 2);
+    }
 
     #[test]
     fn edited_bags_require_complete_existing_sizes_valid_items_and_the_next_paper_id() {

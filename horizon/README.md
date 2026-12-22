@@ -1,6 +1,13 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.46` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.47` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.47 更新
+
+- `/sf give` 和 `/slimefun give` 按发令者与收件人的语言分别显示物品名称、数量和反馈。只把写入背包的数量计入收件提示，另外向发令者说明掉落或未发放的数量。缺少参数、数量无效、玩家离线、物品名错误和多方块机器会收到对应提示。背包找回和传送器命令也使用玩家语言和服务器前缀。
+- 导入 PM-Sync 导出的玩家档案时，保留已发指南标记，即使玩家没有研究记录。旧档中已解锁的研究会结束同一项待完成的付费学习。离线编辑从 SFP1 读取的背包后，手动恢复不会再把它判为编号冲突。
+- 自动附魔机、祛魔机和附魔书装订机兼容旧版 `levels` 和无命名空间的原版附魔名。重复的附魔名称只计一次，跳过无效等级，保留自定义命名空间。
+- 魔法糖、急救用品和食物的药效显示与 Paper 一致。无法读取目标方块时保留魔法糖，无法识别药效时保留对应物品。维生素和药水只移除实际存在的相关负面效果。
 
 ## dev.46 更新
 
@@ -393,6 +400,8 @@ ORDER BY player_uuid;
 在装有同一 Paper 导出工具的本地控制台执行 `sf-export-synced-profiles pm-snapshots.tsv normalized-pm`。工具校验 PM-Sync v2 和 Slimefun SFP1 的 SHA-256，再核对玩家 UUID，逐一用 Paper 恢复原槽物品组件。任意记录损坏会阻止整个新目录写入。此命令只读导出的文件，处理 Slimefun 背包和研究字段。仍需按对应迁移流程处理角色、末影箱及其他同步插件的数据。
 
 使用支持版本化 gzip 物品 NBT 的 Horizon SDK 时，可以把导出的 `SFP1` 目录内容直接放进世界内的 `horizon-mod-data/slimefun/pm-sync-import/`。原玩家进入时，插件会合并已知的研究键和历史数字 ID，并保留档案中的首次发书状态。用 `/sf restore-backpack` 或 `/sf backpack` 恢复背包时，Horizon 会按原编号、原容量和原槽位读取该档案，并用对应的 DataVersion 转换物品。已有的标准 TOML 背包档案优先，已恢复的当前背包不会被旧档覆盖。未识别的附属插件研究仍保存在原始 SFP1 文件中。
+
+导入归一化的玩家研究档案时，只有明确包含 `pm-guide-issued: true` 的档案写成 v3。v3 在 UUID 后保存 `pm-guide-issued=true`，把发书状态与研究键分开。未发过指南的档案继续使用 v1 或 v2。已完成实时同步的档案优先于离线快照。
 
 给方块导入脚本附加 `--player-profiles normalized-pm/Players`，可从同一时间点的方块快照或 ZIP 导入方块，并使用 PM-Sync 导出的背包。该参数指定唯一的玩家档案来源。研究通过 `import-research.py <Paper 配方目录 JSON> normalized-pm/Players <Horizon 研究导入目录>` 转换，保留原命名空间解锁并按原目录映射历史数字 ID。备份、PM-Sync 快照和导出的 Players 文件都应保留以供核对。
 

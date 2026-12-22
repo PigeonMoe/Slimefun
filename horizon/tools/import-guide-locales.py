@@ -65,7 +65,8 @@ def main():
                                      "only-players", "researching-is-disabled", "no-tome-yourself",
                                      "radiation", "multimeter", "diet-cookie", "bee-suit-slow-fall",
                                      "piglin-barter", "no-iron-golem-heal", "not-enough-xp",
-                                     "give-research", "invalid-research", "not-online", "usage")}
+                                     "give-research", "invalid-research", "not-online", "usage", "unknown-player",
+                                     "give-item", "given-item", "invalid-amount", "invalid-item")}
         fortunes = messages.get("messages", {}).get("fortune-cookie")
         if isinstance(fortunes, list) and fortunes:
             command_pack["fortune-cookie"] = fortunes
@@ -85,6 +86,8 @@ def main():
             ("android.scripts.instructions",
              sources["en"]["messages"]["android"]["scripts"]["instructions"],
              scripts.get("instructions", {})),
+            ("commands.backpack", ("invalid-id", "player-never-joined", "backpack-does-not-exist",
+                                    "restored-backpack-given"), commands.get("backpack", {})),
             ("commands.charge", ("charge-success", "not-rechargeable"), commands.get("charge", {})),
         ]:
             for key in labels:

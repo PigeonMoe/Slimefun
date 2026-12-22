@@ -1341,8 +1341,8 @@ impl Hooks for Slimefun {
             Command::new("sf status"),
             Command::new("slimefun charge"),
             Command::new("sf charge"),
-            Command::new("slimefun give <target:word> <item:word> [amount:integer]"),
-            Command::new("sf give <target:word> <item:word> [amount:integer]"),
+            Command::new("slimefun give [target:word] [item:word] [amount:word]"),
+            Command::new("sf give [target:word] [item:word] [amount:word]"),
             Command::new("slimefun stats"),
             Command::new("sf stats"),
             Command::new("slimefun stats <target:word>"),
@@ -1359,8 +1359,8 @@ impl Hooks for Slimefun {
             Command::new("sf research [key:word] [operation:text]"),
             Command::new("slimefun restore-backpack"),
             Command::new("sf restore-backpack"),
-            Command::new("slimefun backpack <owner:word> <id:word>"),
-            Command::new("sf backpack <owner:word> <id:word>"),
+            Command::new("slimefun backpack [owner:word] [id:word]"),
+            Command::new("sf backpack [owner:word] [id:word]"),
             Command::op("slimefun storage", 2),
             Command::op("sf storage", 2),
             Command::op("slimefun storage restore-universal <preset:text>", 2),
@@ -1466,7 +1466,15 @@ impl Hooks for Slimefun {
             }
             Some("give") => {
                 let drop_excess = self.settings.lock().unwrap().drop_excess_command_items;
-                vec![admin_commands::give(host, event.source, event.command, drop_excess)]
+                let message = admin_commands::give(
+                    &self.guide,
+                    host,
+                    event.source,
+                    event.command,
+                    drop_excess,
+                );
+                self.guide.command_feedback(host, event.source, &message);
+                return Flow::Cancel;
             }
             Some("stats" | "research") if !research::policy::enabled() => {
                 let language = self.guide.command_language(host, event.source);
@@ -1499,18 +1507,27 @@ impl Hooks for Slimefun {
                     CommandSource::Player { player, .. } => command_permissions::allowed(host, player, command_permissions::VERSIONS),
                     _ => event.source.permission().level() > 0,
                 };
-                if !allowed {
-                    vec!["你没有权限使用此命令。".into()]
-                } else {
+                if allowed {
                     self.versions.report(host);
                     return Flow::Cancel;
                 }
+                if matches!(event.source, CommandSource::Player { .. }) {
+                    let language = self.guide.command_language(host, event.source);
+                    self.guide.command_feedback(
+                        host,
+                        event.source,
+                        language.command_message("no-permission"),
+                    );
+                    return Flow::Cancel;
+                }
+                // Keep the panel's console response stable for its installation probe.
+                vec!["你没有权限使用此命令。".into()]
             }
             Some("teleporter") => {
                 if let Err(message) =
                     admin_commands::teleporter(&self.guide, host, event.source, event.command, &self.transport)
                 {
-                    let _ = host.commands().feedback(Text::literal(message));
+                    self.guide.command_feedback(host, event.source, &message);
                 }
                 return Flow::Cancel;
             }
@@ -1560,25 +1577,41 @@ impl Hooks for Slimefun {
             }
             Some("storage") => storage::command(host, event, path.next(), &self.networks, &self.universal),
             Some("backpack") => {
-                let message = match (
-                    &*event.source,
-                    event.command.argument("owner"),
-                    event.command.argument("id"),
-                ) {
-                    (
-                        CommandSource::Player { player, .. },
-                        Some(CommandArgumentValue::String(owner)),
-                        Some(CommandArgumentValue::String(id)),
-                    ) => {
-                        let allowed = command_permissions::allowed(host, *player, command_permissions::BACKPACK);
-                        match backpacks::recover_lost(host, *player, allowed, owner, id) {
-                            Ok(()) => "Restored backpack added to your inventory.".into(),
-                            Err(error) => error,
+                let language = self.guide.command_language(host, event.source);
+                let message = match *event.source {
+                    CommandSource::Player { player, .. } => {
+                        let allowed = command_permissions::allowed(
+                            host,
+                            player,
+                            command_permissions::BACKPACK,
+                        );
+                        if !allowed {
+                            language.command_message("no-permission").into()
+                        } else if let (
+                            Some(CommandArgumentValue::String(owner)),
+                            Some(CommandArgumentValue::String(id)),
+                        ) = (
+                            event.command.argument("owner"),
+                            event.command.argument("id"),
+                        ) {
+                            match backpacks::recover_lost(
+                                host, player, allowed, language, owner, id,
+                            ) {
+                                Ok(()) => language
+                                    .command_message("commands.backpack.restored-backpack-given")
+                                    .into(),
+                                Err(error) => error,
+                            }
+                        } else {
+                            language
+                                .command_message("usage")
+                                .replace("%usage%", "/sf backpack <Player> <ID>")
                         }
                     }
-                    _ => "Run /sf backpack <player name or UUID> <id> as a player.".into(),
+                    _ => language.command_message("only-players").into(),
                 };
-                vec![message]
+                self.guide.command_feedback(host, event.source, &message);
+                return Flow::Cancel;
             }
             Some("restore-backpack") => {
                 let message = match *event.source {

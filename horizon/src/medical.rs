@@ -239,19 +239,31 @@ pub(crate) fn use_supply(
     if health <= 0.0 || !treatment.useful(health, max_health, fire) {
         return false;
     }
+    // Resolve the effect before spending a supply. Vitamins heal directly.
+    let healing = match treatment {
+        Treatment::Vitamins => None,
+        Treatment::Wrap { .. } | Treatment::Splint => {
+            let Some(key) = host.effect_key("minecraft:instant_health") else {
+                return true;
+            };
+            let amplifier = match treatment {
+                Treatment::Wrap { amplifier } => amplifier,
+                _ => 0,
+            };
+            Some(ActiveEffect::new(key, 1, amplifier, true, true, true))
+        }
+    };
     if mode != GameMode::Creative && !crate::item_clicks::consume_one(host, player, hand, item) {
         return true;
     }
     match treatment {
-        Treatment::Wrap { amplifier } => {
+        Treatment::Wrap { .. } => {
             if let Some(level) = player.entity().level(host)
                 && let Some(pos) = player.entity().block_position(host)
                 && let Some(wool) = host.block_state_id("minecraft:white_wool")
             {
                 let _ = level.block_break_effect(host, pos, wool);
             }
-            instant_health(host, living, amplifier);
-            let _ = player.entity().set_remaining_fire_ticks(host, 0);
         }
         Treatment::Splint => {
             let _ = player.play_sound(
@@ -261,7 +273,6 @@ pub(crate) fn use_supply(
                 1.0,
                 1.0,
             );
-            instant_health(host, living, 0);
         }
         Treatment::Vitamins => {
             let _ = player.play_sound(
@@ -274,23 +285,22 @@ pub(crate) fn use_supply(
             cure(host, player);
         }
     }
-    true
-}
-
-fn instant_health(host: &mut dyn ServerHost, living: LivingRef, amplifier: i32) {
-    if let Some(effect) = host.effect_key("minecraft:instant_health") {
-        let _ = living.add_effect(
-            host,
-            &ActiveEffect::new(effect, 1, amplifier, false, true, true),
-        );
+    if let Some(effect) = healing {
+        let _ = living.add_effect(host, &effect);
+        if matches!(treatment, Treatment::Wrap { .. }) {
+            let _ = player.entity().set_remaining_fire_ticks(host, 0);
+        }
     }
+    true
 }
 
 fn cure(host: &mut dyn ServerHost, player: PlayerRef) {
     let living = LivingRef::new(player.entity());
     let _ = player.entity().set_remaining_fire_ticks(host, 0);
     for effect in CURES {
-        if let Some(key) = host.effect_key(effect) {
+        if let Some(key) = host.effect_key(effect)
+            && living.potion_affected(host, key)
+        {
             let _ = living.remove_effect(host, key);
         }
     }

@@ -716,16 +716,16 @@ fn archived_backpack(
     profile: &toml::Table,
     id: BackpackId,
     expected_size: Option<u32>,
-) -> Result<(&toml::Table, u32), String> {
+) -> Result<Option<(&toml::Table, u32)>, String> {
     let records = archived_records(profile, id.owner)?;
-    let entry = *records
-        .get(&id.number)
-        .ok_or("The Paper profile does not contain this backpack number.")?;
+    let Some(&entry) = records.get(&id.number) else {
+        return Ok(None);
+    };
     let size = archived_size(entry).ok_or("The archived Paper backpack has an invalid size.")?;
     if expected_size.is_some_and(|expected| size != expected) {
         return Err("The Paper backpack size does not match the held backpack tier.".into());
     }
-    Ok((entry, size))
+    Ok(Some((entry, size)))
 }
 
 fn archived_size(entry: &toml::Table) -> Option<u32> {
@@ -763,11 +763,26 @@ fn load_paper(
     id: BackpackId,
     expected_size: Option<u32>,
 ) -> Result<Backpack, String> {
+    load_paper_for_recovery(host, id, expected_size, None)
+}
+
+// The command localizes absent records. Keep format, ownership, and decoding
+// errors distinct so a damaged archive is never mistaken for an absent bag.
+fn load_paper_for_recovery(
+    host: &dyn ServerHost,
+    id: BackpackId,
+    expected_size: Option<u32>,
+    missing: Option<&str>,
+) -> Result<Backpack, String> {
     if crate::pm_profile::committed_generation(host, id.owner)?.is_some() {
-        return Err("本服当前的同步档案不包含这个背包。".into());
+        return Err(missing
+            .unwrap_or("本服当前的同步档案不包含这个背包。")
+            .into());
     }
     if let Some(profile) = read_profile(host, id.owner)? {
-        let (row, size) = archived_backpack(&profile, id, expected_size)?;
+        let (row, size) = archived_backpack(&profile, id, expected_size)?.ok_or_else(|| {
+            missing.unwrap_or("The Paper profile does not contain this backpack number.")
+        })?;
         let slots = decode_archived_slots(host, row, size)?;
         return Ok(Backpack {
             size,
@@ -779,7 +794,7 @@ fn load_paper(
         let contents = profile
             .backpacks
             .get(&id.number)
-            .ok_or("同步档案中没有此背包编号。")?;
+            .ok_or_else(|| missing.unwrap_or("同步档案中没有此背包编号。"))?;
         let size = contents.len() as u32;
         if expected_size.is_some_and(|expected| expected != size) {
             return Err("同步档案中的背包容量与当前背包不一致。".into());
@@ -799,7 +814,11 @@ fn load_paper(
             paper: true,
         })
     })?
-    .ok_or_else(|| "There is no Paper archive for this backpack owner.".into())
+    .ok_or_else(|| {
+        missing
+            .unwrap_or("There is no Paper archive for this backpack owner.")
+            .into()
+    })
 }
 
 /// The canonical record store is shared across dimensions and its writes join the item transaction.
@@ -1369,20 +1388,28 @@ pub(crate) fn recover_lost(
     host: &mut dyn ServerHost,
     player: PlayerRef,
     authorized: bool,
+    language: crate::guide::Language,
     owner: &str,
     number: &str,
 ) -> Result<(), String> {
     if !authorized {
-        return Err("Recovering a lost backpack requires slimefun.command.backpack.".into());
+        return Err(language.command_message("no-permission").into());
     }
     let number = (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| number.parse::<i32>().ok())
         .flatten()
-        .ok_or("Invalid backpack number.")? as u32;
+        .ok_or_else(|| language.command_message("commands.backpack.invalid-id"))?
+        as u32;
     let owner = parse_owner(owner)
         .or_else(|| host.players().known_player_uuid(owner))
-        .ok_or("Unknown backpack owner. Use the original player's name or UUID.")?;
-    issue_recovered(host, player, BackpackId { owner, number }, load_paper)
+        .ok_or_else(|| language.command_message("commands.backpack.player-never-joined"))?;
+    let missing = language.command_message("commands.backpack.backpack-does-not-exist");
+    issue_recovered(
+        host,
+        player,
+        BackpackId { owner, number },
+        |host, id, size| load_paper_for_recovery(host, id, size, Some(missing)),
+    )
 }
 
 fn issue_recovered(
@@ -1916,7 +1943,15 @@ mod tests {
         let saved = record.to_nbt(&host).unwrap();
         host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, saved.clone()))
             .unwrap();
-        recover_lost(&mut host, borrower, true, OWNER_UUID, "3").unwrap();
+        recover_lost(
+            &mut host,
+            borrower,
+            true,
+            crate::guide::Language::ENGLISH,
+            OWNER_UUID,
+            "3",
+        )
+        .unwrap();
         let bag = BackpackInventory {
             at: ItemPlace::PlayerHand {
                 player: RECIPIENT,
@@ -1951,7 +1986,14 @@ mod tests {
             Err(refusal.clone())
         );
         assert_eq!(
-            recover_lost(&mut host, borrower, true, OWNER_UUID, "3"),
+            recover_lost(
+                &mut host,
+                borrower,
+                true,
+                crate::guide::Language::ENGLISH,
+                OWNER_UUID,
+                "3"
+            ),
             Err(refusal.clone())
         );
         assert_eq!(
@@ -2022,7 +2064,15 @@ mod tests {
             GlobalBackpacks.save(host, tx, unrelated, record.clone())
         })
         .unwrap();
-        recover_lost(&mut host, borrower, true, OWNER_UUID, "3").unwrap();
+        recover_lost(
+            &mut host,
+            borrower,
+            true,
+            crate::guide::Language::ENGLISH,
+            OWNER_UUID,
+            "3",
+        )
+        .unwrap();
 
         let held = ItemPlace::PlayerHand {
             player: RECIPIENT,
@@ -2141,11 +2191,35 @@ mod tests {
         host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, saved))
             .unwrap();
 
-        assert!(recover_lost(&mut host, operator, false, OWNER_UUID, "3").is_err());
-        assert!(recover_lost(&mut host, operator, true, OWNER_UUID, "-3").is_err());
+        assert!(
+            recover_lost(
+                &mut host,
+                operator,
+                false,
+                crate::guide::Language::ENGLISH,
+                OWNER_UUID,
+                "3"
+            )
+            .is_err()
+        );
+        let language = crate::guide::Language::CHINESE;
+        assert_eq!(
+            recover_lost(&mut host, operator, true, language, OWNER_UUID, "-3"),
+            Err(language
+                .command_message("commands.backpack.invalid-id")
+                .to_owned())
+        );
         assert!(host.players.get(RECIPIENT).unwrap().slots.is_empty());
 
-        recover_lost(&mut host, operator, true, OWNER_UUID, "03").unwrap();
+        recover_lost(
+            &mut host,
+            operator,
+            true,
+            crate::guide::Language::ENGLISH,
+            OWNER_UUID,
+            "03",
+        )
+        .unwrap();
         let head = host.players.get(RECIPIENT).unwrap().slots[&0].clone();
         assert_eq!(item_id(&head).as_deref(), Some("RESTORED_BACKPACK"));
         assert_eq!(restored_id(&host, &head), Ok(ID));
@@ -2155,7 +2229,15 @@ mod tests {
         let slots = &mut host.players.get_mut(RECIPIENT).unwrap().slots;
         slots.remove(&0);
         slots.insert(12, head.clone());
-        recover_lost(&mut host, operator, true, OWNER_UUID, "3").unwrap();
+        recover_lost(
+            &mut host,
+            operator,
+            true,
+            crate::guide::Language::ENGLISH,
+            OWNER_UUID,
+            "3",
+        )
+        .unwrap();
         let slots = &host.players.get(RECIPIENT).unwrap().slots;
         assert!(!slots.contains_key(&0));
         assert_eq!(slots[&12].count(), 2);
@@ -2886,7 +2968,7 @@ mod tests {
         let header =
             format!("format = 1\nplayer = '{OWNER:032x}'\npaper_profile = 'original yaml'\n");
         let valid: toml::Table = format!("{header}{row}").parse().unwrap();
-        let (found, size) = archived_backpack(&valid, ID, None).unwrap();
+        let (found, size) = archived_backpack(&valid, ID, None).unwrap().unwrap();
         assert_eq!(size, 9);
         assert!(
             decode_archived_slots(&host, found, size)

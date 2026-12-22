@@ -154,6 +154,39 @@ class BlockStorageTest(unittest.TestCase):
             self.assertIn("grants and denials", result.stderr)
             self.assertFalse(output.exists())
 
+    def test_normalized_sync_profile_keeps_issued_guide_even_without_research(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = "341da016f6464030af466e652265fa34"
+            profile = root / f"{owner}.yml"
+            record = {"pm-snapshot-revision": 12, "pm-research-keys": [], "pm-guide-issued": True}
+            for suffix, extra in (("empty", []), ("mixed", ["legacy:269", "slimefun:lumps"])):
+                with self.subTest(suffix=suffix):
+                    if extra:
+                        record.update({"pm-research-keys": ["slimefun:lumps"], "researches": {269: True}})
+                    profile.write_text(yaml.safe_dump(record))
+                    records, unknown = RESEARCH.collect(root, {3: {"slimefun:lumps"}})
+                    self.assertFalse(unknown)
+                    output = root / suffix
+                    for _ in range(2):
+                        RESEARCH.write_imports(output, records)
+                    self.assertEqual((output / f"{owner}.txt").read_text().splitlines(), [
+                        "slimefun-research-import-v3", owner, "pm-guide-issued=true", *extra,
+                    ])
+            record["pm-guide-issued"] = False
+            profile.write_text(yaml.safe_dump(record))
+            records, _ = RESEARCH.collect(root, {3: {"slimefun:lumps"}})
+            RESEARCH.write_imports(root / "unissued", records)
+            self.assertEqual((root / "unissued" / f"{owner}.txt").read_text().splitlines(), [
+                "slimefun-research-import-v2", owner, "legacy:269", "slimefun:lumps",
+            ])
+            for invalid in ("true", 1, None):
+                with self.subTest(invalid=invalid):
+                    record["pm-guide-issued"] = invalid
+                    profile.write_text(yaml.safe_dump(record))
+                    with self.assertRaisesRegex(ValueError, "PM-Sync"):
+                        RESEARCH.collect(root, {})
+
     def test_research_migration_keeps_disabled_stock_keys_and_unresolved_stock_numbers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -328,11 +328,29 @@ fn component(host: &dyn Host, stack: &ItemStack, id: &str) -> Option<Tag> {
 }
 
 pub(crate) fn levels(host: &dyn Host, stack: &ItemStack, component_id: &str) -> Option<Compound> {
-    match component(host, stack, component_id) {
-        Some(Tag::Compound(levels)) => Some(levels),
-        None => Some(Compound::new()),
-        _ => None,
+    let raw = match component(host, stack, component_id) {
+        Some(Tag::Compound(raw)) => raw,
+        None => return Some(Compound::new()),
+        _ => return None,
+    };
+    // Bukkit compares Enchantment keys, not the spelling in the stack patch.
+    // Match Horizon's item_data::read_levels, including pre-1.21.5 saves.
+    let entries = match raw.get(&"levels".into()) {
+        Some(Tag::Compound(inner)) => inner,
+        _ => &raw,
+    };
+    let mut levels = Compound::new();
+    for (key, value) in entries {
+        let Some(amount) = level(value) else {
+            continue;
+        };
+        let id = key.to_string().ok()?;
+        let id = Identifier::parse(&id).map_or(id, |key| key.to_string());
+        // Horizon's level_in reads the first match. Aliases must not count as
+        // additional transfers or survive on a disenchanted item.
+        levels.entry(id.as_str().into()).or_insert(Tag::Int(amount));
     }
+    Some(levels)
 }
 
 pub(crate) fn level(tag: &Tag) -> Option<i32> {
@@ -340,6 +358,9 @@ pub(crate) fn level(tag: &Tag) -> Option<i32> {
         Tag::Byte(value) => i32::from(*value),
         Tag::Short(value) => i32::from(*value),
         Tag::Int(value) => *value,
+        Tag::Long(value) => *value as i32,
+        Tag::Float(value) => f32::from_bits(*value) as i32,
+        Tag::Double(value) => f64::from_bits(*value) as i32,
         _ => return None,
     };
     (1..=255).contains(&number).then_some(number)
@@ -741,6 +762,111 @@ mod tests {
 
     fn config(text: &str) -> Rules {
         Rules::read(&text.parse().unwrap(), &Rules::default())
+    }
+
+    #[test]
+    fn auto_enchanter_compares_short_names_before_consuming_a_book_or_charging_time() {
+        let host = host();
+        let machine = machine("AUTO_ENCHANTER");
+        let rules = Rules::default();
+        let sword = item(&host, Kind::Vanilla(SWORD), DIRECT, &[("sharpness", 5)]);
+        let lower = item(&host, ENCHANTED_BOOK, STORED, &[("minecraft:sharpness", 3)]);
+        let inputs = [Some(sword.clone()), Some(lower)];
+        assert!(evaluate(&host, machine, &inputs, &rules, false).is_none());
+
+        let mut book = ENCHANTED_BOOK.stack(&host, 1).unwrap();
+        let stored = Tag::compound([
+            ("minecraft:sharpness", Tag::Int(3)),
+            ("smite", Tag::Long(2)),
+            ("vanishing_curse", Tag::Int(256)),
+        ]);
+        book.set_components(Compound::from([(
+            STORED.into(),
+            Tag::compound([("levels", stored), ("show_in_tooltip", Tag::Byte(0))]),
+        )]))
+        .unwrap();
+        let inputs = [Some(book.clone()), Some(sword.clone())];
+        let plan = evaluate(&host, machine, &inputs, &rules, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.work_ticks, 150);
+        assert_eq!(plan.consumed, [(0, book, 1), (1, sword, 1)]);
+        let upgraded = item(
+            &host,
+            Kind::Vanilla(SWORD),
+            DIRECT,
+            &[("minecraft:sharpness", 5), ("minecraft:smite", 2)],
+        );
+        assert_eq!(plan.outputs, [upgraded, BOOK.stack(&host, 1).unwrap()]);
+    }
+
+    #[test]
+    fn disenchant_transfers_each_saved_enchantment_once_and_keeps_custom_namespaces() {
+        let host = host();
+        let mut sword = Kind::Vanilla(SWORD).stack(&host, 1).unwrap();
+        sword
+            .set_components(Compound::from([
+                (REPAIR_COST.into(), Tag::Int(9)),
+                (
+                    DIRECT.into(),
+                    Tag::compound([
+                        ("minecraft:sharpness", Tag::Short(4)),
+                        ("sharpness", Tag::Int(2)),
+                        ("custom:sharpness", Tag::Double(3f64.to_bits())),
+                        ("smite", Tag::Int(0)),
+                    ]),
+                ),
+            ]))
+            .unwrap();
+        let inputs = [BOOK.stack(&host, 3), Some(sword.clone())];
+        let plan = evaluate(
+            &host,
+            machine("AUTO_DISENCHANTER_2"),
+            &inputs,
+            &Rules::default(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.work_ticks, 120);
+        assert_eq!(
+            plan.consumed,
+            [(0, BOOK.stack(&host, 3).unwrap(), 1), (1, sword, 1)]
+        );
+        assert_eq!(
+            plan.outputs[0],
+            Kind::Vanilla(SWORD).stack(&host, 1).unwrap()
+        );
+        assert_eq!(
+            component(&host, &plan.outputs[1], STORED),
+            Some(Tag::compound([
+                ("minecraft:sharpness", Tag::Int(4)),
+                ("custom:sharpness", Tag::Int(3)),
+            ]))
+        );
+        assert_eq!(
+            component(&host, &plan.outputs[1], REPAIR_COST),
+            Some(Tag::Int(9))
+        );
+    }
+
+    #[test]
+    fn book_binder_merges_short_and_qualified_ids_only_below_the_level_cap() {
+        let mut host = host();
+        host.registries
+            .register_enchantment("minecraft:sharpness", 5);
+        let rules = crate::book_binder::Rules::default();
+        let book = |id, amount| item(&host, ENCHANTED_BOOK, STORED, &[(id, amount)]);
+        let inputs = |amount| {
+            [
+                Some(book("sharpness", amount)),
+                Some(book("minecraft:sharpness", amount)),
+            ]
+        };
+        let plan = crate::book_binder::next(&host, &inputs(4), rules).unwrap();
+        assert_eq!(plan.outputs, [book("minecraft:sharpness", 5)]);
+        assert_eq!(plan.work_ticks, 50);
+        assert!(crate::book_binder::next(&host, &inputs(5), rules).is_none());
     }
 
     #[test]

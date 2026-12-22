@@ -656,7 +656,15 @@ pub(crate) mod tests {
                 );
                 if matches!(
                     action,
-                    "guide" | "search" | "open_guide" | "research" | "stats"
+                    "guide"
+                        | "search"
+                        | "open_guide"
+                        | "research"
+                        | "stats"
+                        | "give"
+                        | "backpack"
+                        | "teleporter"
+                        | "versions"
                 ) {
                     assert_eq!(world.commands.feedback, [denied.clone()]);
                 }
@@ -676,7 +684,11 @@ pub(crate) mod tests {
         run(&mut world, "slimefun", "give", &[]);
         assert_eq!(
             world.commands.feedback,
-            [Text::literal("用法：/sf give <玩家名> <物品 ID> [数量]")]
+            [plugin.guide.prefixed_message(
+                &crate::guide::Language::CHINESE
+                    .command_message("usage")
+                    .replace("%usage%", "/sf give <Player> <Slimefun Item> [Amount]")
+            )]
         );
     }
 
