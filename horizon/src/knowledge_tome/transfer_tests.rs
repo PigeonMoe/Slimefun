@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+use mod_api::Text;
 
 use mod_api::{
     __private::game::{BackendMutRefOf, BackendRefOf},
@@ -30,7 +31,7 @@ struct TomeHost {
     mode: GameMode,
     deny_data_write: bool,
     veto: Option<&'static str>,
-    messages: usize,
+    messages: Vec<String>,
 }
 
 impl Host for TomeHost {
@@ -76,6 +77,14 @@ impl PlayersBackend for TomeHost {
         player.name(&self.identity)
     }
 
+    fn player_client_language(&self, _: PlayerRef) -> Option<String> {
+        Some("fr_fr".into())
+    }
+
+    fn player_paper_persistent_value(&self, _: PlayerRef, _: &Identifier) -> Option<Tag> {
+        None
+    }
+
     fn player_selected_slot(&self, _: PlayerRef) -> Option<usize> {
         Some(3)
     }
@@ -108,8 +117,8 @@ impl PlayersBackendMut for TomeHost {
         Ok(())
     }
 
-    fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, TextFormError> {
-        self.messages += 1;
+    fn player_tell(&mut self, _: PlayerRef, text: Text) -> Result<bool, TextFormError> {
+        self.messages.push(text.plain());
         Ok(true)
     }
 
@@ -232,27 +241,28 @@ fn transfer_consumes_one_only_when_persisted_and_keeps_creative_copies() {
         mode: GameMode::Creative,
         deny_data_write: false,
         veto: None,
-        messages: 0,
+        messages: Vec::new(),
     };
     let guide = Guide::default();
 
     use_tome(&mut host, giver, Hand::Main, &blank, &guide).unwrap();
     let bound = host.state.0.clone().unwrap();
     assert_eq!(owner(&bound), Ok(Some(DONOR)));
-    assert!(use_tome(&mut host, giver, Hand::Main, &bound, &guide).is_err());
+    let refusal = use_tome(&mut host, giver, Hand::Main, &bound, &guide).unwrap_err();
+    assert!(refusal.contains("Vous ne pouvez pas utiliser"), "{refusal}");
     assert_eq!(host.state.0.as_ref(), Some(&bound));
 
     host.deny_data_write = true;
     host.mode = GameMode::Survival;
     assert!(use_tome(&mut host, reader, Hand::Main, &bound, &guide).is_err());
     assert_eq!(host.state, (Some(bound.clone()), recip_data.clone()));
-    assert_eq!(host.messages, 0);
+    assert!(host.messages.is_empty());
 
     host.deny_data_write = false;
     host.veto = Some(GRIND_STONE);
     use_tome(&mut host, reader, Hand::Main, &bound, &guide).unwrap();
     assert_eq!(host.state, (None, recip_data.clone()));
-    assert_eq!(host.messages, 0);
+    assert!(host.messages.is_empty());
     host.state.0 = Some(bound.clone());
     host.veto = None;
     use_tome(&mut host, reader, Hand::Main, &bound, &guide).unwrap();
@@ -263,7 +273,16 @@ fn transfer_consumes_one_only_when_persisted_and_keeps_creative_copies() {
 
     host.identity = FakeHost::new();
     host.identity.join(RECIPIENT, 102);
+    assert_eq!(host.messages.len(), 1);
+    assert!(
+        host.messages[0].ends_with(r#"Vous avez déverrouillé "Meule""#),
+        "{:?}",
+        host.messages
+    );
     host.state = (Some(bound.clone()), recip_data);
+    if let Some(Tag::Compound(profile)) = host.state.1.get_mut(&"PlayerPersisted".into()) {
+        profile.insert("slimefun:language".into(), Tag::String("zh-CN".into()));
+    }
     host.donor = Ok(None);
     host.mode = GameMode::Creative;
     use_tome(&mut host, reader, Hand::Main, &bound, &guide).unwrap();
@@ -271,9 +290,14 @@ fn transfer_consumes_one_only_when_persisted_and_keeps_creative_copies() {
     assert_eq!(flags.get(TABLE_SAW), Some(&Tag::Byte(1)));
     assert_eq!(flags.get(GRIND_STONE), None);
     assert_eq!(host.state.0.as_ref(), Some(&bound));
-    assert_eq!(host.messages, 2);
+    assert_eq!(host.messages.len(), 2);
+    assert!(
+        host.messages[1].ends_with(r#"成功解锁研究 "桌锯""#),
+        "{:?}",
+        host.messages
+    );
     use_tome(&mut host, reader, Hand::Main, &bound, &guide).unwrap();
-    assert_eq!(host.messages, 2);
+    assert_eq!(host.messages.len(), 2);
 
     host.donor = Err(PlayerFlagReadError::Corrupt);
     host.mode = GameMode::Survival;

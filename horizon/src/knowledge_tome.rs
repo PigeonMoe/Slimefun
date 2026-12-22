@@ -7,7 +7,7 @@ use std::{
 
 use mod_api::{
     Compound, GameMode, Hand, HostTransaction, Identifier, ItemPlace, ItemResource, ItemStack,
-    PlayerFlagReadError, PlayerRef, ServerHost, SoundSource, Tag, Text,
+    PlayerFlagReadError, PlayerRef, ServerHost, SoundSource, Tag,
 };
 
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
     guide::{Guide, strip_colors},
     hologram_projector::colored_lore,
     items::{Kind, item},
-    network_runtime::{paper_text, parse_uuid},
+    network_runtime::{paper_text, parse_uuid, unwrap_list_item},
     recipes::{self, CraftingRecipe, Research, Stack},
     research,
 };
@@ -84,12 +84,14 @@ fn tome_lore(stack: &ItemStack) -> Result<&[Tag], &'static str> {
 }
 
 fn owner(stack: &ItemStack) -> Result<Option<u128>, &'static str> {
-    let line = paper_text(&tome_lore(stack)?[1]).ok_or("This Tome has damaged Paper lore.")?;
-    let text = strip_colors(&line);
-    if text.is_empty() {
+    // NbtOps wraps individual entries of mixed string/component lists.
+    // Paper checks the second lore line before stripping owner UUID colors.
+    let line = paper_text(unwrap_list_item(&tome_lore(stack)?[1]))
+        .ok_or("This Tome has damaged Paper lore.")?;
+    if line.is_empty() {
         Ok(None)
     } else {
-        parse_uuid(&text)
+        parse_uuid(&strip_colors(&line))
             .map(Some)
             .ok_or("This Tome has an invalid Paper owner UUID.")
     }
@@ -215,7 +217,9 @@ fn use_tome(
         return Ok(());
     };
     if donor == player.uuid() {
-        return Err("You cannot use the Tome of Knowledge on yourself.");
+        return Err(guide
+            .player_language(host, player)
+            .command_message("no-tome-yourself"));
     }
 
     let source = owner_flags(host, donor)?;
@@ -239,8 +243,13 @@ fn use_tome(
         }
         Ok(granted)
     })?;
-    for id in granted {
-        guide.announce_shared_research(host, player, TOPICS[&id]);
+    if !granted.is_empty() {
+        // Resolve the recipient's language once, after all writes have committed.
+        let language = guide.player_language(host, player);
+        for key in granted {
+            let id = key.trim_start_matches("slimefun:");
+            guide.finish_granted_research(host, player, language, language.research(id), None);
+        }
     }
     Ok(())
 }
@@ -256,7 +265,7 @@ pub(crate) fn use_held(
         return false;
     }
     if let Err(reason) = use_tome(host, player, hand, stack, guide) {
-        let _ = player.tell(host, Text::literal(reason));
+        let _ = player.tell(host, guide.prefixed_message(reason));
     }
     true
 }
@@ -318,6 +327,41 @@ mod tests {
         )]))
         .unwrap();
         assert!(owner(&old).is_err());
+    }
+
+    #[test]
+    fn mixed_paper_lore_binds_blank_tomes_and_keeps_the_original_donor() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:enchanted_book").unwrap()])
+            .unwrap();
+        let blank = TOME_OF_KNOWLEDGE_SHARING.stack(&host, 1).unwrap();
+        let lines = tome_lore(&blank).unwrap().to_vec();
+        let legacy = |line| {
+            let mut tome = blank.clone();
+            let mut lore = lines.clone();
+            lore[1] = line;
+            tome.apply_components(&Compound::from([(
+                "minecraft:lore".into(),
+                Tag::List(lore),
+            )]))
+            .unwrap();
+            tome
+        };
+        let wrapped = |s: &str| Tag::compound([("", Tag::String(s.into()))]);
+        let blank = legacy(wrapped(""));
+        let bound = bind(&blank, 21, "OldName").unwrap();
+        assert_eq!(owner(&bound), Ok(Some(21)));
+        let restored = legacy(wrapped("§000000000-0000-0000-0000-000000000015"));
+        assert_eq!(owner(&restored), Ok(Some(21)));
+        assert!(bind(&restored, 22, "NewName").is_err());
+        assert_eq!(&tome_lore(&bound).unwrap()[2..], &lines[2..]);
+        assert!(owner(&legacy(wrapped("§0"))).is_err());
+        let forged = Tag::compound([
+            ("", Tag::String("".into())),
+            ("color", Tag::String("black".into())),
+        ]);
+        assert!(owner(&legacy(forged)).is_err());
     }
 
     #[test]

@@ -641,15 +641,6 @@ impl Guide {
         })
     }
 
-    pub(crate) fn announce_shared_research(
-        &self,
-        host: &mut dyn ServerHost,
-        player: PlayerRef,
-        name: &str,
-    ) {
-        self.learning.announce_completion(host, player, name, Language::CHINESE);
-    }
-
     pub(crate) fn scheduled_task(&self, host: &mut dyn ServerHost, event: &mod_api::ScheduledTaskEvent<'_>) {
         self.learning.cancelled_preview(host, event, self);
     }
@@ -907,12 +898,24 @@ impl Guide {
                 page,
                 Page::Recipe(_) | Page::ProcessingRecipes(_, _) | Page::VanillaRecipe(_, _) | Page::Info
             ));
-            let title = format!("&7⇦ {}", language.message("back.title"));
+            let color = if matches!(page, Page::Info) {
+                "&e"
+            } else {
+                "&7"
+            };
+            let title = format!("{color}⇦ {}", language.message("back.title"));
             let guide = format!("&7{}", language.message("back.guide"));
-            let lore = if !cheat && language == Language::CHINESE {
+            // Paper's history does not count the main menu or settings.
+            let lore = if cheat || path.len() <= 2 || matches!(page, Page::Info) {
+                &["", guide.as_str()][..]
+            } else if language == Language::CHINESE {
                 &["", "&f左键：&7返回上一页", "&f潜行并左键：&7返回主页"][..]
             } else {
-                &["", guide.as_str()][..]
+                &[
+                    "",
+                    "&fLeft Click: &7Go back to previous Page",
+                    "&fShift + left Click: &7Go back to Main Menu",
+                ][..]
             };
             menu.set(
                 back,
@@ -1285,13 +1288,14 @@ fn render(
         }
         if !cheat {
             let title = format!("&e{}", language.message("title.settings"));
+            let hint = format!("&7⇨ {}", language.message("tooltips.open-itemgroup"));
             menu.set(
                 1,
-                icon(host, "minecraft:comparator", &title, &[]),
+                icon(host, "minecraft:comparator", &title, &["", &hint]),
                 Some(Action::Push(Page::Info)),
             );
         }
-        let search_tip = format!("&7⇨ &b{}", language.message("search.tooltip"));
+        let search_tip = format!("&7⇨ {}", language.message("search.tooltip"));
         menu.set(
             7,
             icon(host, "minecraft:name_tag", language.message("search.name"), &["", &search_tip]),
@@ -1300,6 +1304,8 @@ fn render(
     }
     match screen {
         Page::Main | Page::Cheat => {
+            // All stock categories fit on one page, including seasonal groups.
+            page_buttons(host, &mut menu, 46, 0, 1, language, |_| screen.clone());
             for (slot, group) in GROUPS
                 .iter()
                 .filter(|group| cheat || group.in_season(month))
@@ -1374,7 +1380,9 @@ fn render(
                     );
                 }
             }
-            pagination(host, &mut menu, group, page, pages, language);
+            page_buttons(host, &mut menu, 46, page - 1, pages, language, |next| {
+                Page::Group(group, next + 1)
+            });
         }
         Page::Recipe(entry) | Page::ProcessingRecipes(entry, _) => {
             wiki::add_button(host, &mut menu, entry.id, language);
@@ -1421,6 +1429,9 @@ fn render(
                         }),
                     );
                 }
+            }
+            if entry.multiblock.is_some() {
+                menu.vanilla_choices = vanilla::multiblock_choices(host, &menu.slots);
             }
             menu.slots[RECIPE_METHOD_SLOT] = method_icon(host, entry, language);
             menu.slots[RECIPE_OUTPUT_SLOT] = entry_icon(host, entry, entry.item.count, language);
@@ -1624,13 +1635,33 @@ fn recipe_pages(
     language: Language,
     screen: impl Fn(usize) -> Page,
 ) {
-    let position = format!("&7({} / {count})", page + 1);
     for slot in 27..36 {
         menu.slots[slot] = icon(host, "minecraft:gray_stained_glass_pane", label, &[]);
     }
+    page_buttons(host, menu, 28, page, count, language, screen);
+}
+
+fn page_buttons(
+    host: &dyn Host,
+    menu: &mut Menu,
+    previous_slot: usize,
+    page: usize,
+    count: usize,
+    language: Language,
+    screen: impl Fn(usize) -> Page,
+) {
+    let position = format!("&7({} / {count})", page + 1);
     for (slot, label, target) in [
-        (28, format!("⇦ {}", language.message("pages.previous")), page.checked_sub(1)),
-        (34, format!("{} ⇨", language.message("pages.next")), (page + 1 < count).then_some(page + 1)),
+        (
+            previous_slot,
+            format!("⇦ {}", language.message("pages.previous")),
+            page.checked_sub(1),
+        ),
+        (
+            previous_slot + 6,
+            format!("{} ⇨", language.message("pages.next")),
+            (page + 1 < count).then_some(page + 1),
+        ),
     ] {
         let (material, color) = if target.is_some() {
             ("minecraft:lime_stained_glass_pane", "&f")
@@ -1677,31 +1708,6 @@ fn show_processing_recipes(
                 }
             });
             menu.set(slot, item, action);
-        }
-    }
-}
-
-fn pagination(host: &dyn Host, menu: &mut Menu, group: &'static Group, page: usize, pages: usize, language: Language) {
-    let position = format!("&7({page} / {pages})");
-    for (slot, label, next) in [
-        (
-            46,
-            format!("&f⇦ {}", language.message("pages.previous")),
-            page.checked_sub(1).filter(|page| *page > 0),
-        ),
-        (52, format!("&f{} ⇨", language.message("pages.next")), (page < pages).then_some(page + 1)),
-    ] {
-        if let Some(next) = next {
-            menu.set(
-                slot,
-                icon(
-                    host,
-                    "minecraft:lime_stained_glass_pane",
-                    &label,
-                    &["", &position],
-                ),
-                Some(Action::Replace(Page::Group(group, next))),
-            );
         }
     }
 }
@@ -3361,6 +3367,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn main_and_group_pages_show_inactive_arrows_with_bounds_but_only_link_valid_pages() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [
+                    "minecraft:gray_stained_glass_pane",
+                    "minecraft:black_stained_glass_pane",
+                    "minecraft:lime_stained_glass_pane",
+                    "minecraft:comparator",
+                ]
+                .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let settings = available();
+        let show = |page| render(&host, None, &page, 1, false, settings, false);
+        let verify = |menu: &Menu, slot: usize, expected: &str, enabled: bool| {
+            let button = menu.slots[slot].as_ref().unwrap();
+            let material = if enabled {
+                "minecraft:lime_stained_glass_pane"
+            } else {
+                "minecraft:black_stained_glass_pane"
+            };
+            assert_eq!(button.item().id(&host), material);
+            let patch = button.components().unwrap();
+            let Some(Tag::List(lore)) = patch.as_nbt().get(&"minecraft:lore".into()) else {
+                panic!("pagination is missing its page indicator");
+            };
+            assert_eq!(lore[1], colored_lore(expected));
+            assert_eq!(menu.actions[slot].is_some(), enabled);
+        };
+        let main = show(Page::Main);
+        for slot in [46, 52] {
+            verify(&main, slot, "&7(1 / 1)", false);
+        }
+        let resources = GROUPS
+            .iter()
+            .find(|group| group.key == "resources")
+            .unwrap();
+        let pages = group_entries(resources)
+            .filter(|entry| settings.lists(entry))
+            .count()
+            .div_ceil(DISCOVERY_SLOTS);
+        assert!(pages > 1);
+        let first = show(Page::Group(resources, 1));
+        let last = show(Page::Group(resources, pages));
+        for (slot, previous) in [(46, true), (52, false)] {
+            verify(&first, slot, &format!("&7(1 / {pages})"), !previous);
+            verify(&last, slot, &format!("&7({pages} / {pages})"), previous);
+        }
+        assert!(matches!(
+            first.actions[52],
+            Some(Action::Replace(Page::Group(_, 2)))
+        ));
+        assert!(
+            matches!(last.actions[46], Some(Action::Replace(Page::Group(_, n))) if n == pages - 1)
+        );
     }
 
     #[test]

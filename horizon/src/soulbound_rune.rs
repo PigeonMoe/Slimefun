@@ -13,6 +13,7 @@ use crate::{
     enchantment_rune::{self, ANCIENT_RUNE_ENCHANTMENT},
     guide::Guide,
     items::{Kind, item, text},
+    network_runtime::unwrap_list_item,
     random::Rolls,
     recipes::Research,
 };
@@ -433,6 +434,21 @@ pub(crate) fn is_bound(host: &dyn Host, stack: &ItemStack) -> bool {
     })
 }
 
+/// AbstractCraftingTable uses the world-independent Soulbound check on both
+/// stacks. A native Soulbound Backpack must not acquire a second rune flag.
+pub(crate) fn carry_backpack_binding(
+    host: &dyn Host,
+    source: &ItemStack,
+    output: &mut ItemStack,
+) -> Result<(), &'static str> {
+    if bound_when(host, source, availability::globally_enabled)
+        && !bound_when(host, output, availability::globally_enabled)
+    {
+        *output = mark(output).ok_or("Could not preserve the Soulbound marker.")?;
+    }
+    Ok(())
+}
+
 // SlimefunUtils.isSoulbound(item, world) checks the rune's flag first,
 // then native Soulbound items, and finally legacy lore on other items.
 // The drop ritual calls the overload without a world. Death uses the
@@ -467,7 +483,9 @@ fn has_lore(components: &Compound) -> bool {
     let Some(Tag::List(lines)) = components.get(&"minecraft:lore".into()) else {
         return false;
     };
-    lines.iter().any(is_soulbound_lore)
+    lines
+        .iter()
+        .any(|line| is_soulbound_lore(unwrap_list_item(line)))
 }
 
 pub(crate) fn is_soulbound_lore(line: &Tag) -> bool {
@@ -508,7 +526,7 @@ fn gray_literal(fields: &Compound, mut gray: bool, literal: &mut String, depth: 
     literal.push_str(&body);
     match fields.get(&"extra".into()) {
         None => true,
-        Some(Tag::List(children)) => children.iter().all(|child| match child {
+        Some(Tag::List(children)) => children.iter().all(|child| match unwrap_list_item(child) {
             Tag::Compound(fields) => gray_literal(fields, gray, literal, depth + 1),
             Tag::String(body) if gray => {
                 literal.push_str(&body.to_string_lossy());
@@ -664,6 +682,32 @@ mod tests {
         };
         for (line, expected) in [
             (Tag::String("§7Soulbound".into()), true),
+            (
+                Tag::compound([("", Tag::String("§7Soulbound".into()))]),
+                true,
+            ),
+            (
+                Tag::compound([("", Tag::String("§cSoulbound".into()))]),
+                false,
+            ),
+            (
+                Tag::compound([
+                    ("", Tag::String("§7Soulbound".into())),
+                    ("other", Tag::Int(1)),
+                ]),
+                false,
+            ),
+            (
+                Tag::compound([
+                    ("text", Tag::String("Soul".into())),
+                    ("color", Tag::String("gray".into())),
+                    (
+                        "extra",
+                        Tag::List(vec![Tag::compound([("", Tag::String("bound".into()))])]),
+                    ),
+                ]),
+                true,
+            ),
             (Tag::String("Soulbound".into()), false),
             (text("Soulbound", "red", false), false),
             (
@@ -751,6 +795,31 @@ mod tests {
             assert!(bound_when(&host, &marked, |id| id == ANCIENT_RUNE_SOULBOUND.id()));
             assert!(!bound_when(&host, &marked, |_| false));
         }
+    }
+
+    #[test]
+    fn a_native_backpack_upgrade_obeys_its_own_world_rule_when_the_rune_is_enabled() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let make = |id| {
+            crate::backpacks::MAGIC_CRAFTING
+                .iter()
+                .find(|recipe| recipe.output.kind.id() == id)
+                .unwrap()
+                .output
+                .kind
+                .stack(&host, 1)
+                .unwrap()
+        };
+        let original = make("BOUND_BACKPACK");
+        let mut native = original.clone();
+        let source = mark(&crate::backpacks::WOVEN_BACKPACK.stack(&host, 1).unwrap()).unwrap();
+        carry_backpack_binding(&host, &source, &mut native).unwrap();
+        assert_eq!(native, original);
+        assert!(bound_when(&host, &native, |id| id == "BOUND_BACKPACK"));
+        assert!(!bound_when(&host, &native, |id| id == ANCIENT_RUNE_SOULBOUND.id()));
     }
 
     #[test]

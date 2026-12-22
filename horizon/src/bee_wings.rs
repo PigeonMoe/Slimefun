@@ -2,7 +2,9 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use mod_api::{ActiveEffect, Heightmap, LevelRef, LivingRef, PlayerRef, ServerHost};
+use mod_api::{
+    ActiveEffect, Heightmap, HostBlockStates, LevelRef, LivingRef, PlayerRef, ServerHost,
+};
 
 use crate::{
     armor_forge::{BEE_ARMOR, BEE_WINGS},
@@ -95,7 +97,7 @@ impl BeeWings {
                 if in_range(distance, || solid_below(host, level, player)) {
                     guide.tell_use_message(host, player, "bee-suit-slow-fall");
                     let _ = player.entity().reset_fall_distance(host);
-                    let active = ActiveEffect::new(effect, 60, 0, false, true, true);
+                    let active = ActiveEffect::new(effect, 60, 0, true, true, true);
                     let _ = living.add_effect(host, &active);
                 } else if distance < 0 {
                     // Paper keeps the previous Y under an overhang when no floor is in range.
@@ -122,12 +124,14 @@ fn solid_below(host: &dyn ServerHost, level: LevelRef, player: PlayerRef) -> boo
     let Some([x, y, z]) = player.entity().block_position(host) else {
         return false;
     };
+    // BeeWingsTask checks Material.isSolid(), independent of the placed block's properties.
+    let states = host.block_states();
     (1..=6).any(|depth| {
         level
-            .block_state(host, [x, y - depth, z])
-            .is_some_and(|state| {
-                host.block_in_tag(state.block(), "minecraft:blocks_motion") == Some(true)
-            })
+            .block(host, [x, y - depth, z])
+            .and_then(|material| host.block_state_default(material))
+            .and_then(|state| states.blocks_motion(state))
+            == Some(true)
     })
 }
 
@@ -141,7 +145,84 @@ fn in_range(distance: i32, solid_below: impl FnOnce() -> bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::in_range;
+    use super::{in_range, solid_below};
+    use mod_api::{
+        __private::{ModPhase, PhaseOwner, parts_installation::block_key},
+        Backend, BackendRef, BlockKey, BlockState, BlockStateRecord, EntityRef, Host, LevelRef,
+        ServerHost,
+        prelude::{
+            BlockStatesBackend, BlockStatesHost, EntitiesBackend, LevelsBackend,
+            LevelsClientBackend, PlayersHost, TagsHost,
+        },
+        testing::FakeHost,
+    };
+
+    struct Cave {
+        floor: i32,
+        solid: Option<bool>,
+    }
+    impl Host for Cave {
+        fn backend(&self) -> Option<BackendRef<'_>> {
+            Some(mod_api::__private::parts_installation::backend_ref(self))
+        }
+    }
+    impl Backend for Cave {}
+    impl ServerHost for Cave {}
+    mod_api::impl_host_areas!(Cave, except(block_states, tags));
+    mod_api::impl_server_host_areas!(Cave);
+    mod_api::impl_backend_areas!(Cave, except(block_states, entities, levels));
+
+    impl EntitiesBackend for Cave {
+        fn entity_block_position(&self, _: EntityRef) -> Option<[i32; 3]> {
+            Some([5, -10, -4])
+        }
+    }
+    impl LevelsClientBackend for Cave {}
+    impl LevelsBackend for Cave {
+        fn level_block(&self, _: LevelRef, [x, y, z]: [i32; 3]) -> Option<BlockKey> {
+            assert_eq!([x, z], [5, -4]);
+            Some(block_key(u32::from(y == self.floor)))
+        }
+        fn level_block_state(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockState> {
+            self.block_state_default(self.level_block(level, pos)?)
+        }
+    }
+    impl TagsHost for Cave {
+        fn block_in_tag(&self, _: BlockKey, _: &str) -> Option<bool> {
+            None
+        }
+    }
+    impl BlockStatesHost for Cave {
+        fn block_state_default(&self, block: BlockKey) -> Option<BlockState> {
+            Some(BlockStateRecord::new(block, 0).into())
+        }
+    }
+    impl BlockStatesBackend for Cave {
+        fn block_state_blocks_motion(&self, state: BlockState) -> Option<bool> {
+            if state.block() == block_key(1) {
+                self.solid
+            } else {
+                Some(false)
+            }
+        }
+    }
+
+    #[test]
+    fn a_solid_cave_floor_triggers_slow_falling_only_one_to_six_blocks_below() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut game = FakeHost::new();
+        game.join(1, 12);
+        let player = game.player(1).unwrap();
+        let detects =
+            |floor, solid| solid_below(&Cave { floor, solid }, game.level.level(), player);
+        assert!(detects(-11, Some(true)));
+        assert!(detects(-16, Some(true)));
+        assert!(!detects(-17, Some(true)));
+        assert!(!detects(-10, Some(true)));
+        assert!(!detects(-11, Some(false)));
+        assert!(!detects(-11, None));
+    }
 
     #[test]
     fn checks_the_world_surface_or_the_floor_below_an_overhang() {

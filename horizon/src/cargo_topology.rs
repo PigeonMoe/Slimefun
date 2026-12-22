@@ -390,7 +390,7 @@ fn text_string(tag: &Tag) -> Option<String> {
     }
 }
 
-pub(super) fn unwrap_list_item(tag: &Tag) -> &Tag {
+pub(crate) fn unwrap_list_item(tag: &Tag) -> &Tag {
     // Minecraft uses a one-entry compound to wrap bare items in mixed NBT lists.
     match tag {
         Tag::Compound(fields) if fields.len() == 1 => tag.get("").unwrap_or(tag),

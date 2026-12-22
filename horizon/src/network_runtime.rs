@@ -38,6 +38,7 @@ mod cargo_menu;
 mod cargo_topology;
 pub(crate) use cargo_topology::{
     paper_model_data, paper_text, same_text as same_paper_text, similar as paper_item_similar,
+    unwrap_list_item,
 };
 #[path = "network_discovery.rs"]
 mod network_discovery;

@@ -62,7 +62,7 @@ def main():
         commands = messages.get("commands", {})
         command_pack = {name: messages.get("messages", {}).get(name)
                         for name in ("no-permission", "disabled-item", "disabled-in-world", "not-researched",
-                                     "only-players", "researching-is-disabled",
+                                     "only-players", "researching-is-disabled", "no-tome-yourself",
                                      "radiation", "multimeter", "diet-cookie", "bee-suit-slow-fall",
                                      "piglin-barter", "no-iron-golem-heal", "not-enough-xp",
                                      "give-research", "invalid-research", "not-online", "usage")}

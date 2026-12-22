@@ -135,6 +135,51 @@ pub(super) struct Choice {
     pub items: Vec<ItemStack>,
 }
 
+/// Paper's MultiBlock.getSupportedTags uses block tags, independently of
+/// vanilla recipe lookups. Only the nine construction slots take part.
+pub(super) fn multiblock_choices(host: &dyn Host, slots: &[Option<ItemStack>]) -> Vec<Choice> {
+    let tags = host.tags();
+    let groups: Vec<_> = [
+        "minecraft:logs",
+        "minecraft:wooden_trapdoors",
+        "minecraft:wooden_slabs",
+        "minecraft:wooden_fences",
+        "minecraft:fire",
+    ]
+    .into_iter()
+    .filter_map(|tag| tags.blocks(tags.key(&Identifier::parse(tag).ok()?)?))
+    .filter(|blocks| blocks.len() > 1)
+    .collect();
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    super::INGREDIENT_SLOTS
+        .into_iter()
+        .filter_map(|slot| {
+            let displayed = slots[slot].as_ref()?;
+            let block = host.block_key(&displayed.item().id(host))?;
+            let (members, start) = groups.iter().find_map(|members| {
+                members
+                    .iter()
+                    .position(|&key| key == block)
+                    .map(|index| (members, index))
+            })?;
+            // The first frame already shows the recipe's canonical material.
+            // Continue from there in tag order, skipping blocks without items.
+            let mut items = vec![displayed.clone()];
+            for &other in members[start + 1..].iter().chain(&members[..start]) {
+                if let Ok(id) = Identifier::parse(&other.id(host))
+                    && let Some(key) = host.item_key(&id)
+                    && let Some(item) = ItemStack::new(key, 1)
+                {
+                    items.push(item);
+                }
+            }
+            (items.len() > 1).then_some(Choice { slot, items })
+        })
+        .collect()
+}
+
 pub(super) fn choices(host: &dyn Host, recipe: &Recipe) -> Vec<Choice> {
     ingredient_slots(recipe)
         .into_iter()
@@ -193,9 +238,133 @@ impl Rotation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mod_api::testing::FakeHost;
+    use crate::guide::{Action, Availability, INGREDIENT_SLOTS, Page, lookup, render};
+    use mod_api::{
+        __private::{game::BackendRefOf, parts_installation::block_key},
+        Backend, BackendRef, BlockKey, ItemKey, TagKey, Tags,
+        prelude::{ItemsHost, KeysBackend, KeysHost, TagsHost},
+        testing::FakeHost,
+    };
     use serde_json::json;
     use std::sync::Arc;
+
+    const BLOCKS: [&str; 7] = [
+        "minecraft:oak_fence",
+        "minecraft:birch_fence",
+        "minecraft:oak_trapdoor",
+        "minecraft:cherry_trapdoor",
+        "minecraft:nether_brick_fence",
+        "minecraft:dispenser",
+        "test:block_without_item",
+    ];
+
+    struct Materials(FakeHost);
+    impl Host for Materials {
+        fn backend(&self) -> Option<BackendRef<'_>> {
+            Some(BackendRef::of(self))
+        }
+    }
+    impl Backend for Materials {}
+    mod_api::impl_host_areas!(Materials, except(items, keys, tags));
+    mod_api::impl_backend_areas!(Materials, except(keys));
+    impl ItemsHost for Materials {
+        fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
+            self.0.item_key(id)
+        }
+    }
+    impl KeysHost for Materials {
+        fn block_key(&self, id: &str) -> Option<BlockKey> {
+            BLOCKS
+                .iter()
+                .position(|&name| name == id)
+                .map(|index| block_key(index as u32))
+        }
+    }
+    impl KeysBackend for Materials {
+        fn item_key_id(&self, key: ItemKey) -> String {
+            self.0.item_key_id(key)
+        }
+        fn block_key_id(&self, key: BlockKey) -> String {
+            let found = BLOCKS
+                .iter()
+                .find(|id| self.block_key(id) == Some(key))
+                .unwrap();
+            (*found).to_owned()
+        }
+    }
+    impl TagsHost for Materials {
+        fn tags(&self) -> &dyn Tags {
+            self
+        }
+    }
+    impl Tags for Materials {
+        fn key(&self, id: &Identifier) -> Option<TagKey> {
+            self.0.tags().key(id)
+        }
+        fn blocks(&self, tag: TagKey) -> Option<Vec<BlockKey>> {
+            match self.0.tags().name(tag)?.to_string().as_str() {
+                "minecraft:wooden_fences" => Some(vec![block_key(1), block_key(0), block_key(6)]),
+                "minecraft:wooden_trapdoors" => Some(vec![block_key(2), block_key(3)]),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn multiblock_menus_cycle_live_block_variants_without_changing_recipe_links() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = Materials(FakeHost::new());
+        host.0
+            .registries
+            .resolve_items(BLOCKS[..6].iter().map(|id| Identifier::parse(id).unwrap()))
+            .unwrap();
+        for (id, index, canonical, alternative, clickable) in [
+            ("GRIND_STONE", 4, BLOCKS[0], BLOCKS[1], true),
+            ("MAKESHIFT_SMELTERY", 1, BLOCKS[0], BLOCKS[1], false),
+            ("ORE_WASHER", 4, BLOCKS[0], BLOCKS[1], true),
+            ("AUTOMATED_PANNING_MACHINE", 4, BLOCKS[2], BLOCKS[3], true),
+        ] {
+            let settings = Availability {
+                show_vanilla_recipes: clickable,
+                ..Availability::for_dimension("minecraft:overworld")
+            };
+            let entry = lookup(id).unwrap();
+            let menu = render(&host, None, &Page::Recipe(entry), 1, false, settings, false);
+            let slot = INGREDIENT_SLOTS[index];
+            assert_eq!(menu.vanilla_choices.len(), 1, "{id}");
+            assert_eq!(
+                matches!(menu.actions[slot], Some(Action::FollowVanilla)),
+                clickable
+            );
+            assert_eq!(
+                menu.slots[slot].as_ref().unwrap().item().id(&host),
+                canonical
+            );
+            let mut rotation = Rotation::new(menu.vanilla_choices, &menu.slots).unwrap();
+            for expected in [alternative, canonical] {
+                for _ in 1..CHOICE_TICKS {
+                    assert!(rotation.advance().is_none());
+                }
+                let mut frame = rotation.advance().unwrap();
+                assert_eq!(frame[slot].as_ref().unwrap().item().id(&host), expected);
+                frame[slot] = menu.slots[slot].clone();
+                assert_eq!(frame, menu.slots);
+            }
+        }
+        // A nether brick fence belongs to a different structure and cannot
+        // substitute for a wooden fence even though both names end in fence.
+        let menu = render(
+            &host,
+            None,
+            &Page::Recipe(lookup("SMELTERY").unwrap()),
+            1,
+            false,
+            Availability::for_dimension("minecraft:overworld"),
+            false,
+        );
+        assert!(menu.vanilla_choices.is_empty());
+    }
 
     #[test]
     fn shaped_cells_preserve_holes_after_bukkits_pattern_shrink() {

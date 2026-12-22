@@ -17,6 +17,7 @@ use crate::{
         ALUMINUM_INGOT, GOLD_6K, GOLD_10K, GOLD_14K, GOLD_16K, GOLD_22K, GOLD_24K, HeadTexture,
         Kind, item, item_id,
     },
+    network_runtime::unwrap_list_item,
     recipes::{CraftingRecipe, Research, Stack},
     research,
     storage::decode_archived_slots,
@@ -439,12 +440,20 @@ fn append_literal(value: &Tag, output: &mut String, depth: u8) -> Option<()> {
         }
         Tag::List(children) => {
             for child in children {
-                append_literal(child, output, depth + 1)?;
+                append_literal(unwrap_list_item(child), output, depth + 1)?;
             }
         }
         _ => return None,
     }
     Some(())
+}
+
+// The Paper profile and the first-open assignment both see the same lore
+// string, including when NbtOps wrapped a bare string in a mixed list.
+fn id_line(line: &Tag) -> Option<String> {
+    let mut literal = String::new();
+    append_literal(unwrap_list_item(line), &mut literal, 0)?;
+    Some(literal)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -460,10 +469,9 @@ fn binding(stack: &ItemStack) -> Result<Binding, &'static str> {
     };
     let mut found = None;
     for line in lines {
-        let mut literal = String::new();
-        if append_literal(line, &mut literal, 0).is_none() {
+        let Some(literal) = id_line(line) else {
             continue;
-        }
+        };
         let literal = literal.strip_prefix("§7").unwrap_or(&literal);
         let Some(value) = literal.strip_prefix("ID: ") else {
             continue;
@@ -550,11 +558,7 @@ pub(crate) fn assign_item_id(stack: &mut ItemStack, id: BackpackId) -> Result<()
     };
     let line = lines
         .iter_mut()
-        .find(|line| {
-            let mut literal = String::new();
-            append_literal(line, &mut literal, 0).is_some()
-                && matches!(literal.as_str(), "ID: <ID>" | "§7ID: <ID>")
-        })
+        .find(|line| matches!(id_line(line).as_deref(), Some("ID: <ID>" | "§7ID: <ID>")))
         .ok_or("The backpack has no blank ID lore.")?;
     *line = text(&id.lore(), "gray", false);
     stack
@@ -1241,7 +1245,7 @@ pub(crate) fn prepare_craft(
     };
     assign_item_id(output, id)?;
     if let Some(source) = input {
-        carry_soulbound(source, output)?;
+        crate::soulbound_rune::carry_backpack_binding(host, source, output)?;
     }
     Ok(Some(craft))
 }
@@ -1266,7 +1270,7 @@ pub(crate) fn prepare_automated_craft<'a>(
     } else {
         None
     };
-    carry_soulbound(source, output)?;
+    crate::soulbound_rune::carry_backpack_binding(host, source, output)?;
     Ok(upgrade)
 }
 
@@ -1288,34 +1292,11 @@ fn soulbound_marker(source: &ItemStack) -> Option<Tag> {
         .as_nbt()
         .get(&"minecraft:lore".into())
         .is_some_and(|lore| {
-            matches!(lore, Tag::List(lines) if lines.iter().any(crate::soulbound_rune::is_soulbound_lore))
+            matches!(lore, Tag::List(lines) if lines.iter().any(|line| {
+                crate::soulbound_rune::is_soulbound_lore(unwrap_list_item(line))
+            }))
         });
     has_lore.then_some(Tag::Byte(1))
-}
-
-fn carry_soulbound(source: &ItemStack, output: &mut ItemStack) -> Result<(), &'static str> {
-    let Some(flag) = soulbound_marker(source) else {
-        return Ok(());
-    };
-    let mut components = output
-        .components()
-        .ok_or("The upgraded backpack has no components.")?
-        .as_nbt()
-        .clone();
-    let Some(Tag::List(lines)) = components.get_mut(&"minecraft:lore".into()) else {
-        return Err("The upgraded backpack has no lore.");
-    };
-    lines.push(text("Soulbound", "gray", false));
-    let Some(Tag::Compound(data)) = components.get_mut(&"minecraft:custom_data".into()) else {
-        return Err("The upgraded backpack has no Slimefun item data.");
-    };
-    let Some(Tag::Compound(values)) = data.get_mut(&"PublicBukkitValues".into()) else {
-        return Err("The upgraded backpack has no Slimefun item data.");
-    };
-    values.insert(SOULBOUND_KEY.into(), flag);
-    output
-        .set_components(components)
-        .map_err(|_| "Could not preserve the Soulbound marker.")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2355,7 +2336,7 @@ mod tests {
     }
 
     #[test]
-    fn binding_a_woven_pack_keeps_its_paper_id_contents_capacity_and_rune() {
+    fn binding_a_woven_pack_keeps_id_and_contents_without_adding_a_second_rune() {
         let mut host = fixture();
         host.join(RECIPIENT, 7);
         let player = (&host as &dyn Host).player(RECIPIENT).unwrap();
@@ -2383,7 +2364,7 @@ mod tests {
         host.transaction(|host, tx| prepare_craft(host, tx, player, &inputs, &mut output))
             .unwrap();
         assert_eq!(held_id(&host, &output), Ok((ID, 36)));
-        assert_eq!(soulbound_marker(&output), Some(Tag::Byte(1)));
+        assert_eq!(soulbound_marker(&output), None);
         assert!(keep_on_death(&host, &output));
         assert_eq!(
             live_bag(&mut host, ID, 36).unwrap().unwrap().slots[&35],
@@ -2697,6 +2678,106 @@ mod tests {
     }
 
     #[test]
+    fn mixed_paper_lore_can_bind_reopen_and_upgrade_the_same_populated_backpack() {
+        let mut host = fixture();
+        let wrap = |s: &str| Tag::compound([("", string(s))]);
+        let size = text("Size: 9", "gray", false);
+        let blank = bag(
+            &host,
+            "SMALL_BACKPACK",
+            vec![size.clone(), wrap("§7ID: <ID>"), wrap("§7Soulbound")],
+        );
+        let hand = ItemPlace::PlayerHand {
+            player: OWNER,
+            hand: Hand::Main,
+        };
+        host.join(OWNER, 6).slots.insert(0, blank);
+        assert_eq!(
+            initialize_held(&mut host, &hand, OWNER, Some(2)),
+            Ok((ID, 9))
+        );
+        let first = hand.stack(&mut host).unwrap();
+        assert_eq!(held_id(&host, &first), Ok((ID, 9)));
+        assert!(crate::soulbound_rune::is_bound(&host, &first));
+        let inventory = BackpackInventory {
+            at: hand.clone(),
+            id: ID,
+            generation: None,
+            size: 9,
+            cooler: false,
+        };
+        let diamond = material(&host, "minecraft:diamond", 3);
+        let resource = ItemResource::of(&diamond);
+        host.transaction(|host, tx| {
+            assert_eq!(inventory.insert(host, tx, 8, &resource, 3), 3);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        host.attachments = mod_api::Attachments::from_nbt(host.attachments.to_nbt());
+
+        // A later Paper export may split the same ID across mixed literal components.
+        let split = Tag::compound([
+            ("text", string("ID: ")),
+            ("color", string("gray")),
+            (
+                "extra",
+                Tag::List(vec![
+                    wrap(OWNER_UUID),
+                    Tag::compound([("text", string("#3"))]),
+                ]),
+            ),
+        ]);
+        for line in [wrap(&format!("§7{}", ID.lore())), split] {
+            let old = bag(
+                &host,
+                "SMALL_BACKPACK",
+                vec![size.clone(), line, wrap("§7Soulbound")],
+            );
+            host.players
+                .get_mut(OWNER)
+                .unwrap()
+                .slots
+                .insert(0, old.clone());
+            assert_eq!(inventory.amount(&mut host, 8), 3);
+            assert_eq!(hand.stack(&mut host), Some(old));
+        }
+        host.transaction(|host, tx| {
+            assert_eq!(inventory.extract(host, tx, 8, &resource, 1), 1);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        let old = hand.stack(&mut host).unwrap();
+        let mut upgraded = MEDIUM_BACKPACK.stack(&host, 1).unwrap();
+        host.transaction(|host, tx| {
+            prepare_automated_craft(host, tx, [&old].into_iter(), &mut upgraded)
+        })
+        .unwrap();
+        assert_eq!(held_id(&host, &upgraded), Ok((ID, 18)));
+        assert_eq!(soulbound_marker(&upgraded), Some(Tag::Byte(1)));
+        assert_eq!(
+            live_bag(&mut host, ID, 18).unwrap().unwrap().slots[&8].count(),
+            2
+        );
+        assert_eq!(next_number(&mut host, OWNER, None), Ok(4));
+    }
+
+    #[test]
+    fn wrapped_backpack_ids_cannot_hide_a_duplicate_or_add_unrelated_fields() {
+        let host = fixture();
+        let named = string(&format!("§7{}", ID.lore()));
+        let duplicate = vec![
+            text("ID: <ID>", "gray", false),
+            Tag::compound([("", named.clone())]),
+        ];
+        let mut item = bag(&host, "SMALL_BACKPACK", duplicate);
+        let original = item.clone();
+        assert!(assign_item_id(&mut item, ID).is_err());
+        assert_eq!(item, original);
+        let malformed = Tag::compound([("", named), ("other", Tag::Int(1))]);
+        assert!(binding(&bag(&host, "SMALL_BACKPACK", vec![malformed])).is_err());
+    }
+
+    #[test]
     fn paper_identity_uses_uuid_and_number_without_accepting_ambiguous_lore() {
         let host = fixture();
         let mut current = bag(&host, "SMALL_BACKPACK", tagged_lines());
@@ -2755,7 +2836,7 @@ mod tests {
             let source = bag(&host, "SMALL_BACKPACK", lore);
             assert_eq!(keep_on_death(&host, &source), bound);
             let mut output = MEDIUM_BACKPACK.stack(&host, 1).unwrap();
-            carry_soulbound(&source, &mut output).unwrap();
+            crate::soulbound_rune::carry_backpack_binding(&host, &source, &mut output).unwrap();
             assert_eq!(soulbound_marker(&output), bound.then_some(Tag::Byte(1)));
             assert_eq!(keep_on_death(&host, &output), bound);
         }
