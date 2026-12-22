@@ -42,12 +42,13 @@ const SECOND: [i32; 3] = [13, 64, 12];
 const LOCKED: [i32; 3] = [12, 64, 13];
 const SOURCE: [i32; 3] = [4, 64, 9];
 const TARGET: [i32; 3] = [5, 64, 9];
-const MATERIALS: [&str; 5] = [
+const MATERIALS: [&str; 6] = [
     "minecraft:air",
     "minecraft:stone",
     "minecraft:gold_block",
     "minecraft:dispenser",
     "minecraft:spawner",
+    "minecraft:dirt",
 ];
 
 struct EventHost {
@@ -70,6 +71,11 @@ impl EventHost {
             .resolve_items(
                 [
                     EXPLOSIVE_PICKAXE.material(),
+                    "minecraft:diamond_shovel",
+                    "minecraft:diamond_axe",
+                    "minecraft:netherite_pickaxe",
+                    "minecraft:netherite_shovel",
+                    "minecraft:netherite_axe",
                     MATERIALS[1],
                     MATERIALS[2],
                     MATERIALS[4],
@@ -285,6 +291,15 @@ impl PlayersBackend for EventHost {
     }
 }
 impl PlayersBackendMut for EventHost {
+    fn player_tell(
+        &mut self,
+        _: PlayerRef,
+        _: mod_api::Text,
+    ) -> Result<bool, mod_api::TextFormError> {
+        self.trace.push("message");
+        Ok(true)
+    }
+
     fn player_break_block_naturally(
         &mut self,
         player: PlayerRef,
@@ -317,7 +332,8 @@ impl LevelsBackend for EventHost {
     }
     fn level_block_state(&self, _: LevelRef, pos: [i32; 3]) -> Option<BlockState> {
         let material = match pos {
-            PRIMARY | AFTER_EDIT | FIRST | SECOND | LOCKED => MATERIALS[1],
+            PRIMARY | AFTER_EDIT | FIRST => MATERIALS[1],
+            SECOND | LOCKED => MATERIALS[5],
             SOURCE => MATERIALS[3],
             TARGET => self.placed_material.as_deref().unwrap_or(MATERIALS[0]),
             _ => MATERIALS[0],
@@ -409,6 +425,10 @@ impl LevelsBackendMut for EventHost {
     }
 }
 impl ItemsHost for EventHost {
+    fn max_damage(&self, item: ItemKey) -> Option<u32> {
+        self.game.max_damage(item)
+    }
+
     fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
         self.game.item_key(id)
     }
@@ -428,6 +448,15 @@ impl ItemsBackend for EventHost {
     }
 }
 impl ItemsBackendMut for EventHost {
+    fn game_edit(
+        &mut self,
+        place: &ItemPlace,
+        resource: &mod_api::ItemResource,
+        tx: &Transaction,
+    ) -> Result<bool, StackWriteError> {
+        self.game.game_edit(place, resource, tx)
+    }
+
     fn container_extract(
         &mut self,
         at: BlockSide,
@@ -530,6 +559,151 @@ fn geo_generation_edits_saved_zeros_and_is_only_dispatched_for_new_reserves() {
         assert_eq!(readback, result);
         assert_eq!(host.events.len(), 4);
     }
+}
+
+// Smithing changes the base item but retains its component patch.
+fn smith_tool(host: &EventHost, kind: crate::items::Kind, material: &str) -> ItemStack {
+    let original = kind.stack(host, 1).unwrap();
+    let mut upgraded = host.stock(material, 1);
+    upgraded
+        .set_components(original.components().unwrap().as_nbt().clone())
+        .unwrap();
+    upgraded
+}
+
+#[test]
+fn netherite_explosive_tools_break_only_eligible_blocks_and_wear_the_actual_upgrade() {
+    use crate::explosive_tools::EXPLOSIVE_SHOVEL;
+
+    let _phase = PhaseOwner::scope(ModPhase::World);
+    for (kind, material, expected) in [
+        (
+            EXPLOSIVE_PICKAXE,
+            "minecraft:netherite_pickaxe",
+            &[FIRST, SECOND][..],
+        ),
+        (
+            EXPLOSIVE_SHOVEL,
+            "minecraft:netherite_shovel",
+            &[SECOND][..],
+        ),
+    ] {
+        let mut host = EventHost::new(None);
+        host.reply_unchanged = true;
+        host.game
+            .registries
+            .item_component(kind.material(), "minecraft:max_damage", Tag::Int(1561))
+            .item_component(material, "minecraft:max_damage", Tag::Int(2031));
+        let mut stack = smith_tool(&host, kind, material);
+        stack.set_damage(1600);
+        assert!(!kind.matches_ingredient(&host, &stack));
+        let data = host.game.join(1, 1);
+        data.slots.insert(0, stack.clone());
+        data.persistent_data.insert(
+            "PlayerPersisted".into(),
+            Tag::compound([(format!("slimefun:{}", RESEARCH.id).as_str(), Tag::Byte(1))]),
+        );
+        let player = host.game.player(1).unwrap();
+        let level = host.game.level.level();
+        let event = BreakBlockEvent {
+            pos: PRIMARY,
+            state: host.level_block_state(level, PRIMARY).unwrap(),
+            exp_to_drop: &mut None,
+            cancelled: false,
+        };
+        assert_eq!(
+            ExplosiveTools::default().on_break(&mut host, player, level, &event, &Rolls::default()),
+            Flow::Continue,
+        );
+        assert_eq!(host.trace, ["visual", "sound", "edit"]);
+        assert_eq!(host.events[0].1["tool"], kind.id());
+        assert_eq!(host.events[0].1["item_in_hand"]["id"], material);
+        assert_eq!(host.broken, expected);
+        stack.set_damage(1600 + expected.len() as u32);
+        assert_eq!(host.game.players.get(1).unwrap().main_hand(), Some(&stack));
+    }
+}
+
+#[test]
+fn smithing_preserves_six_tool_research_gates_without_accepting_mismatched_materials() {
+    use crate::{
+        explosive_tools::EXPLOSIVE_SHOVEL,
+        lumber_axe::{self, LUMBER_AXE},
+        ore_tools::{OreTools, PICKAXE_OF_THE_SEEKER, PICKAXE_OF_VEIN_MINING},
+        smelters_pickaxe::{SMELTERS_PICKAXE, SmeltersPickaxes},
+    };
+    let _phase = PhaseOwner::scope(ModPhase::World);
+    let mut host = EventHost::new(None);
+    host.game.join(1, 1);
+    let player = host.game.player(1).unwrap();
+    let level = host.game.level.level();
+    let event = BreakBlockEvent {
+        pos: PRIMARY,
+        state: host.level_block_state(level, PRIMARY).unwrap(),
+        exp_to_drop: &mut None,
+        cancelled: false,
+    };
+    let rolls = Rolls::default();
+    let guide = crate::guide::Guide::default();
+    let ore = OreTools::default();
+    let smelters = SmeltersPickaxes::default();
+    let explosives = ExplosiveTools::default();
+    let pick = "minecraft:netherite_pickaxe";
+    let axe = "minecraft:netherite_axe";
+    let shovel = "minecraft:netherite_shovel";
+    for (kind, upgrade, wrong) in [
+        (LUMBER_AXE, axe, pick),
+        (PICKAXE_OF_THE_SEEKER, pick, shovel),
+        (PICKAXE_OF_VEIN_MINING, pick, axe),
+        (SMELTERS_PICKAXE, pick, shovel),
+        (EXPLOSIVE_PICKAXE, pick, shovel),
+        (EXPLOSIVE_SHOVEL, shovel, pick),
+    ] {
+        for (stack, valid) in [
+            (smith_tool(&host, kind, upgrade), true),
+            (smith_tool(&host, kind, wrong), false),
+            (host.stock(upgrade, 1), false),
+        ] {
+            assert!(!kind.matches_ingredient(&host, &stack));
+            host.game
+                .players
+                .get_mut(1)
+                .unwrap()
+                .slots
+                .insert(0, stack.clone());
+            let expected = if valid { Flow::Cancel } else { Flow::Continue };
+            let flow = if kind == LUMBER_AXE {
+                assert_eq!(
+                    lumber_axe::strip(&mut host, player, &stack, PRIMARY),
+                    expected
+                );
+                lumber_axe::allow_break(&mut host, player)
+            } else if kind == SMELTERS_PICKAXE {
+                smelters.prepare(&mut host, player, level, &event, &rolls)
+            } else if kind == EXPLOSIVE_PICKAXE || kind == EXPLOSIVE_SHOVEL {
+                explosives.on_break(&mut host, player, level, &event, &rolls)
+            } else {
+                if kind == PICKAXE_OF_THE_SEEKER {
+                    assert_eq!(
+                        ore.seek(
+                            &guide,
+                            &mut host,
+                            player,
+                            mod_api::Hand::Main,
+                            &stack,
+                            &rolls
+                        ),
+                        valid
+                    );
+                }
+                ore.on_break(&mut host, player, level, &event, &rolls)
+            };
+            assert_eq!(flow, expected, "{}", kind.id());
+            assert_eq!(host.game.players.get(1).unwrap().main_hand(), Some(&stack));
+        }
+    }
+    assert_eq!(host.trace, ["message"; 8]);
+    assert!(host.events.is_empty() && host.broken.is_empty());
 }
 
 #[test]

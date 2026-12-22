@@ -424,7 +424,7 @@ impl UniversalStorage {
         host: &mut dyn ServerHost,
         event: &mod_api::MenuClickedEvent,
     ) -> bool {
-        if !matches!(event.mode, 2 | 4) || crate::menu_click::classify(event).is_none() {
+        if !matches!(event.mode, 2..=4 | 6) || crate::menu_click::classify(event).is_none() {
             return false;
         }
         let view = self.0.lock().unwrap().open.iter().find_map(|(&key, view)| {
@@ -461,6 +461,22 @@ impl UniversalStorage {
             menu.slot_backing(host, slot as usize)
                 == Some(mod_api::MenuSlotBacking::Place(expected))
         };
+        if matches!(event.mode, 3 | 6) {
+            if let Ok(Some(current)) = live(host, &view.preset)
+                && current.layout.size == size
+                && current.layout.slots == view.slots
+            {
+                crate::menu_swap::cursor_click(
+                    host,
+                    event,
+                    size,
+                    None,
+                    |host, slot| current.layout.has(slot as u32) && bound(host, slot as u32),
+                    |_, _| true,
+                );
+            }
+            return true;
+        }
         if event.mode == 4 {
             let slot = event.slot as u32;
             // An operator may have replaced the shared layout since opening.

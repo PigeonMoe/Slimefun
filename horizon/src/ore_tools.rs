@@ -264,14 +264,14 @@ impl OreTools {
         let Some(tool) = hand(player, Hand::Main).stack(host) else {
             return Flow::Continue;
         };
-        if PICKAXE_OF_THE_SEEKER.matches(host, &tool) {
+        if PICKAXE_OF_THE_SEEKER.matches_tool(host, &tool) {
             return if unlocked(host, player, &SEEKER_RESEARCH) {
                 Flow::Continue
             } else {
                 Flow::Cancel
             };
         }
-        if !PICKAXE_OF_VEIN_MINING.matches(host, &tool) {
+        if !PICKAXE_OF_VEIN_MINING.matches_tool(host, &tool) {
             return Flow::Continue;
         }
         if !unlocked(host, player, &VEIN_RESEARCH) {
@@ -319,7 +319,7 @@ impl OreTools {
         tool: &ItemStack,
         rolls: &Rolls,
     ) -> bool {
-        if !PICKAXE_OF_THE_SEEKER.matches(host, tool) {
+        if !PICKAXE_OF_THE_SEEKER.matches_tool(host, tool) {
             return false;
         }
         if !unlocked(host, player, &SEEKER_RESEARCH) {

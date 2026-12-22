@@ -283,6 +283,17 @@ impl FactoryViewers {
             (menu.slot_backing(host, at) == Some(mod_api::MenuSlotBacking::Place(expected)))
                 .then_some(index)
         };
+        if matches!(event.mode, 3 | 6) {
+            crate::menu_swap::cursor_click(
+                host,
+                event,
+                size,
+                None,
+                |host, slot| source(host, slot as u32).is_some(),
+                |_, _| true,
+            );
+            return;
+        }
         if event.mode == 4 {
             let slot = event.slot as u32;
             if slot >= size || source(host, slot).is_some() {
@@ -321,7 +332,7 @@ impl FactoryViewers {
             RecipeFamily::ReactorPort => event.slot == 49,
             _ => false,
         };
-        if !control && !matches!(event.mode, 2 | 4) {
+        if !control && !matches!(event.mode, 2..=4 | 6) {
             return;
         }
         let Some(player) = host.player(event.uuid) else {

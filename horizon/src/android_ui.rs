@@ -318,7 +318,7 @@ impl Menus {
         };
         // Only the main BlockMenu permits player-inventory actions. The
         // editor and script library are ChestMenus with a locked lower pane.
-        let storage_click = matches!(event.mode, 2 | 4)
+        let storage_click = matches!(event.mode, 2..=4 | 6)
             && crate::menu_click::classify(event).is_some()
             && matches!(view.screen, Screen::Main)
             && ((54..90).contains(&event.slot)
@@ -392,6 +392,17 @@ impl Menus {
                     .position(|&p| p == slot)
                     .filter(|&index| current(host, index))
             };
+            if matches!(event.mode, 3 | 6) {
+                crate::menu_swap::cursor_click(
+                    host,
+                    event,
+                    54,
+                    None,
+                    |host, slot| source(host, slot).is_some(),
+                    |_, _| true,
+                );
+                return;
+            }
             let moved = if event.mode == 4 {
                 if event.slot < 54 && source(host, event.slot as usize).is_none() {
                     return;

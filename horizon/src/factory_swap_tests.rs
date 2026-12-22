@@ -9,10 +9,10 @@ use mod_api::{
     Backend, BackendMut, BackendMutRef, BackendRef, BlockKey, EntityRef, MenuClickedEvent, MenuRef,
     MenuSlotBacking, PlayerDataRefusal, TransactionSeal,
     prelude::{
-        BlockEntitiesHost, ConfigHost, EntitiesBackend, ItemsHost, KeysBackend, LevelsBackend,
-        LevelsClientBackend, MenusBackend, MenusClientBackend, MenusServerHost, ModStateHost,
-        ModStateServerHost, PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersHost,
-        PlayersServerHost,
+        BlockEntitiesHost, ConfigHost, EntitiesBackend, ItemsBackendMut, ItemsHost, KeysBackend,
+        LevelsBackend, LevelsClientBackend, MenusBackend, MenusClientBackend, MenusServerHost,
+        ModStateHost, ModStateServerHost, PlayersBackend, PlayersBackendMut, PlayersClientBackend,
+        PlayersHost, PlayersServerHost,
     },
     testing::FakeHost,
 };
@@ -26,8 +26,12 @@ const WINDOW: i32 = 12;
 struct FurnaceHost {
     game: FakeHost,
     cursor_reads: std::cell::Cell<usize>,
+    cursor: Option<ItemStack>,
+    cursor_frames: Vec<Option<ItemStack>>,
     carrier: &'static str,
+    block: BlockKey,
     backing: Vec<MenuSlotPlace>,
+    shown: Vec<Option<ItemStack>>,
     generation: u64,
     closed: bool,
     ignore_write: bool,
@@ -52,7 +56,7 @@ mod_api::impl_host_areas!(
 );
 mod_api::impl_server_host_areas!(FurnaceHost, except(menus, mod_state, players));
 mod_api::impl_backend_areas!(FurnaceHost, except(entities, keys, levels, menus, players));
-mod_api::impl_backend_mut_areas!(FurnaceHost, except(players));
+mod_api::impl_backend_mut_areas!(FurnaceHost, except(items, players));
 
 impl ModStateHost for FurnaceHost {
     fn attachments(&mut self) -> &mut dyn mod_api::AttachmentStore {
@@ -61,13 +65,52 @@ impl ModStateHost for FurnaceHost {
 }
 impl ModStateServerHost for FurnaceHost {
     fn transaction_open(&mut self) -> TransactionSeal {
+        self.cursor_frames.push(self.cursor.clone());
         self.game.transaction_open()
     }
+    fn transaction_current(&self) -> Option<Transaction> {
+        self.game.transaction_current()
+    }
     fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
+        let before = self.cursor_frames.pop().unwrap();
+        if !commit {
+            self.cursor = before;
+        }
         self.game.transaction_close(seal, commit);
     }
     fn transaction_depth(&self, tx: &Transaction) -> Option<u32> {
         self.game.transaction_depth(tx)
+    }
+}
+impl ItemsBackendMut for FurnaceHost {
+    fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
+        if let ItemPlace::PlayerCursor { menu } = place {
+            return menu.carried(self)?;
+        }
+        self.game.game_stack(place)
+    }
+    fn game_insert(
+        &mut self,
+        place: &ItemPlace,
+        resource: &ItemResource,
+        count: u32,
+        tx: &Transaction,
+    ) -> Result<u32, mod_api::StackWriteError> {
+        let ItemPlace::PlayerCursor { menu } = place else {
+            return self.game.game_insert(place, resource, count, tx);
+        };
+        assert!(self.game.transaction_depth(tx).is_some());
+        if self.menu(PLAYER, WINDOW) != Some(*menu)
+            || self
+                .cursor
+                .as_ref()
+                .is_some_and(|stack| !resource.matches(stack))
+        {
+            return Ok(0);
+        }
+        let have = self.cursor.as_ref().map_or(0, ItemStack::count);
+        self.cursor = resource.to_stack(have + count);
+        Ok(count)
     }
 }
 impl ConfigHost for FurnaceHost {
@@ -91,7 +134,7 @@ impl KeysBackend for FurnaceHost {
         self.game.item_key_id(key)
     }
     fn block_key_id(&self, key: BlockKey) -> String {
-        assert_eq!(key, block_key(0));
+        assert_eq!(key, self.block);
         self.carrier.into()
     }
 }
@@ -104,7 +147,10 @@ impl LevelsBackend for FurnaceHost {
         self.game.level_in_place(level)
     }
     fn level_block(&self, level: LevelRef, pos: Position) -> Option<BlockKey> {
-        (self.level_in_place(level) && pos == POS).then(|| block_key(0))
+        (self.level_in_place(level) && pos == POS).then_some(self.block)
+    }
+    fn level_block_state(&self, level: LevelRef, pos: Position) -> Option<mod_api::BlockState> {
+        Some(mod_api::BlockStateRecord::new(self.level_block(level, pos)?, 0).into())
     }
 }
 impl BlockEntitiesHost for FurnaceHost {
@@ -129,6 +175,13 @@ impl PlayersServerHost for FurnaceHost {
 }
 impl PlayersClientBackend for FurnaceHost {}
 impl PlayersBackend for FurnaceHost {
+    fn player_game_mode(&self, player: PlayerRef) -> Option<mod_api::GameMode> {
+        Some(if self.game.players.get(player.uuid())?.creative {
+            mod_api::GameMode::Creative
+        } else {
+            mod_api::GameMode::Survival
+        })
+    }
     fn player_persistent_data(&self, player: PlayerRef) -> Option<Compound> {
         self.game.player_persistent_data(player)
     }
@@ -177,19 +230,56 @@ impl MenusServerHost for FurnaceHost {
         assert_eq!(uuid, PLAYER);
         self.closed = true;
     }
+    fn menu_set_items(
+        &mut self,
+        uuid: u128,
+        window: i32,
+        items: Vec<Option<ItemStack>>,
+    ) -> Result<(), mod_api::MenuItemsRefusal> {
+        assert!(self.menu(uuid, window).is_some());
+        assert!(self.game.transaction_current().is_none());
+        assert_eq!(items.len(), self.backing.len());
+        self.shown = items;
+        Ok(())
+    }
 }
 impl MenusClientBackend for FurnaceHost {}
 impl MenusBackend for FurnaceHost {
-    fn menu_carried(&self, _: MenuRef) -> Option<Option<ItemStack>> {
+    fn menu_carried(&self, menu: MenuRef) -> Option<Option<ItemStack>> {
         self.cursor_reads.set(self.cursor_reads.get() + 1);
-        let id = Identifier::parse("minecraft:sand").unwrap();
-        Some(Some(ItemStack::of(self.item_key(&id).unwrap())))
+        (self.menu(PLAYER, WINDOW) == Some(menu)).then(|| self.cursor.clone())
     }
     fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
         Some(self.backing.len() + 36)
     }
     fn menu_slot_backing(&self, _: MenuRef, slot: usize) -> Option<MenuSlotBacking> {
-        Some(MenuSlotBacking::Place(self.backing.get(slot)?.clone()))
+        if let Some(&place) = self.backing.get(slot) {
+            return Some(MenuSlotBacking::Place(place));
+        }
+        let offset = slot - self.backing.len();
+        (offset < 36).then(|| MenuSlotBacking::Player((offset + 9) % 36))
+    }
+    fn menu_slot(&self, menu: MenuRef, slot: usize) -> Option<Option<ItemStack>> {
+        if let Some(shown) = self.shown.get(slot) {
+            return Some(shown.clone());
+        }
+        let MenuSlotBacking::Player(index) = self.menu_slot_backing(menu, slot)? else {
+            return None;
+        };
+        Some(
+            self.game
+                .players
+                .get(PLAYER)?
+                .slots
+                .get(&(index as i32))
+                .cloned(),
+        )
+    }
+    fn menu_slot_gives(&self, menu: MenuRef, slot: usize) -> Option<bool> {
+        Some(!matches!(
+            self.menu_slot_backing(menu, slot)?,
+            MenuSlotBacking::Place(place) if place.is_decoration()
+        ))
     }
 }
 
@@ -237,8 +327,12 @@ fn machine_menu(id: &str) -> (FurnaceHost, FactoryViewers, Storage) {
     }
     let mut host = FurnaceHost {
         cursor_reads: Default::default(),
+        cursor: Kind::Vanilla("minecraft:sand").stack(&game, 1),
+        cursor_frames: Vec::new(),
         game,
         carrier: furnace.carrier,
+        block: block_key(0),
+        shown: vec![None; size],
         backing,
         generation: 1,
         closed: false,
@@ -370,6 +464,159 @@ fn click(host: &mut FurnaceHost, viewers: &FactoryViewers, window: i32, slot: i3
             mode: 2,
         },
     );
+}
+
+// Bind the same handler as factory::register so a MenuSlot extraction has
+// to debit the persistent furnace attachment, independently of the mirror.
+struct FurnaceParts(Arc<Mutex<Option<BlockKey>>>);
+
+#[mod_api::__subscriptions]
+impl mod_api::Hooks for FurnaceParts {
+    fn register(&self, registrar: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+        let furnace = ElectricMachine::for_item("ELECTRIC_FURNACE").unwrap();
+        let block = registrar.block_key(furnace.carrier);
+        *self.0.lock().unwrap() = Some(block);
+        registrar.block_capability_before_game(
+            &ITEMS,
+            &block,
+            move |_, pos, side, _, entity, offer| {
+                if pos == POS && side.is_none() && entity.is_some() {
+                    offer.offer(move |_, at| {
+                        Box::new(MachineInventory {
+                            storage: furnace.storage(at.level, at.pos),
+                            slot_keys: furnace.slot_keys(),
+                            size: furnace.slot_count(),
+                        })
+                    });
+                }
+            },
+        );
+    }
+}
+
+fn with_furnace_output(
+    test: impl FnOnce(&mut FurnaceHost, &FactoryViewers, Storage, ItemResource),
+) {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let key = Arc::new(Mutex::new(None));
+    mod_api::__private::part_tests::install_parts_fixture(&[mod_api::ModEntry::new(
+        "furnace_fixture",
+        Box::new(FurnaceParts(key.clone())),
+    )])
+    .unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, viewers, storage) = furnace();
+    host.block = key.lock().unwrap().unwrap();
+    host.cursor = None;
+    let mut ingots = Kind::Vanilla("minecraft:iron_ingot")
+        .stack(&host, 8)
+        .unwrap();
+    ingots
+        .set_components(Compound::from([
+            (
+                "minecraft:custom_name".into(),
+                Tag::String("Batch 3".into()),
+            ),
+            ("minecraft:max_stack_size".into(), Tag::Int(16)),
+        ]))
+        .unwrap();
+    let mut data = Compound::new();
+    assert!(write_stack(&host, &mut data, 2, Some(ingots.clone())));
+    assert!(save(&mut host, storage, data));
+    let product = ItemResource::of(&ingots);
+    host.shown[24] = Some(ingots);
+    // Same visible stack, but this one is a progress icon, never a source.
+    host.shown[22] = product.to_stack(1);
+    test(&mut host, &viewers, storage, product);
+}
+
+fn cursor_key(host: &mut FurnaceHost, viewers: &FactoryViewers, slot: i32, mode: i32, button: i32) {
+    viewers.clicked(
+        &Guide::default(),
+        host,
+        &MenuClickedEvent {
+            uuid: PLAYER,
+            window: WINDOW,
+            slot,
+            mode,
+            button,
+        },
+    );
+    assert!(!host.closed);
+    assert!(host.cursor_frames.is_empty());
+}
+
+#[test]
+fn furnace_creative_clone_keeps_component_limits_and_never_copies_buttons() {
+    with_furnace_output(|host, viewers, storage, product| {
+        let saved = data_at(host, storage).unwrap();
+        let shown = host.shown.clone();
+        cursor_key(host, viewers, 24, 3, 2);
+        assert!(host.cursor.is_none());
+        host.game.players.get_mut(PLAYER).unwrap().creative = true;
+        for raw in [22, 19, 25] {
+            cursor_key(host, viewers, raw, 3, 2);
+            assert!(host.cursor.is_none());
+        }
+        cursor_key(host, viewers, 24, 3, 2);
+        assert_eq!(host.cursor, product.to_stack(16));
+        assert_eq!(host.shown, shown);
+        assert_eq!(data_at(host, storage).unwrap(), saved);
+        assert!(host.game.players.get(PLAYER).unwrap().slots.is_empty());
+    });
+}
+
+#[test]
+fn furnace_double_click_sweeps_results_from_empty_inputs_or_player_slots_only() {
+    with_furnace_output(|host, viewers, storage, product| {
+        let saved = data_at(host, storage).unwrap();
+        host.cursor = product.to_stack(12);
+        // ChestMenuUtils' output handler forbids starting with a carried
+        // stack, even if the clicked output is empty. The icon is also inert.
+        for raw in [25, 24, 22] {
+            cursor_key(host, viewers, raw, 6, 0);
+            assert_eq!(host.cursor, product.to_stack(12));
+            assert_eq!(data_at(host, storage).unwrap(), saved);
+        }
+        cursor_key(host, viewers, 19, 6, 0);
+        assert_eq!(host.cursor, product.to_stack(16));
+        let data = data_at(host, storage).unwrap();
+        assert_eq!(stack_in(host, &data, 2), product.to_stack(4));
+        assert_eq!(host.shown[24], product.to_stack(4));
+        host.cursor = product.to_stack(1);
+        cursor_key(host, viewers, 45, 6, 1);
+        assert_eq!(host.cursor, product.to_stack(5));
+        let data = data_at(host, storage).unwrap();
+        assert!(stack_in(host, &data, 2).is_none());
+        assert!(host.shown[24].is_none());
+        assert_eq!(host.shown[22], product.to_stack(1));
+    });
+}
+
+#[test]
+fn furnace_double_click_rolls_back_outputs_when_player_write_fails_or_window_changes() {
+    with_furnace_output(|host, viewers, storage, product| {
+        let saved = data_at(host, storage).unwrap();
+        let shown = host.shown.clone();
+        let player = host.game.players.get_mut(PLAYER).unwrap();
+        player.slots.insert(9, product.to_stack(4).unwrap());
+        let before = player.slots.clone();
+        host.cursor = product.to_stack(1);
+        for replace in [false, true] {
+            host.ignore_write = !replace;
+            host.replace_on_write = replace;
+            cursor_key(host, viewers, 20, 6, 0);
+            assert_eq!(host.cursor, product.to_stack(1));
+            assert_eq!(host.shown, shown);
+            assert_eq!(data_at(host, storage).unwrap(), saved);
+            assert_eq!(host.game.players.get(PLAYER).unwrap().slots, before);
+        }
+        // The callback actually replaced the menu after extraction.
+        assert_eq!(host.generation, 2);
+    });
 }
 
 #[test]

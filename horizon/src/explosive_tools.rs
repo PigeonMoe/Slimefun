@@ -171,9 +171,9 @@ impl ExplosiveTools {
         let Some(stack) = hand(player, Hand::Main).stack(host) else {
             return Flow::Continue;
         };
-        let tool = if EXPLOSIVE_PICKAXE.matches(host, &stack) {
+        let tool = if EXPLOSIVE_PICKAXE.matches_tool(host, &stack) {
             Tool::Pickaxe
-        } else if EXPLOSIVE_SHOVEL.matches(host, &stack) {
+        } else if EXPLOSIVE_SHOVEL.matches_tool(host, &stack) {
             Tool::Shovel
         } else {
             return Flow::Continue;

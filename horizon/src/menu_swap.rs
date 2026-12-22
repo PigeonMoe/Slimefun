@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    ComponentId, Host, HostTransaction, ItemResource, ItemStack, MenuClickedEvent, ServerHost, Tag,
+    Host, HostTransaction, ItemResource, ItemStack, MenuClickedEvent, ServerHost,
     Transaction,
 };
 use std::collections::BTreeMap;
@@ -206,12 +206,195 @@ pub(crate) fn throw(
     moved.is_ok() && valid(host) && place.stack(host) == rest
 }
 
-pub(crate) fn capacity(host: &dyn Host, resource: &ItemResource) -> u32 {
-    let id = ComponentId::new("minecraft:max_stack_size").expect("built-in component");
-    match resource.value(host, &id) {
-        Some(Tag::Int(count @ 1..=99)) => (count as u32).min(64),
-        _ => host.max_stack_size(resource.item()).unwrap_or(0).min(64),
+/// CLONE and PICKUP_ALL on real ChestMenu inventory slots. The caller has
+/// already dispatched buttons and validated this particular menu session.
+pub(crate) fn cursor_click(
+    host: &mut dyn ServerHost,
+    event: &MenuClickedEvent,
+    size: u32,
+    locked: Option<u32>,
+    bound: impl Fn(&mut dyn ServerHost, usize) -> bool,
+    accepts: impl Fn(&dyn Host, &ItemStack) -> bool,
+) {
+    use mod_api::{GameMode, ItemPlace, MenuSlotBacking};
+
+    let (Some(player), Some(menu), Ok(clicked)) = (
+        host.player(event.uuid),
+        host.menu(event.uuid, event.window),
+        usize::try_from(event.slot),
+    ) else {
+        return;
+    };
+    let size = size as usize;
+    if !(1..=54).contains(&size)
+        || clicked >= size + 36
+        || menu.slot_count(host) != Some(size + 36)
+        || host.player_frozen_handover(event.uuid).is_some()
+    {
+        return;
     }
+    let backing = |host: &mut dyn ServerHost, slot| {
+        let place = menu.slot_backing(host, slot)?;
+        match place {
+            MenuSlotBacking::Place(top)
+                if slot < size && !top.is_decoration() && bound(host, slot) =>
+            {
+                Some(place)
+            }
+            MenuSlotBacking::Player(index) if slot >= size && Some(index as u32) != locked => {
+                let offset = slot - size;
+                (index == if offset < 27 { offset + 9 } else { offset - 27 }).then_some(place)
+            }
+            _ => None,
+        }
+    };
+    let Some(start) = backing(host, clicked) else {
+        return;
+    };
+    if host.transaction_current().is_some() {
+        return;
+    }
+    let Some(mode @ (GameMode::Creative | GameMode::Survival | GameMode::Adventure)) =
+        player.game_mode(host)
+    else {
+        return;
+    };
+    let Some(carried) = menu.carried(host) else {
+        return;
+    };
+    let clone = match (event.mode, event.button) {
+        (3, 2) if mode == GameMode::Creative && carried.is_none() => true,
+        (6, 0 | 1) if carried.is_some() => false,
+        _ => return,
+    };
+    // Paper's output handlers require an empty cursor. Output stacks
+    // can still be swept from another slot.
+    if !clone && matches!(start, MenuSlotBacking::Place(place) if !place.allows_insertion()) {
+        return;
+    }
+    let Some(here) = menu.slot(host, clicked) else {
+        return;
+    };
+    if here.as_ref().is_some_and(|stack| !accepts(host, stack))
+        || (here.is_some() && menu.slot_gives(host, clicked) != Some(clone))
+    {
+        return;
+    }
+    let Some(seed) = carried.as_ref().or(here.as_ref()) else {
+        return;
+    };
+    let resource = ItemResource::of(seed);
+    let limit = stack_limit(host, &resource);
+    let before = carried.as_ref().map_or(0, ItemStack::count);
+    if limit <= before {
+        return;
+    }
+    let cursor = menu.cursor();
+    let valid = |host: &dyn ServerHost| {
+        host.menu(event.uuid, event.window) == Some(menu)
+            && host.player(event.uuid) == Some(player)
+            && host.player_frozen_handover(event.uuid).is_none()
+            && player.game_mode(host) == Some(mode)
+    };
+    let result = host.transaction(|host, tx| {
+        if !valid(host)
+            || backing(host, clicked) != Some(start)
+            || cursor.stack(host) != carried
+            || menu.carried(host).as_ref() != Some(&carried)
+            || (ItemPlace::MenuSlot {
+                menu,
+                slot: clicked,
+            })
+            .stack(host)
+                != here
+        {
+            return Err(());
+        }
+        // Keep decorative items when refreshing the cursor and both panes.
+        let mut display = (0..size)
+            .map(|slot| menu.slot(host, slot))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(())?;
+        let mut count = if clone { limit } else { before };
+        if !clone {
+            let inventory = player.inventory_slots(host).ok_or(())?;
+            let mut candidates = Vec::new();
+            for n in 0..size + 36 {
+                let slot = if event.button == 0 { n } else { size + 35 - n };
+                let shown = if slot < size {
+                    display[slot].as_ref()
+                } else {
+                    let index = (slot - size + 9) % 36;
+                    at(&inventory, index as u32)
+                };
+                if let Some(stack) = shown.filter(|s| resource.matches(s)) {
+                    candidates.push((slot, stack.count()));
+                }
+            }
+            // A stable partition preserves direction within both passes.
+            candidates.sort_by_key(|&(_, have)| have == limit);
+            for (slot, have) in candidates {
+                if count == limit {
+                    break;
+                }
+                let Some(source) = backing(host, slot) else {
+                    continue;
+                };
+                if menu.slot_gives(host, slot) != Some(true) {
+                    continue;
+                }
+                let place = ItemPlace::MenuSlot { menu, slot };
+                let expected = resource.to_stack(have);
+                if menu.slot(host, slot) != Some(expected.clone()) || place.stack(host) != expected
+                {
+                    return Err(());
+                }
+                let take = have.min(limit - count);
+                let rest = resource.to_stack(have - take);
+                if let MenuSlotBacking::Player(index) = source {
+                    // Creative hands supply infinite items. Debit the numbered slot.
+                    player
+                        .set_inventory_slot(host, index as u32, rest.clone())
+                        .map_err(|_| ())?;
+                } else {
+                    if place.extract(host, tx, &resource, take) != take {
+                        return Err(());
+                    }
+                    display[slot] = rest.clone();
+                }
+                if place.stack(host) != rest || backing(host, slot) != Some(source) {
+                    return Err(());
+                }
+                count += take;
+            }
+        }
+        let next = resource.to_stack(count).ok_or(())?;
+        if count == before
+            || !valid(host)
+            || cursor.stack(host) != carried
+            || cursor.insert(host, tx, &resource, count - before) != count - before
+            || !valid(host)
+            || cursor.stack(host).as_ref() != Some(&next)
+            || menu.carried(host).flatten().as_ref() != Some(&next)
+        {
+            return Err(());
+        }
+        Ok((display, next))
+    });
+    if let Ok((display, next)) = result
+        && valid(host)
+        && menu.carried(host).flatten() == Some(next)
+    {
+        let _ = host.menu_set_items(event.uuid, event.window, display);
+    }
+}
+
+pub(crate) fn capacity(host: &dyn Host, resource: &ItemResource) -> u32 {
+    stack_limit(host, resource).min(64)
+}
+
+fn stack_limit(host: &dyn Host, resource: &ItemResource) -> u32 {
+    crate::items::resource_limit(host, resource).unwrap_or(0)
 }
 
 pub(crate) fn insert_slot(

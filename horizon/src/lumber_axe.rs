@@ -59,7 +59,7 @@ fn held_axe(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
         hand: Hand::Main,
     }
     .stack(host)
-    .is_some_and(|stack| LUMBER_AXE.matches(host, &stack))
+    .is_some_and(|stack| LUMBER_AXE.matches_tool(host, &stack))
 }
 
 fn unlocked(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
@@ -154,7 +154,7 @@ pub(crate) fn strip(
     held: &ItemStack,
     root: Position,
 ) -> Flow {
-    if !LUMBER_AXE.matches(host, held) {
+    if !LUMBER_AXE.matches_tool(host, held) {
         return Flow::Continue;
     }
     if !unlocked(host, player) {

@@ -27,12 +27,30 @@ pub(crate) fn effective_damage(host: &dyn Host, resource: &ItemResource) -> Opti
 }
 
 pub(crate) fn stack_limit(host: &dyn Host, stack: &ItemStack) -> u32 {
-    let resource = ItemResource::of(stack);
-    let key = ComponentId::new("minecraft:max_stack_size").expect("built-in item component");
-    match resource.value(host, &key) {
-        Some(Tag::Int(max @ 1..=99)) => max as u32,
-        _ => host.max_stack_size(resource.item()).unwrap_or(1),
+    resource_limit(host, &ItemResource::of(stack)).unwrap_or(1)
+}
+
+// Match Horizon's ItemStack::own_max_stack_size and Codec.INT. An explicit
+// removal uses the component's fallback of one, even on a stackable material.
+pub(crate) fn resource_limit(host: &dyn Host, resource: &ItemResource) -> Option<u32> {
+    if resource.as_stack().components().is_some_and(|patch| {
+        patch
+            .as_nbt()
+            .contains_key(&"!minecraft:max_stack_size".into())
+    }) {
+        return Some(1);
     }
+    let key = ComponentId::new("minecraft:max_stack_size").expect("built-in item component");
+    let size = match resource.value(host, &key) {
+        Some(Tag::Byte(n)) => i32::from(n),
+        Some(Tag::Short(n)) => i32::from(n),
+        Some(Tag::Int(n)) => n,
+        Some(Tag::Long(n)) => n as i32,
+        Some(Tag::Float(n)) => f32::from_bits(n) as i32,
+        Some(Tag::Double(n)) => f64::from_bits(n) as i32,
+        _ => return host.max_stack_size(resource.item()).map(|n| n.min(99)),
+    };
+    Some(size.clamp(1, 99) as u32)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +141,26 @@ impl Kind {
             Self::Potion(expected) => matches_potion(stack, expected),
             Self::Slimefun(item) => item_id(stack).as_deref() == Some(item.id),
         }
+    }
+
+    // Paper dispatches ToolUseHandler and ItemUseHandler by the ID retained
+    // on a smithing upgrade. Recipe comparisons still require the original
+    // material, and an ID on an unrelated tool must not grant its ability.
+    pub(crate) fn matches_tool(self, host: &dyn Host, stack: &ItemStack) -> bool {
+        let Self::Slimefun(tool) = self else {
+            return false;
+        };
+        if item_id(stack).as_deref() != Some(tool.id) {
+            return false;
+        }
+        let material = stack.item().id(host);
+        material == tool.material
+            || matches!(
+                (tool.material, material.as_str()),
+                ("minecraft:diamond_pickaxe", "minecraft:netherite_pickaxe")
+                    | ("minecraft:diamond_axe", "minecraft:netherite_axe")
+                    | ("minecraft:diamond_shovel", "minecraft:netherite_shovel")
+            )
     }
 
     pub(crate) fn matches_ingredient(

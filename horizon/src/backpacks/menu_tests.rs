@@ -26,6 +26,8 @@ struct MenuHost {
     shown: Vec<Option<ItemStack>>,
     ignored_write: Option<u32>,
     cursor: Option<ItemStack>,
+    cursor_frames: Vec<Option<ItemStack>>,
+    refuse_cursor: bool,
     refuse_drop: bool,
     drops: Vec<ItemStack>,
 }
@@ -59,12 +61,18 @@ impl ModStateHost for MenuHost {
 }
 impl ModStateServerHost for MenuHost {
     fn transaction_open(&mut self) -> TransactionSeal {
+        // FakeHost journals the player and bag attachments, but not the menu cursor.
+        self.cursor_frames.push(self.cursor.clone());
         self.game.transaction_open()
     }
     fn transaction_current(&self) -> Option<Transaction> {
         self.game.transaction_current()
     }
     fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
+        let before = self.cursor_frames.pop().unwrap();
+        if !commit {
+            self.cursor = before;
+        }
         self.game.transaction_close(seal, commit)
     }
     fn transaction_depth(&self, tx: &Transaction) -> Option<u32> {
@@ -126,6 +134,9 @@ impl mod_api::prelude::ItemsBackend for MenuHost {
 }
 impl ItemsBackendMut for MenuHost {
     fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
+        if let ItemPlace::PlayerCursor { menu } = place {
+            return menu.carried(self)?;
+        }
         self.game.game_stack(place)
     }
     // Match the server's creative hand: it supplies an item without losing it
@@ -135,8 +146,26 @@ impl ItemsBackendMut for MenuHost {
         place: &ItemPlace,
         resource: &ItemResource,
         count: u32,
-        _: &Transaction,
+        tx: &Transaction,
     ) -> Result<u32, StackWriteError> {
+        if let ItemPlace::PlayerSlot { slot, .. } = place {
+            if self.ignored_write == Some(*slot as u32) {
+                return Ok(0);
+            }
+            return self.game.game_extract(place, resource, count, tx);
+        }
+        if let ItemPlace::PlayerCursor { menu } = place {
+            assert!(self.game.transaction_depth(tx).is_some());
+            let Some(Some(held)) = menu.carried(self) else {
+                return Ok(0);
+            };
+            if !resource.matches(&held) {
+                return Ok(0);
+            }
+            let moved = held.count().min(count);
+            self.cursor = resource.to_stack(held.count() - moved);
+            return Ok(moved);
+        }
         Ok(self
             .game_stack(place)
             .filter(|held| resource.matches(held))
@@ -147,8 +176,38 @@ impl ItemsBackendMut for MenuHost {
         place: &ItemPlace,
         resource: &ItemResource,
         count: u32,
-        _: &Transaction,
+        tx: &Transaction,
     ) -> Result<u32, StackWriteError> {
+        if let ItemPlace::PlayerCursor { menu } = place {
+            assert!(self.game.transaction_depth(tx).is_some());
+            if self.menu(menu.fields().player.uuid(), 42) != Some(*menu) {
+                return Ok(0);
+            }
+            if self
+                .cursor
+                .as_ref()
+                .is_some_and(|held| !resource.matches(held))
+            {
+                return Ok(0);
+            }
+            let have = self.cursor.as_ref().map_or(0, ItemStack::count);
+            let max = ComponentId::new("minecraft:max_stack_size").unwrap();
+            let limit = match resource.value(self, &max) {
+                Some(Tag::Int(n)) => n,
+                Some(Tag::Short(n)) => i32::from(n),
+                None => 1,
+                _ => return Ok(0),
+            };
+            // Don't let an oversized offer silently spill into another slot.
+            assert!(have + count <= limit as u32);
+            // A short write can still change the cursor before the root aborts.
+            let moved = if self.refuse_cursor { count / 2 } else { count };
+            self.cursor = resource.to_stack(have + moved);
+            return Ok(moved);
+        }
+        if matches!(place, ItemPlace::PlayerSlot { .. }) {
+            return self.game.game_insert(place, resource, count, tx);
+        }
         let ItemPlace::PlayerHand { player, .. } = place else {
             return Ok(0);
         };
@@ -203,8 +262,8 @@ impl ItemsHost for MenuHost {
 }
 impl mod_api::prelude::MenusClientBackend for MenuHost {}
 impl mod_api::prelude::MenusBackend for MenuHost {
-    fn menu_carried(&self, _: mod_api::MenuRef) -> Option<Option<ItemStack>> {
-        Some(self.cursor.clone())
+    fn menu_carried(&self, menu: mod_api::MenuRef) -> Option<Option<ItemStack>> {
+        (self.menu(menu.fields().player.uuid(), 42) == Some(menu)).then(|| self.cursor.clone())
     }
     fn menu_slot_gives(&self, _: mod_api::MenuRef, slot: usize) -> Option<bool> {
         Some(slot < self.shown.len() + 36)
@@ -388,6 +447,8 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
         shown: Vec::new(),
         ignored_write: None,
         cursor: None,
+        cursor_frames: Vec::new(),
+        refuse_cursor: false,
         refuse_drop: false,
         drops: Vec::new(),
     };
@@ -463,6 +524,10 @@ fn with_backpack_parts(test: impl FnOnce()) {
 }
 
 fn throw_key(host: &mut MenuHost, id: BackpackId, slot: i32, button: i32) {
+    menu_key(host, id, slot, 4, button);
+}
+
+fn menu_key(host: &mut MenuHost, id: BackpackId, slot: i32, mode: i32, button: i32) {
     assert!(BackpackMenus.clicked(
         host,
         &mod_api::MenuClickedEvent {
@@ -470,9 +535,219 @@ fn throw_key(host: &mut MenuHost, id: BackpackId, slot: i32, button: i32) {
             window: 42,
             slot,
             button,
-            mode: 4,
+            mode,
         }
     ));
+}
+
+#[test]
+fn backpack_double_click_collects_partial_stacks_first_in_both_directions() {
+    with_backpack_parts(|| {
+        // Raw slots 0 and 44 are full. 1 and 8 are in the backpack, 9 and 43
+        // in the player's inventory. A differently named stone is never swept.
+        for (button, initial, expected) in [
+            (0, 56, [64, 0, 7, 6, 5, 64]),
+            (1, 56, [64, 4, 11, 3, 0, 64]),
+            (0, 37, [63, 0, 0, 0, 0, 64]),
+            (1, 37, [64, 0, 0, 0, 0, 63]),
+        ] {
+            let (mut host, id) = swap_view(RESTORED_BACKPACK, Hand::Main, 9);
+            let stone = ItemResource::of(host.shown[8].as_ref().unwrap());
+            let mut named = stone.to_stack(3).unwrap();
+            named
+                .set_components(Compound::from([(
+                    "minecraft:custom_name".into(),
+                    Tag::String("Different".into()),
+                )]))
+                .unwrap();
+            let mut bag = load_bag(&mut host, id).unwrap().unwrap();
+            for (slot, count) in [(0, 64), (1, 4)] {
+                host.shown[slot] = stone.to_stack(count);
+                bag.slots
+                    .insert(slot as u32, stone.to_stack(count).unwrap());
+            }
+            let data = bag.to_nbt(&host).unwrap();
+            host.transaction(|host, tx| GlobalBackpacks.save(host, tx, id, data))
+                .unwrap();
+            let player = host.game.players.get_mut(id.owner).unwrap();
+            player.creative = button == 1;
+            player.slots.extend([
+                (9, stone.to_stack(6).unwrap()),
+                (10, named.clone()),
+                (7, stone.to_stack(5).unwrap()),
+                (8, stone.to_stack(64).unwrap()),
+            ]);
+            let locked = player.slots[&3].clone();
+            host.cursor = stone.to_stack(initial);
+            // Double-click an empty slot in either pane, as after the first pickup.
+            menu_key(&mut host, id, if button == 0 { 2 } else { 11 }, 6, button);
+            assert_eq!(host.cursor, stone.to_stack(64));
+            let bag = load_bag(&mut host, id).unwrap().unwrap();
+            assert!(bag.paper);
+            for (slot, count) in [0, 1, 8].into_iter().zip(&expected[..3]) {
+                let stack = stone.to_stack(*count);
+                assert_eq!(bag.slots.get(&(slot as u32)), stack.as_ref());
+                assert_eq!(host.shown[slot], stack);
+            }
+            let player = host.game.players.get(id.owner).unwrap();
+            for (slot, count) in [9, 7, 8].into_iter().zip(&expected[3..]) {
+                assert_eq!(player.slots.get(&slot), stone.to_stack(*count).as_ref());
+            }
+            assert_eq!(player.slots[&10], named);
+            assert_eq!(player.slots[&3], locked);
+            assert!(player.given.is_empty() && host.drops.is_empty());
+            BackpackMenus.logout(id.owner);
+        }
+    });
+}
+
+#[test]
+fn backpack_double_click_refusals_leave_cursor_bag_and_inventory_unchanged() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(SMALL_BACKPACK, Hand::Main, 9);
+        let stone = ItemResource::of(host.shown[8].as_ref().unwrap());
+        let player = host.game.players.get_mut(id.owner).unwrap();
+        player.slots.insert(9, stone.to_stack(7).unwrap());
+        let before = player.slots.clone();
+        let bag = load_bag(&mut host, id).unwrap().unwrap();
+        let mirror = host.shown.clone();
+        host.cursor = stone.to_stack(3);
+        let unchanged = |host: &mut MenuHost| {
+            assert_eq!(host.cursor, stone.to_stack(3));
+            assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
+            assert_eq!(load_bag(host, id).unwrap().unwrap(), bag);
+            assert_eq!(host.shown, mirror);
+            assert!(host.cursor_frames.is_empty());
+        };
+        for (slot, button) in [(8, 0), (9, 1), (39, 0), (45, 1), (-999, 0), (0, 2)] {
+            menu_key(&mut host, id, slot, 6, button);
+            unchanged(&mut host);
+        }
+        host.game.frozen_player_handovers.insert(id.owner, 9);
+        menu_key(&mut host, id, 0, 6, 0);
+        host.game.frozen_player_handovers.clear();
+        unchanged(&mut host);
+        // The backpack is debited before the lower inventory refuses a write.
+        // Both sources and a partially written cursor must roll back together.
+        host.ignored_write = Some(9);
+        menu_key(&mut host, id, 0, 6, 0);
+        host.ignored_write = None;
+        unchanged(&mut host);
+        host.refuse_cursor = true;
+        menu_key(&mut host, id, 0, 6, 1);
+        host.refuse_cursor = false;
+        unchanged(&mut host);
+        // A second copy on the cursor must never pull the open bag into it.
+        host.cursor = Some(before[&3].clone());
+        menu_key(&mut host, id, 0, 6, 1);
+        assert_eq!(host.cursor.as_ref(), Some(&before[&3]));
+        assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
+        host.cursor = stone.to_stack(3);
+        menu_key(&mut host, id, 0, 6, 0);
+        assert_eq!(host.cursor, stone.to_stack(21));
+        assert!(
+            !host
+                .game
+                .players
+                .get(id.owner)
+                .unwrap()
+                .slots
+                .contains_key(&9)
+        );
+        assert!(host.shown[8].is_none());
+        assert!(load_bag(&mut host, id).unwrap().unwrap().slots.is_empty());
+        BackpackMenus.logout(id.owner);
+    });
+}
+
+#[test]
+fn backpack_middle_click_clones_only_real_allowed_stacks_onto_an_empty_creative_cursor() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(SMALL_BACKPACK, Hand::Main, 9);
+        let stone = ItemResource::of(host.shown[8].as_ref().unwrap());
+        let mut sample = Kind::Vanilla("minecraft:diamond").stack(&host, 2).unwrap();
+        sample
+            .set_components(Compound::from([
+                ("minecraft:custom_name".into(), Tag::String("Sample".into())),
+                ("minecraft:max_stack_size".into(), Tag::Int(16)),
+            ]))
+            .unwrap();
+        let player = host.game.players.get_mut(id.owner).unwrap();
+        player.slots.insert(9, sample.clone());
+        let before = player.slots.clone();
+        let bag = load_bag(&mut host, id).unwrap().unwrap();
+        host.game.players.get_mut(id.owner).unwrap().creative = false;
+        menu_key(&mut host, id, 8, 3, 2);
+        assert!(host.cursor.is_none());
+        host.game.players.get_mut(id.owner).unwrap().creative = true;
+        for (slot, button) in [(39, 2), (0, 2), (8, 1)] {
+            menu_key(&mut host, id, slot, 3, button);
+            assert!(host.cursor.is_none());
+        }
+        menu_key(&mut host, id, 8, 3, 2);
+        assert_eq!(host.cursor, stone.to_stack(64));
+        menu_key(&mut host, id, 9, 3, 2);
+        assert_eq!(host.cursor, stone.to_stack(64));
+        host.cursor = None;
+        menu_key(&mut host, id, 9, 3, 2);
+        assert_eq!(host.cursor, ItemResource::of(&sample).to_stack(16));
+        assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
+        for (name, value, maximum) in [
+            ("minecraft:max_stack_size", Tag::Short(16), 16),
+            (
+                "!minecraft:max_stack_size",
+                Tag::Compound(Compound::new()),
+                1,
+            ),
+        ] {
+            let mut single = stone.to_stack(1).unwrap();
+            single
+                .set_components(Compound::from([(name.into(), value)]))
+                .unwrap();
+            host.game
+                .players
+                .get_mut(id.owner)
+                .unwrap()
+                .slots
+                .insert(9, single.clone());
+            host.cursor = None;
+            menu_key(&mut host, id, 9, 3, 2);
+            assert_eq!(host.cursor, ItemResource::of(&single).to_stack(maximum));
+            assert_eq!(host.game.players.get(id.owner).unwrap().slots[&9], single);
+        }
+        assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), bag);
+        assert_eq!(host.shown[8], stone.to_stack(11));
+        BackpackMenus.logout(id.owner);
+    });
+}
+
+#[test]
+fn cooler_middle_click_rejects_non_juice_in_both_panes() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(COOLER, Hand::Off, 27);
+        host.game.registries.item_component(
+            "minecraft:potion",
+            "minecraft:max_stack_size",
+            Tag::Int(1),
+        );
+        let juice = crate::items::GOLDEN_APPLE_JUICE.stack(&host, 1).unwrap();
+        let water = Kind::Vanilla("minecraft:potion").stack(&host, 1).unwrap();
+        let player = host.game.players.get_mut(id.owner).unwrap();
+        player.slots.extend([(9, water), (10, juice.clone())]);
+        let before = player.slots.clone();
+        let bag = load_bag(&mut host, id).unwrap().unwrap();
+        // The legacy cooler has stone in its final slot. An ordinary
+        // potion in the player inventory also fails BackpackListener.isAllowed.
+        for slot in [26, 27] {
+            menu_key(&mut host, id, slot, 3, 2);
+            assert!(host.cursor.is_none());
+        }
+        menu_key(&mut host, id, 28, 3, 2);
+        assert_eq!(host.cursor, Some(juice));
+        assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
+        assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), bag);
+        BackpackMenus.logout(id.owner);
+    });
 }
 
 #[test]

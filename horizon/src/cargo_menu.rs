@@ -215,7 +215,7 @@ pub(crate) fn menu_click(
         .cargo
         .get_or_insert_with(|| CargoSettings::legacy(node.channel, node.passes_unfiltered));
     if !settings_click(node, cargo, event) {
-        if !matches!(event.mode, 2 | 4) || crate::menu_click::classify(event).is_none() {
+        if !matches!(event.mode, 2..=4 | 6) || crate::menu_click::classify(event).is_none() {
             return;
         }
         // Both layouts expose the player inventory. Only the larger layout
@@ -233,6 +233,17 @@ pub(crate) fn menu_click(
             (menu.slot_backing(host, at) == Some(mod_api::MenuSlotBacking::Place(expected)))
                 .then_some(slot)
         };
+        if matches!(event.mode, 3 | 6) {
+            crate::menu_swap::cursor_click(
+                host,
+                event,
+                size as u32,
+                None,
+                |host, slot| source(host, slot).is_some(),
+                |_, _| true,
+            );
+            return;
+        }
         if event.mode == 4 {
             let at = event.slot as usize;
             if at >= size || source(host, at).is_some() {

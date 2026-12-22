@@ -149,7 +149,7 @@ pub(crate) fn clicked(
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
 ) -> bool {
-    if !matches!(event.mode, 2 | 4) || crate::menu_click::classify(event).is_none() {
+    if !matches!(event.mode, 2..=4 | 6) || crate::menu_click::classify(event).is_none() {
         return false;
     }
     let target = VIEWS.lock().unwrap().iter().find_map(|(&id, &v)| {
@@ -197,6 +197,17 @@ pub(crate) fn clicked(
         menu.slot_backing(host, slot as usize) == Some(MenuSlotBacking::Place(expected))
     };
     if host.menu(event.uuid, event.window) != Some(menu) {
+        return true;
+    }
+    if matches!(event.mode, 3 | 6) {
+        crate::menu_swap::cursor_click(
+            host,
+            event,
+            SIZE,
+            None,
+            |host, slot| bound(host, slot as u32),
+            |_, _| true,
+        );
         return true;
     }
     if event.mode == 4 {

@@ -232,7 +232,7 @@ fn held_pickaxe(host: &mut dyn ServerHost, player: PlayerRef) -> Option<ItemStac
     };
     place
         .stack(host)
-        .filter(|stack| SMELTERS_PICKAXE.matches(host, stack))
+        .filter(|stack| SMELTERS_PICKAXE.matches_tool(host, stack))
 }
 
 impl SmeltersPickaxes {

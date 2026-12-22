@@ -1743,7 +1743,7 @@ impl BackpackMenus {
         let Some(view) = view.filter(|v| v.window == event.window) else {
             return false;
         };
-        if !matches!(event.mode, 2 | 4) {
+        if !matches!(event.mode, 2..=4 | 6) {
             return true;
         }
         let Some(menu) = host.menu(event.uuid, event.window) else {
@@ -1778,6 +1778,23 @@ impl BackpackMenus {
                 index as u32
             }
         };
+        if matches!(event.mode, 3 | 6) {
+            crate::menu_swap::cursor_click(
+                host,
+                event,
+                inventory.size,
+                Some(locked),
+                |host, slot| {
+                    menu.slot_backing(host, slot)
+                        == Some(mod_api::MenuSlotBacking::Place(MenuSlotPlace::HeldItem {
+                            hand,
+                            slot,
+                        }))
+                },
+                |host, stack| inventory.accepts(host, stack),
+            );
+            return true;
+        }
         let changed = if event.mode == 4 {
             // BackpackListener checks getCurrentItem() for both inventories
             // on DROP / CONTROL_DROP, including legacy items in a cooler.

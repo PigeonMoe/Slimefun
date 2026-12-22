@@ -35,6 +35,9 @@ mod beheading;
 mod block_placer;
 mod block_drops;
 mod block_events;
+mod block_harvest;
+#[cfg(test)]
+mod block_harvest_tests;
 mod book_binder;
 mod circuits;
 mod climbing_pick;
@@ -154,6 +157,7 @@ struct Slimefun {
     item_clicks: item_clicks::ItemClicks,
     block_event_clicks: block_events::Clicks,
     block_event_placements: Arc<block_events::Placements>,
+    block_harvest: block_harvest::Harvest,
     climbing: climbing_pick::Climbing,
     snacks: snacks::Snacks,
     jet_boots: sneak_equipment::Task<jet_boots::JetBoots>,
@@ -208,6 +212,7 @@ impl Default for Slimefun {
             item_clicks: item_clicks::ItemClicks::default(),
             block_event_clicks: block_events::Clicks::default(),
             block_event_placements: Arc::default(),
+            block_harvest: block_harvest::Harvest::default(),
             climbing: climbing_pick::Climbing::default(),
             snacks: snacks::Snacks::default(),
             jet_boots: sneak_equipment::Task::default(),
@@ -642,6 +647,7 @@ impl Hooks for Slimefun {
         let chest = registrar.item_key("minecraft:chest");
         registrar.item_part(chest, output_chest::ChestPlacement);
         inventory_destruction::register(registrar);
+        self.block_harvest.register(registrar);
         for id in network_runtime::PLACEMENT_CARRIERS
             .iter()
             .copied()
@@ -811,6 +817,7 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerDestroyedBlockEvent,
     ) {
+        self.block_harvest.removed(host, event);
         if let Some(level) = host
             .players()
             .acting_player()
@@ -2958,6 +2965,7 @@ impl Hooks for Slimefun {
 
     fn level_tick_pre(&self, host: HostSide<'_>, event: &mut LevelTickPreEvent) {
         if let HostSide::Server(host) = host {
+            self.block_harvest.clear_level(event.level);
             let settings = *self.settings.lock().unwrap();
             self.pedestal_pickups.refresh(host, event.level);
             network_runtime::submit_cargo(
@@ -3055,6 +3063,7 @@ impl Hooks for Slimefun {
         self.item_clicks.clear();
         self.block_event_clicks.clear();
         self.block_event_placements.clear();
+        self.block_harvest.clear();
         self.climbing.clear();
         self.snacks.clear();
         self.jet_boots.clear();
