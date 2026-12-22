@@ -363,7 +363,7 @@ struct Reader {
 }
 
 pub(crate) struct Guide {
-    pub(crate) item_permissions: crate::item_permissions::ItemPermissions,
+    pub(crate) item_permissions: Arc<crate::item_permissions::ItemPermissions>,
     readers: Mutex<BTreeMap<u128, Reader>>,
     receive_on_first_join: AtomicBool,
     show_hidden_groups_in_search: AtomicBool,
@@ -378,7 +378,7 @@ pub(crate) struct Guide {
 impl Default for Guide {
     fn default() -> Self {
         Self {
-            item_permissions: crate::item_permissions::ItemPermissions::default(),
+            item_permissions: Arc::default(),
             readers: Mutex::new(BTreeMap::new()),
             receive_on_first_join: AtomicBool::new(true),
             show_hidden_groups_in_search: AtomicBool::new(false),
@@ -514,6 +514,17 @@ impl Guide {
             return true;
         }
         self.refuses_item_permission(host, player, id) || self.refuses_item_research(host, player, id)
+    }
+
+    pub(crate) fn refuses_activation(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        id: &str,
+    ) -> bool {
+        let dimension = host.dimension();
+        crate::player_sync::blocked(host, player.uuid())
+            || self.refuses_item_use(host, player, dimension, id)
     }
 
     pub(crate) fn refuses_stack_use(

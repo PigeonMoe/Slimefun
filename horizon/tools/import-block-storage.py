@@ -412,7 +412,9 @@ EXPLOSIVE_TOOL_SETTINGS = {"damage-on-use": bool, "call-explosion-event": bool}
 ITEM_SECTIONS = {
     "INDUSTRIAL_MINER": ("industrial-miner", MINER_SETTINGS),
     "ADVANCED_INDUSTRIAL_MINER": ("advanced-industrial-miner", MINER_SETTINGS),
-    "PROGRAMMABLE_ANDROID_MINER": ("miner-android", {"reduced-block-updates": bool}),
+    "PROGRAMMABLE_ANDROID_MINER": ("miner-android", {
+        "reduced-block-updates": bool, "trigger-event-for-generators": bool,
+    }),
     "PRODUCE_COLLECTOR": ("produce-collector", {"range": (1, 32)}),
     "SOLAR_GENERATOR_4": ("solar-generator-4", {"other-dimensions-use-night-energy": bool}),
     "ANCIENT_ALTAR": ("ancient-altar", {"step-delay": (0, JAVA_INT_MAX)}),

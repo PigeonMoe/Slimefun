@@ -17,10 +17,10 @@ use mod_api::{
 
 use crate::{
     elemental_staves::{STAFF_ELEMENTAL_FIRE, STAFF_ELEMENTAL_WATER},
+    item_permissions::ItemPermissions,
     items::{Kind, SULFATE, item, item_id, text},
     random::Rolls,
     recipes::{CraftingRecipe, Research, Stack},
-    research,
 };
 
 item!(
@@ -163,8 +163,43 @@ fn hit(victim: i32, source: &HurtSource<'_>) -> Hit {
     (victim, source.causing, source.direct)
 }
 
+// The launch hook does not identify the firing hand. Record only the bows
+// the shooter can use, then match the arrow's original weapon on impact.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct BowAccess {
+    icy: bool,
+    explosive: bool,
+}
+
+impl BowAccess {
+    fn held(
+        host: &mut dyn ServerHost,
+        player: mod_api::PlayerRef,
+        permissions: &ItemPermissions,
+    ) -> Self {
+        let mut access = Self::default();
+        for hand in [Hand::Main, Hand::Off] {
+            let Some(stack) = (ItemPlace::PlayerHand {
+                player: player.uuid(),
+                hand,
+            })
+            .stack(host) else {
+                continue;
+            };
+            if ICY_BOW.matches(host, &stack) {
+                access.icy = permissions.allows_passive(host, player, ICY_BOW.id(), &BOWS);
+            } else if EXPLOSIVE_BOW.matches(host, &stack) {
+                access.explosive =
+                    permissions.allows_passive(host, player, EXPLOSIVE_BOW.id(), &BOWS);
+            }
+        }
+        access
+    }
+}
+
 struct Shot {
     level: LevelRef,
+    access: BowAccess,
     expires: Option<i64>,
 }
 
@@ -223,21 +258,17 @@ impl Weapons {
         );
     }
 
-    pub(crate) fn shot(&self, host: &mut dyn ServerHost, event: &EntityShootBowEvent<'_>) {
+    pub(crate) fn shot(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &EntityShootBowEvent<'_>,
+        permissions: &ItemPermissions,
+    ) {
         let Some(player) = host.player(event.player) else {
             return;
         };
-        let shot_special_bow = [Hand::Main, Hand::Off].into_iter().any(|hand| {
-            ItemPlace::PlayerHand {
-                player: player.uuid(),
-                hand,
-            }
-            .stack(host)
-            .is_some_and(|stack| {
-                ICY_BOW.matches(host, &stack) || EXPLOSIVE_BOW.matches(host, &stack)
-            })
-        });
-        if !shot_special_bow
+        let access = BowAccess::held(host, player, permissions);
+        if !(access.icy || access.explosive)
             || !host
                 .entity(event.projectile)
                 .and_then(|entity| entity.kind(host))
@@ -252,6 +283,7 @@ impl Weapons {
                 event.projectile,
                 Shot {
                     level,
+                    access,
                     expires: None,
                 },
             );
@@ -292,20 +324,23 @@ impl Weapons {
             "minecraft:arrow" => {
                 let projectile = u32::try_from(source.direct).ok();
                 let victim = u32::try_from(event.entity).ok();
-                let level = projectile
-                    .and_then(|projectile| state.shots.remove(&projectile))
-                    .map(|shot| shot.level);
-                match (level, victim, projectile) {
-                    (Some(level), Some(victim), _)
-                        if tagged(event.weapon, self.bow.get(), ICY_BOW.id()) =>
+                let shot = projectile.and_then(|projectile| state.shots.remove(&projectile));
+                match (shot, victim, projectile) {
+                    (Some(shot), Some(victim), _)
+                        if shot.access.icy
+                            && tagged(event.weapon, self.bow.get(), ICY_BOW.id()) =>
                     {
-                        Some(Reaction::Freeze { level, victim })
+                        Some(Reaction::Freeze {
+                            level: shot.level,
+                            victim,
+                        })
                     }
-                    (Some(level), Some(victim), Some(projectile))
-                        if tagged(event.weapon, self.bow.get(), EXPLOSIVE_BOW.id()) =>
+                    (Some(shot), Some(victim), Some(projectile))
+                        if shot.access.explosive
+                            && tagged(event.weapon, self.bow.get(), EXPLOSIVE_BOW.id()) =>
                     {
                         Some(Reaction::Explode(Blast {
-                            level,
+                            level: shot.level,
                             victim,
                             projectile,
                             owner: u32::try_from(source.causing).unwrap_or(0),
@@ -364,6 +399,9 @@ impl Weapons {
 
     fn take_stand_blast(&self, event: &ArrowHitArmorStandPostEvent<'_>) -> Option<Blast> {
         let shot = self.state.lock().unwrap().shots.remove(&event.projectile)?;
+        if !shot.access.explosive {
+            return None;
+        }
         tagged(event.weapon, self.bow.get(), EXPLOSIVE_BOW.id()).then_some(Blast {
             level: shot.level,
             projectile: event.projectile,
@@ -399,7 +437,13 @@ impl Weapons {
         );
     }
 
-    pub(crate) fn tick(&self, host: &mut dyn ServerHost, current: LevelRef, rolls: &Rolls) {
+    pub(crate) fn tick(
+        &self,
+        host: &mut dyn ServerHost,
+        current: LevelRef,
+        rolls: &Rolls,
+        permissions: &ItemPermissions,
+    ) {
         let mut reactions = {
             let mut state = self.state.lock().unwrap();
             // Incoming hits which another listener vetoed or which the damage cooldown
@@ -419,6 +463,7 @@ impl Weapons {
                 rolls,
                 id,
                 self.chance.load(Ordering::Relaxed),
+                permissions,
             ),
             Reaction::Freeze { level, victim } => {
                 if level != current {
@@ -464,6 +509,7 @@ fn heal(
     rolls: &Rolls,
     attacker: u32,
     chance: u8,
+    permissions: &ItemPermissions,
 ) -> bool {
     let Some(entity) = host.entity(attacker) else {
         return false;
@@ -477,7 +523,7 @@ fn heal(
     if entity.level(host) != Some(level) {
         return true;
     }
-    if !research::can_use(host, player, &VAMPIRES)
+    if !permissions.allows_passive(host, player, BLADE_OF_VAMPIRES.id(), &VAMPIRES)
         || !rolls
             .next(host, level, 100)
             .is_some_and(|roll| roll < u32::from(chance))
@@ -545,7 +591,48 @@ fn freeze(host: &mut dyn ServerHost, level: LevelRef, victim: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mod_api::{Identifier, testing::FakeHost};
+    use mod_api::{Identifier, prelude::PlayersHost, testing::FakeHost};
+
+    #[test]
+    fn two_special_bows_keep_separate_permissions_in_either_hand() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let rules = ItemPermissions::default();
+        for (restricted, icy, explosive) in
+            [("ICY_BOW", false, true), ("EXPLOSIVE_BOW", true, false)]
+        {
+            rules.configure(
+                &format!(
+                    r#"
+                [item-permissions.{restricted}]
+                permission = "example.bows"
+            "#
+                )
+                .parse()
+                .unwrap(),
+            );
+            for (main, off) in [(EXPLOSIVE_BOW, ICY_BOW), (ICY_BOW, EXPLOSIVE_BOW)] {
+                let hands = [(0, main), (-106, off)];
+                let mut host = crate::item_permissions::tests::World::carrying(
+                    &rules,
+                    &hands,
+                    vec!["special_bows"],
+                );
+                let player = host.player(11).unwrap();
+                assert_eq!(
+                    BowAccess::held(&mut host, player, &rules),
+                    BowAccess { icy, explosive }
+                );
+                let mut locked =
+                    crate::item_permissions::tests::World::carrying(&rules, &hands, vec![]);
+                let player = locked.player(11).unwrap();
+                assert_eq!(
+                    BowAccess::held(&mut locked, player, &rules),
+                    BowAccess::default()
+                );
+            }
+        }
+    }
 
     #[test]
     fn paper_magic_workbench_recipes_use_original_ingredients_and_research() {
@@ -631,6 +718,10 @@ mod tests {
                 projectile as u32,
                 Shot {
                     level,
+                    access: BowAccess {
+                        icy: true,
+                        explosive: true,
+                    },
                     expires: None,
                 },
             );
@@ -703,19 +794,25 @@ mod tests {
             damage: 13.0,
             weapon: Some(&plain),
         };
-        let track = || {
+        let track = |explosive| {
             weapons.state.lock().unwrap().shots.insert(
                 42,
                 Shot {
                     level,
+                    access: BowAccess {
+                        icy: true,
+                        explosive,
+                    },
                     expires: None,
                 },
             )
         };
-        track();
+        track(true);
         assert!(weapons.take_stand_blast(&event).is_none());
-        track();
         event.weapon = Some(&bow);
+        track(false);
+        assert!(weapons.take_stand_blast(&event).is_none());
+        track(true);
         let blast = weapons.take_stand_blast(&event).unwrap();
         assert_eq!((blast.victim, blast.owner), (99, 7));
         assert_eq!((blast.origin, blast.damage), ([10.0, 69.0, 15.0], 13.0));
@@ -782,6 +879,10 @@ mod tests {
                 direct,
                 Shot {
                     level,
+                    access: BowAccess {
+                        icy: true,
+                        explosive: true,
+                    },
                     expires: None,
                 },
             );

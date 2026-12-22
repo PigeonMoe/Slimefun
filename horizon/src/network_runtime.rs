@@ -2355,7 +2355,7 @@ pub(crate) fn tick(
                     pos,
                     &node.id,
                     rolls,
-                    settings.android_reduced_block_updates,
+                    settings.android_generators,
                     butchers,
                 ) {
                     move_android(networks, host, level, &dimension, node, movement);

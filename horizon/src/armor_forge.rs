@@ -951,10 +951,10 @@ fn footwear_rule(action: &str, id: &str) -> Option<(&'static Research, Option<&'
 
 fn footwear_response(
     action: &str,
-    boots: &mod_api::ItemStack,
+    id: &str,
     persisted: Option<&Compound>,
 ) -> Option<Option<&'static str>> {
-    let (unlock, sound) = footwear_rule(action, &crate::items::item_id(boots)?)?;
+    let (unlock, sound) = footwear_rule(action, id)?;
     research::unlocked_persisted(persisted, unlock).then_some(sound)
 }
 
@@ -963,11 +963,19 @@ pub(crate) fn stomp_unlocked(boots: &mod_api::ItemStack, persisted: Option<&Comp
         && research::unlocked_persisted(persisted, &STOMPER_RESEARCH)
 }
 
-pub(crate) fn footwear(event: &mut mod_api::PlayerFootwearReactionEvent<'_>) -> mod_api::Flow {
-    let Some(sound) = footwear_response(event.action, event.boots, event.persisted)
-    else {
+pub(crate) fn footwear(
+    event: &mut mod_api::PlayerFootwearReactionEvent<'_>,
+    permissions: &crate::item_permissions::ItemPermissions,
+) -> mod_api::Flow {
+    let Some(id) = crate::items::item_id(event.boots) else {
         return mod_api::Flow::Continue;
     };
+    let Some(sound) = footwear_response(event.action, &id, event.persisted) else {
+        return mod_api::Flow::Continue;
+    };
+    if !permissions.allows_reaction(event.actor.0, &id) {
+        return mod_api::Flow::Continue;
+    }
     *event.sound = sound.map(str::to_owned);
     mod_api::Flow::Cancel
 }
@@ -980,8 +988,13 @@ fn protects_gliding_impact(
         && research::unlocked_persisted(persisted, &ELYTRA_CAP_RESEARCH)
 }
 
-pub(crate) fn gliding_impact(event: &mut mod_api::PlayerGlidingImpactEvent<'_>) -> mod_api::Flow {
-    if !protects_gliding_impact(event.helmet, event.persisted) {
+pub(crate) fn gliding_impact(
+    event: &mut mod_api::PlayerGlidingImpactEvent<'_>,
+    permissions: &crate::item_permissions::ItemPermissions,
+) -> mod_api::Flow {
+    if !protects_gliding_impact(event.helmet, event.persisted)
+        || !permissions.allows_reaction(event.actor.0, ELYTRA_CAP.id())
+    {
         return mod_api::Flow::Continue;
     }
     *event.reaction = (Some("minecraft:block.stone.hit".into()), true);
@@ -1106,13 +1119,11 @@ mod tests {
         ] {
             assert_eq!(footwear_rule(action, kind.id()).unwrap().0.id, unlock);
             let boots = kind.stack(&host, 1).unwrap();
-            assert_eq!(footwear_response(action, &boots, None), None);
+            let id = crate::items::item_id(&boots).unwrap();
+            assert_eq!(footwear_response(action, &id, None), None);
             let saved =
                 Compound::from([(format!("slimefun:{unlock}").as_str().into(), Tag::Byte(1))]);
-            assert_eq!(
-                footwear_response(action, &boots, Some(&saved)),
-                Some(sound)
-            );
+            assert_eq!(footwear_response(action, &id, Some(&saved)), Some(sound));
         }
         assert!(footwear_rule("fall_damage", "ENDER_BOOTS").is_none());
         assert!(footwear_rule("fall_damage", "BOOTS_OF_THE_STOMPER").is_none());

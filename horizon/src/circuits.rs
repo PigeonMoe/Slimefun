@@ -4,7 +4,7 @@ use mod_api::{ItemDrop, LivingDropsEvent, ServerHost};
 
 use crate::{
     items::BASIC_CIRCUIT_BOARD, machine::Settings, random::Rolls,
-    recipes::BASIC_CIRCUIT_BOARD_RESEARCH, research,
+    recipes::BASIC_CIRCUIT_BOARD_RESEARCH,
 };
 
 pub(crate) fn add_golem_drop(
@@ -12,6 +12,7 @@ pub(crate) fn add_golem_drop(
     event: &mut LivingDropsEvent<'_>,
     settings: Settings,
     rolls: &Rolls,
+    permissions: &crate::item_permissions::ItemPermissions,
 ) {
     if !settings.drop_from_golems || event.kind != "minecraft:iron_golem" {
         return;
@@ -19,7 +20,12 @@ pub(crate) fn add_golem_drop(
     let Some(player) = event.credited_player.and_then(|id| host.player(id)) else {
         return;
     };
-    if !research::can_use(host, player, &BASIC_CIRCUIT_BOARD_RESEARCH) {
+    if !permissions.allows_passive(
+        host,
+        player,
+        BASIC_CIRCUIT_BOARD.id(),
+        &BASIC_CIRCUIT_BOARD_RESEARCH,
+    ) {
         return;
     }
     let victim = host.entity(event.entity);

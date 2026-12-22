@@ -23,8 +23,14 @@ const BLOCK_FACES: [[i32; 3]; 19] = [
     [0, 0, 0],
 ];
 
-pub(crate) fn select(event: &mut PlayerFallReactionEvent<'_>) -> Flow {
-    if !crate::armor_forge::stomp_unlocked(event.boots, event.persisted) {
+pub(crate) fn select(
+    event: &mut PlayerFallReactionEvent<'_>,
+    permissions: &crate::item_permissions::ItemPermissions,
+) -> Flow {
+    if !crate::armor_forge::stomp_unlocked(event.boots, event.persisted)
+        || !permissions
+            .allows_reaction(event.actor.0, crate::armor_forge::BOOTS_OF_THE_STOMPER.id())
+    {
         return Flow::Continue;
     }
     *event.effect = (

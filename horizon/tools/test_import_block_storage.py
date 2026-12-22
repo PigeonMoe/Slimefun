@@ -218,7 +218,7 @@ another-addon:
             self.assertEqual(result, {
                 "industrial-miner": data["INDUSTRIAL_MINER"],
                 "advanced-industrial-miner": data["ADVANCED_INDUSTRIAL_MINER"],
-                "miner-android": {"reduced-block-updates": False},
+                "miner-android": data["PROGRAMMABLE_ANDROID_MINER"],
                 "double-ores": False, "fire-breaking-chance": 100, "crucible-allow-water-in-nether": True,
                 "drop-from-golems": False, "golem-drop-chance": 0,
                 "block-placer": data["BLOCK_PLACER"],
@@ -315,6 +315,17 @@ another-addon:
             self.assertIn("Existing import differs", conflict.stderr)
             self.assertEqual((output / "settings-server.toml").read_text(), "# existing custom import\n")
 
+    def test_miner_generator_event_is_independent_of_the_reduced_updates_setting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            items = Path(tmp) / "Items.yml"
+            for flags in ({"trigger-event-for-generators": True},
+                          {"trigger-event-for-generators": False},
+                          {"reduced-block-updates": True}):
+                with self.subTest(flags=flags):
+                    items.write_text(yaml.safe_dump({"PROGRAMMABLE_ANDROID_MINER": flags}), encoding="utf-8")
+                    result = tomllib.loads(IMPORT.availability_fragment(items, None, IMPORT.WORLDS))
+                    self.assertEqual(result, {"miner-android": flags})
+
     def test_invalid_behavior_settings_never_publish_partial_storage(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -329,6 +340,8 @@ another-addon:
                 ("--server-config", {"guide": []}, "guide must be a mapping"),
                 ("--item-config", {"INDUSTRIAL_MINER": {"can-mine-deepslate-ores": "false"}},
                  "INDUSTRIAL_MINER.can-mine-deepslate-ores"),
+                ("--item-config", {"PROGRAMMABLE_ANDROID_MINER": {"trigger-event-for-generators": "true"}},
+                 "PROGRAMMABLE_ANDROID_MINER.trigger-event-for-generators"),
                 ("--item-config", {"INFUSED_HOPPER": {"radius": float("inf")}}, "INFUSED_HOPPER.radius"),
                 ("--item-config", {"GOLD_PAN": {"chance": {"CLAY": -1}}}, "GOLD_PAN.chance.CLAY"),
                 ("--item-config", {"BLOCK_PLACER": {"unplaceable-blocks": ["#NOT_A_MATERIAL"]}},

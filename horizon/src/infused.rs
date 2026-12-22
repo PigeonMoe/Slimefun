@@ -11,7 +11,6 @@ use crate::{
     armor_forge::ANCIENT_RUNE_ENDER,
     items::{ENDER_LUMP_2, Kind, MAGIC_LUMP_3, MAGNET, item, text},
     recipes::{CraftingRecipe, Research, Stack},
-    research,
 };
 
 item!(
@@ -178,23 +177,28 @@ struct Capture {
 pub(crate) struct Magnets(Mutex<BTreeMap<u128, Capture>>);
 
 impl Magnets {
+    // Paper checks getStorageContents(), which excludes wearables and the offhand.
+    fn carried(host: &dyn ServerHost, player: PlayerRef) -> bool {
+        player.inventory_slots(host).is_some_and(|items| {
+            items
+                .iter()
+                .any(|(slot, stack)| *slot < 36 && INFUSED_MAGNET.matches(host, stack))
+        })
+    }
+
     pub(crate) fn toggle(
         &self,
-        host: &dyn ServerHost,
+        host: &mut dyn ServerHost,
         player: PlayerRef,
         sneaking: bool,
         settings: Settings,
+        guide: &crate::guide::Guide,
     ) {
-        if !sneaking {
+        if !sneaking
+            || !Self::carried(host, player)
+            || guide.refuses_activation(host, player, INFUSED_MAGNET.id())
+        {
             self.stop(player.uuid());
-            return;
-        }
-        let allowed = player.inventory_slots(host).is_some_and(|items| {
-            items
-                .iter()
-                .any(|(_, stack)| INFUSED_MAGNET.matches(host, stack))
-        });
-        if !allowed || !research::can_use(host, player, &MAGNET_RESEARCH) {
             return;
         }
         let Some(level) = player.entity().level(host) else {
@@ -220,7 +224,15 @@ impl Magnets {
         self.0.lock().unwrap().clear();
     }
 
-    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef) {
+    pub(crate) fn tick(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        permissions: &crate::item_permissions::ItemPermissions,
+    ) {
+        if self.0.lock().unwrap().is_empty() {
+            return;
+        }
         let Some(now) = level.game_time(host) else {
             return;
         };
@@ -239,6 +251,8 @@ impl Magnets {
             };
             let entity = player.entity();
             if entity.is_crouching(host) != Some(true)
+                || !Self::carried(host, player)
+                || !permissions.allows_passive(host, player, INFUSED_MAGNET.id(), &MAGNET_RESEARCH)
                 || LivingRef::new(entity)
                     .health(host)
                     .is_some_and(|health| health <= 0.0)
@@ -436,6 +450,25 @@ mod tests {
         };
         assert!(pull(&mut host, level, [target; 2], target, 3.5, 0.25, None));
         assert_eq!(host.pulled, [1, 2]);
+    }
+
+    #[test]
+    fn the_magnet_only_activates_from_paper_storage_slots() {
+        use mod_api::prelude::PlayersHost;
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let rules = crate::item_permissions::ItemPermissions::default();
+        for slot in [0, 8, 9, 35, 36, 38, -106] {
+            let world = crate::item_permissions::tests::World::carrying(
+                &rules,
+                &[(slot, INFUSED_MAGNET)],
+                vec![MAGNET_RESEARCH.id],
+            );
+            assert_eq!(
+                Magnets::carried(&world, world.player(11).unwrap()),
+                (0..36).contains(&slot)
+            );
+        }
     }
 
     #[test]

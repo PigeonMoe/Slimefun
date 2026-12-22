@@ -13,7 +13,35 @@ use mod_api::{
 use mod_api::{PermissionNode, PlayerRef, ServerHost};
 
 #[derive(Default)]
-pub(crate) struct ItemPermissions(RwLock<BTreeMap<String, Rule>>);
+pub(crate) struct ItemPermissions {
+    rules: RwLock<BTreeMap<String, Rule>>,
+    reactions: RwLock<Option<Arc<ReactionChecks>>>,
+}
+
+// These three equipment hooks run inside movement/damage processing with
+// LoopContext only. They carry the actual worn stack and research, but cannot
+// query a permission provider or the player's current dimension.
+const REACTION_ITEMS: [&str; 7] = [
+    "FARMER_SHOES",
+    "ENDER_BOOTS",
+    "SLIME_BOOTS",
+    "SLIME_STEEL_BOOTS",
+    "BEE_BOOTS",
+    "BOOTS_OF_THE_STOMPER",
+    "ELYTRA_CAP",
+];
+
+#[derive(Default)]
+struct ReactionChecks {
+    // One query per distinct configured node, even if several items share it.
+    nodes: BTreeMap<Arc<str>, Vec<&'static str>>,
+    players: RwLock<BTreeMap<u128, ReactionSnapshot>>,
+}
+
+struct ReactionSnapshot {
+    dimension: &'static str,
+    denied: BTreeSet<&'static str>,
+}
 
 #[derive(Clone)]
 struct Rule {
@@ -28,7 +56,7 @@ pub(crate) struct BlockedItem {
 
 impl ItemPermissions {
     pub(crate) fn configure(&self, config: &toml::Table) {
-        let rules = config
+        let rules: BTreeMap<_, _> = config
             .get("item-permissions")
             .and_then(toml::Value::as_table)
             .into_iter()
@@ -65,11 +93,66 @@ impl ItemPermissions {
                 ))
             })
             .collect();
-        *self.0.write().unwrap() = rules;
+        let mut checks = ReactionChecks::default();
+        for id in REACTION_ITEMS {
+            if let Some(rule) = rules.get(id) {
+                checks.nodes.entry(rule.node.clone()).or_default().push(id);
+            }
+        }
+        let worlds = config.get("worlds").and_then(toml::Value::as_table);
+        let needed = !checks.nodes.is_empty() || worlds.is_some_and(|worlds| !worlds.is_empty());
+        *self.rules.write().unwrap() = rules;
+        *self.reactions.write().unwrap() = needed.then(|| Arc::new(checks));
+    }
+
+    pub(crate) fn refresh_reactions(&self, host: &dyn ServerHost, player: PlayerRef) {
+        // Never hold a lock across a potentially reentrant policy callback.
+        let Some(checks) = self.reactions.read().unwrap().clone() else {
+            return;
+        };
+        let mut snapshot = ReactionSnapshot {
+            dimension: host.dimension(),
+            denied: BTreeSet::new(),
+        };
+        for (node, items) in &checks.nodes {
+            if !valid_name(node) || !command_permissions::allowed(host, player, node) {
+                snapshot.denied.extend(items.iter().copied());
+            }
+        }
+        checks
+            .players
+            .write()
+            .unwrap()
+            .insert(player.uuid(), snapshot);
+    }
+
+    pub(crate) fn forget_reactions(&self, player: u128) {
+        if let Some(checks) = self.reactions.read().unwrap().as_ref() {
+            checks.players.write().unwrap().remove(&player);
+        }
+    }
+
+    pub(crate) fn clear_reactions(&self) {
+        if let Some(checks) = self.reactions.read().unwrap().as_ref() {
+            checks.players.write().unwrap().clear();
+        }
+    }
+
+    pub(crate) fn allows_reaction(&self, player: u128, id: &str) -> bool {
+        let checks = self.reactions.read().unwrap();
+        let Some(checks) = checks.as_ref() else {
+            // No per-player policy: do not allocate or perform any tick-time queries.
+            return crate::availability::globally_enabled(id);
+        };
+        let players = checks.players.read().unwrap();
+        players.get(&player).is_some_and(|snapshot| {
+            !snapshot.denied.contains(id)
+                && crate::availability::use_denial(snapshot.dimension, id).is_none()
+        })
     }
 
     pub(crate) fn register(&self, out: &mut Vec<PermissionNodeRegistration>) {
-        let rules = self.0.read().unwrap();
+        let rules = self.rules.read().unwrap();
         let nodes = rules
             .values()
             .map(|rule| rule.node.as_ref())
@@ -96,8 +179,8 @@ impl ItemPermissions {
         }
     }
 
-    // Paper's armor tasks call canUse(player, false) again on every update.
-    // A denied passive effect must not send messages on each tick.
+    // Check the same gates as Paper's canUse on each update, without
+    // sending the wearer another message every tick.
     pub(crate) fn allows_worn(
         &self,
         host: &dyn ServerHost,
@@ -111,8 +194,26 @@ impl ItemPermissions {
             && crate::research::can_use(host, player, unlock)
     }
 
+    // Re-check at the point of effect. An activation can outlive a world change,
+    // a settings reload, a research reset or the player's transfer session.
+    pub(crate) fn allows_passive(
+        &self,
+        host: &dyn ServerHost,
+        player: PlayerRef,
+        id: &str,
+        unlock: &crate::recipes::Research,
+    ) -> bool {
+        // Scheduled work (in particular a Cooler drink) can run with a
+        // different level in place. Only the player's own dimension counts.
+        let Some(dimension) = player.dimension(host) else {
+            return false;
+        };
+        !crate::player_sync::blocked(host, player.uuid())
+            && self.allows_worn(host, player, &dimension.to_string(), id, unlock)
+    }
+
     pub(crate) fn configured(&self) -> bool {
-        !self.0.read().unwrap().is_empty()
+        !self.rules.read().unwrap().is_empty()
     }
 
     pub(crate) fn denial(
@@ -121,7 +222,7 @@ impl ItemPermissions {
         player: PlayerRef,
         id: &str,
     ) -> Option<BlockedItem> {
-        let rule = self.0.read().unwrap().get(id).cloned()?;
+        let rule = self.rules.read().unwrap().get(id).cloned()?;
         let allowed =
             valid_name(&rule.node) && command_permissions::allowed(host, player, &rule.node);
         if allowed {
@@ -150,12 +251,51 @@ pub(crate) mod tests {
     };
 
     #[derive(Default)]
-    struct World {
+    pub(crate) struct World {
         service: PermissionService,
         permission_level: u8,
+        dimension: Option<&'static str>,
+        equipment: mod_api::testing::FakeHost,
+        extra_research: Vec<&'static str>,
+        tasks: Vec<u32>,
         messages: Vec<Text>,
         commands: mod_api::testing::FakeCommands,
         queries: std::cell::RefCell<Vec<String>>,
+    }
+    impl World {
+        pub(crate) fn carrying(
+            rules: &ItemPermissions,
+            slots: &[(i32, crate::items::Kind)],
+            extra_research: Vec<&'static str>,
+        ) -> Self {
+            let mut world = Self {
+                service: registered(rules, None),
+                extra_research,
+                ..Self::default()
+            };
+            let materials: BTreeSet<_> = slots.iter().map(|(_, kind)| kind.material()).collect();
+            world
+                .equipment
+                .registries
+                .resolve_items(
+                    materials
+                        .into_iter()
+                        .map(|id| mod_api::Identifier::parse(id).unwrap()),
+                )
+                .unwrap();
+            world.equipment.join(11, 1);
+            for &(slot, kind) in slots {
+                let stack = kind.stack(&world.equipment, 1).unwrap();
+                world
+                    .equipment
+                    .players
+                    .get_mut(11)
+                    .unwrap()
+                    .slots
+                    .insert(slot, stack);
+            }
+            world
+        }
     }
     impl Host for World {
         fn backend(&self) -> Option<BackendRef<'_>> {
@@ -167,10 +307,24 @@ pub(crate) mod tests {
             (uuid == 11).then(|| player_ref(EntityRef::new(WorldEpoch::new(1), 1), uuid))
         }
     }
-    mod_api::impl_host_areas!(World, except(players));
+    impl mod_api::prelude::ConfigHost for World {
+        fn dimension(&self) -> &'static str {
+            self.dimension.unwrap_or("minecraft:overworld")
+        }
+    }
+    impl mod_api::prelude::ItemsHost for World {
+        fn item_key(&self, id: &mod_api::Identifier) -> Option<mod_api::ItemKey> {
+            self.equipment.item_key(id)
+        }
+    }
+    mod_api::impl_host_areas!(World, except(players, config, items));
 
     impl Backend for World {}
     impl PlayersBackend for World {
+        fn player_dimension(&self, _: PlayerRef) -> Option<mod_api::Identifier> {
+            mod_api::Identifier::parse(self.dimension.unwrap_or("minecraft:overworld")).ok()
+        }
+
         fn player_name(&self, _: PlayerRef) -> Option<String> {
             Some("TestPlayer".into())
         }
@@ -180,17 +334,45 @@ pub(crate) mod tests {
         }
 
         fn player_persistent_data(&self, _: PlayerRef) -> Option<Compound> {
+            let mut data = Compound::from([
+                ("slimefun:language".into(), Tag::String("zh-CN".into())),
+                ("slimefun:solar_panel_and_helmet".into(), Tag::Byte(1)),
+            ]);
+            for id in &self.extra_research {
+                data.insert(format!("slimefun:{id}").as_str().into(), Tag::Byte(1));
+            }
             Some(Compound::from([(
                 "PlayerPersisted".into(),
-                Tag::compound([
-                    ("slimefun:language", Tag::String("zh-CN".into())),
-                    ("slimefun:solar_panel_and_helmet", Tag::Byte(1)),
-                ]),
+                Tag::Compound(data),
             )]))
+        }
+
+        fn player_inventory_slots(&self, _: PlayerRef) -> Option<Vec<(u32, mod_api::ItemStack)>> {
+            Some(
+                self.equipment
+                    .players
+                    .get(11)?
+                    .slots
+                    .iter()
+                    .map(|(slot, stack)| {
+                        (if *slot == -106 { 40 } else { *slot as u32 }, stack.clone())
+                    })
+                    .collect(),
+            )
+        }
+
+        fn player_is_secondary_use_active(&self, _: PlayerRef) -> Option<bool> {
+            Some(true)
         }
     }
     impl PlayersClientBackend for World {}
-    mod_api::impl_backend_areas!(World, except(players));
+    impl mod_api::prelude::LivingClientBackend for World {}
+    impl mod_api::prelude::LivingBackend for World {
+        fn living_health(&self, _: mod_api::LivingRef) -> Option<f32> {
+            Some(20.0)
+        }
+    }
+    mod_api::impl_backend_areas!(World, except(players, living));
 
     impl ServerHost for World {
         fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
@@ -213,7 +395,21 @@ pub(crate) mod tests {
             &mut self.commands
         }
     }
-    mod_api::impl_server_host_areas!(World, except(players, services));
+    impl mod_api::prelude::ModStateServerHost for World {
+        fn schedule_task(
+            &mut self,
+            delay: u32,
+            _: u64,
+        ) -> Result<mod_api::TaskId, mod_api::ScheduleError> {
+            self.tasks.push(delay);
+            Ok(mod_api::TaskId(self.tasks.len() as _))
+        }
+
+        fn cancel_task(&mut self, _: mod_api::TaskId) -> bool {
+            true
+        }
+    }
+    mod_api::impl_server_host_areas!(World, except(players, services, mod_state));
 
     impl BackendMut for World {}
     impl PlayersBackendMut for World {
@@ -222,7 +418,12 @@ pub(crate) mod tests {
             Ok(true)
         }
     }
-    mod_api::impl_backend_mut_areas!(World, except(players));
+    impl mod_api::prelude::ItemsBackendMut for World {
+        fn game_stack(&mut self, place: &mod_api::ItemPlace) -> Option<mod_api::ItemStack> {
+            self.equipment.game_stack(place)
+        }
+    }
+    mod_api::impl_backend_mut_areas!(World, except(players, items));
 
     #[derive(Default)]
     pub(crate) struct PermissionService {
@@ -453,6 +654,178 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_revoked_jetpack_never_pays_or_reschedules_and_a_fresh_crouch_can_retry() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = crate::Slimefun::default();
+        let guide = &plugin.guide;
+        let rules = &guide.item_permissions;
+        rules.configure(
+            &r#"
+            [item-permissions.DURALUMIN_JETPACK]
+            permission = "example.flight"
+        "#
+            .parse()
+            .unwrap(),
+        );
+        let mut world = World::carrying(
+            rules,
+            &[(102, crate::jetpack::DURALUMIN_JETPACK)],
+            vec!["jetpacks"],
+        );
+        let pack = world.equipment.players.get(11).unwrap().slots[&102].clone();
+        let player = world.player(11).unwrap();
+        let task = &plugin.jetpacks;
+        task.toggle(&mut world, player, true, guide);
+        assert!(world.tasks.is_empty());
+        assert_eq!(world.messages.len(), 1);
+        task.tick(&mut world, player, &plugin.rolls, guide);
+        assert_eq!(world.messages.len(), 1);
+        task.toggle(&mut world, player, false, guide);
+        world.permission_level = 2;
+        task.toggle(&mut world, player, true, guide);
+        assert_eq!(world.tasks, [0]);
+        world.permission_level = 0;
+        task.due(&mod_api::ScheduledTaskEvent {
+            owner: "slimefun",
+            id: mod_api::TaskId(1),
+            token: 0,
+        });
+        task.tick(&mut world, player, &plugin.rolls, guide);
+        assert_eq!(world.tasks, [0]);
+        assert_eq!(world.messages.len(), 1);
+        assert_eq!(world.queries.borrow().len(), 3);
+        assert_eq!(world.equipment.players.get(11).unwrap().slots[&102], pack);
+        world.permission_level = 2;
+        task.tick(&mut world, player, &plugin.rolls, guide);
+        assert_eq!(world.tasks, [0]);
+        task.toggle(&mut world, player, false, guide);
+        task.toggle(&mut world, player, true, guide);
+        assert_eq!(world.tasks, [0, 0]);
+    }
+
+    #[test]
+    fn loop_reactions_use_the_wearers_live_policy_and_forget_old_sessions() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let rules = ItemPermissions::default();
+        let mut world = World::default();
+        let player = world.player(11).unwrap();
+        rules.refresh_reactions(&world, player);
+        assert!(rules.allows_reaction(11, "SLIME_BOOTS"));
+        assert!(world.queries.borrow().is_empty());
+        let config = r#"
+            [item-permissions.SLIME_BOOTS]
+            permission = "example.gear"
+            [item-permissions.BOOTS_OF_THE_STOMPER]
+            permission = "EXAMPLE.GEAR"
+            [item-permissions.ELYTRA_CAP]
+            permission = "example.gear"
+            [item-permissions.SOLAR_HELMET]
+            permission = "example.other"
+        "#
+        .parse()
+        .unwrap();
+        rules.configure(&config);
+        world.service = registered(&rules, None);
+        assert!(!rules.allows_reaction(11, "SLIME_BOOTS"));
+        rules.refresh_reactions(&world, player);
+        assert_eq!(*world.queries.borrow(), ["example.gear"]);
+        assert!(rules.allows_reaction(11, "BEE_BOOTS"));
+        assert!(!rules.allows_reaction(11, "ELYTRA_CAP"));
+        let mut items = mod_api::testing::FakeHost::new();
+        items
+            .registries
+            .resolve_items(
+                ["minecraft:leather_boots", "minecraft:leather_helmet"]
+                    .map(|id| mod_api::Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let boots = crate::armor_forge::SLIME_BOOTS.stack(&items, 1).unwrap();
+        let stomp = crate::armor_forge::BOOTS_OF_THE_STOMPER
+            .stack(&items, 1)
+            .unwrap();
+        let cap = crate::armor_forge::ELYTRA_CAP.stack(&items, 1).unwrap();
+        let saved = Compound::from([
+            ("slimefun:slime_armor".into(), Tag::Byte(1)),
+            ("slimefun:boots_of_the_stomper".into(), Tag::Byte(1)),
+            ("slimefun:elytra_cap".into(), Tag::Byte(1)),
+        ]);
+        let check = |expected: mod_api::Flow, persisted: Option<&Compound>| {
+            let actor = (11, mod_api::GameMode::Survival);
+            let mut sound = None;
+            assert_eq!(
+                crate::armor_forge::footwear(
+                    &mut mod_api::PlayerFootwearReactionEvent {
+                        actor,
+                        action: "fall_damage",
+                        boots: &boots,
+                        persisted,
+                        sound: &mut sound,
+                        cancelled: false,
+                    },
+                    &rules
+                ),
+                expected
+            );
+            assert_eq!(sound.is_some(), expected == mod_api::Flow::Cancel);
+            let mut effect = (0, None);
+            assert_eq!(
+                crate::stomper::select(
+                    &mut mod_api::PlayerFallReactionEvent {
+                        actor,
+                        boots: &stomp,
+                        persisted,
+                        damage: 5.0,
+                        effect: &mut effect,
+                        cancelled: false,
+                    },
+                    &rules
+                ),
+                expected
+            );
+            assert_eq!(effect.0 != 0, expected == mod_api::Flow::Cancel);
+            let mut reaction = (None, false);
+            assert_eq!(
+                crate::armor_forge::gliding_impact(
+                    &mut mod_api::PlayerGlidingImpactEvent {
+                        actor,
+                        action: "fly_into_wall",
+                        helmet: &cap,
+                        persisted,
+                        reaction: &mut reaction,
+                        cancelled: false,
+                    },
+                    &rules
+                ),
+                expected
+            );
+            assert_eq!(reaction.1, expected == mod_api::Flow::Cancel);
+        };
+        check(mod_api::Flow::Continue, Some(&saved));
+        world.permission_level = 2;
+        rules.refresh_reactions(&world, player);
+        check(mod_api::Flow::Continue, None);
+        check(mod_api::Flow::Cancel, Some(&saved));
+        assert!(!rules.allows_reaction(12, "ELYTRA_CAP"));
+        world.permission_level = 0;
+        rules.refresh_reactions(&world, player);
+        check(mod_api::Flow::Continue, Some(&saved));
+        assert_eq!(world.queries.borrow().len(), 3);
+        world.permission_level = 2;
+        rules.refresh_reactions(&world, player);
+        rules.forget_reactions(11);
+        check(mod_api::Flow::Continue, Some(&saved));
+        rules.refresh_reactions(&world, player);
+        rules.configure(&config);
+        check(mod_api::Flow::Continue, Some(&saved));
+        rules.refresh_reactions(&world, player);
+        rules.clear_reactions();
+        check(mod_api::Flow::Continue, Some(&saved));
+        assert!(world.messages.is_empty());
+    }
+
+    #[test]
     fn worn_items_recheck_world_settings_and_permissions_after_research() {
         const CHILD: &str = "SLIMEFUN_TEST_WORN_ITEM_RESTRICTIONS";
         if std::env::var_os(CHILD).is_none() {
@@ -511,6 +884,45 @@ pub(crate) mod tests {
         );
         assert!(!solar(&world, "example:sky"));
         assert!(solar(&world, "minecraft:overworld"));
+
+        let config = r#"
+            [worlds."example:sky".items]
+            FARMER_SHOES = false
+            ENDER_BOOTS = false
+            COOLER = false
+            [item-settings.BEE_BOOTS]
+            enabled = false
+        "#
+        .parse()
+        .unwrap();
+        let reactions = ItemPermissions::default();
+        reactions.configure(&config);
+        crate::availability::configure(&config);
+        world
+            .extra_research
+            .push(crate::thermal_machines::COOLING.id);
+        for (dimension, allowed) in [
+            ("minecraft:overworld", true),
+            ("example:sky", false),
+            ("minecraft:the_end", true),
+        ] {
+            world.dimension = Some(dimension);
+            reactions.refresh_reactions(&world, player);
+            assert_eq!(reactions.allows_reaction(11, "FARMER_SHOES"), allowed);
+            assert_eq!(
+                reactions.allows_passive(
+                    &world,
+                    player,
+                    "COOLER",
+                    &crate::thermal_machines::COOLING,
+                ),
+                allowed
+            );
+            assert_eq!(reactions.allows_reaction(11, "ENDER_BOOTS"), allowed);
+            assert!(!reactions.allows_reaction(11, "BEE_BOOTS"));
+        }
+        let global = ItemPermissions::default();
+        assert!(!global.allows_reaction(11, "BEE_BOOTS"));
         assert!(!rules.allows_worn(
             &world,
             player,

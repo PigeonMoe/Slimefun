@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
     ActiveEffect, Host, HostTransaction, ItemStack, LivingRef, PlayerRef, ScheduledTaskEvent,
-    ServerHost, SoundSource, Tag, TaskId, Text,
+    ServerHost, SoundSource, Tag, TaskId,
 };
 
 use super::BackpackStore;
@@ -14,7 +14,6 @@ use super::{
 use crate::{
     item_action::{described_stack_value, edit_bounded_stack},
     items::{HeadTexture, item},
-    research,
     thermal_machines::COOLING,
 };
 
@@ -43,34 +42,31 @@ struct PendingDrink {
 pub(crate) struct CoolerFeed(Mutex<BTreeMap<TaskId, PendingDrink>>);
 
 impl CoolerFeed {
-    pub(crate) fn check(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+    pub(crate) fn check(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        guide: &crate::guide::Guide,
+    ) {
         let Some(slots) = player.inventory_slots(host) else {
             return;
         };
-        let mut coolers = slots
+        let coolers: Vec<_> = slots
             .into_iter()
-            .take_while(|(slot, _)| *slot <= 40)
+            .filter(|(slot, stack)| *slot <= 40 && COOLER.matches(host, stack))
             .map(|(_, stack)| stack)
-            .filter(|stack| COOLER.matches(host, stack))
-            .peekable();
-        if coolers.peek().is_none() {
-            return;
-        }
-        if !research::can_use(host, player, &COOLING) {
-            let _ = player.tell(
-                host,
-                Text::literal("Unlock this research with /sf research cooler."),
-            );
+            .collect();
+        if coolers.is_empty() || guide.refuses_activation(host, player, COOLER.id()) {
             return;
         }
         // Record identities are captured at the event. Paper schedules a task
         // for each Cooler, including a borrowed one in standalone mode.
-        let ids: Vec<_> = coolers
+        let ids = coolers
+            .into_iter()
             .filter_map(|stack| match binding(&stack) {
                 Ok(Binding::Named(id)) => Some((id, stack)),
                 _ => None,
-            })
-            .collect();
+            });
         for (id, cooler) in ids {
             if let Ok(generation) = accessible_generation(host, player.uuid(), id.owner)
                 && live_bag(host, id, SIZE).ok().flatten().is_some()
@@ -94,6 +90,7 @@ impl CoolerFeed {
         host: &mut dyn ServerHost,
         event: &ScheduledTaskEvent<'_>,
         menus: &BackpackMenus,
+        permissions: &crate::item_permissions::ItemPermissions,
     ) {
         if event.owner != "slimefun" {
             return;
@@ -101,6 +98,7 @@ impl CoolerFeed {
         let pending = self.0.lock().unwrap().remove(&event.id);
         if let Some(pending) = pending
             && host.player(pending.player.uuid()) == Some(pending.player)
+            && permissions.allows_passive(host, pending.player, COOLER.id(), &COOLING)
             && drink(host, &pending).unwrap_or_default()
         {
             menus.refresh_cooler(host, pending.id);

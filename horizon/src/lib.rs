@@ -189,6 +189,7 @@ struct Slimefun {
 
 impl Default for Slimefun {
     fn default() -> Self {
+        let guide = Arc::new(guide::Guide::default());
         Self {
             delayed_crafts: DelayedCrafts::default(),
             armor_schedule: Mutex::default(),
@@ -216,14 +217,14 @@ impl Default for Slimefun {
             beheading: beheading::Beheading::default(),
             ore_tools: ore_tools::OreTools::default(),
             nether_goo: nether_goo::NetherGoo::default(),
-            talismans: talismans::Talismans::default(),
+            talismans: talismans::Talismans::new(guide.item_permissions.clone()),
             anvil_repairs: talismans::anvil::Repairs::default(),
             teleposition_scroll: teleposition_scroll::Scroll::default(),
             explosive_tools: explosive_tools::ExplosiveTools::default(),
             rolls: Rolls::default(),
             networks: Arc::default(),
             gps: gps_controls::Controls::default(),
-            guide: Arc::default(),
+            guide,
             debug_fish: debug_fish::Fish::default(),
             research_ranks: admin_commands::ResearchRanks::default(),
             versions: versions::Versions::default(),
@@ -402,13 +403,7 @@ impl Slimefun {
         settings.pan_weights.read_config(table.get("items"));
         enchantment_machines::configure(&table);
         settings.infused = infused::Settings::read_config(&table);
-        if let Some(value) = table
-            .get("miner-android")
-            .and_then(|section| section.get("reduced-block-updates"))
-            .and_then(toml::Value::as_bool)
-        {
-            settings.android_reduced_block_updates = value;
-        }
+        settings.android_generators = android_mining::GeneratorMode::read(table.get("miner-android"));
         if let Some(value) = table
             .get("reinforced-spawner")
             .and_then(|section| section.get("allow-spawn-eggs"))
@@ -625,7 +620,7 @@ impl Hooks for Slimefun {
             "slimefun",
             ConfigKind::Server,
             &format!("{}{}{}{}{}{}{}{}{}{}{}",
-            "double-ores = true\ncrucible-allow-water-in-nether = false\nlegacy-ore-washer = false\nlegacy-dust-washer = false\nlegacy-ore-grinder = true\nelectric-gold-pan-override-output-limit = [false, false, false]\nfreezer-use-vanilla-ratios = [false, false, false]\nfire-breaking-chance = 34\noutput-chest-enabled = true\ndrop-from-golems = true\ngolem-drop-chance = 75\n\n[options]\nenable-armor-effects = true\narmor-update-interval = 10\nrainbow-armor-update-interval = 3\nenable-radiation = true\nradiation-update-interval = 1\nradiation-grace-period = 15\nlanguage = \"en\"\nchat-prefix = \"&a&lSlimefun 5&7> \"\nenable-translations = true\nauto-detect-language = true\ndrop-excess-sf-give-items = false\ndrop-block-creative = true\n\n[guide]\nshow-vanilla-recipes = true\nreceive-on-first-join = true\nshow-hidden-item-groups-in-search = false\n\n[researches]\nenable-researching = true\nfree-in-creative-mode = true\nenable-fireworks = true\ndisable-learning-animation = false\n\n[URID]\nenable-tickers = true\ncustom-ticker-delay = 10\n\n[networks]\nmax-size = 200\nenable-visualizer = true\ncargo-ticker-delay = 0\ndelete-excess-items = false\n\n[wind-staff]\npower = 4\n\n[book-binder]\nbypass-vanilla-max-level = false\nhas-custom-max-level = false\ncustom-max-level = 15\n\n[solar-generator-4]\nother-dimensions-use-night-energy = false\n\n[portable-teleporter]\nteleportation-cost = 10\n\n[produce-collector]\nrange = 2\n\n[pickaxe-of-vein-mining]\nmax-blocks = 16\n\n[pickaxe-of-the-seeker]\nmax-range = 5\n\n[blade-of-vampires]\nchance = 45\n\n[reinforced-spawner]\nallow-spawn-eggs = true\n\n[ancient-altar]\nstep-delay = 8\n\n[miner-android]\nreduced-block-updates = true\n\n[industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n\n[advanced-industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n",
+            "double-ores = true\ncrucible-allow-water-in-nether = false\nlegacy-ore-washer = false\nlegacy-dust-washer = false\nlegacy-ore-grinder = true\nelectric-gold-pan-override-output-limit = [false, false, false]\nfreezer-use-vanilla-ratios = [false, false, false]\nfire-breaking-chance = 34\noutput-chest-enabled = true\ndrop-from-golems = true\ngolem-drop-chance = 75\n\n[options]\nenable-armor-effects = true\narmor-update-interval = 10\nrainbow-armor-update-interval = 3\nenable-radiation = true\nradiation-update-interval = 1\nradiation-grace-period = 15\nlanguage = \"en\"\nchat-prefix = \"&a&lSlimefun 5&7> \"\nenable-translations = true\nauto-detect-language = true\ndrop-excess-sf-give-items = false\ndrop-block-creative = true\n\n[guide]\nshow-vanilla-recipes = true\nreceive-on-first-join = true\nshow-hidden-item-groups-in-search = false\n\n[researches]\nenable-researching = true\nfree-in-creative-mode = true\nenable-fireworks = true\ndisable-learning-animation = false\n\n[URID]\nenable-tickers = true\ncustom-ticker-delay = 10\n\n[networks]\nmax-size = 200\nenable-visualizer = true\ncargo-ticker-delay = 0\ndelete-excess-items = false\n\n[wind-staff]\npower = 4\n\n[book-binder]\nbypass-vanilla-max-level = false\nhas-custom-max-level = false\ncustom-max-level = 15\n\n[solar-generator-4]\nother-dimensions-use-night-energy = false\n\n[portable-teleporter]\nteleportation-cost = 10\n\n[produce-collector]\nrange = 2\n\n[pickaxe-of-vein-mining]\nmax-blocks = 16\n\n[pickaxe-of-the-seeker]\nmax-range = 5\n\n[blade-of-vampires]\nchance = 45\n\n[reinforced-spawner]\nallow-spawn-eggs = true\n\n[ancient-altar]\nstep-delay = 8\n\n[miner-android]\nreduced-block-updates = true\ntrigger-event-for-generators = false\n\n[industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n\n[advanced-industrial-miner]\ncan-mine-ancient-debris = false\ncan-mine-deepslate-ores = true\n",
                 backpacks::DEFAULT_CONFIG,
                 enchantment_machines::default_config(),
                 beheading::DEFAULT_CONFIG,
@@ -771,8 +766,13 @@ impl Hooks for Slimefun {
         self.magic_weapons.post(event);
     }
 
-    fn entity_shoot_bow(&self, host: &mut dyn ServerHost, event: &mut mod_api::EntityShootBowEvent<'_>) {
-        self.magic_weapons.shot(host, event);
+    fn entity_shoot_bow(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::EntityShootBowEvent<'_>,
+    ) {
+        self.magic_weapons
+            .shot(host, event, &self.guide.item_permissions);
     }
 
     fn hears_projectile_impacts(&self, _: &dyn mod_api::Host, event: &mut mod_api::HearsProjectileImpactsEvent) {
@@ -1142,8 +1142,15 @@ impl Hooks for Slimefun {
         event: &mut mod_api::LivingDropsEvent<'_>,
     ) -> Flow {
         let settings = *self.settings.lock().unwrap();
-        circuits::add_golem_drop(host, event, settings, &self.rolls);
-        self.beheading.drop_head(host, event, &self.rolls);
+        circuits::add_golem_drop(
+            host,
+            event,
+            settings,
+            &self.rolls,
+            &self.guide.item_permissions,
+        );
+        self.beheading
+            .drop_head(host, event, &self.rolls, &self.guide.item_permissions);
         Flow::Continue
     }
 
@@ -2104,6 +2111,7 @@ impl Hooks for Slimefun {
             if let Some(generation) = generation {
                 player_sync::ready(player, generation);
             }
+            self.guide.item_permissions.refresh_reactions(host, player);
         }
     }
 
@@ -2127,6 +2135,7 @@ impl Hooks for Slimefun {
         event: &mut mod_api::PlayerLoggedOutEvent<'_>,
     ) {
         player_sync::forget(event.player);
+        self.guide.item_permissions.forget_reactions(event.player);
         self.item_clicks.logout(event.player);
         self.block_event_clicks.forget(event.player);
         self.block_event_placements.forget(event.player);
@@ -2201,6 +2210,17 @@ impl Hooks for Slimefun {
         Flow::Continue
     }
 
+    fn player_changed_dimension(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerChangedDimensionEvent<'_>,
+    ) {
+        self.guide.item_permissions.forget_reactions(event.player);
+        if let Some(player) = host.player(event.player) {
+            self.guide.item_permissions.refresh_reactions(host, player);
+        }
+    }
+
     fn player_teleported(
         &self,
         host: &mut dyn ServerHost,
@@ -2212,9 +2232,13 @@ impl Hooks for Slimefun {
 
     fn player_toggle_sneak(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerToggleSneakEvent<'_>) {
         if let Some(player) = host.player(event.player) {
-            self.magnets.toggle(host, player, event.sneaking, self.settings.lock().unwrap().infused);
-            self.jetpacks.toggle(host, player, event.sneaking);
-            self.jet_boots.toggle(host, player, event.sneaking);
+            let infused = self.settings.lock().unwrap().infused;
+            self.magnets
+                .toggle(host, player, event.sneaking, infused, &self.guide);
+            self.jetpacks
+                .toggle(host, player, event.sneaking, &self.guide);
+            self.jet_boots
+                .toggle(host, player, event.sneaking, &self.guide);
         }
     }
 
@@ -2224,7 +2248,7 @@ impl Hooks for Slimefun {
         event: &mut mod_api::EntityToggleGlideEvent<'_>,
     ) {
         if event.gliding {
-            self.bee_wings.start(host, event.player);
+            self.bee_wings.start(host, event.player, &self.guide);
         } else {
             self.bee_wings.stop(event.player);
         }
@@ -2371,7 +2395,7 @@ impl Hooks for Slimefun {
         if event.to < event.from
             && let Some(player) = host.player(event.player)
         {
-            self.cooler_feed.check(host, player);
+            self.cooler_feed.check(host, player, &self.guide);
         }
         Flow::Continue
     }
@@ -2402,7 +2426,7 @@ impl Hooks for Slimefun {
                 .talismans
                 .protect_from_fall(host, event.player, &self.rolls),
             "minecraft:starve" => {
-                self.cooler_feed.check(host, event.player);
+                self.cooler_feed.check(host, event.player, &self.guide);
                 false
             }
             _ => self
@@ -2445,7 +2469,11 @@ impl Hooks for Slimefun {
     ) -> Flow {
         match host {
             HostSide::Server(host) => {
-                if event.entity.is_none() && player_sync::acting_blocked(host) {
+                if event.entity.is_none()
+                    && let Some(player) = host.players().acting_player()
+                    && (player_sync::blocked(host, player.uuid())
+                        || self.guide.refuses_stack_use(host, player, event.stack))
+                {
                     return Flow::Cancel;
                 }
                 let result = thermal_machines::start_eating_jerky(host, event);
@@ -2472,7 +2500,13 @@ impl Hooks for Slimefun {
         event: &mut mod_api::LivingEntityUseItemFinishEvent<'_>,
     ) {
         if let HostSide::Server(host) = host {
-            if event.entity.is_none() && player_sync::acting_blocked(host) {
+            // Vanilla has already completed the use. Recheck before applying
+            // Slimefun's additional effects, even when the user changed worlds.
+            if event.entity.is_none()
+                && let Some(player) = host.players().acting_player()
+                && (player_sync::blocked(host, player.uuid())
+                    || self.guide.refuses_stack_use(host, player, event.stack))
+            {
                 return;
             }
             juice::finish(host, event);
@@ -2500,7 +2534,7 @@ impl Hooks for Slimefun {
         _: &dyn mod_api::LoopContext,
         event: &mut mod_api::PlayerFootwearReactionEvent<'_>,
     ) -> Flow {
-        armor_forge::footwear(event)
+        armor_forge::footwear(event, &self.guide.item_permissions)
     }
 
     fn player_bee_sting(
@@ -2516,7 +2550,7 @@ impl Hooks for Slimefun {
         _: &dyn mod_api::LoopContext,
         event: &mut mod_api::PlayerFallReactionEvent<'_>,
     ) -> Flow {
-        stomper::select(event)
+        stomper::select(event, &self.guide.item_permissions)
     }
 
     fn player_fall_reaction_post(
@@ -2532,7 +2566,7 @@ impl Hooks for Slimefun {
         _: &dyn mod_api::LoopContext,
         event: &mut mod_api::PlayerGlidingImpactEvent<'_>,
     ) -> Flow {
-        armor_forge::gliding_impact(event)
+        armor_forge::gliding_impact(event, &self.guide.item_permissions)
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerTickEvent) {
@@ -2558,8 +2592,13 @@ impl Hooks for Slimefun {
 
     fn player_tick_pre(&self, host: HostSide<'_>, event: &mut mod_api::PlayerTickPreEvent) {
         if let HostSide::Server(host) = host {
-            self.jetpacks.tick(host, event.player, &self.rolls);
-            self.jet_boots.tick(host, event.player, &self.rolls);
+            self.guide
+                .item_permissions
+                .refresh_reactions(host, event.player);
+            self.jetpacks
+                .tick(host, event.player, &self.rolls, &self.guide);
+            self.jet_boots
+                .tick(host, event.player, &self.rolls, &self.guide);
         }
     }
 
@@ -2592,7 +2631,8 @@ impl Hooks for Slimefun {
             let mut cycle =
                 self.profiler
                     .after_level(host, event.level, settings.block_ticker_delay);
-            self.magic_weapons.tick(host, event.level, &self.rolls);
+            self.magic_weapons
+                .tick(host, event.level, &self.rolls, &self.guide.item_permissions);
             self.grapple.tick(host, event.level);
             self.butcher_androids.tick(host, event.level, &self.rolls);
             network_runtime::tick(
@@ -2620,8 +2660,10 @@ impl Hooks for Slimefun {
                 armor_forge::tick_equipment(host, event.level, equipment, &self.guide.item_permissions);
                 self.solar_helmet.tick(host, event.level, equipment.tick, &self.guide.item_permissions);
             }
-            self.magnets.tick(host, event.level);
-            self.bee_wings.tick(host, event.level);
+            self.magnets
+                .tick(host, event.level, &self.guide.item_permissions);
+            self.bee_wings
+                .tick(host, event.level, &self.guide.item_permissions);
             self.transport.tick(&self.networks, host, event.level);
             self.elevators.tick(host, event.level);
         }
@@ -2692,7 +2734,8 @@ impl Hooks for Slimefun {
         self.guide.scheduled_task(host, event);
         self.debug_fish.due(host, event);
         self.snacks.due(host, event);
-        self.cooler_feed.due(host, event, &self.backpacks);
+        self.cooler_feed
+            .due(host, event, &self.backpacks, &self.guide.item_permissions);
         self.climbing.due(event);
         self.jet_boots.due(event);
         self.jetpacks.due(event);
@@ -2720,6 +2763,7 @@ impl Hooks for Slimefun {
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _: &mut ServerStoppingEvent) {
         player_sync::clear();
+        self.guide.item_permissions.clear_reactions();
         network_runtime::flush_retired_energy(host);
         network_runtime::clear_energy_removals();
         self.debug_fish.clear();

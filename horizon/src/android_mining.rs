@@ -16,6 +16,43 @@ use crate::{
 const CONNECTED: [[i32; 3]; 4] = [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]];
 static SMOKE: OnceLock<ParticleKey> = OnceLock::new();
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GeneratorMode {
+    Break,
+    #[default]
+    Keep,
+    KeepAndNotify,
+}
+
+impl GeneratorMode {
+    pub(crate) fn read(section: Option<&toml::Value>) -> Self {
+        let flag = |name: &str| section?.get(name)?.as_bool();
+        if flag("reduced-block-updates") == Some(false) {
+            Self::Break
+        } else if flag("trigger-event-for-generators") == Some(true) {
+            Self::KeepAndNotify
+        } else {
+            Self::Keep
+        }
+    }
+
+    fn at(self, kind: &str, block_at: impl FnMut(Position) -> Option<String>) -> Self {
+        if self != Self::Break && infinite_generator(kind, block_at) {
+            self
+        } else {
+            Self::Break
+        }
+    }
+
+    // Paper calls BlockFormEvent after paying out the drops and ignores its
+    // return value. A listener cannot veto or repeat a completed harvest.
+    fn after_commit(self, host: &mut dyn ServerHost, payload: &str) {
+        if self == Self::KeepAndNotify {
+            let _ = host.publish_mod_event("slimefun:android_block_form", payload);
+        }
+    }
+}
+
 pub(crate) fn register(registrar: &mut dyn Registrar) {
     let _ = SMOKE.set(registrar.particle_key("minecraft:smoke"));
 }
@@ -27,7 +64,7 @@ pub(crate) fn dig(
     target: Position,
     android: &str,
     owner: u128,
-    reduced_block_updates: bool,
+    generators: GeneratorMode,
 ) -> Flow {
     let Some(old) = level.block_state(host, target) else {
         return Flow::Continue;
@@ -45,19 +82,8 @@ pub(crate) fn dig(
     let Some(dimension) = level.dimension().id(host) else {
         return Flow::Cancel;
     };
-    let payload = serde_json::json!({
-        "dimension": dimension,
-        "android": {
-            "item": android,
-            "position": from,
-            "owner": crate::pm_profile::uuid_string(owner),
-        },
-        "target": {
-            "block": kind.as_str(),
-            "position": target,
-        },
-    });
-    if host.mod_action_cancelled("slimefun:android_mine", &payload.to_string())
+    let payload = mine_payload(&dimension, from, target, android, owner, &kind);
+    if host.mod_action_cancelled("slimefun:android_mine", &payload)
         || network_runtime::has_block_marker(host, level, target)
     {
         return Flow::Cancel;
@@ -65,12 +91,11 @@ pub(crate) fn dig(
     if !android_machine::inside_border(host, level, target) {
         return Flow::Continue;
     }
-    let retained = reduced_block_updates
-        && infinite_generator(&kind, |offset| {
-            let pos = android_machine::offset(target, offset)?;
-            level.block(host, pos).map(|block| block.id(host))
-        });
-    let removed = host.transaction(|host, _| {
+    let mode = generators.at(&kind, |offset| {
+        let pos = android_machine::offset(target, offset)?;
+        level.block(host, pos).map(|block| block.id(host))
+    });
+    let harvest = host.transaction(|host, _| {
         let mut machine = android_machine::data(host, level, from).ok_or(())?;
         for stack in drops {
             android_machine::push(host, &mut machine, stack);
@@ -80,7 +105,7 @@ pub(crate) fn dig(
         {
             return Err(());
         }
-        if !retained {
+        if mode == GeneratorMode::Break {
             let air = host.block_state_id("minecraft:air").ok_or(())?;
             if !level
                 .set_block(
@@ -96,13 +121,37 @@ pub(crate) fn dig(
         }
         Ok(())
     });
-    if removed.is_ok() {
+    if harvest.is_ok() {
         let _ = level.block_break_effect(host, target, old);
-        if retained {
+        if mode != GeneratorMode::Break {
+            mode.after_commit(host, &payload);
             generator_effect(host, level, target);
         }
     }
     Flow::Continue
+}
+
+fn mine_payload(
+    dimension: &str,
+    from: Position,
+    target: Position,
+    android: &str,
+    owner: u128,
+    block: &str,
+) -> String {
+    serde_json::json!({
+        "dimension": dimension,
+        "android": {
+            "item": android,
+            "position": from,
+            "owner": crate::pm_profile::uuid_string(owner),
+        },
+        "target": {
+            "block": block,
+            "position": target,
+        },
+    })
+    .to_string()
 }
 
 fn generator_effect(host: &mut dyn ServerHost, level: LevelRef, [x, y, z]: Position) {
@@ -168,6 +217,34 @@ fn unbreakable(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn miner_generator_switches_match_paper_and_disable_neighbor_reads_when_off() {
+        let read = |settings: &str| {
+            let config = settings.parse::<toml::Table>().unwrap();
+            GeneratorMode::read(config.get("miner-android"))
+        };
+        assert_eq!(read(""), GeneratorMode::Keep);
+        assert_eq!(
+            read("[miner-android]\ntrigger-event-for-generators = true"),
+            GeneratorMode::KeepAndNotify
+        );
+        assert_eq!(
+            read("[miner-android]\ntrigger-event-for-generators = false"),
+            GeneratorMode::Keep
+        );
+        let off = read(
+            "[miner-android]\nreduced-block-updates = false\ntrigger-event-for-generators = true",
+        );
+        assert_eq!(
+            off.at("minecraft:stone", |_| panic!("optimization is disabled")),
+            GeneratorMode::Break
+        );
+        assert_eq!(
+            GeneratorMode::KeepAndNotify.at("minecraft:stone", |_| None),
+            GeneratorMode::Break
+        );
+    }
 
     fn found(kind: &str, area: &[(Position, &str)]) -> bool {
         infinite_generator(kind, |pos| {

@@ -11,7 +11,7 @@ use crate::{
     network_recipes::{LARGE_CAPACITOR, MEDIUM_CAPACITOR, POWER_CRYSTAL},
     random::Rolls,
     recipes::{CraftingRecipe, Research, Stack},
-    sneak_equipment::{Drive, charged_thrust, research_for},
+    sneak_equipment::{Drive, charged_thrust},
 };
 
 item!(
@@ -383,10 +383,13 @@ pub(crate) struct JetBoots(&'static Spec);
 impl Drive for JetBoots {
     const PERIOD: u32 = PERIOD;
 
-    fn begin(host: &mut dyn ServerHost, player: PlayerRef) -> Option<Self> {
+    fn equipped(host: &mut dyn ServerHost, player: PlayerRef) -> Option<Self> {
         let stack = feet(player).stack(host)?;
-        let spec = boots(host, &stack)?;
-        research_for(host, player, spec.research).then_some(Self(spec))
+        boots(host, &stack).map(Self)
+    }
+
+    fn requirement(self) -> (Kind, &'static Research) {
+        (self.0.item, self.0.research)
     }
 
     fn pulse(self, host: &mut dyn ServerHost, player: PlayerRef, rolls: &Rolls) -> bool {
@@ -396,7 +399,7 @@ impl Drive for JetBoots {
             // Paper leaves the sneak task running while the boot slot is briefly empty.
             return true;
         };
-        if boots(host, &stack).is_none() {
+        if !self.0.item.matches(host, &stack) {
             return false;
         }
         charged_thrust(

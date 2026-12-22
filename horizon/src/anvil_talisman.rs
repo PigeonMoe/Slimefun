@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{Host, HostTransaction, ItemStack, PlayerRef, ServerHost, Tag, TaskId};
 
-use super::{COMMON_TALISMAN, LUMP_3, Talisman, Talismans, activate, infused, notify, recipe};
+use super::{COMMON_TALISMAN, LUMP_3, Talisman, Talismans, infused, notify, recipe};
 use crate::{
     hologram_projector::colored_lore,
     items::{Kind, item},
@@ -114,7 +114,9 @@ impl Repairs {
         // Anvil succeeds on every Paper roll. Consumption precedes identifying the
         // target, but a supported target only pays if its next-tick job can be queued.
         let Ok((approved, pending)) = host.transaction(|host, _| -> Result<_, ()> {
-            let approved = activate(host, player, &TALISMAN, true).ok_or(())?;
+            let approved = talismans
+                .activate(host, player, &TALISMAN, true)
+                .ok_or(())?;
             // The repair runs in the Paper listener after trigger(), including
             // when the activation itself was cancelled.
             let Some(slot) = repair_slot(host, player, inventory_slot, stack) else {
@@ -141,7 +143,7 @@ impl Repairs {
             self.0.lock().unwrap().insert(id, repair);
         }
         if approved {
-            let actionbar = talismans.0.lock().unwrap().actionbar;
+            let actionbar = talismans.rules.lock().unwrap().actionbar;
             notify(host, player, &TALISMAN, actionbar);
         }
     }
@@ -238,7 +240,22 @@ mod tests {
         }
     }
     mod_api::impl_host_areas!(AnvilHost, except(config, items, players));
-    mod_api::impl_server_host_areas!(AnvilHost, except(mod_state));
+    mod_api::impl_server_host_areas!(AnvilHost, except(mod_state, players));
+    impl mod_api::prelude::PlayersServerHost for AnvilHost {
+        fn permission_query_read(
+            &self,
+            node: &mod_api::PermissionNode,
+            uuid: u128,
+            _: &[mod_api::PermissionContext],
+        ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+            assert_eq!(uuid, PLAYER);
+            assert_eq!(node.name, "example.anvil");
+            Ok(mod_api::PermissionRead {
+                value: mod_api::PermissionValue::Boolean(false),
+                builtin: false,
+            })
+        }
+    }
     mod_api::impl_backend_areas!(AnvilHost, except(keys, players));
     mod_api::impl_backend_mut_areas!(AnvilHost, except(players));
     impl mod_api::Backend for AnvilHost {}
@@ -270,6 +287,10 @@ mod tests {
     }
 
     impl PlayersBackend for AnvilHost {
+        fn player_dimension(&self, _: PlayerRef) -> Option<Identifier> {
+            Identifier::parse("minecraft:overworld").ok()
+        }
+
         fn player_selected_slot(&self, _: PlayerRef) -> Option<usize> {
             Some(self.selected)
         }
@@ -432,6 +453,58 @@ mod tests {
         host.slots.remove(&4);
         repairs.due(&mut host, "slimefun", TASK);
         assert!(!host.slots.contains_key(&4));
+    }
+
+    #[test]
+    fn a_denied_base_talisman_never_fires_or_spends_the_ender_variant() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (slot, kind) in [(0, ANVIL_TALISMAN), (1, ENDER_ANVIL_TALISMAN)] {
+            let (mut host, snapshot) = fixture();
+            let plugin = crate::Slimefun::default();
+            let item = kind.stack(&host, 2).unwrap();
+            if slot == 0 {
+                host.slots.insert(slot, item.clone());
+            } else {
+                host.ender.insert(slot, item.clone());
+            }
+            plugin.guide.item_permissions.configure(
+                &r#"
+                [item-permissions.ANVIL_TALISMAN]
+                permission = "example.anvil"
+            "#
+                .parse()
+                .unwrap(),
+            );
+            let repair = |host: &mut AnvilHost| {
+                plugin
+                    .anvil_repairs
+                    .broke(host, &plugin.talismans, PLAYER, 4, &snapshot)
+            };
+            repair(&mut host);
+            assert!(host.scheduled.is_empty());
+            assert!(host.activations.is_empty());
+            let held = |host: &AnvilHost| {
+                if slot == 0 {
+                    host.slots[&slot].clone()
+                } else {
+                    host.ender[&slot].clone()
+                }
+            };
+            assert_eq!(held(&host), item);
+            plugin.guide.item_permissions.configure(
+                &r#"
+                [item-permissions.ENDER_ANVIL_TALISMAN]
+                permission = "example.ender"
+            "#
+                .parse()
+                .unwrap(),
+            );
+            repair(&mut host);
+            assert_eq!(host.scheduled, [1]);
+            assert_eq!(host.activations.len(), 1);
+            assert_eq!(held(&host).count(), 1);
+        }
     }
 
     #[test]

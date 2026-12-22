@@ -10,7 +10,6 @@ use crate::{
     items::{Kind, MAGIC_LUMP_2, item, text},
     random::Rolls,
     recipes::{CraftingRecipe, Research, Stack},
-    research,
 };
 
 item!(
@@ -138,6 +137,7 @@ impl Beheading {
         host: &mut dyn ServerHost,
         event: &mut LivingDropsEvent<'_>,
         rolls: &Rolls,
+        permissions: &crate::item_permissions::ItemPermissions,
     ) {
         let Some((index, target)) = TARGETS
             .iter()
@@ -156,7 +156,7 @@ impl Beheading {
         if !hand
             .stack(host)
             .is_some_and(|stack| SWORD_OF_BEHEADING.matches(host, &stack))
-            || !research::can_use(host, killer, &RESEARCH)
+            || !permissions.allows_passive(host, killer, SWORD_OF_BEHEADING.id(), &RESEARCH)
         {
             return;
         }

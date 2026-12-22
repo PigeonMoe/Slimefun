@@ -1,6 +1,6 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.33` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.34` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
 
 ## 安装
 
@@ -59,7 +59,7 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 
 普通右击生存模式指南时，附属插件可用 `mod_action_edit` 监听 `slimefun:guide_open`。上下文是玩家 UUID `player` 和手中的指南 `guide`。可取消打开或将布局设为 `"SURVIVAL_MODE"` 或 `"CHEAT_MODE"`。切换到作弊模式仍检查使用权限。潜行进入设置、使用作弊指南以及命令打开指南时不触发该事件。
 
-`mod_event` 可以接收两种通知。服务器就绪时会发送一次 `slimefun:item_registry_finalized`。玩家在指南选择语言时会发送 `slimefun:player_language_change`，包含 `player`、`previous_language` 和 `new_language`。恢复默认时，新语言为服务器配置的语言。通知由 Horizon 事件队列投递，不会阻止玩家修改偏好。
+`mod_event` 可以接收插件发出的通知。服务器就绪时会发送一次 `slimefun:item_registry_finalized`。玩家在指南选择语言时会发送 `slimefun:player_language_change`，包含 `player`、`previous_language` 和 `new_language`。恢复默认时，新语言为服务器配置的语言。通知由 Horizon 事件队列投递，不会阻止玩家修改偏好。
 
 附属插件可通过 `mod_action_pre` 监听 `slimefun:block_place` 和 `slimefun:block_break`。玩家放置支持的 Slimefun 方块时，事件在领地保护和物品使用许可通过后派发，取消会保留手中物品。玩家破坏已有 Slimefun 标记的方块时，事件先于 Slimefun 工具处理、拆除和掉落派发，取消会保留方块。两者提供 `player`、`dimension`、`position`、方块材料 `block`、Slimefun 方块 ID `slimefun_block` 和物品 `item`。放置的 `item` 是当时准备放置的物品堆叠，破坏的 `item` 是玩家主手（空手时为 `null`）。自然移除、自动放置和普通原版方块不会触发这两项事件。
 
@@ -111,7 +111,7 @@ Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:multiblock_interact
 | --- | --- |
 | 磨石、增强工作台、输出箱、生存矿物处理链及电动机器。指南收录原版多语言目录、机器加工页与原版配方链接，玩家可单独选择语言 | 尚未核对的物品与机器边界行为 |
 | 太阳能、燃料发电、反应堆、电量缓冲、货运节点与过滤 | 网络配置细节及各路线的真实客户端验收 |
-| 研究、机器菜单、GEO 储量、共享库存以及普通和特殊背包的 Paper 存档恢复。Horizon 可接收通过 MySQL 权威验证的 Paper 已释放档案 | 其他 Paper 数据类型及持续双向同步 |
+| 研究、机器菜单、GEO 储量、共享库存以及普通和特殊背包的 Paper 存档恢复。旧 Paper 档案可离线导入，Horizon 后端通过 `slimefun:profile` 交接玩家数据 | 其他 Paper 数据类型及持续双向同步 |
 | Horizon Mod API | Bukkit/Paper 的 Java 插件 API 和 Slimefun 附属插件 |
 
 Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件兼容需要 Bukkit/Paper 运行层，原有游戏功能也需要逐项移植和验收。
@@ -123,6 +123,14 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 ## 构建与检查
 
 从插件仓库根目录操作。准备包含 `horizon/Cargo.toml` 所列 `sdk` 提交的本地 PigeonMoe Horizon 源码，以下示例路径为 `../horizon`。复现本次构建时将引擎检出到该提交。公开的 26.3 分支缺少新版接口。工具链版本以引擎的 `tools/ci/rust-version` 为准，需要对应的 `rust-src` 和 `wasm32-unknown-unknown`。
+
+安装了 rustup 时，构建脚本会为当前进程选择引擎指定的工具链。首次准备可以执行以下命令。
+
+```sh
+rustup toolchain install "$(cat ../horizon/tools/ci/rust-version)" --profile minimal --component rust-src --target wasm32-unknown-unknown
+```
+
+从同一目录运行测试并打包。
 
 ```sh
 ./horizon/build.sh ../horizon test
@@ -327,7 +335,7 @@ slots = [0, 8, 17]
 
 研究 `soulbound_rune` 后可在古代祭坛制作灵魂绑定符文。把符文丢到一件已可拾取的物品附近，20 刻后会在距符文 1.5 格的范围内选择第一件兼容物品并显示闪电。再过 10 刻，若两者仍在，仪式消耗整堆丢出的符文并重新掉落绑定物品。被绑定的物品死亡时保留在原槽。旧 Paper 的绑定标记也适用于普通物品。
 
-已有的 Paper 灵魂绑定背包可用同一命令恢复 36 格库存。灵魂绑定背包和带既有 Soulbound 标记的其他背包会在死亡时留在原槽，保留物品规则和消失诅咒继续由原版处理。右键末影背包会打开当前玩家的原版末影箱，与实际末影箱共用同一份库存。两款背包都在魔法工作台制作。用编织背包合成灵魂绑定背包时，原所有者 UUID、编号、36 格内容和已有 Soulbound 标记随成品保留。Horizon 的 SFP1 转服数据包括背包、研究和首次发书状态。启用 MySQL 权威验证后，Horizon 可接收 Paper 已释放的档案。
+已有的 Paper 灵魂绑定背包可用同一命令恢复 36 格库存。灵魂绑定背包和带既有 Soulbound 标记的其他背包会在死亡时留在原槽，保留物品规则和消失诅咒继续由原版处理。右键末影背包会打开当前玩家的原版末影箱，与实际末影箱共用同一份库存。两款背包都在魔法工作台制作。用编织背包合成灵魂绑定背包时，原所有者 UUID、编号、36 格内容和已有 Soulbound 标记随成品保留。Horizon 的 SFP1 转服数据包括背包、研究和首次发书状态。26.4.1 的在线交接使用引擎的 transfer 服务。由 PM-Sync 管理的旧 Paper 存档可按上文导出后离线导入。
 
 在魔法工作台制作古代祭坛和底座。在祭坛同一高度，四个底座各离中心三格，其余四个分别沿对角线在 X、Z 各偏移两格。用 `/sf recipe ESSENCE_OF_AFTERLIFE` 或对应符文 ID 查询配方。把环上八件材料逐件右键放到底座上，手持配方中心的催化剂右键祭坛。环阵可旋转，须保持材料的顺时针顺序。仪式期间底座被锁定，默认每八 tick 运行一步，进度可随世界存档恢复。
 
@@ -392,7 +400,15 @@ geo-environment = "normal"
 
 三档普通及渔夫 Android 可用原配方制作和安装。渔夫用 `CATCH_FISH` 检查脚下的水，每次尝试的钓获率依档为 10%、20% 和 30%，鱼类来自当前数据包的 `minecraft:fishes` 标签，杂物和宝藏按 Paper 权重抽取。二档消耗岩浆桶、原油桶或燃料桶，空桶进入六个输出槽中可容纳的位置。三档使用铀、镎及强化铀。旧档中同类设备的脚本、燃料余量、进度和库存沿用现有恢复流程。
 
-矿工 Android 有向前、向上和向下挖掘及挖后移动两类指令，按无附魔钻石镐计算原版战利品。方块变更前会检查设备离线属主的领地权限，识别已登记的 Slimefun 方块并跳过。默认按 Paper 优化保留符合周边方块条件的圆石、石头和玄武岩发生器，管理员可用配置 `[miner-android]` 中的 `reduced-block-updates` 关闭。Bukkit 的方块形成扩展事件由 Paper 插件监听，当前 Horizon 矿工未转接该扩展。
+矿工 Android 有向前、向上和向下挖掘及挖后移动两类指令，按无附魔钻石镐计算原版战利品。方块变更前会检查设备离线属主的领地权限，识别已登记的 Slimefun 方块并跳过。默认按 Paper 优化保留符合周边方块条件的圆石、石头和玄武岩发生器，管理员可用配置 `[miner-android]` 中的 `reduced-block-updates` 关闭。按以下方式设置可开启发生器采集通知。
+
+```toml
+[miner-android]
+reduced-block-updates = true
+trigger-event-for-generators = true
+```
+
+`trigger-event-for-generators` 默认关闭。开启后，每次成功提交采集且保留发生器方块时，会通过 Horizon 的 `mod_event` 发送一次 `slimefun:android_block_form`。通知携带与该次 `slimefun:android_mine` 相同的设备、属主、目标和维度数据。它只报告已提交的结果，不能取消挖掘或替换方块。队列拒绝时不重试。关闭发生器优化、普通挖掘、领地拒绝、事件取消和库存或方块提交失败时均不发送。
 
 Horizon 附属插件可在 `mod_action_pre` 中监听 `slimefun:android_mine`。事件的 `dimension` 是维度 ID，`android` 包含设备的 `item`、`position` 和属主 UUID `owner`，`target` 包含目标的 `block` 与 `position`。返回 `Flow::Cancel` 可阻止本次挖掘及其后续移动，燃料和脚本进度已经按本条指令结算。
 
@@ -432,7 +448,7 @@ Horizon 附属插件可在 `mod_action_pre` 中监听 `slimefun:android_mine`。
 
 七档喷气靴和装甲喷气靴都在增强工作台组装，钢制推进器也用同一工作台制作。先用充电台充电，穿上后按住潜行。每两刻按 Paper 的公式沿视线水平推进，轻微抬升并清除坠落距离。单次扣 0.075 J，再按 Paper 的规则保留两位小数。松开潜行或电量不足时停止。
 
-七档电动喷气背包和装甲背包可用同一台充电台充电。穿着后按住潜行，每三刻扣 0.08 J 并向上推进，同时可用视线转向。由布和锁链制成的降落伞在潜行时减缓下落。
+七档电动喷气背包和装甲背包可用同一台充电台充电。穿着后按住潜行，每三刻扣 0.08 J 并向上推进，同时可用视线转向。由布和锁链制成的降落伞在潜行时减缓下落。换成另一型号的喷气背包或喷气靴后，松开潜行再按下即可使用新装备。旧型号的推进任务不会消耗新装备的电量。卸下降落伞会结束缓降。
 
 卷尺在增强工作台制作。潜行右键方块可在当前卷尺上保存起点，右键同维度内的另一个方块可测量三维直线距离，最多显示三位小数。转交卷尺时起点随物品保留。若卷尺带有原 Paper 起点，请在 `<Horizon 世界>/horizon-mod-data/slimefun/paper-worlds.toml` 的 `[worlds]` 表中填写 `"旧 Paper 世界 UUID" = "minecraft:overworld"` 等对应关系；也可以重新选定起点。
 
@@ -466,7 +482,7 @@ Hardened Glass 能抵抗爆炸，凋灵仍可直接拆除它。Wither-Proof Glas
 
 Enhanced Furnace I–XI、Reinforced Furnace 和 Carbonado Edged Furnace 使用原版熔炉界面和库存。各档沿用 Paper 的燃料倍率、加速间隔与指定矿石的幸运产量。普通熔炉、高炉和烟熏炉不受这些规则影响。迁移时用 `/sf storage restore-network` 恢复世界中原有熔炉的 Slimefun 标记，燃料、库存和烹饪状态保留在原版存档中。
 
-灌魔磁铁在魔法工作台制作。研究 `infused_magnet` 后，库存中携带磁铁并按住 Shift，每八刻吸取附近可拾取的物品，默认半径六格。用它和古代符文可在古代祭坛合成灌魔漏斗。漏斗把附近物品移到入口，保留原版漏斗库存、红石及货运行为。默认半径 3.5 格。`[infused-hopper]` 支持 `radius`、`silent`、`toggleable-with-redstone`，`[infused-magnet]` 支持 `pickup-radius`。
+灌魔磁铁在魔法工作台制作。研究 `infused_magnet` 后，在快捷栏或背包的普通储物格携带磁铁并按住 Shift，每八刻吸取附近可拾取的物品，默认半径六格。移到副手、装备槽或丢弃后停止吸取。用它和古代符文可在古代祭坛合成灌魔漏斗。漏斗把附近物品移到入口，保留原版漏斗库存、红石及货运行为。默认半径 3.5 格。`[infused-hopper]` 支持 `radius`、`silent`、`toggleable-with-redstone`，`[infused-magnet]` 支持 `pickup-radius`。
 
 全息投影器放置后显示可编辑文字。只有放置者能打开编辑器，在聊天中输入原 Minecraft 颜色代码，或用时钟按每次 0.1 格调整高度。迁移 Paper 投影器时可用 `/sf storage restore-network`，沿用所有者 UUID、文字和偏移，并接管原位置的投影实体。
 
@@ -496,14 +512,26 @@ lore = ["&4你没有权限使用此物品"]
 
 未配置或值为 `none` 的物品无需命名权限。权限名按 Bukkit 的规则转小写，同一节点可以被多个物品引用。内置策略保留 Slimefun 已声明的公开节点，其他节点按 Bukkit 未注册权限的 OP 默认处理。服务器也可通过 `server.toml` 的 `[permissions]` 选择自定义策略。Horizon 当前要求每个有类型的节点只注册一次，来自其他模组的同名注册会使启动报告重复。权限检查先于研究，拒绝使用时按当前玩家的指南语言发出提示。禁用的原版回退物品继续使用原版规则。
 
-已接入手持物品交互、受支持的放置物品和设备、部分手动合成输出，以及生存指南分类和配方材料。分类拒绝图标使用权限配置的描述。搜索保留原版搜索行为。部分被动装备、战斗、自动加工，以及使用基础宿主的酿造台、原版配方结果和库存移动等路径仍待接入。
+已接入手持物品交互、受支持的放置物品和设备、部分手动合成输出，以及生存指南分类和配方材料。分类拒绝图标使用权限配置的描述。搜索保留原版搜索行为。部分自动加工、酿造台、原版配方结果和库存移动路径仍待逐项核对。
+
+### 装备与战斗权限
+
+`dev.34` 把物品权限、世界开关和研究条件应用到了下列场景。修改物品权限或世界配置后请重启服务器。运行中由权限服务授予或撤销的节点会在后续检查时生效。
+
+| 场景 | 检查时机与行为 |
+| --- | --- |
+| 喷气背包、喷气靴、降落伞、灌魔磁铁、蜂翼 | 启动时检查资格，执行期间重新核对装备和资格。权限失效后停止效果，不重复发提示。 |
+| 农夫鞋、末影靴、黏液靴、黏液钢靴、蜜蜂靴、震地靴和鞘翅保护帽 | 登录、跨维度和每个玩家刻刷新权限。事件按实际穿戴和研究决定是否防踩踏、免伤或触发震地。相同节点只查询一次。 |
+| 普通与末影护身符 | 两者都检查普通版的节点。例如，`ANVIL_TALISMAN` 同时控制背包中的普通版和末影箱中的末影版。权限不足时不发激活事件、不消耗护身符。 |
+| 冰弓、爆炸弓、吸血之刃、斩首之剑和铁傀儡电路板掉落 | 发射时分别核对两手的弓，命中时按箭矢的原始武器结算。吸血和特殊掉落在结算前检查。 |
+| 冷藏器与食物 | 冷藏器在排队和取饮料前各查一次。手持消耗品在开始使用时检查，结束时复查 Slimefun 附加效果。结束回调无法撤回原版已完成的进食。 |
 
 
 `--item-config` 还保留两档工业矿机各自的远古残骸与深层矿开关，以及已移植机器和道具的行为设置。矿工 Android 的圆石等方块生成器优化、碎矿机的矿物翻倍、冶炼炉熄火概率、坩埚的下界用水、淘金掉落权重和放置器的材料名单均按原值导出。
 
 给同一命令添加 `--server-config <Paper 的 config.yml>` 会另写 `settings-server.toml`。片段包含服务器语言、指南、研究显示、网络与设备更新、护甲和辐射等设置。普通和彩虹护甲周期从 Paper 的秒数换算为 Horizon 的 tick。太阳能头盔继续使用 Paper 的原 tick 数。合并时把顶层键放在首个表头之前，并把分属不同片段的同名表合并成一张表，例如 `[solar-helmet]` 下的充电量和更新周期。
 
-工具保留原始 YAML 和已运行服务端的配置。Paper 的备份与更新开关、`burn-players-when-radioactive`、`URID.info-delay`、PM-Sync 服务标识及 Bukkit 扩展的设置保留在原档。矿工 Android 的 Bukkit 生成器事件开关也保留在原档。多功能工具可迁移六种已有的内置动作，其他动作会在转换时报告。原导入目录有差异时，使用新目录生成片段后再合并。
+工具保留原始 YAML 和已运行服务端的配置。Paper 的备份与更新开关、`burn-players-when-radioactive`、`URID.info-delay`、PM-Sync 服务标识及 Bukkit 扩展的设置保留在原档。矿工 Android 的 `reduced-block-updates` 和 `trigger-event-for-generators` 两个开关会分别导出到 `[miner-android]`。多功能工具可迁移六种已有的内置动作，其他动作会在转换时报告。原导入目录有差异时，使用新目录生成片段后再合并。
 
 迁移会带入物品的附魔和去附魔许可、三档冷冻机的冰块比例、三档电动淘金机的输出限制、四级太阳能发电机在其他维度的开关、产物收集器的半径，以及装订机和自动附魔机、去附魔机的专属配置。附魔机忽略的物品说明逐行保留，包含原有顺序、中文和颜色代码。
 

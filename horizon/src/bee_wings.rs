@@ -4,7 +4,11 @@ use std::{collections::HashMap, sync::Mutex};
 
 use mod_api::{ActiveEffect, Heightmap, LevelRef, LivingRef, PlayerRef, ServerHost, Text};
 
-use crate::{armor_forge::BEE_ARMOR, items, research};
+use crate::{
+    armor_forge::{BEE_ARMOR, BEE_WINGS},
+    guide::Guide,
+    item_permissions::ItemPermissions,
+};
 
 #[derive(Default)]
 pub(crate) struct BeeWings(Mutex<HashMap<u128, Glide>>);
@@ -15,16 +19,21 @@ struct Glide {
 }
 
 impl BeeWings {
-    pub(crate) fn start(&self, host: &dyn ServerHost, uuid: u128) {
+    fn equipped(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+        mod_api::ItemPlace::PlayerSlot {
+            player: player.uuid(),
+            slot: 102,
+        }
+        .stack(host)
+        .is_some_and(|stack| BEE_WINGS.matches(host, &stack))
+    }
+
+    pub(crate) fn start(&self, host: &mut dyn ServerHost, uuid: u128, guide: &Guide) {
+        self.stop(uuid);
         let Some(player) = host.player(uuid) else {
             return;
         };
-        let wearing_wings = player.inventory_slots(host).is_some_and(|slots| {
-            slots.iter().any(|(slot, stack)| {
-                *slot == 38 && items::item_id(stack).as_deref() == Some("BEE_WINGS")
-            })
-        });
-        if !wearing_wings || !research::can_use(host, player, &BEE_ARMOR) {
+        if !Self::equipped(host, player) || guide.refuses_activation(host, player, BEE_WINGS.id()) {
             return;
         }
         if let Some((level, [_, y, _])) = player.level(host).zip(player.entity().position(host))
@@ -48,7 +57,12 @@ impl BeeWings {
         self.0.lock().unwrap().clear();
     }
 
-    pub(crate) fn tick(&self, host: &mut dyn ServerHost, level: LevelRef) {
+    pub(crate) fn tick(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        permissions: &ItemPermissions,
+    ) {
         let mut flying = self.0.lock().unwrap();
         if flying.is_empty() {
             return;
@@ -70,6 +84,8 @@ impl BeeWings {
             if living.is_gliding(host) != Some(true)
                 || living.health(host).is_none_or(|health| health <= 0.0)
                 || living.potion_affected(host, effect)
+                || !Self::equipped(host, player)
+                || !permissions.allows_passive(host, player, BEE_WINGS.id(), &BEE_ARMOR)
             {
                 return false;
             }

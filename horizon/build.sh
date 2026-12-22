@@ -34,6 +34,17 @@ else
     stage_dir="$game_dir/target"
 fi
 
+# cargo-horizon-mod also launches rustc and cargo. Use the engine's pinned
+# toolchain for the entire process tree, including Homebrew rustup installs
+# that have no cargo or rustc shims on PATH.
+version_file="$game_dir/tools/ci/rust-version"
+if [[ -s "$version_file" ]] && command -v rustup >/dev/null 2>&1; then
+    RUSTUP_TOOLCHAIN=$(<"$version_file")
+    export RUSTUP_TOOLCHAIN
+    rust_sysroot=$(rustup run "$RUSTUP_TOOLCHAIN" rustc --print sysroot)
+    export PATH="$rust_sysroot/bin:$PATH"
+fi
+
 mkdir -p "$stage_dir"
 work=$(mktemp -d "$stage_dir/slimefun-mod.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT

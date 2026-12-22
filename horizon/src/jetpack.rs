@@ -13,7 +13,7 @@ use crate::{
     network_recipes::{LARGE_CAPACITOR, MEDIUM_CAPACITOR, POWER_CRYSTAL},
     random::Rolls,
     recipes::{CraftingRecipe, Research, Stack},
-    sneak_equipment::{Drive, charged_thrust, research_for},
+    sneak_equipment::{Drive, charged_thrust},
 };
 
 item!(
@@ -401,23 +401,28 @@ pub(crate) enum Flight {
 impl Drive for Flight {
     const PERIOD: u32 = PERIOD;
 
-    fn begin(host: &mut dyn ServerHost, player: PlayerRef) -> Option<Self> {
+    fn equipped(host: &mut dyn ServerHost, player: PlayerRef) -> Option<Self> {
         let stack = chest(player).stack(host)?;
         if let Some(spec) = pack(host, &stack) {
-            return research_for(host, player, spec.research).then_some(Self::Jetpack(spec));
+            return Some(Self::Jetpack(spec));
         }
-        if PARACHUTE.matches(host, &stack) && research_for(host, player, &PARACHUTES) {
-            return Some(Self::Parachute);
+        PARACHUTE.matches(host, &stack).then_some(Self::Parachute)
+    }
+
+    fn requirement(self) -> (Kind, &'static Research) {
+        match self {
+            Self::Jetpack(spec) => (spec.item, spec.research),
+            Self::Parachute => (PARACHUTE, &PARACHUTES),
         }
-        None
     }
 
     fn pulse(self, host: &mut dyn ServerHost, player: PlayerRef, _: &Rolls) -> bool {
         let entity = player.entity();
         match self {
             Flight::Parachute => {
-                // Paper checks the parachute when beginning the crouch only.
-                if !entity.set_velocity(host, [0.0, -0.1, 0.0]) {
+                if !matches!(Self::equipped(host, player), Some(Self::Parachute))
+                    || !entity.set_velocity(host, [0.0, -0.1, 0.0])
+                {
                     return false;
                 }
                 let _ = entity.reset_fall_distance(host);
@@ -428,7 +433,7 @@ impl Drive for Flight {
                 let Some(stack) = chest.stack(host) else {
                     return true;
                 };
-                if pack(host, &stack).is_none() {
+                if !spec.item.matches(host, &stack) {
                     return false;
                 }
                 charged_thrust(

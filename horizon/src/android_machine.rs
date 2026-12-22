@@ -660,7 +660,7 @@ pub(crate) fn tick(
     pos: Position,
     item: &str,
     rolls: &Rolls,
-    reduced_block_updates: bool,
+    generators: android_mining::GeneratorMode,
     butchers: &Butchers,
 ) -> Option<Movement> {
     let mode = android_program::mode(item)?;
@@ -703,8 +703,7 @@ pub(crate) fn tick(
                 _ => facing.offset(),
             };
             let target = offset(pos, direction)?;
-            let outcome =
-                android_mining::dig(host, level, pos, target, item, owner, reduced_block_updates);
+            let outcome = android_mining::dig(host, level, pos, target, item, owner, generators);
             if outcome == Flow::Continue
                 && matches!(
                     instruction,
@@ -1066,6 +1065,8 @@ mod tests {
         target: BlockState,
         allowed: bool,
         veto: bool,
+        generator: bool,
+        change_during_harvest: bool,
         farm: Option<FarmFixture>,
         trace: RefCell<Vec<&'static str>>,
     }
@@ -1170,6 +1171,10 @@ mod tests {
                 "minecraft:air".into()
             } else if block == block_key(1) {
                 "minecraft:stone".into()
+            } else if block == block_key(4) {
+                "minecraft:lava".into()
+            } else if block == block_key(5) {
+                "minecraft:water".into()
             } else if block == block_key(2) {
                 "minecraft:wheat".into()
             } else {
@@ -1199,7 +1204,23 @@ mod tests {
         }
 
         fn level_block_state(&self, level: LevelRef, pos: Position) -> Option<BlockState> {
-            (self.level_in_place(level) && pos == self.target_at).then_some(self.target)
+            if !self.level_in_place(level) {
+                return None;
+            }
+            if self.generator {
+                let neighbor = match pos {
+                    [0, 65, -1] => Some(4),
+                    [1, 64, -1] => Some(5),
+                    _ => None,
+                };
+                if let Some(block) = neighbor {
+                    return Some(BlockStateRecord::new(block_key(block), 0).into());
+                }
+            }
+            if self.change_during_harvest && self.game.transaction_current().is_some() {
+                return None;
+            }
+            (pos == self.target_at).then_some(self.target)
         }
 
         fn level_allow_device_breaking(&self, _: LevelRef, owner: u128, pos: Position) -> bool {
@@ -1268,6 +1289,20 @@ mod tests {
             Ok(true)
         }
 
+        fn level_play_sound(
+            &mut self,
+            _: LevelRef,
+            sound: &str,
+            _: [f64; 3],
+            _: mod_api::SoundSource,
+            _: f32,
+            _: f32,
+        ) -> bool {
+            assert_eq!(sound, "minecraft:block.fire.extinguish");
+            self.trace.get_mut().push("regenerate");
+            true
+        }
+
         fn level_block_break_effect(
             &mut self,
             _: LevelRef,
@@ -1320,26 +1355,166 @@ mod tests {
             }
         }
 
+        fn publish_mod_event(&mut self, topic: &str, payload: &str) -> bool {
+            assert_eq!(topic, "slimefun:android_block_form");
+            assert_eq!(
+                serde_json::from_str::<Value>(payload).unwrap(),
+                mine_context()
+            );
+            assert!(self.game.transaction_current().is_none());
+            let level = self.game.level.level();
+            let state = data(self, level, MINER_POS).unwrap();
+            assert_eq!(slot(self, &state, 0).unwrap().count(), 1);
+            self.trace.get_mut().push("form");
+            false // A full notification queue must not undo or duplicate the mining result.
+        }
+
         fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
             self.trace.get_mut().push("event");
             assert_eq!(topic, "slimefun:android_mine");
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(payload).unwrap(),
-                serde_json::json!({
-                    "dimension": "minecraft:overworld",
-                    "android": {
-                        "item": MINER,
-                        "position": MINER_POS,
-                        "owner": "00000000-0000-0000-0000-000000000001",
-                    },
-                    "target": {"block": "minecraft:stone", "position": MINING_TARGET},
-                }),
+                serde_json::from_str::<Value>(payload).unwrap(),
+                mine_context()
             );
             let level = self.game.level.level();
             let state = data(self, level, MINER_POS).unwrap();
             assert_eq!((state.index, state.fuel), (1, 2.0));
             assert!(slot(self, &state, 0).is_none());
             self.veto
+        }
+    }
+
+    fn mine_context() -> Value {
+        json!({
+            "dimension": "minecraft:overworld",
+            "android": {
+                "item": MINER,
+                "position": MINER_POS,
+                "owner": "00000000-0000-0000-0000-000000000001",
+            },
+            "target": {"block": "minecraft:stone", "position": MINING_TARGET},
+        })
+    }
+
+    fn miner(instruction: &str, stone: bool, allowed: bool, veto: bool) -> AndroidHost {
+        let mut game = FakeHost::new();
+        game.registries
+            .resolve_items(
+                ["minecraft:diamond_pickaxe", "minecraft:cobblestone"]
+                    .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        game.level.block_entity(MINER_POS);
+        let mut host = AndroidHost {
+            game,
+            target_at: MINING_TARGET,
+            target: BlockStateRecord::new(block_key(u32::from(stone)), 0).into(),
+            allowed,
+            veto,
+            generator: false,
+            change_during_harvest: false,
+            farm: None,
+            trace: RefCell::new(Vec::new()),
+        };
+        let mut state = Machine::new(1, Facing::North);
+        state.paused = false;
+        state.fuel = 3.0;
+        state.script = Script::parse(&format!("START-{instruction}-REPEAT")).unwrap();
+        assert!(save(&mut host, MINER_POS, state));
+        host
+    }
+
+    #[test]
+    fn generator_notice_requires_a_permitted_committed_harvest_at_a_real_generator() {
+        use android_mining::GeneratorMode::{Break, Keep, KeepAndNotify};
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (mode, generator, allowed, veto, changed, expected) in [
+            (
+                KeepAndNotify,
+                true,
+                true,
+                false,
+                false,
+                &["drops", "protection", "event", "form", "regenerate"][..],
+            ),
+            (
+                Keep,
+                true,
+                true,
+                false,
+                false,
+                &["drops", "protection", "event", "regenerate"][..],
+            ),
+            (
+                Break,
+                true,
+                true,
+                false,
+                false,
+                &["drops", "protection", "event", "break"][..],
+            ),
+            (
+                KeepAndNotify,
+                false,
+                true,
+                false,
+                false,
+                &["drops", "protection", "event", "break"][..],
+            ),
+            (
+                KeepAndNotify,
+                true,
+                false,
+                false,
+                false,
+                &["drops", "protection"][..],
+            ),
+            (
+                KeepAndNotify,
+                true,
+                true,
+                true,
+                false,
+                &["drops", "protection", "event"][..],
+            ),
+            (
+                KeepAndNotify,
+                true,
+                true,
+                false,
+                true,
+                &["drops", "protection", "event"][..],
+            ),
+        ] {
+            let mut host = miner("DIG_FORWARD", true, allowed, veto);
+            host.generator = generator;
+            host.change_during_harvest = changed;
+            let level = host.game.level.level();
+            assert!(
+                tick(
+                    &mut host,
+                    level,
+                    MINER_POS,
+                    MINER,
+                    &Rolls::default(),
+                    mode,
+                    &Butchers::default()
+                )
+                .is_none()
+            );
+            assert_eq!(&*host.trace.borrow(), expected);
+            let state = data(&mut host, level, MINER_POS).unwrap();
+            let harvested = allowed && !veto && !changed;
+            assert_eq!(
+                slot(&host, &state, 0).map(|stack| stack.count()),
+                harvested.then_some(1)
+            );
+            assert_eq!(
+                host.target.block(),
+                block_key(u32::from(!expected.contains(&"break")))
+            );
+            assert_eq!((state.index, state.fuel), (1, 2.0));
         }
     }
 
@@ -1397,37 +1572,15 @@ mod tests {
                 &["drops"][..],
             ),
         ] {
-            let mut game = FakeHost::new();
-            game.registries
-                .resolve_items(
-                    ["minecraft:diamond_pickaxe", "minecraft:cobblestone"]
-                        .map(|id| Identifier::parse(id).unwrap()),
-                )
-                .unwrap();
-            game.level.block_entity(MINER_POS);
-            let level = game.level.level();
-            let mut host = AndroidHost {
-                game,
-                target_at: MINING_TARGET,
-                target: BlockStateRecord::new(block_key(u32::from(stone)), 0).into(),
-                allowed,
-                veto,
-                farm: None,
-                trace: RefCell::new(Vec::new()),
-            };
-            let mut state = Machine::new(1, Facing::North);
-            state.paused = false;
-            state.fuel = 3.0;
-            state.script = Script::parse(&format!("START-{instruction}-REPEAT")).unwrap();
-            assert!(save(&mut host, MINER_POS, state));
-
+            let mut host = miner(instruction, stone, allowed, veto);
+            let level = host.game.level.level();
             let movement = tick(
                 &mut host,
                 level,
                 MINER_POS,
                 MINER,
                 &Rolls::default(),
-                false,
+                android_mining::GeneratorMode::Break,
                 &Butchers::default(),
             );
             assert_eq!(
@@ -1478,6 +1631,8 @@ mod tests {
             target: BlockStateRecord::new(block_key(block), age).into(),
             allowed: true,
             veto: false,
+            generator: false,
+            change_during_harvest: false,
             farm: Some(FarmFixture {
                 reply,
                 observed: Vec::new(),
@@ -1502,7 +1657,7 @@ mod tests {
                 MINER_POS,
                 android,
                 &Rolls::default(),
-                false,
+                android_mining::GeneratorMode::Break,
                 &Butchers::default(),
             )
             .is_none()

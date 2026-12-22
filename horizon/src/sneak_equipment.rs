@@ -4,34 +4,17 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
     EntityRef, HostTransaction, ItemPlace, ItemResource, ItemStack, LevelRef, LivingRef, PlayerRef,
-    ScheduledTaskEvent, ServerHost, SoundSource, TaskId, Text,
+    ScheduledTaskEvent, ServerHost, SoundSource, TaskId,
 };
 
-use crate::{factory::charging_bench, random::Rolls, recipes::Research, research};
+use crate::{factory::charging_bench, guide::Guide, items::Kind, random::Rolls, recipes::Research};
 
 pub(crate) trait Drive: Copy {
     const PERIOD: u32;
 
-    fn begin(host: &mut dyn ServerHost, player: PlayerRef) -> Option<Self>;
+    fn equipped(host: &mut dyn ServerHost, player: PlayerRef) -> Option<Self>;
+    fn requirement(self) -> (Kind, &'static Research);
     fn pulse(self, host: &mut dyn ServerHost, player: PlayerRef, rolls: &Rolls) -> bool;
-}
-
-pub(crate) fn research_for(
-    host: &mut dyn ServerHost,
-    player: PlayerRef,
-    required: &Research,
-) -> bool {
-    if research::can_use(host, player, required) {
-        return true;
-    }
-    let _ = player.tell(
-        host,
-        Text::literal(format!(
-            "Unlock {} with /sf research {}.",
-            required.name, required.id
-        )),
-    );
-    false
 }
 
 #[derive(Clone, Copy)]
@@ -55,7 +38,13 @@ impl<D> Default for Task<D> {
 }
 
 impl<D: Drive> Task<D> {
-    pub(crate) fn toggle(&self, host: &mut dyn ServerHost, player: PlayerRef, sneaking: bool) {
+    pub(crate) fn toggle(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        sneaking: bool,
+        guide: &Guide,
+    ) {
         let uuid = player.uuid();
         if !sneaking {
             self.forget(host, uuid);
@@ -64,7 +53,10 @@ impl<D: Drive> Task<D> {
         if self.crouched.lock().unwrap().contains_key(&uuid) {
             return;
         }
-        let active = D::begin(host, player).and_then(|drive| {
+        let active = D::equipped(host, player).and_then(|drive| {
+            if guide.refuses_activation(host, player, drive.requirement().0.id()) {
+                return None;
+            }
             let task = host.schedule_task(0, 0).ok()?;
             Some(Active {
                 player,
@@ -75,12 +67,18 @@ impl<D: Drive> Task<D> {
         self.crouched.lock().unwrap().insert(uuid, active);
     }
 
-    pub(crate) fn tick(&self, host: &mut dyn ServerHost, player: PlayerRef, rolls: &Rolls) {
+    pub(crate) fn tick(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        rolls: &Rolls,
+        guide: &Guide,
+    ) {
         let Some(sneaking) = player.is_secondary_use_active(host) else {
             return;
         };
         // Integrated players do not send the guest-only PlayerToggleSneak packet.
-        self.toggle(host, player, sneaking);
+        self.toggle(host, player, sneaking, guide);
         if !sneaking {
             return;
         }
@@ -98,7 +96,13 @@ impl<D: Drive> Task<D> {
         };
         let living = LivingRef::new(player.entity());
         let alive = living.health(host).is_some_and(|health| health > 0.0);
-        let next = if alive && active.drive.pulse(host, player, rolls) {
+        let (kind, research) = active.drive.requirement();
+        let next = if alive
+            && guide
+                .item_permissions
+                .allows_passive(host, player, kind.id(), research)
+            && active.drive.pulse(host, player, rolls)
+        {
             host.schedule_task(D::PERIOD, 0).ok().map(|task| Active {
                 task: Some(task),
                 ..active
@@ -178,4 +182,62 @@ pub(crate) fn charged_thrust(
     }
     let _ = entity.reset_fall_distance(host);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        jet_boots::{DURALUMIN_JETBOOTS, JetBoots, SOLDER_JETBOOTS},
+        jetpack::{DURALUMIN_JETPACK, Flight, PARACHUTE, SOLDER_JETPACK},
+    };
+    use mod_api::{Identifier, prelude::PlayersHost, testing::FakeHost};
+
+    #[test]
+    fn swapping_models_mid_crouch_cannot_reuse_thrust_or_drain_the_new_item() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                ["minecraft:leather_chestplate", "minecraft:leather_boots"]
+                    .map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let original = DURALUMIN_JETPACK.stack(&host, 1).unwrap();
+        let boots = DURALUMIN_JETBOOTS.stack(&host, 1).unwrap();
+        host.join(11, 1)
+            .slots
+            .extend([(102, original), (100, boots)]);
+        let player = host.player(11).unwrap();
+        let flight = Flight::equipped(&mut host, player).unwrap();
+        let jets = JetBoots::equipped(&mut host, player).unwrap();
+        assert_eq!(flight.requirement().0, DURALUMIN_JETPACK);
+        assert_eq!(jets.requirement().0, DURALUMIN_JETBOOTS);
+        let charged = |kind: Kind| {
+            charging_bench::fully_charge(&host, &kind.stack(&host, 1).unwrap()).unwrap()
+        };
+        let pack = charged(SOLDER_JETPACK);
+        let boots = charged(SOLDER_JETBOOTS);
+        host.players
+            .get_mut(11)
+            .unwrap()
+            .slots
+            .extend([(102, pack.clone()), (100, boots.clone())]);
+        let rolls = Rolls::default();
+        assert!(!flight.pulse(&mut host, player, &rolls));
+        assert!(!jets.pulse(&mut host, player, &rolls));
+        assert_eq!(host.players.get(11).unwrap().slots[&102], pack);
+        assert_eq!(host.players.get(11).unwrap().slots[&100], boots);
+        let parachute = PARACHUTE.stack(&host, 1).unwrap();
+        host.players
+            .get_mut(11)
+            .unwrap()
+            .slots
+            .insert(102, parachute);
+        let descent = Flight::equipped(&mut host, player).unwrap();
+        assert_eq!(descent.requirement().0, PARACHUTE);
+        host.players.get_mut(11).unwrap().slots.remove(&102);
+        assert!(!descent.pulse(&mut host, player, &rolls));
+    }
 }
