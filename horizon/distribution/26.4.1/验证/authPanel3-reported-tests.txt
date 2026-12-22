@@ -1,0 +1,12 @@
+panel::plugins::tests::cards_expose_labels_and_restrict_actions_to_the_owning_command
+panel::plugins::tests::panel_actions_require_a_session_and_a_currently_loaded_package
+panel::tests::a_login_code_lasts_ten_minutes_and_failures_count_for_one
+panel::tests::a_request_with_only_the_cookie_is_refused
+panel::tests::a_session_ends_seven_days_after_sign_in_however_much_it_is_used
+panel::tests::a_session_unused_for_twelve_hours_ends
+panel::tests::hosts
+panel::tests::login_links_name_an_address_a_browser_can_open
+panel::tests::public_panel_key_issues_an_https_session_with_origin_checks
+panel::tests::public_sessions_expire_even_during_continuous_use
+panel::tests::sign_in_with_a_link
+panel::tests::using_a_session_restarts_its_idle_time

@@ -1,0 +1,2 @@
+['test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 296 filtered out; finished in 0.03s']
+PASS verified loopback TLS, rejected invalid origins and wrong key, private cookie attributes, status, offline plugin view, logout, session revocation and one-use private URL

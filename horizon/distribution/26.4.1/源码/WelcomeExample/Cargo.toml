@@ -1,0 +1,19 @@
+[package]
+name = "horizon-welcome-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[package.metadata.horizon]
+sdk = "91525262771ecc3080507ea7a64e43140c028d69"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/crates/horizon-mod-api" }
+
+[dev-dependencies]
+horizon-mod-api = { path = ".horizon/sdk/crates/horizon-mod-api", features = ["testing"] }
+
+[workspace]

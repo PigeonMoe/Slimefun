@@ -1,0 +1,4 @@
+piglins::tests::better_helmet_replaces_worse_one
+piglins::tests::binding_curse_keeps_the_worn_piece
+piglins::tests::preferred_weapon_comparison_by_damage
+piglins::tests::wanted_beats_comparison

@@ -1,0 +1,1 @@
+{"checks": ["private", "insecure mode", "missing host", "private with auth", "non-local auth", "forwarding refused", "insecure login mode", "transfer refused", "plain HTTP", "missing panel key", "symlink refused", "HTTPS with auth", "public listener refused", "incomplete 26.3", "incomplete 26.4.1"], "passed": 15, "read_only": true, "game_started": false}

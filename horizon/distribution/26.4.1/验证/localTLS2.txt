@@ -1,0 +1,1 @@
+PASS verified loopback TLS, rejected invalid origins and wrong key, private cookie attributes, status, offline plugin view, logout, session revocation and one-use private URL

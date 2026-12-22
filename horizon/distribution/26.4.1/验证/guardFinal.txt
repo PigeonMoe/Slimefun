@@ -1,0 +1,8 @@
+Config drift rejected
+Config CRLF rejected
+Wrong SDK client rejected
+Wrong SDK server rejected
+Unadapted checkout rejected
+Slimefun test rejects unadapted checkout
+Slimefun build rejects unadapted checkout
+Checks passed.

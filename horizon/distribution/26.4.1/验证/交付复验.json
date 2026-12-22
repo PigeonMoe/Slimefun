@@ -1,0 +1,52 @@
+{
+  "time": "2026-12-22T01:14:14+08:00",
+  "commits": {
+    "Horizon": "91525262771ecc3080507ea7a64e43140c028d69",
+    "Slimefun": "319ce1b0d4b0721b171585243a4eebf0a757f4ae",
+    "PurtmarsArea": "843b6b70adb9e882eca2eb37570125058fd1c46b",
+    "PigeonAuth": "24817987be5857a6d3bb92a15283224b7a9965e9"
+  },
+  "target": "aarch64-apple-darwin",
+  "cleaned_generated_paths": 22,
+  "cleaned_local_build_and_test_files_kib": 20748424,
+  "build_and_test_gib": 19.79,
+  "air_scratch_mib": 241.2,
+  "installed_server_manifest_matches": true,
+  "unpacked_archive_tests_after_cache_removal": true,
+  "checks": [
+    "Slimefun standalone",
+    "Slimefun primary",
+    "disable",
+    "reject missing standard library",
+    "reject digest mismatch",
+    "restore",
+    "example with Slimefun",
+    "native overlay",
+    "PigeonAuth temporary accounts and SQLite",
+    "preflight configuration",
+    "resource tool files"
+  ],
+  "server_sdk_round_trip": true,
+  "pre_existing_services_unchanged": true,
+  "validated_document_links": 23,
+  "original_dirty_source_writes": false,
+  "operational_readiness_on_air": {
+    "release_server_sha256": "d74bfc836012dafa8231654e5b6406157b0dfcfa09033f597c4e9169b4a70a70",
+    "preflight": {
+      "engine_file": true,
+      "panel_enabled": true,
+      "panel_https_proxy": false,
+      "pigeonauth_configured": false,
+      "prepared_minecraft": null,
+      "required_minecraft": "26.4.1",
+      "resources_ready": false,
+      "server_config": true,
+      "transfer_enabled": false
+    },
+    "prepared_separately": false,
+    "archive_staging_removed": true,
+    "server_plugins": [
+      "slimefun.hmod"
+    ]
+  }
+}

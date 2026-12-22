@@ -1,0 +1,80 @@
+{
+  "commits": {
+    "Horizon": "91525262771ecc3080507ea7a64e43140c028d69",
+    "Slimefun": "319ce1b0d4b0721b171585243a4eebf0a757f4ae",
+    "PurtmarsArea": "843b6b70adb9e882eca2eb37570125058fd1c46b",
+    "PigeonAuth": "24817987be5857a6d3bb92a15283224b7a9965e9"
+  },
+  "headless_engine_unit_tests": {
+    "client_lib": {
+      "passed": 1635,
+      "deferred_daily": 0
+    },
+    "client": {
+      "passed": 668,
+      "deferred_daily": 169
+    },
+    "client_render": {
+      "passed": 23,
+      "deferred_daily": 1
+    },
+    "gameplay": {
+      "passed": 4,
+      "deferred_daily": 0
+    }
+  },
+  "welcome_example_unit_tests": 2,
+  "command_authorization_and_limits": 4,
+  "air_panel_library_tests": 12,
+  "air_tls_on_loopback": true,
+  "login_fixtures_included": [
+    "lan::pigeon_auth::tests::an_unavailable_premium_observation_retries_once_at_a_time_after_world_load",
+    "lan::pigeon_auth::tests::malformed_or_substituted_registration_id_is_not_accepted",
+    "lan::pigeon_auth::tests::offline_player_stays_out_of_the_world_until_register_then_login",
+    "lan::pigeon_auth::tests::premium_setup_accepts_immediate_format_corrections_and_reports_the_cooldown",
+    "lan::pigeon_auth::tests::sidecar_version_uses_keyed_status_with_an_empty_fallback_for_older_sidecars",
+    "lan::pigeon_auth::tests::timeout_and_denial_never_release_the_existing_players_slot",
+    "lan::pigeon_auth::tests::verified_players_receive_a_dismissible_password_dialog_in_play"
+  ],
+  "server_libraries_passed": 1596,
+  "server_libraries_ignored": 87,
+  "panel_tests_including_daily": 12,
+  "browser": "PASS headless Chromium: HTTPS login, secure cookie, reload, logout, private session and spent link",
+  "preflight": {
+    "checks": [
+      "private",
+      "insecure mode",
+      "missing host",
+      "private with auth",
+      "non-local auth",
+      "forwarding refused",
+      "insecure login mode",
+      "transfer refused",
+      "plain HTTP",
+      "missing panel key",
+      "symlink refused",
+      "HTTPS with auth",
+      "public listener refused",
+      "incomplete 26.3",
+      "incomplete 26.4.1"
+    ],
+    "passed": 15,
+    "read_only": true,
+    "game_started": false
+  },
+  "pigeonauth_tests": 16,
+  "pigeonauth_sqlite_restart_test": true,
+  "slimefun": 606,
+  "purtmarsarea": 77,
+  "storage": 25,
+  "bundling": 6,
+  "real_wasm_probe": true,
+  "client_started": false,
+  "game_server_started": false,
+  "live_mojang_session": false,
+  "public_proxy_tested": false,
+  "live_world_tested": false,
+  "production_switched": false,
+  "external_sql_sync": false,
+  "published": false
+}

@@ -1,0 +1,7 @@
+Public tree check passed.
+Layer check passed: 94 crates, 19 exceptions left to move (docs/layers.md).
+7532 rows in 1097 files of tools/ci/ignored-tests/
+7342 daily rows, 7340 #[ignore = "daily"] functions, 7542 ignored tests; 0 problems
+API boundary: 0 finding(s); negative control passed
+0 unignored tests boot the game (16 fixtures in tools/ci/game-boot-fixtures.txt)
+587 changed Rust sources, 0 unguarded process test warnings

@@ -1,0 +1,3 @@
+Verified server plugin purtmarsarea 2.1.1-horizon.31
+Verified server plugin slimefun 0.1.0-dev.33
+Verified server plugin slimefun 0.1.0-dev.33

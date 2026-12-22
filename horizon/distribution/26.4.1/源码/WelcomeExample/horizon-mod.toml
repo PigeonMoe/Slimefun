@@ -1,0 +1,9 @@
+id = "welcome_example"
+name = "登录提示示例"
+version = "0.1.0"
+description = "只向刚刚进入服务器的玩家显示一条快捷栏提示。"
+authors = ["PigeonMoe"]
+api = "0.2"
+side = "server"
+# 26.4.1 的打包工具在生成 [wasm] 段前要求此基础声明。
+capabilities = ["registries"]

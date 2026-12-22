@@ -1,0 +1,88 @@
+{
+  "horizon": "91525262771ecc3080507ea7a64e43140c028d69",
+  "plugins": [
+    {
+      "id": "slimefun",
+      "version": "0.1.0-dev.33",
+      "entries": 168
+    },
+    {
+      "id": "purtmarsarea",
+      "version": "2.1.1-horizon.31",
+      "entries": 21
+    }
+  ],
+  "checked_files": 494,
+  "optional_files": 30,
+  "verified_arm64_programs_and_libraries": {
+    "horizon-engine": [
+      "libhorizon_mod_host.dylib",
+      "libmod_points.dylib",
+      "libhorizon_mod_wasm.dylib",
+      "libmod_api.dylib",
+      "libmod_vocab.dylib",
+      "libhorizon_mod_runtime.dylib",
+      "libhorizon_core.dylib",
+      "libhorizon_simd.dylib",
+      "libstd-c8df3f17af30326b.dylib"
+    ],
+    "horizon-server": [],
+    "horizon-prepare": [],
+    "pigeon-auth": [],
+    "libhorizon_core.dylib": [
+      "libhorizon_simd.dylib",
+      "libstd-c8df3f17af30326b.dylib"
+    ],
+    "libhorizon_mod_host.dylib": [
+      "libmod_points.dylib",
+      "libhorizon_mod_wasm.dylib",
+      "libmod_api.dylib",
+      "libmod_vocab.dylib",
+      "libhorizon_mod_runtime.dylib",
+      "libhorizon_core.dylib",
+      "libhorizon_simd.dylib",
+      "libstd-c8df3f17af30326b.dylib"
+    ],
+    "libhorizon_mod_runtime.dylib": [
+      "libhorizon_core.dylib",
+      "libhorizon_simd.dylib",
+      "libstd-c8df3f17af30326b.dylib"
+    ],
+    "libhorizon_mod_wasm.dylib": [
+      "libmod_api.dylib",
+      "libmod_vocab.dylib",
+      "libhorizon_mod_runtime.dylib",
+      "libhorizon_core.dylib",
+      "libhorizon_simd.dylib",
+      "libstd-c8df3f17af30326b.dylib"
+    ],
+    "libhorizon_simd.dylib": [
+      "libstd-c8df3f17af30326b.dylib"
+    ],
+    "libmod_api.dylib": [
+      "libmod_vocab.dylib",
+      "libhorizon_mod_runtime.dylib",
+      "libhorizon_core.dylib",
+      "libhorizon_simd.dylib",
+      "libstd-c8df3f17af30326b.dylib"
+    ],
+    "libmod_points.dylib": [
+      "libstd-c8df3f17af30326b.dylib"
+    ],
+    "libmod_vocab.dylib": [
+      "libhorizon_mod_runtime.dylib",
+      "libhorizon_core.dylib",
+      "libhorizon_simd.dylib",
+      "libstd-c8df3f17af30326b.dylib"
+    ],
+    "libstd-c8df3f17af30326b.dylib": [],
+    "libpurtmarsarea.dylib": [
+      "libmod_api.dylib",
+      "libmod_vocab.dylib",
+      "libhorizon_mod_runtime.dylib",
+      "libhorizon_core.dylib",
+      "libhorizon_simd.dylib",
+      "libstd-c8df3f17af30326b.dylib"
+    ]
+  }
+}

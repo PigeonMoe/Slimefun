@@ -1,0 +1,102 @@
+{
+  "engine": "91525262771ecc3080507ea7a64e43140c028d69",
+  "scope": "isolated copies on Apple Silicon, no game and no production change",
+  "old_sdk_revisions": {
+    "main": {
+      "lifeskills": "5dc6ee0bf53a203d0da37adae7188e4352330215",
+      "pigeon_structures": "5dc6ee0bf53a203d0da37adae7188e4352330215"
+    },
+    "testing": {
+      "lifeskills": "053686991951d06df8a94a7da89915330002f460",
+      "pigeon_structures": "80b415f90b48c2f0d3c4f8c09e3729282395c9f4"
+    }
+  },
+  "old_shared_std_incompatible": true,
+  "old_wasm_first_missing_imports": {
+    "main": {
+      "lifeskills": "_RNvNtCsiancVaMSlX_4core6option13unwrap_failed",
+      "pigeon_structures": "_RNvNtCsi1SkbC6YoFd_5alloc7raw_vec12handle_error"
+    },
+    "testing": {
+      "lifeskills": "_RNvNtCsi1SkbC6YoFd_5alloc7raw_vec12handle_error",
+      "pigeon_structures": "_RNvNtCsi1SkbC6YoFd_5alloc7raw_vec12handle_error"
+    }
+  },
+  "packages": {
+    "lifeskills": {
+      "on_air": {
+        "main": "1004da2717c71ab84efbfa0d40e76be2dec51c47ab8216058d4e674f988e9572",
+        "testing": "dc29b8e8d36ec0f0190e9bbe90e3b380a1c6582cbff2666a6a1a2cc409f6b711"
+      },
+      "tested_package": "3bafe0cd59d4a8464410ee844b80901373a8998f6cc0dcd812ed08813abb472e",
+      "matching_original_sources_and_data": true,
+      "files_in_src_and_data": 49
+    },
+    "pigeon_structures": {
+      "on_air": {
+        "main": "433b024ef88181a0bebb8b6281a822a393e8b293278b9d50f221ec349c96cb4e",
+        "testing": "23523ddd5676b714bbdc13b110320f45377df2a35e1c01c10ca6c53d9301f506"
+      },
+      "tested_package": "d2ad50c4b0ca7164721014d7c9ab7ad959ef0b1a0260b4e59104acc575d442c9",
+      "matching_original_sources_and_data": true,
+      "files_in_src_and_data": 61
+    }
+  },
+  "pigeon_structures_recompiled_without_logic_changes": true,
+  "lifeskills": {
+    "fallback_only": true,
+    "original_source_sha256": {
+      "src/menu/merchant.rs": "96e05fd71cf1068ceab016688ce491887ff1a6a9ab3fd893a92ab8bba97cd1fa",
+      "src/menu.rs": "8e35721700380aa21462fc38b267fdaf09a294a3c5cbb011c25c22fabb74c6e1",
+      "src/score.rs": "54243bb43f12858b7764a8d90eacd83519efbeb033e477fb5e023cf642cf1c2f"
+    },
+    "original_included_tables": {
+      "batch-variants.txt": "15085d19199d6373ba802dbaea167b7e1f8798de2c26e980cbe446b338a1ccf7",
+      "gather-variants.txt": "fee4299c980cfb732da305db40cacfb7a728669628bb21054d87ba73ad6a0c01",
+      "materials.txt": "8481f07353c6401f40613e591bc5fbc146af835f37d8397d98a1b9afac22c069",
+      "recipes-expansion.txt": "f50ca6168cc391ed61fcb760d4c4a66e536ce8647bb663b4bdd19c09a3aaa4f1",
+      "recipes-exploration.txt": "27d8e261adf8214f028de3ec778a15cbfd6fc0690f3f357c67c807bf9fb4f2dc",
+      "recipes-fieldwork.txt": "a4f5b4a358a67d6973a69d7916a39ed84ecae55fd2988ccf03faad3be911773b",
+      "recipes.txt": "e07d8e30f000fa710d49003869f1894aa1c0dcba4bdb0ff44328c8f2a6bf01af"
+    },
+    "original_title_and_recipe_api_errors": 3,
+    "original_tests_passed_on_fallback": 40,
+    "additional_menu_tests_passed": 2,
+    "fallback_patch_reapplied_and_matched": true,
+    "warnings": [
+      "unused SCREEN_ID",
+      "unused stack",
+      "unused send_action",
+      "unused send_tab"
+    ]
+  },
+  "local_and_air_temporary_tests": [
+    {
+      "mods": [
+        "lifeskills",
+        "pigeon_structures",
+        "slimefun"
+      ],
+      "exit": 0,
+      "initialized": true
+    },
+    {
+      "mods": [
+        "lifeskills",
+        "slimefun"
+      ],
+      "exit": 0,
+      "initialized": true
+    },
+    {
+      "mods": [
+        "pigeon_structures",
+        "slimefun"
+      ],
+      "exit": 0,
+      "initialized": true
+    }
+  ],
+  "deployed_old_addons": false,
+  "included_addon_binaries": false
+}

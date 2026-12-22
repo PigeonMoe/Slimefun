@@ -1,0 +1,174 @@
+--- a/src/menu.rs
++++ b/src/menu.rs
+@@ -196,8 +196,7 @@
+         }
+         Page::Group(skill) | Page::GroupFallback(skill, _) => {
+             if matches!(page, Page::Group(_))
+-                && (modification.workshop.open(host, player, *skill)
+-                    || merchant::open_group(modification, host, player, *skill))
++                && modification.workshop.open(host, player, *skill)
+             {
+                 return;
+             }
+--- a/src/menu/merchant.rs
++++ b/src/menu/merchant.rs
+@@ -1,139 +1,5 @@
+-use mod_api::{
+-    Host, ItemStack, MenuReplace, PlayerRef, RecipeMenuHostExt, RecipeMenuOffer, ServerHost, Tag,
+-};
+-
+-use super::{Action, Page, View};
+-use crate::{Mod, brew, craft, gather, items, score};
+-
+-pub(super) fn open_group(
+-    modification: &Mod,
+-    host: &mut dyn ServerHost,
+-    player: PlayerRef,
+-    skill: usize,
+-) -> bool {
+-    let level = score::skill(host, player, skill).0;
+-    let mut offers = Vec::new();
+-    let mut actions = vec![None, None];
+-    let mut add = |offer, action| {
+-        offers.push(offer);
+-        actions.push(Some(action));
+-    };
+-    let navigation = |material, title, description: &str, page| {
+-        Some((
+-            RecipeMenuOffer {
+-                first: items::name(host, "paper", "菜单入口", &[])?,
+-                second: None,
+-                result: items::name(
+-                    host,
+-                    material,
+-                    title,
+-                    &[description.to_owned(), "点击右侧成品栏进入。".to_owned()],
+-                )?,
+-            },
+-            Action::Open(page),
+-        ))
+-    };
+-    if let Some((offer, action)) =
+-        navigation("arrow", "返回生活技能", "查看技能与经验。", Page::Skills)
+-    {
+-        add(offer, action);
+-    }
+-    let shortcuts = match skill {
+-        6 => vec![
+-            (
+-                "brewing_stand",
+-                "自由酿造",
+-                "Lv.40 解锁两种材料，Lv.50 解锁三种。",
+-                Page::Brew(brew::Mix::default()),
+-            ),
+-            (
+-                "writable_book",
+-                "我的酿造配方",
+-                "查看和重酿已保存的组合。",
+-                Page::Saved(0),
+-            ),
+-        ],
+-        7 => vec![(
+-            "anvil",
+-            "应用特殊附魔",
+-            "选择背包中的附魔书和相容装备。",
+-            Page::Apply(None),
+-        )],
+-        _ => Vec::new(),
+-    };
+-    for (material, title, description, page) in shortcuts {
+-        if let Some((offer, action)) = navigation(material, title, description, page) {
+-            add(offer, action);
+-        }
+-    }
+-    for (index, recipe) in craft::recipes_for(skill) {
+-        if let Some(offer) = recipe_offer(host, recipe, level) {
+-            add(offer, Action::Craft(index));
+-        }
+-    }
+-
+-    let title = score::NAMES[skill];
+-    match host.open_recipe_menu(
+-        player.uuid(),
+-        super::menu_title(title),
+-        offers,
+-        MenuReplace::InPlace,
+-    ) {
+-        Ok(Some(window)) => {
+-            modification.views.lock().unwrap().insert(
+-                player.uuid(),
+-                View {
+-                    window,
+-                    title,
+-                    actions,
+-                    merchant: true,
+-                },
+-            );
+-            true
+-        }
+-        // Older engines refuse the zero-row request with `Ok(None)`.
+-        Ok(None) | Err(_) => false,
+-    }
+-}
+-
+-fn recipe_offer(
+-    host: &mut dyn ServerHost,
+-    recipe: &craft::Recipe,
+-    level: u8,
+-) -> Option<RecipeMenuOffer> {
+-    let (&(key, count), other) = recipe.materials.split_first()?;
+-    let first = ingredient_icon(host, key, count)?;
+-    let second = match other {
+-        [] => None,
+-        &[(key, count)] => Some(ingredient_icon(host, key, count)?),
+-        _ => {
+-            let lore = other
+-                .iter()
+-                .map(|&(key, count)| format!("{} ×{count}", craft::resource_name(key)))
+-                .collect::<Vec<_>>();
+-            Some(items::name(
+-                host,
+-                "paper",
+-                &format!("另需 {} 种材料", other.len()),
+-                &lore,
+-            )?)
+-        }
+-    };
+-    let mut result = recipe.output(host)?;
+-    let mut lore = recipe_lore(host, None, recipe, level);
+-    lore.push(String::new());
+-    if level >= recipe.level {
+-        lore.push("左键成品栏制作一次。".to_owned());
+-        lore.push("Shift + 左键成品栏批量制作。".to_owned());
+-    }
+-    lore.push("右键成品栏查看全部材料和背包数量。".to_owned());
+-    items::append_lore(&mut result, &lore);
+-    Some(RecipeMenuOffer {
+-        first,
+-        second,
+-        result,
+-    })
+-}
++use mod_api::{Host, ItemStack, PlayerRef, ServerHost, Tag};
++use crate::{craft, gather, items, score};
+ 
+ pub(crate) fn ingredient_icon(host: &dyn Host, key: &str, count: u32) -> Option<ItemStack> {
+     let stack = if let Some(id) = key.strip_prefix('@') {
+--- a/src/score.rs
++++ b/src/score.rs
+@@ -232,12 +232,9 @@
+                 }
+             )
+         };
+-        let _ = player.title(
+-            host,
+-            &Text::literal(format!("{}升至 Lv.{after}", NAMES[skill])),
+-            &Text::literal(subtitle),
+-            [2, 40, 8],
+-        );
++        let _ = player.title_times(host, 2, 40, 8);
++        let _ = player.subtitle(host, Text::literal(subtitle));
++        let _ = player.title(host, Text::literal(format!("{}升至 Lv.{after}", NAMES[skill])));
+     }
+ }
+ pub fn award(host: &mut dyn ServerHost, player: PlayerRef, skill: usize, value: i32) {

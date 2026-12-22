@@ -1,0 +1,1 @@
+PigeonAuth 0.1.4 OK: private status, observe, set, retry, reject overwrite, restart, SQLite check

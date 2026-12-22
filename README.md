@@ -14,7 +14,7 @@
 
 每个 Minecraft 版本独立维护。不要把新版本的世界降级，也不要在现有生产存档上直接测试开发构建。支持范围与验收记录见 [兼容性记录](docs/COMPATIBILITY.md)。
 
-Horizon 分支的安装、构建与当前覆盖范围见 [Horizon 移植预览](horizon/README.md)。
+Horizon 分支的安装、构建与当前覆盖范围见 [Horizon 移植预览](horizon/README.md)。26.4.1 候选版的独立插件示例、旧服兼容补丁、部署说明和后台验收脚本见[交付目录](horizon/distribution/26.4.1/README.md)。
 
 ## 玩家档案同步
 

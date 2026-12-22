@@ -1,0 +1,3 @@
+Slimefun registered 62 commands, answered both status aliases and returned the nether gold pan recipe
+Slimefun issued one permitted survival guide and charged research exactly once
+Slimefun passed installed package, listener and player profile checks

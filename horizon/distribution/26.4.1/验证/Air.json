@@ -1,0 +1,89 @@
+{
+  "commit": "91525262771ecc3080507ea7a64e43140c028d69",
+  "confirmed_archive_files": 494,
+  "arm64_signatures": 14,
+  "standalone_wasm_and_optional_native": true,
+  "old_wasm_probe_in_isolated_copy": {
+    "main": {
+      "probe_exit": 41,
+      "status": [
+        "WASM refused lifeskills runtime",
+        "WASM refused pigeon_structures runtime"
+      ],
+      "source_sha256": {
+        "lifeskills": "1004da2717c71ab84efbfa0d40e76be2dec51c47ab8216058d4e674f988e9572",
+        "pigeon_structures": "433b024ef88181a0bebb8b6281a822a393e8b293278b9d50f221ec349c96cb4e"
+      },
+      "paired_with_slimefun": {
+        "lifeskills": {
+          "probe_exit": 41,
+          "status": [
+            "WASM refused lifeskills runtime"
+          ]
+        },
+        "pigeon_structures": {
+          "probe_exit": 41,
+          "status": [
+            "WASM refused pigeon_structures runtime"
+          ]
+        }
+      }
+    },
+    "testing": {
+      "probe_exit": 41,
+      "status": [
+        "WASM refused lifeskills runtime",
+        "WASM refused pigeon_structures runtime"
+      ],
+      "source_sha256": {
+        "lifeskills": "dc29b8e8d36ec0f0190e9bbe90e3b380a1c6582cbff2666a6a1a2cc409f6b711",
+        "pigeon_structures": "23523ddd5676b714bbdc13b110320f45377df2a35e1c01c10ca6c53d9301f506"
+      },
+      "paired_with_slimefun": {
+        "lifeskills": {
+          "probe_exit": 41,
+          "status": [
+            "WASM refused lifeskills runtime"
+          ]
+        },
+        "pigeon_structures": {
+          "probe_exit": 41,
+          "status": [
+            "WASM refused pigeon_structures runtime"
+          ]
+        }
+      }
+    }
+  },
+  "production_switched": false,
+  "client_started": false,
+  "game_engine_started": false,
+  "checked_at": "2026-12-22T01:09:53+08:00",
+  "deployed_files": 508,
+  "compared_sha256": {
+    "Horizon-26.4.1-Slimefun-macOS-arm64.zip": "304ce9d56b1cddd4f8dbd491926d05af78edf12250896e54347eb8c69fe104fc",
+    "Slimefun-0.1.0-dev.33-Horizon-26.4.1.zip": "77766ca3f10d78246ad80560c84638e3ebb9c3068ab65068507f041e2dec4f53",
+    "PurtmarsArea-2.1.1-horizon.31-26.4.1-macOS-arm64.zip": "8234c7517e76897c5efd7d89a4e062777546b5cf4c318c838e587164c27b372d",
+    "server_manifest": "d74bfc836012dafa8231654e5b6406157b0dfcfa09033f597c4e9169b4a70a70"
+  },
+  "main_and_test_processes_unchanged": true,
+  "existing_listener_pids_unchanged": true,
+  "anonymous_panel_http_codes": [
+    401,
+    401
+  ],
+  "two_instances_number_of_config_script_and_plugin_files_compared": 12,
+  "wrapper_checks_passed": 15,
+  "auth_temp_sqlite_probe": true,
+  "https_fixture_on_air": true,
+  "public_https_enabled": false,
+  "candidate_auth_enabled": false,
+  "external_database_sync": false,
+  "candidate_only_enabled_mod": "slimefun",
+  "operator_resource_manifest_seen": false,
+  "server_prepared_resources_verified": false,
+  "local_synthetic_example_loaded_beside_slimefun": true,
+  "temporary_rebuilt_mods_initialized_on_air": true,
+  "check_for_rebuilt_mods": "旧服插件/report.json",
+  "air_temporary_files_removed": true
+}

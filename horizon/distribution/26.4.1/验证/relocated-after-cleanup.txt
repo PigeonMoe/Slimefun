@@ -1,0 +1,19 @@
+Horizon-26.4.1-Slimefun-macOS-arm64 494 verified files
+Slimefun-0.1.0-dev.33-Horizon-26.4.1 12 verified files
+PurtmarsArea-2.1.1-horizon.31-26.4.1-macOS-arm64 30 verified files
+14 arm64 files
+PigeonAuth 0.1.4 OK: private status, observe, set, retry, reject overwrite, restart, SQLite check
+{"checks": ["private", "insecure mode", "missing host", "private with auth", "non-local auth", "forwarding refused", "insecure login mode", "transfer refused", "plain HTTP", "missing panel key", "symlink refused", "HTTPS with auth", "public listener refused", "incomplete 26.3", "incomplete 26.4.1"], "passed": 15, "read_only": true, "game_started": false}
+26.4.1 资源工具通过检查。未下载游戏文件，未读取账号索引。
+--slimefun-only 0 Verified server plugin slimefun 0.1.0-dev.33
+--slimefun-only 0 Verified server plugin slimefun 0.1.0-dev.33
+--disabled 0 Checked Slimefun --disabled, zero plugins loaded
+--no-std 0 wasm mod slimefun refused: this game has no wasm standard library member
+Checked Slimefun --no-std, zero plugins loaded
+--bad-digest 0 wasm mod slimefun refused: mod.wasm doesn't match its [wasm] sha512
+Checked Slimefun --bad-digest, zero plugins loaded
+--slimefun-only 0 Verified server plugin slimefun 0.1.0-dev.33
+--developer-example 0 WASM welcome_example and Slimefun login listeners registered
+--with-area 0 Verified server plugin purtmarsarea 2.1.1-horizon.31
+Verified server plugin slimefun 0.1.0-dev.33
+Relocation verified after extracting all three archives using isolated paths and no build environment.

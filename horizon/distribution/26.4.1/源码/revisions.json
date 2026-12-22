@@ -1,0 +1,13 @@
+{
+  "base": {
+    "Horizon": "7081b952ab7a5e61549e7848367a1191cd4bde29",
+    "Slimefun": "76ae29ad807582e2afd0036b01f6fcbc0a7cd51e",
+    "PurtmarsArea": "7bd2be05677767f276cc5d8c0f818ab2278ed69d"
+  },
+  "candidate": {
+    "Horizon": "91525262771ecc3080507ea7a64e43140c028d69",
+    "Slimefun": "319ce1b0d4b0721b171585243a4eebf0a757f4ae",
+    "PurtmarsArea": "843b6b70adb9e882eca2eb37570125058fd1c46b",
+    "PigeonAuth": "24817987be5857a6d3bb92a15283224b7a9965e9"
+  }
+}

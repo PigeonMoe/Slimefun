@@ -1,0 +1,14 @@
+{
+  "commit": "91525262771ecc3080507ea7a64e43140c028d69",
+  "server_sdk_files": 688,
+  "api_export_notices": 136,
+  "zip": "Horizon-ServerSDK-26.4.1-915252627-macOS-arm64.zip",
+  "sha256": "51a51233863efc29717f8408c39102062951a3d41fbd6a0c31fbc699ce9e54be",
+  "restored_manifest": "57e4d389c34975c18975945479b39617c7eab85a6130ce96143d94225acbf46c",
+  "native_relinked_from_zipped_source": true,
+  "native_code_signature_verified": true,
+  "native_relinked_target": "aarch64-apple-darwin",
+  "wasm_built_from_zipped_example": true,
+  "preserves_existing_sdk": true,
+  "game_launched": false
+}
