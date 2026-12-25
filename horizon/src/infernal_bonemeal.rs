@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    BlockState, BlockUpdateFlags, Flow, GameMode, HostBlockStates, HostTransaction,
-    InteractionResult, ItemPlace, ItemResource, PlayerRef, RightClickBlockEvent, ServerHost, Tag,
-    Text, TriState,
+    BlockState, BlockUpdateFlags, Flow, GameMode, Hand, HostBlockStates, HostTransaction,
+    InteractionResult, ItemPlace, ItemResource, ItemStack, LevelRef, PlayerRef,
+    RightClickBlockEvent, ServerHost, Tag, Text, TriState,
 };
 
 use crate::{
@@ -93,20 +93,43 @@ pub(crate) fn use_on(
     }
     *event.use_block = TriState::False;
 
-    let Some(level) = player.level(host) else {
-        return Flow::Continue;
-    };
-    let pos = event.click.pos;
+    if let Some(level) = player.level(host)
+        && grow_wart(
+            host,
+            player,
+            event.click.hand,
+            stack,
+            level,
+            event.click.pos,
+        )
+    {
+        *event.cancellation_result = InteractionResult::Consume;
+        Flow::Cancel
+    } else {
+        // Other plants still follow the vanilla bone meal path.
+        Flow::Continue
+    }
+}
+
+// Paper consumes the stack on the click event. For a multi-tool that is the
+// tool after payment, even though the selected action is Infernal Bonemeal.
+pub(crate) fn grow_wart(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    stack: &ItemStack,
+    level: LevelRef,
+    pos: [i32; 3],
+) -> bool {
     let Some(old) = level.block_state(host, pos) else {
-        return Flow::Continue;
+        return false;
     };
     let Some(grown) = mature(host, old) else {
-        // For other plants the unchanged held stack follows vanilla's bone meal path.
-        return Flow::Continue;
+        return false;
     };
     let hand = ItemPlace::PlayerHand {
         player: player.uuid(),
-        hand: event.click.hand,
+        hand,
     };
     let source = ItemResource::of(stack);
     let creative = player.game_mode(host) == Some(GameMode::Creative);
@@ -127,13 +150,12 @@ pub(crate) fn use_on(
         Ok(())
     });
     if changed.is_err() {
-        return Flow::Continue;
+        return false;
     }
     if let Some(redstone) = host.block_state_id("minecraft:redstone_block") {
         let _ = level.block_break_effect(host, pos, redstone);
     }
-    *event.cancellation_result = InteractionResult::Consume;
-    Flow::Cancel
+    true
 }
 
 #[cfg(test)]

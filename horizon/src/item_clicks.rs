@@ -64,15 +64,43 @@ pub(crate) fn cancel_flask_or_cream_use(
     if !experience_collector::FLASK_OF_KNOWLEDGE.matches(host, held) {
         return false;
     }
+    fill_flask_if_allowed(host, player, hand, held, clicked);
+    true
+}
+
+pub(crate) fn fill_multi_tool_flask(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    charged: &ItemStack,
+    clicked: Option<[i32; 3]>,
+) {
+    let material = if let Some(pos) = clicked {
+        let Some(block) = player.level(host).and_then(|level| level.block(host, pos)) else {
+            return;
+        };
+        Some(block.id(host))
+    } else {
+        None
+    };
+    fill_flask_if_allowed(host, player, hand, charged, material.as_deref());
+}
+
+fn fill_flask_if_allowed(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    held: &ItemStack,
+    clicked: Option<&str>,
+) {
     if !clicked.is_some_and(paper_interactable)
         && matches!(
             player.game_mode(host),
             Some(GameMode::Survival | GameMode::Adventure | GameMode::Creative)
         )
     {
-        experience_collector::fill_flask(host, player, hand);
+        experience_collector::fill_flask(host, player, hand, held);
     }
-    true
 }
 
 // A stock client also sends its air-use packet when its own block

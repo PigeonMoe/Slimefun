@@ -146,6 +146,33 @@ pub(crate) fn use_sugar(
     if !allowed(host, player, &SUGAR) {
         return true;
     }
+    apply_sugar(host, player, hand, stack, clicked, mode);
+    true
+}
+
+pub(crate) fn use_multi_tool_sugar(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    paid: &ItemStack,
+    clicked: Option<[i32; 3]>,
+) {
+    if let Some(mode) = player.game_mode(host)
+        && mode != GameMode::Spectator
+        && crate::multi_tool::is_tool(host, paid)
+    {
+        apply_sugar(host, player, hand, paid, clicked, mode);
+    }
+}
+
+fn apply_sugar(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    stack: &ItemStack,
+    clicked: Option<[i32; 3]>,
+    mode: GameMode,
+) {
     if let Some(pos) = clicked {
         let target = player
             .entity()
@@ -154,18 +181,17 @@ pub(crate) fn use_sugar(
         // An unreadable block may still be an altar. Suppress the air-use
         // continuation without spending its offering.
         if target.is_none_or(|block| sugar_exempt(&block.id(host))) {
-            return true;
+            return;
         }
     }
     let Some(speed) = snack_effect(host, SPEED) else {
-        return true;
+        return;
     };
     if mode != GameMode::Creative && !consume_one(host, player, hand, stack) {
-        return true;
+        return;
     }
     play_eating_sound(host, player);
     let _ = LivingRef::new(player.entity()).add_effect(host, &speed);
-    true
 }
 
 fn food(host: &dyn Host, stack: &ItemStack) -> Option<(Kind, &'static Research)> {
@@ -319,16 +345,20 @@ fn play_eating_sound(host: &mut dyn ServerHost, player: PlayerRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::medical::{self, BANDAGE, MEDICINE, RAG, SPLINT, VITAMINS};
+    use crate::{
+        factory::charging_bench,
+        medical::{self, BANDAGE, MEDICINE, RAG, SPLINT, VITAMINS},
+        multi_tool::STEEL_MULTI_TOOL,
+    };
     use mod_api::{
         __private::{
             ModPhase, PhaseOwner,
             game::{BackendMutRefOf, BackendRefOf},
-            parts_installation::effect_key,
+            parts_installation::{block_key, effect_key},
         },
         Backend, BackendMut, BackendMutRef, BackendRef, BlockKey, EffectKey, EntityRef, Identifier,
-        ItemKey, ItemPlace, ItemResource, LevelRef, ScheduleError, StackWriteError, TextFormError,
-        Transaction, TransactionSeal,
+        ItemKey, ItemPlace, ItemResource, LevelRef, PlayerDataRefusal, ScheduleError,
+        StackWriteError, TextFormError, Transaction, TransactionSeal,
         prelude::*,
         testing::FakeHost,
     };
@@ -336,6 +366,8 @@ mod tests {
     struct Consumer {
         game: FakeHost,
         mode: GameMode,
+        tool_only: bool,
+        target: Option<&'static str>,
         effects_available: bool,
         added: Vec<ActiveEffect>,
         removed: Vec<EffectKey>,
@@ -358,13 +390,15 @@ mod tests {
                         SPLINT.material(),
                         VITAMINS.material(),
                         MEDICINE.material(),
+                        STEEL_MULTI_TOOL.material(),
                         "minecraft:glass_bottle",
                     ]
                     .map(|id| Identifier::parse(id).unwrap()),
                 )
                 .unwrap();
+            let single = kind == MEDICINE || kind == STEEL_MULTI_TOOL;
             let stack = kind
-                .stack(&game, if kind == MEDICINE { 1 } else { 2 })
+                .stack(&game, if single { 1 } else { 2 })
                 .unwrap_or_else(|| panic!("missing test stack for {}", kind.id()));
             game.join(1, 11).slots.insert(-106, stack.clone());
             game.players.acting = Some(1);
@@ -373,6 +407,8 @@ mod tests {
                 Self {
                     game,
                     mode: GameMode::Survival,
+                    tool_only: kind == STEEL_MULTI_TOOL,
+                    target: None,
                     effects_available: true,
                     added: vec![],
                     removed: vec![],
@@ -394,6 +430,31 @@ mod tests {
                 .unwrap()
                 .count()
         }
+
+        fn click_tool(&mut self, action: Kind, consumed: bool) {
+            let plugin = crate::Slimefun::default();
+            let config = format!("[STEEL_MULTI_TOOL.mode.0]\nitem = '{}'", action.id());
+            plugin
+                .multi_tools
+                .configure(Some(&toml::from_str(&config).unwrap()));
+            let player = self.game.player(1).unwrap();
+            let empty = STEEL_MULTI_TOOL.stack(self, 1).unwrap();
+            let charged = charging_bench::recharge(self, &empty, 1.0).unwrap();
+            let paid = charging_bench::discharge(self, &charged, 0.3).unwrap();
+            let slots = &mut self.game.players.get_mut(1).unwrap().slots;
+            slots.insert(-106, charged.clone());
+            slots.insert(0, charged.clone());
+            let block = self.target.map(|_| ([1, 64, 1], [0, 1, 0]));
+            assert!(plugin.use_multi_tool(self, player, Hand::Off, &charged, block));
+            let slots = &self.game.players.get(1).unwrap().slots;
+            assert_eq!(slots.get(&0), Some(&charged));
+            assert_eq!(
+                slots.get(&-106),
+                (!consumed).then_some(&paid),
+                "{}",
+                action.id()
+            );
+        }
     }
     impl Host for Consumer {
         fn backend(&self) -> Option<BackendRef<'_>> {
@@ -409,8 +470,17 @@ mod tests {
     impl BackendMut for Consumer {}
     mod_api::impl_host_areas!(Consumer, except(items, keys, mod_state, players));
     mod_api::impl_server_host_areas!(Consumer, except(mod_state, services));
-    mod_api::impl_backend_areas!(Consumer, except(entities, levels, living, players));
+    mod_api::impl_backend_areas!(Consumer, except(entities, keys, levels, living, players));
     mod_api::impl_backend_mut_areas!(Consumer, except(entities, items, living, players));
+    impl KeysBackend for Consumer {
+        fn item_key_id(&self, key: ItemKey) -> String {
+            self.game.item_key_id(key)
+        }
+        fn block_key_id(&self, key: BlockKey) -> String {
+            assert_eq!(key, block_key(0));
+            self.target.unwrap().into()
+        }
+    }
     impl KeysHost for Consumer {
         fn effect_key(&self, id: &str) -> Option<EffectKey> {
             self.effects_available.then(|| {
@@ -466,6 +536,12 @@ mod tests {
     impl PlayersClientBackend for Consumer {}
     impl PlayersBackend for Consumer {
         fn player_persistent_data(&self, _: PlayerRef) -> Option<Compound> {
+            if self.tool_only {
+                return Some(Compound::from([(
+                    "PlayerPersisted".into(),
+                    Tag::compound([("slimefun:multitools", Tag::Byte(1))]),
+                )]));
+            }
             Some(Compound::from([(
                 "PlayerPersisted".into(),
                 Tag::compound([
@@ -485,6 +561,22 @@ mod tests {
         }
     }
     impl PlayersBackendMut for Consumer {
+        fn player_set_inventory_slot(
+            &mut self,
+            player: PlayerRef,
+            slot: u32,
+            stack: Option<ItemStack>,
+        ) -> Result<(), PlayerDataRefusal> {
+            assert_eq!(slot, 40);
+            assert!(self.game.transaction_current().is_some());
+            self.game
+                .players
+                .get_mut(player.uuid())
+                .unwrap()
+                .slots
+                .insert(-106, stack.unwrap());
+            Ok(())
+        }
         fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, TextFormError> {
             Ok(true)
         }
@@ -507,6 +599,9 @@ mod tests {
         }
     }
     impl ItemsBackendMut for Consumer {
+        fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
+            self.game.game_stack(place)
+        }
         fn game_extract(
             &mut self,
             place: &ItemPlace,
@@ -520,10 +615,13 @@ mod tests {
     impl LevelsClientBackend for Consumer {}
     impl LevelsBackend for Consumer {
         fn level_block(&self, _: LevelRef, _: [i32; 3]) -> Option<BlockKey> {
-            None
+            self.target.map(|_| block_key(0))
         }
     }
     impl EntitiesBackend for Consumer {
+        fn entity_is_shift_key_down(&self, _: EntityRef) -> Option<bool> {
+            Some(false)
+        }
         fn entity_level(&self, _: EntityRef) -> Option<LevelRef> {
             Some(self.game.level.level())
         }
@@ -564,6 +662,72 @@ mod tests {
         fn living_remove_effect(&mut self, _: LivingRef, effect: EffectKey) -> bool {
             self.removed.push(effect);
             true
+        }
+    }
+
+    #[test]
+    fn multi_tool_first_aid_only_consumes_the_paid_hand_when_treatment_is_needed() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        for (kind, amplifier) in [(RAG, 0), (BANDAGE, 1), (SPLINT, 0)] {
+            for mode in [GameMode::Adventure, GameMode::Creative] {
+                let (mut host, _, _) = Consumer::holding(STEEL_MULTI_TOOL);
+                host.mode = mode;
+                host.health = 20.0;
+                host.fire = 0;
+                host.click_tool(kind, false);
+                assert!(host.sounds.is_empty() && host.added.is_empty());
+                host.fire = 15;
+                host.click_tool(kind, mode != GameMode::Creative);
+                assert_eq!(host.fire, if kind == SPLINT { 15 } else { 0 });
+                assert_eq!(
+                    host.added,
+                    [ActiveEffect::new(
+                        effect_key(2),
+                        1,
+                        amplifier,
+                        true,
+                        true,
+                        true
+                    )]
+                );
+            }
+        }
+        for mode in [GameMode::Survival, GameMode::Creative] {
+            let (mut host, _, _) = Consumer::holding(STEEL_MULTI_TOOL);
+            host.mode = mode;
+            host.fire = 0;
+            host.health = 20.0;
+            host.click_tool(VITAMINS, mode != GameMode::Creative);
+            assert_eq!(host.health, 20.0);
+            assert_eq!(host.removed, [effect_key(6), effect_key(12)]);
+        }
+    }
+
+    #[test]
+    fn multi_tool_sugar_pays_on_altar_clicks_without_consuming_the_tool_or_granting_speed() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        for mode in [GameMode::Survival, GameMode::Creative] {
+            let (mut host, _, _) = Consumer::holding(STEEL_MULTI_TOOL);
+            host.mode = mode;
+            for block in ["minecraft:dispenser", "minecraft:enchanting_table"] {
+                host.target = Some(block);
+                host.click_tool(MAGIC_SUGAR, false);
+                assert!(host.added.is_empty() && host.sounds.is_empty());
+            }
+            for target in [None, Some("minecraft:dropper")] {
+                host.target = target;
+                host.click_tool(MAGIC_SUGAR, mode != GameMode::Creative);
+                assert_eq!(
+                    host.added.pop(),
+                    Some(ActiveEffect::new(effect_key(1), 600, 3, true, true, true))
+                );
+                assert_eq!(
+                    host.sounds.pop().as_deref(),
+                    Some("minecraft:entity.generic.eat")
+                );
+            }
         }
     }
 

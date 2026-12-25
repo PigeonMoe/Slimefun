@@ -195,14 +195,18 @@ enum Treatment {
 }
 
 impl Treatment {
-    fn identify(host: &dyn ServerHost, stack: &ItemStack) -> Option<Self> {
-        let (kind, result) = match item_id(stack)?.as_str() {
+    fn for_id(id: &str) -> Option<(Kind, Self)> {
+        Some(match id {
             "RAG" => (RAG, Self::Wrap { amplifier: 0 }),
             "BANDAGE" => (BANDAGE, Self::Wrap { amplifier: 1 }),
             "SPLINT" => (SPLINT, Self::Splint),
             "VITAMINS" => (VITAMINS, Self::Vitamins),
             _ => return None,
-        };
+        })
+    }
+
+    fn identify(host: &dyn ServerHost, stack: &ItemStack) -> Option<Self> {
+        let (kind, result) = Self::for_id(&item_id(stack)?)?;
         kind.matches(host, stack).then_some(result)
     }
 
@@ -228,6 +232,35 @@ pub(crate) fn use_supply(
     if !can_use(host, player) {
         return true;
     }
+    apply_treatment(host, player, hand, item, treatment, mode)
+}
+
+// Paper forwards the original click. The selected medical item determines
+// the treatment, but a successful use consumes the paid tool in that hand.
+pub(crate) fn use_multi_tool(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    paid: &ItemStack,
+    target_id: &str,
+) {
+    if let Some(mode) = player.game_mode(host)
+        && mode != GameMode::Spectator
+        && crate::multi_tool::is_tool(host, paid)
+        && let Some((_, treatment)) = Treatment::for_id(target_id)
+    {
+        apply_treatment(host, player, hand, paid, treatment, mode);
+    }
+}
+
+fn apply_treatment(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    item: &ItemStack,
+    treatment: Treatment,
+    mode: GameMode,
+) -> bool {
     let living = LivingRef::new(player.entity());
     let (Some(health), Some(max_health), Some(fire)) = (
         living.health(host),

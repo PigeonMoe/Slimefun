@@ -556,12 +556,18 @@ MULTI_TOOLS = {
     f"{material}_MULTI_TOOL"
     for material in ("DURALUMIN", "SOLDER", "BILLON", "STEEL", "DAMASCUS_STEEL", "REINFORCED_ALLOY", "CARBONADO")
 }
-MULTI_TOOL_ACTIONS = {
+# Paper passes the tool itself to the target's ItemUseHandler. A configured
+# consumable may therefore spend the entire tool, even with charge remaining.
+CONSUMING_TOOL_ACTIONS = {
+    "RAG", "BANDAGE", "SPLINT", "VITAMINS", "MAGIC_SUGAR", "INFERNAL_BONEMEAL",
+    "FLASK_OF_KNOWLEDGE", "CHRISTMAS_PRESENT", "EASTER_EGG",
+}
+MULTI_TOOL_ACTIONS = CONSUMING_TOOL_ACTIONS | {
     "PORTABLE_CRAFTER", "MAGIC_EYE_OF_ENDER", "STAFF_ELEMENTAL_WIND", "GRAPPLING_HOOK",
     "GOLD_PAN", "NETHER_GOLD_PAN", "STAFF_ELEMENTAL_WATER", "PORTABLE_GEO_SCANNER",
     "PORTABLE_DUSTBIN", "ENDER_BACKPACK", "MULTIMETER", "GPS_MARKER_TOOL", "SEISMIC_AXE",
     "STAFF_ELEMENTAL_STORM", "TAPE_MEASURE", "PORTABLE_TELEPORTER",
-    "PICKAXE_OF_THE_SEEKER", "CLIMBING_PICK", "SCROLL_OF_DIMENSIONAL_TELEPOSITION",
+    "PICKAXE_OF_THE_SEEKER", "CLIMBING_PICK", "SCROLL_OF_DIMENSIONAL_TELEPOSITION", "LUMBER_AXE",
 }
 
 
@@ -592,6 +598,13 @@ def nested_item_sections(item, data, path):
                 print(
                     f"{path}.mode.{key}.item: unsupported Horizon action {action!r}. "
                     "Keeping the configured ID to prevent fallback to the default action.",
+                    file=sys.stderr,
+                )
+            elif isinstance(action, str) and action in CONSUMING_TOOL_ACTIONS:
+                when = "even in creative" if action == "FLASK_OF_KNOWLEDGE" else "outside creative"
+                print(
+                    f"{path}.mode.{key}.item: {action} can consume the multi-tool itself {when}. "
+                    "Review this slot before enabling the imported configuration.",
                     file=sys.stderr,
                 )
             lines = list(setting_lines(settings, f"{path}.mode.{key}", fields))

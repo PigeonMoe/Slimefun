@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    Hand, HostTransaction, ItemPlace, ItemResource, LevelRef, PlayerRef, RemovalReason, ServerHost,
-    SoundSource, Text, Transaction,
+    Hand, HostTransaction, ItemPlace, ItemResource, ItemStack, LevelRef, PlayerRef, RemovalReason,
+    ServerHost, SoundSource, Text, Transaction,
 };
 
 use crate::{
@@ -166,33 +166,55 @@ fn bottles_for(previous: i32) -> u32 {
     (previous.max(0) as u32).div_ceil(10)
 }
 
-pub(crate) fn fill_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand) {
-    // ItemUtils.consumeItem(item, false) consumes a bottle even in creative.
-    // PlayerHand would expose an infinite stack, so use the actual slot.
+fn exchange_flask_stack(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    player: PlayerRef,
+    hand: Hand,
+    clicked: &ItemStack,
+    filled: &ItemStack,
+) -> Result<bool, ()> {
+    // KnowledgeFlask consumes the event stack even in creative. PlayerHand
+    // would expose an infinite stack, so use the actual slot.
     let slot = match hand {
-        Hand::Main => {
-            let Some(slot) = player.selected_slot(host).filter(|slot| *slot < 9) else {
-                return;
-            };
-            slot as i32
-        }
+        Hand::Main => player
+            .selected_slot(host)
+            .filter(|slot| *slot < 9)
+            .ok_or(())? as i32,
         Hand::Off => -106,
     };
     let held = ItemPlace::PlayerSlot {
         player: player.uuid(),
         slot,
     };
-    let Some(empty) = held
-        .stack(host)
-        .filter(|stack| FLASK_OF_KNOWLEDGE.matches(host, stack))
-    else {
-        return;
-    };
-    if !research::can_use(host, player, &FLASK_RESEARCH) {
-        let _ = player.tell(
-            host,
-            Text::literal("Unlock this research with /sf research flask_of_knowledge."),
-        );
+    if held.stack(host).as_ref() != Some(clicked) {
+        return Err(());
+    }
+    // Paper inserts the result first. Even a single-use tool in a full
+    // hotbar must not free a slot for its own output.
+    let inserted = crate::item_clicks::insert_storage(host, tx, player, filled, 1);
+    if held.extract(host, tx, &ItemResource::of(clicked), 1) != 1 {
+        return Err(());
+    }
+    Ok(inserted != 0)
+}
+
+pub(crate) fn fill_flask(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    clicked: &ItemStack,
+) {
+    // The tool dispatch already checked its own research and paid the charge.
+    if FLASK_OF_KNOWLEDGE.matches(host, clicked) {
+        if !research::can_use(host, player, &FLASK_RESEARCH) {
+            let _ = player.tell(
+                host,
+                Text::literal("Unlock this research with /sf research flask_of_knowledge."),
+            );
+            return;
+        }
+    } else if !crate::multi_tool::is_tool(host, clicked) {
         return;
     }
     let Some(experience) = player
@@ -204,21 +226,17 @@ pub(crate) fn fill_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Han
     let Some(filled) = FILLED_FLASK_OF_KNOWLEDGE.stack(host, 1) else {
         return;
     };
-    let inserted = host.transaction(|host, tx| {
-        // Paper adds the filled flask before consuming the empty one. The last
-        // empty bottle in a full bag must not create space for its own output.
-        let inserted = crate::item_clicks::insert_storage(host, tx, player, &filled, 1);
-        if held.extract(host, tx, &ItemResource::of(&empty), 1) != 1 {
-            return Err(());
-        }
+    let inserted: Result<(), ()> = host.transaction(|host, tx| {
+        let inserted = exchange_flask_stack(host, tx, player, hand, clicked, &filled)?;
         player
             .set_experience_levels(host, experience.level - 1)
             .then_some(())
             .ok_or(())?;
-        if inserted == 0 {
+        if !inserted {
             let entity = player.entity();
             let level = entity.level(host).ok_or(())?;
-            let [x, y, z] = entity.position(host).ok_or(())?;
+            let position = entity.position(host).ok_or(())?;
+            let [x, y, z] = crate::random::natural_drop_position(host, level, position);
             level
                 .spawn_item(host, x, y, z, filled, 10)
                 .map_err(|_| ())?
@@ -240,6 +258,60 @@ pub(crate) fn fill_flask(host: &mut dyn ServerHost, player: PlayerRef, hand: Han
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flask_mode_consumes_only_the_paid_tool_after_trying_the_original_inventory() {
+        use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
+        use mod_api::{Identifier, prelude::PlayersHost, testing::FakeHost};
+
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                [
+                    STEEL_MULTI_TOOL,
+                    FILLED_FLASK_OF_KNOWLEDGE,
+                    FLASK_OF_KNOWLEDGE,
+                ]
+                .map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let tool = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+        let before = charging_bench::recharge(&host, &tool, 1.0).unwrap();
+        let paid = charging_bench::discharge(&host, &before, 0.3).unwrap();
+        let filled = FILLED_FLASK_OF_KNOWLEDGE.stack(&host, 1).unwrap();
+        let empty = FLASK_OF_KNOWLEDGE.stack(&host, 1).unwrap();
+        host.join(1, 1);
+        let player = host.player(1).unwrap();
+        for (hand, input, other) in [(Hand::Main, 7, -106), (Hand::Off, -106, 7)] {
+            for full in [false, true] {
+                let joined = host.players.get_mut(1).unwrap();
+                joined.creative = full;
+                joined.infinite_materials = full;
+                joined.selected_slot = 7;
+                joined.slots = (0..36).map(|slot| (slot, empty.clone())).collect();
+                if !full {
+                    joined.slots.remove(&20);
+                }
+                joined.slots.insert(input, paid.clone());
+                joined.slots.insert(other, before.clone());
+                let original = joined.slots.clone();
+                let exchange = |host: &mut FakeHost, stack: &ItemStack| {
+                    host.transaction(|host, tx| {
+                        exchange_flask_stack(host, tx, player, hand, stack, &filled)
+                    })
+                };
+                assert_eq!(exchange(&mut host, &before), Err(()));
+                assert_eq!(host.players.get(1).unwrap().slots, original);
+                assert_eq!(exchange(&mut host, &paid), Ok(!full));
+                let mut expected = original;
+                expected.remove(&input);
+                if !full {
+                    expected.insert(20, filled.clone());
+                }
+                assert_eq!(host.players.get(1).unwrap().slots, expected);
+            }
+        }
+    }
 
     #[test]
     fn flask_count_uses_the_previous_paper_balance_in_ten_point_steps() {

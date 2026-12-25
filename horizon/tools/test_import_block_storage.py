@@ -495,6 +495,38 @@ another-addon:
             for action in actions:
                 self.assertNotIn(action, run.stderr)
 
+    def test_multi_tool_import_reports_every_consuming_target_including_saved_disabled_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot"
+            (snapshot / "stored-blocks").mkdir(parents=True)
+            config = root / "Items.yml"
+            output = root / "import"
+            tools = {}
+            for tool, actions in {
+                "STEEL_MULTI_TOOL": ["RAG", "BANDAGE", "SPLINT", "VITAMINS"],
+                "CARBONADO_MULTI_TOOL": ["LUMBER_AXE", "INFERNAL_BONEMEAL", "FLASK_OF_KNOWLEDGE",
+                                         "CHRISTMAS_PRESENT", "EASTER_EGG", "MAGIC_SUGAR"],
+            }.items():
+                tools[tool] = {"mode": {str(i): {"item": action} for i, action in enumerate(actions)}}
+            tools["STEEL_MULTI_TOOL"]["mode"]["1"]["enabled"] = False
+            config.write_text(yaml.safe_dump(tools))
+            run = subprocess.run([sys.executable, MODULE_PATH, snapshot, output, "--item-config", config],
+                                 check=True, capture_output=True, text=True)
+            fragment = tomllib.loads((output / "settings-item-availability.toml").read_text())
+            self.assertEqual(fragment["multi-tool"], tools)
+            self.assertNotIn("unsupported Horizon action", run.stderr)
+            self.assertNotIn("LUMBER_AXE", run.stderr)
+            warnings = [line for line in run.stderr.splitlines() if "consume the multi-tool" in line]
+            self.assertEqual(len(warnings), 9)
+            for tool, data in tools.items():
+                for slot, row in data["mode"].items():
+                    if row["item"] == "LUMBER_AXE":
+                        continue
+                    warning, = (line for line in warnings if row["item"] in line)
+                    self.assertIn(f"{tool}.mode.{slot}.item", warning)
+                    self.assertEqual("even in creative" in warning, row["item"] == "FLASK_OF_KNOWLEDGE")
+
     def test_armor_intervals_reach_the_runtime_once_without_shadowing_the_solar_helmet(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.yml"

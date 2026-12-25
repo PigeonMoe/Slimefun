@@ -406,6 +406,33 @@ impl Slimefun {
                 }
             }
             Mode::Teleposition => self.teleposition_scroll.turn_nearby(host, player),
+            Mode::Rag | Mode::Bandage | Mode::Splint | Mode::Vitamins => {
+                medical::use_multi_tool(host, player, hand, &charged, mode.item_id());
+            }
+            Mode::MagicSugar => {
+                snacks::use_multi_tool_sugar(host, player, hand, &charged, block.map(|(pos, _)| pos));
+            }
+            Mode::Flask => {
+                item_clicks::fill_multi_tool_flask(host, player, hand, &charged, block.map(|(pos, _)| pos));
+            }
+            Mode::ChristmasPresent | Mode::EasterEgg => {
+                let target = if mode == Mode::ChristmasPresent {
+                    seasonal_gifts::CHRISTMAS_PRESENT
+                } else {
+                    seasonal_gifts::EASTER_EGG
+                };
+                seasonal_gifts::open_target(host, player, hand, &charged, block, &self.rolls, target);
+            }
+            Mode::LumberAxe => {
+                if let Some((level, pos, _)) = clicked(host) {
+                    lumber_axe::strip_connected(host, player, level, pos);
+                }
+            }
+            Mode::InfernalBonemeal => {
+                if let Some((level, pos, _)) = clicked(host) {
+                    infernal_bonemeal::grow_wart(host, player, hand, &charged, level, pos);
+                }
+            }
             Mode::Wind => elemental_staves::use_wind(
                 host,
                 player,
@@ -3749,6 +3776,10 @@ mod tests {
                 Some(self.game.players.get(player.uuid())?.selected_slot as usize)
             }
 
+            fn player_level(&self, player: PlayerRef) -> Option<LevelRef> {
+                self.game.players.get(player.uuid()).map(|_| self.level)
+            }
+
             fn player_is_secondary_use_active(&self, _: PlayerRef) -> Option<bool> {
                 Some(self.shift_key.unwrap_or(self.crouching))
             }
@@ -3966,6 +3997,24 @@ mod tests {
             }
         }
         impl PlayersBackendMut for Fixture {
+            fn player_set_inventory_slot(
+                &mut self, player: PlayerRef, slot: u32, stack: Option<ItemStack>,
+            ) -> Result<(), mod_api::PlayerDataRefusal> {
+                let slot = match slot {
+                    0..=35 => slot as i32,
+                    40 => -106,
+                    _ => return Err(mod_api::PlayerDataRefusal::Stale),
+                };
+                let slots = &mut self.game.players.get_mut(player.uuid())
+                    .ok_or(mod_api::PlayerDataRefusal::Stale)?.slots;
+                if let Some(stack) = stack {
+                    slots.insert(slot, stack);
+                } else {
+                    slots.remove(&slot);
+                }
+                Ok(())
+            }
+
             fn player_back_mod_menu_slots(
                 &mut self, _: PlayerRef, window: i32, places: Vec<mod_api::MenuSlotPlace>,
             ) -> Result<(), mod_api::MenuSlotBackRefusal> {
@@ -4065,6 +4114,7 @@ mod tests {
                     "minecraft:smoker", "minecraft:rotten_flesh", "minecraft:leather",
                     "minecraft:cooked_chicken", "minecraft:lime_stained_glass_pane",
                     "minecraft:black_stained_glass_pane",
+                    multi_tool::STEEL_MULTI_TOOL.material(),
                     factory::experience_collector::FLASK_OF_KNOWLEDGE.material(),
                     factory::experience_collector::FILLED_FLASK_OF_KNOWLEDGE.material(),
                 ]
@@ -4211,6 +4261,72 @@ mod tests {
             assert_eq!(host.handler_messages.len(), 1);
             assert_eq!(host.handler_messages.pop().unwrap().plain(), "[SF] 你不能同时手持两个背包");
             assert_eq!(host.game.players.get(1).unwrap().slots[&slot], stacked);
+        }
+    }
+
+    #[test]
+    fn multi_tool_flask_uses_the_clicked_tool_once_and_needs_only_multi_tool_research() {
+        use click_fixture::POS;
+        use factory::{charging_bench, experience_collector::FILLED_FLASK_OF_KNOWLEDGE};
+        use mod_api::{ItemClick, LevelDimension, LogicalSide, Tag};
+        use multi_tool::STEEL_MULTI_TOOL;
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = Slimefun::default();
+        let settings = toml::from_str("[STEEL_MULTI_TOOL.mode.0]\nitem = 'FLASK_OF_KNOWLEDGE'").unwrap();
+        plugin.multi_tools.configure(Some(&settings));
+        for (mode, hand, slot, other) in [
+            (GameMode::Survival, Hand::Main, 0, -106),
+            (GameMode::Creative, Hand::Off, -106, 0),
+            (GameMode::Adventure, Hand::Off, -106, 0),
+        ] {
+            let mut host = click_world();
+            host.game.players.acting = Some(1);
+            host.mode = Some(mode);
+            host.crouching = false;
+            host.blocks = &[(POS, "minecraft:iron_block")];
+            let empty = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+            let charged = charging_bench::recharge(&host, &empty, 0.6).unwrap();
+            let paid = charging_bench::discharge(&host, &charged, 0.3).unwrap();
+            let owner = host.game.players.get_mut(1).unwrap();
+            owner.persistent_data.insert("PlayerPersisted".into(), Tag::compound([
+                ("slimefun:multitools", Tag::Byte(1)),
+            ]));
+            owner.slots.insert(slot, charged.clone());
+            owner.slots.insert(other, charged.clone());
+            let use_air = |host: &mut click_fixture::Fixture, stack: &mod_api::ItemStack| {
+                let click = ItemClick::from(mod_api::__private::built::ItemClick {
+                    side: LogicalSide::Server, dimension: LevelDimension::Overworld, pos: POS,
+                    hand, stack, player: 1, player_entity_id: 1,
+                });
+                let mut result = InteractionResult::Pass;
+                let flow = plugin.right_click_item(HostSide::Server(host), &mut RightClickItemEvent {
+                    click: &click, cancellation_result: &mut result, cancelled: false,
+                });
+                (flow, result)
+            };
+            let consumed = (Flow::Cancel, InteractionResult::Consume);
+            let default = TriState::Default;
+            // A prior veto is also honored by the predicted air packet.
+            host.block_click(&plugin, hand, default, TriState::False, false, Some(&charged));
+            assert_eq!(use_air(&mut host, &charged), (Flow::Cancel, InteractionResult::Pass));
+            assert_eq!(host.game.players.get(1).unwrap().slots[&slot], charged);
+            // A chest cancels filling, but activation still costs 0.3 J.
+            host.blocks = &[(POS, "minecraft:chest")];
+            assert_eq!(host.block_click(&plugin, hand, default, default, false, Some(&charged)).0, consumed);
+            assert_eq!(use_air(&mut host, &paid), consumed);
+            assert_eq!((host.xp_levels, host.fills), (2, 0));
+            assert_eq!(host.game.players.get(1).unwrap().slots[&slot], paid);
+            // Paper consumes the event stack, even when it is a creative player's tool.
+            assert_eq!(use_air(&mut host, &paid), consumed);
+            assert_eq!((host.xp_levels, host.fills), (1, 1));
+            let slots = &host.game.players.get(1).unwrap().slots;
+            assert_eq!(slots[&other], charged);
+            assert!(!slots.contains_key(&slot));
+            assert_eq!(slots.values().filter(|s| FILLED_FLASK_OF_KNOWLEDGE.matches(&host, s))
+                .map(|s| s.count()).sum::<u32>(), 1);
+            assert_eq!(use_air(&mut host, &paid), consumed);
+            assert_eq!((host.xp_levels, host.fills), (1, 1));
         }
     }
 

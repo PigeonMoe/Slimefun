@@ -1,6 +1,13 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.70` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.71` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.71 更新
+
+- 多功能工具新增 10 个可选动作，合计支持 6 个默认动作和 23 个可选动作。原有默认槽位不变。
+- **升级前请检查自定义槽位。** 依照 Paper 的点击规则，医疗用品、魔法糖、地狱骨粉、知识瓶和节日礼物这 9 种绑定都可能消耗使用中的整把工具，包括剩余电量。知识瓶即使在创造模式下也会消耗工具。旧版已保存的槽位升级后会立即生效。要避免消耗，请在启动前把对应的 `item` 改为非消耗型动作。只设置 `enabled = false` 无法阻止已选槽位执行。
+- 导入 `Items.yml` 时逐槽提示上述风险，保留绑定和开关。伐木斧模式只对允许修改的相邻原木去皮，保留原木轴向，不改变点击的原木。
+- 服务端继续使用包含 [Horizon `04106a947`](https://github.com/PigeonMoe/horizon/commit/04106a947e7edb60109df61c5315e3b325625755) 的 26.4.1 引擎，可与 PurtmarsArea .36 共用标准库。
 
 ## dev.70 更新
 
@@ -481,7 +488,7 @@ Angel 在鞋靴、缓降和受伤冷却已处理后，按 Paper 的 0–75 随�
 
 服主可在例如 `[multi-tool.DURALUMIN_MULTI_TOOL.mode.1]` 下设置 `enabled = false`，潜行切换时会跳过这项。用 `item` 可指定已移植的模式物品 ID。已有工具按槽位编号保留当前模式。`enabled` 只控制切换时是否跳过该槽位。重新配置后，已选槽位按新绑定的物品执行。
 
-除六个默认动作外，可选以下物品。替换已有槽位不会增加工具的槽位数量。
+除六个默认动作外，可选以下 23 个物品。替换已有槽位不会增加工具的槽位数量。**表中最后三行的 9 个物品会在符合条件时消耗整把工具。**
 
 | 动作 | 物品 ID |
 | --- | --- |
@@ -490,8 +497,19 @@ Angel 在鞋靴、缓降和受伤冷却已处理后，按 Paper 的 0–75 随�
 | 扫描地质、查看电量、测距 | `PORTABLE_GEO_SCANNER`、`MULTIMETER`、`TAPE_MEASURE` |
 | 标记 GPS 航点、开启传送菜单 | `GPS_MARKER_TOOL`、`PORTABLE_TELEPORTER` |
 | 探矿、攀爬、旋转周围实体 | `PICKAXE_OF_THE_SEEKER`、`CLIMBING_PICK`、`SCROLL_OF_DIMENSIONAL_TELEPOSITION` |
+| 相邻原木去皮 | `LUMBER_AXE` |
+| 治疗、灭火、解除负面效果 | `RAG`、`BANDAGE`、`SPLINT`、`VITAMINS` |
+| 加速、催熟下界疣、装瓶 | `MAGIC_SUGAR`、`INFERNAL_BONEMEAL`、`FLASK_OF_KNOWLEDGE` |
+| 打开节日礼物 | `CHRISTMAS_PRESENT`、`EASTER_EGG` |
 
 普通使用先核对多功能工具的权限和研究。找到已注册的目标后，先扣工具的 0.3 J，再调用动作。目标没有对应处理器或已全局禁用时，仍扣这一次电。未注册的 ID 切换后显示 Unknown，使用时不扣电。
+
+[Paper 多功能工具](https://github.com/PigeonMoe/Slimefun/blob/f6d16b6457a0e2454ad7b3a4de9deefd4742ef79/src/main/java/io/github/thebusybiscuit/slimefun4/implementation/items/electric/gadgets/MultiTool.java) 会把原手中的物品传给目标动作。以下动作生效时消耗该手的工具，另一只手不受影响。除知识瓶外，创造模式保留工具。
+
+- 碎布、绷带和夹板在受伤或着火时使用。夹板不会灭火。维生素在满血时也能使用。
+- 魔法糖点击发射器或附魔台时不触发。地狱骨粉只对未成熟的下界疣生效。
+- 知识瓶需要至少一级经验。点击空气或不可交互方块时扣一级，给一个装满的知识瓶。先尝试存放产物，背包已满时在玩家附近掉落。即使消耗工具后会空出一格，也按使用前的空间判断。
+- 圣诞礼物需要点击方块，在点击面外发放奖励。复活节彩蛋也可以点击空气，奖励出现在玩家附近。
 
 雷杖模式仍需足够的饥饿值及目标位置的攻击许可，成功后不额外扣饥饿值或耐久。卷尺模式使用工具已有的锚点，潜行右键仍用于切换。便携传送器另扣设置的传送费用，默认 10 J。第二次扣费按传送器的 50 J 容量核算。电量不足或扣费后仍超过 50 J 时，传送菜单不会打开，只扣工具的 0.3 J。
 

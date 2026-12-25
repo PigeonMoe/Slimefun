@@ -264,6 +264,16 @@ pub(crate) enum Mode {
     Seeker,
     ClimbingPick,
     Teleposition,
+    Rag,
+    Bandage,
+    Splint,
+    Vitamins,
+    MagicSugar,
+    InfernalBonemeal,
+    Flask,
+    ChristmasPresent,
+    EasterEgg,
+    LumberAxe,
     Registered { id: &'static str, name: &'static str },
 }
 
@@ -295,6 +305,16 @@ impl Mode {
                 Self::Seeker,
                 Self::ClimbingPick,
                 Self::Teleposition,
+                Self::Rag,
+                Self::Bandage,
+                Self::Splint,
+                Self::Vitamins,
+                Self::MagicSugar,
+                Self::InfernalBonemeal,
+                Self::Flask,
+                Self::ChristmasPresent,
+                Self::EasterEgg,
+                Self::LumberAxe,
             ])
             .find(|mode| mode.item_id() == id);
         mode.or_else(|| {
@@ -303,7 +323,7 @@ impl Mode {
         })
     }
 
-    fn item_id(self) -> &'static str {
+    pub(super) fn item_id(self) -> &'static str {
         match self {
             Self::Crafter => "PORTABLE_CRAFTER",
             Self::Eye => "MAGIC_EYE_OF_ENDER",
@@ -324,6 +344,16 @@ impl Mode {
             Self::Seeker => "PICKAXE_OF_THE_SEEKER",
             Self::ClimbingPick => "CLIMBING_PICK",
             Self::Teleposition => "SCROLL_OF_DIMENSIONAL_TELEPOSITION",
+            Self::Rag => "RAG",
+            Self::Bandage => "BANDAGE",
+            Self::Splint => "SPLINT",
+            Self::Vitamins => "VITAMINS",
+            Self::MagicSugar => "MAGIC_SUGAR",
+            Self::InfernalBonemeal => "INFERNAL_BONEMEAL",
+            Self::Flask => "FLASK_OF_KNOWLEDGE",
+            Self::ChristmasPresent => "CHRISTMAS_PRESENT",
+            Self::EasterEgg => "EASTER_EGG",
+            Self::LumberAxe => "LUMBER_AXE",
             Self::Registered { id, .. } => id,
         }
     }
@@ -349,6 +379,16 @@ impl Mode {
             Self::Seeker => "Pickaxe of the Seeker",
             Self::ClimbingPick => "Climbing Pick",
             Self::Teleposition => "Scroll of Dimensional Teleposition",
+            Self::Rag => "Rag",
+            Self::Bandage => "Bandage",
+            Self::Splint => "Splint",
+            Self::Vitamins => "Vitamins",
+            Self::MagicSugar => "Magic Sugar",
+            Self::InfernalBonemeal => "Infernal Bonemeal",
+            Self::Flask => "Flask of Knowledge",
+            Self::ChristmasPresent => "Christmas Present",
+            Self::EasterEgg => "Easter Egg",
+            Self::LumberAxe => "Lumber Axe",
             Self::Registered { name, .. } => name,
         }
     }
@@ -638,6 +678,16 @@ mod tests {
             ("PICKAXE_OF_THE_SEEKER", "Pickaxe of the Seeker"),
             ("CLIMBING_PICK", "Climbing Pick"),
             ("SCROLL_OF_DIMENSIONAL_TELEPOSITION", "Scroll of Dimensional Teleposition"),
+            ("RAG", "Rag"),
+            ("BANDAGE", "Bandage"),
+            ("SPLINT", "Splint"),
+            ("VITAMINS", "Vitamins"),
+            ("MAGIC_SUGAR", "Magic Sugar"),
+            ("INFERNAL_BONEMEAL", "Infernal Bonemeal"),
+            ("FLASK_OF_KNOWLEDGE", "Flask of Knowledge"),
+            ("CHRISTMAS_PRESENT", "Christmas Present"),
+            ("EASTER_EGG", "Easter Egg"),
+            ("LUMBER_AXE", "Lumber Axe"),
             ("STEEL_INGOT", "Steel Ingot"),
         ] {
             let settings: toml::Value = toml::from_str(&format!(

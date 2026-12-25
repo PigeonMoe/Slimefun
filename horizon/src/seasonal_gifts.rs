@@ -100,12 +100,31 @@ pub(crate) fn open(
     clicked: Option<([i32; 3], [i32; 3])>,
     rolls: &Rolls,
 ) -> bool {
-    let (gifts, fireworks, position, reason, responsible) = if CHRISTMAS_PRESENT.matches(host, held)
-    {
+    let Some(target) = [CHRISTMAS_PRESENT, EASTER_EGG]
+        .into_iter()
+        .find(|kind| kind.matches(host, held))
+    else {
+        return false;
+    };
+    open_target(host, player, hand, held, clicked, rolls, target)
+}
+
+// Paper dispatches the selected handler with the original click. A tool
+// may therefore open a gift without ever holding a player head.
+pub(crate) fn open_target(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    held: &ItemStack,
+    clicked: Option<([i32; 3], [i32; 3])>,
+    rolls: &Rolls,
+    target: Kind,
+) -> bool {
+    let (gifts, fireworks, position, reason, responsible) = if target == CHRISTMAS_PRESENT {
         let Some((block, face)) = clicked else {
             return true;
         };
-        let adjacent = std::array::from_fn(|axis| f64::from(block[axis] + face[axis]));
+        let adjacent = std::array::from_fn(|axis| f64::from(block[axis]) + f64::from(face[axis]));
         (
             CHRISTMAS,
             3,
@@ -113,7 +132,7 @@ pub(crate) fn open(
             Reason::ChristmasPresent,
             Some(player),
         )
-    } else if EASTER_EGG.matches(host, held) {
+    } else if target == EASTER_EGG {
         // Paper uses the overload with no responsible player for the Easter egg.
         (
             EASTER,

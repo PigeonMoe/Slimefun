@@ -44,6 +44,13 @@ enum Join {
     ChangeFood,
 }
 
+#[derive(Default)]
+struct GiftLog {
+    fireworks: u32,
+    contexts: Vec<serde_json::Value>,
+    drops: Vec<([f64; 3], ItemStack)>,
+}
+
 struct CastHost {
     game: FakeHost,
     air: BlockKey,
@@ -72,6 +79,7 @@ struct CastHost {
     sneaking: bool,
     ender_opens: usize,
     scroll_box: std::cell::Cell<Option<[[f64; 3]; 2]>>,
+    gifts: Option<GiftLog>,
 }
 
 impl Host for CastHost {
@@ -85,12 +93,21 @@ impl ServerHost for CastHost {
     }
 }
 mod_api::impl_host_areas!(CastHost, except(items));
-mod_api::impl_server_host_areas!(CastHost, except(mod_state));
+mod_api::impl_server_host_areas!(CastHost, except(mod_state, entities));
 mod_api::impl_backend_areas!(CastHost, except(entities, keys, levels, players));
 mod_api::impl_backend_mut_areas!(CastHost, except(entities, items, levels, players));
 impl mod_api::Backend for CastHost {}
 impl mod_api::BackendMut for CastHost {}
 impl PlayersClientBackend for CastHost {}
+
+impl mod_api::prelude::EntitiesServerHost for CastHost {
+    fn summon(&mut self, _: &str, kind: &str, _: [f64; 3], _: Compound) -> Option<u32> {
+        let log = self.gifts.as_mut()?;
+        assert_eq!(kind, "minecraft:firework_rocket");
+        log.fireworks += 1;
+        Some(200 + log.fireworks)
+    }
+}
 
 impl ItemsHost for CastHost {
     fn item_key(&self, id: &Identifier) -> Option<mod_api::ItemKey> {
@@ -116,6 +133,9 @@ impl KeysBackend for CastHost {
 impl mod_api::prelude::LevelsClientBackend for CastHost {}
 
 impl LevelsBackend for CastHost {
+    fn level_in_place(&self, level: LevelRef) -> bool {
+        self.gifts.is_some() && level == self.game.level.level()
+    }
     fn dimension_key_id(&self, _: mod_api::DimensionKey) -> Option<String> {
         Some("minecraft:overworld".into())
     }
@@ -272,6 +292,32 @@ impl ItemsBackendMut for CastHost {
         };
         self.slots.get(&slot).cloned()
     }
+    fn game_extract(
+        &mut self,
+        place: &ItemPlace,
+        resource: &mod_api::ItemResource,
+        amount: u32,
+        _: &mod_api::Transaction,
+    ) -> Result<u32, mod_api::StackWriteError> {
+        let ItemPlace::PlayerHand { player, hand } = place else {
+            panic!("expected a tool in the clicked hand");
+        };
+        assert_eq!(*player, self.player.uuid());
+        let slot = match hand {
+            Hand::Main => 0,
+            Hand::Off => 40,
+        };
+        let Some(held) = self
+            .slots
+            .get(&slot)
+            .filter(|stack| resource.matches(stack))
+        else {
+            return Ok(0);
+        };
+        assert_eq!((held.count(), amount), (1, 1));
+        self.slots.remove(&slot);
+        Ok(1)
+    }
 }
 impl CastHost {
     fn join_drop(&mut self, entity: EntityRef, stack: ItemStack) -> Option<EntityRef> {
@@ -319,6 +365,11 @@ impl LevelsBackendMut for CastHost {
         stack: ItemStack,
         delay: u32,
     ) -> Result<Option<EntityRef>, mod_api::StackWriteError> {
+        if let Some(log) = &mut self.gifts {
+            assert_eq!(delay, 10);
+            log.drops.push(([x, y, z], stack));
+            return Ok(Some(EntityRef::new(level.epoch(), 400)));
+        }
         self.drop_attempts += 1;
         assert_eq!([x, y, z], [3.5, 63.875, 6.5]);
         assert_eq!((stack.count(), remaining(&stack), delay), (1, 7, 10));
@@ -344,6 +395,12 @@ impl LevelsBackendMut for CastHost {
     }
 }
 impl ModStateServerHost for CastHost {
+    fn edit_mod_action(&mut self, topic: &str, context: &str, proposed: &str) -> Option<String> {
+        let log = self.gifts.as_mut()?;
+        assert_eq!(topic, "slimefun:item_spawn");
+        log.contexts.push(serde_json::from_str(context).unwrap());
+        Some(proposed.to_owned())
+    }
     fn transaction_lifecycle(&self) -> mod_api::TransactionLifecycle {
         if self.root_closing {
             mod_api::TransactionLifecycle::RootClosing
@@ -378,7 +435,22 @@ fn fixture() -> (CastHost, PlayerRef, ItemStack) {
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     let mut game = FakeHost::new();
     game.registries
-        .resolve_items(["minecraft:stick", "minecraft:shears"].map(|id| Identifier::parse(id).unwrap()))
+        .resolve_items(
+            [
+                "stick",
+                "shears",
+                "potion",
+                "apple",
+                "pumpkin_pie",
+                "cookie",
+                "player_head",
+                "emerald",
+                "cake",
+                "rabbit_foot",
+                "golden_carrot",
+            ]
+            .map(|id| Identifier::parse(&format!("minecraft:{id}")).unwrap()),
+        )
         .unwrap();
     game.join(13, 13);
     let player = game.player(13).unwrap();
@@ -412,6 +484,7 @@ fn fixture() -> (CastHost, PlayerRef, ItemStack) {
         sneaking: false,
         ender_opens: 0,
         scroll_box: Default::default(),
+        gifts: None,
     };
     (host, player, staff)
 }
@@ -557,6 +630,70 @@ fn multi_tool_charges_known_targets_only_and_the_scanner_still_needs_a_gps_netwo
             assert!(host.messages.is_empty());
         }
         assert_eq!(host.ender_opens, usize::from(target == "ENDER_BACKPACK"));
+    }
+}
+
+#[test]
+fn multi_tool_seasonal_gifts_open_at_the_paper_location_and_consume_the_paid_hand() {
+    use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
+    use serde_json::json;
+
+    let (mut host, player, _) = fixture();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = crate::Slimefun::default();
+    plugin
+        .rolls
+        .next_from(2, || Some(mod_api::LegacyRandom::new(17)))
+        .unwrap();
+    host.multi_tool_researched = true;
+    let empty = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+    let charged = charging_bench::recharge(&host, &empty, 0.6).unwrap();
+    let paid = charging_bench::discharge(&host, &charged, 0.3).unwrap();
+    let hit = Some((TARGET, [0, 0, -1]));
+    for (target, clicked, fireworks) in [
+        ("CHRISTMAS_PRESENT", None, 0),
+        ("CHRISTMAS_PRESENT", hit, 3),
+        ("EASTER_EGG", None, 2),
+        ("EASTER_EGG", hit, 2),
+    ] {
+        let settings =
+            toml::from_str(&format!("[STEEL_MULTI_TOOL.mode.0]\nitem = \"{target}\"")).unwrap();
+        plugin.multi_tools.configure(Some(&settings));
+        for (mode, hand, input, other) in [
+            (GameMode::Survival, Hand::Off, 40, 0),
+            (GameMode::Adventure, Hand::Main, 0, 40),
+            (GameMode::Creative, Hand::Main, 0, 40),
+        ] {
+            host.gifts = Some(GiftLog::default());
+            host.mode = mode;
+            host.slots.insert(input, charged.clone());
+            host.slots.insert(other, charged.clone());
+            assert!(plugin.use_multi_tool(&mut host, player, hand, &charged, clicked));
+            assert_eq!(host.slots[&other], charged);
+            let keep = mode == GameMode::Creative || fireworks == 0;
+            assert_eq!(host.slots.get(&input), keep.then_some(&paid));
+            let log = host.gifts.take().unwrap();
+            assert_eq!(log.fireworks, fireworks);
+            if fireworks == 0 {
+                assert!(log.contexts.is_empty() && log.drops.is_empty());
+                continue;
+            }
+            let (context, position) = if target == "CHRISTMAS_PRESENT" {
+                (
+                    json!({"reason":"CHRISTMAS_PRESENT_OPENED","player":crate::pm_profile::uuid_string(player.uuid())}),
+                    [3.0, 64.875, 7.0],
+                )
+            } else {
+                (
+                    json!({"reason":"EASTER_EGG_OPENED","player":null}),
+                    [3.5, 63.875, 6.5],
+                )
+            };
+            assert_eq!(log.contexts, [context]);
+            assert_eq!(log.drops.len(), 1);
+            assert_eq!(log.drops[0].0, position);
+            assert!(log.drops[0].1.count() > 0);
+        }
     }
 }
 
