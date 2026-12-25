@@ -252,6 +252,16 @@ impl Default for Slimefun {
 }
 
 impl Slimefun {
+    fn refuses_current_use(
+        &self,
+        host: &mut dyn ServerHost,
+        player: mod_api::PlayerRef,
+        stack: &mod_api::ItemStack,
+    ) -> bool {
+        player_sync::blocked(host, player.uuid())
+            || self.guide.refuses_stack_use(host, player, stack)
+    }
+
     fn use_multiblock(
         &self,
         host: &mut dyn ServerHost,
@@ -2795,8 +2805,7 @@ impl Hooks for Slimefun {
             HostSide::Server(host) => {
                 if event.entity.is_none()
                     && let Some(player) = host.players().acting_player()
-                    && (player_sync::blocked(host, player.uuid())
-                        || self.guide.refuses_stack_use(host, player, event.stack))
+                    && self.refuses_current_use(host, player, event.stack)
                 {
                     return Flow::Cancel;
                 }
@@ -2818,6 +2827,21 @@ impl Hooks for Slimefun {
         }
     }
 
+    fn player_item_consume_pre(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::PlayerItemConsumePreEvent<'_>,
+    ) -> Flow {
+        // Paper checks canUse on the stack about to be consumed. Neither the
+        // player's profile nor the item components are frozen at use start.
+        if host.players().acting_player() != Some(event.player)
+            || self.refuses_current_use(host, event.player, event.stack)
+        {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
     fn living_entity_use_item_finish(
         &self,
         host: HostSide<'_>,
@@ -2828,8 +2852,7 @@ impl Hooks for Slimefun {
             // Slimefun's additional effects, even when the user changed worlds.
             if event.entity.is_none()
                 && let Some(player) = host.players().acting_player()
-                && (player_sync::blocked(host, player.uuid())
-                    || self.guide.refuses_stack_use(host, player, event.stack))
+                && self.refuses_current_use(host, player, event.stack)
             {
                 return;
             }

@@ -92,7 +92,16 @@ mod_api::impl_host_areas!(
         players
     )
 );
-mod_api::impl_server_host_areas!(CraftHost, except(config, items, mod_state, players));
+mod_api::impl_server_host_areas!(
+    CraftHost,
+    except(config, items, mod_state, players, services)
+);
+
+impl mod_api::prelude::ServicesServerHost for CraftHost {
+    fn players(&self) -> &dyn mod_api::Players {
+        &self.game.players
+    }
+}
 
 impl mod_api::prelude::ConfigServerHost for CraftHost {
     fn world_data_files(&self) -> &dyn mod_api::ConfigFiles {
@@ -586,6 +595,8 @@ impl CraftHost {
                     crate::items::IRON_DUST.material(),
                     crate::items::SIFTED_ORE.material(),
                     crate::items::STONE_CHUNK.material(),
+                    crate::items::STEEL_INGOT.material(),
+                    crate::items::STEEL_PLATE.material(),
                     crate::items::CHRISTMAS_CARAMEL.material(),
                     "minecraft:player_head",
                     "minecraft:potion",
@@ -1400,6 +1411,93 @@ fn multiblock_craft_immediate_dispensers_keep_the_preselected_output_inventory()
         assert_eq!(host.slots(FIRST), expected);
         assert_eq!(host.slots(SECOND), [None]);
         assert!(host.drops.is_empty() && host.tasks.is_empty() && host.messages.is_empty());
+    }
+}
+
+#[test]
+fn compressor_makes_steel_plate_without_its_output_research() {
+    use crate::items::{STEEL_INGOT, STEEL_PLATE};
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for compressor_unlocked in [false, true] {
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        if !compressor_unlocked {
+            host.remove_research("compressor_and_carbon");
+        }
+        let topic = crate::recipes::output_research(STEEL_PLATE).unwrap();
+        assert_eq!(topic.id, "steel_plate");
+        assert!(!crate::research::can_use(
+            &host,
+            host.player(1).unwrap(),
+            topic
+        ));
+        let plate = STEEL_PLATE.stack(&host, 1).unwrap();
+        host.response = crate::item_action::stack_value(&host, &plate);
+        let mut slots = vec![None; 9];
+        slots[0] = STEEL_INGOT.stack(&host, 8);
+        host.dispenser(CAULDRON, slots.clone());
+        host.chest(FIRST, vec![None]);
+        let delayed = host.activate_dispenser(Machine::Compressing);
+        assert_eq!(host.slots(FIRST), [None]);
+        if !compressor_unlocked {
+            assert_eq!(host.slots(CAULDRON), slots);
+            assert!(host.calls.is_empty() && host.tasks.is_empty());
+            assert_eq!(host.messages.len(), 1);
+            continue;
+        }
+        assert_eq!(host.calls.len(), 1);
+        assert_eq!(
+            host.calls[0].1,
+            crate::item_action::stack_value(&host, &plate).unwrap()
+        );
+        assert!(host.slots(CAULDRON)[0].is_none());
+        let &(delay, id) = host.tasks.last().unwrap();
+        assert_eq!(delay, 60);
+        delayed.scheduled_task(
+            &mut host,
+            &ScheduledTaskEvent {
+                id,
+                owner: "slimefun",
+                token: 0,
+            },
+        );
+        assert_eq!(host.slots(FIRST), [Some(plate)]);
+        assert!(host.messages.is_empty() && host.drops.is_empty());
+    }
+}
+
+#[test]
+fn crusher_rechecks_carbon_research_on_the_original_result() {
+    use crate::items::{CARBON, COMPRESSED_CARBON};
+
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for carbon_unlocked in [false, true] {
+        let (edited, components) = replacement(2);
+        let mut host = CraftHost::new("minecraft:oak_log", Some(edited));
+        if !carbon_unlocked {
+            host.remove_research("compressor_and_carbon");
+        }
+        let mut slots = vec![None; 9];
+        slots[0] = COMPRESSED_CARBON.stack(&host, 1);
+        host.dispenser(CAULDRON, slots.clone());
+        host.chest(FIRST, vec![None]);
+        host.activate_dispenser(Machine::Crushing);
+        assert_eq!(host.calls.len(), 1);
+        let carbon = CARBON.stack(&host, 4).unwrap();
+        assert_eq!(
+            host.calls[0].1,
+            crate::item_action::stack_value(&host, &carbon).unwrap()
+        );
+        if carbon_unlocked {
+            assert!(host.slots(CAULDRON)[0].is_none());
+            assert_eq!(host.slots(FIRST), [Some(decorated(&host, 2, &components))]);
+            assert!(host.messages.is_empty());
+        } else {
+            assert_eq!(host.slots(CAULDRON), slots);
+            assert_eq!(host.slots(FIRST), [None]);
+            assert_eq!(host.messages.len(), 1);
+            assert!(host.messages[0].plain().contains("You will need to unlock"));
+        }
     }
 }
 

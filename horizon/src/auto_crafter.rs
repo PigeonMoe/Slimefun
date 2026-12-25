@@ -2130,7 +2130,7 @@ mod tests {
     #[test]
     fn armor_crafter_restores_the_paper_key_and_produces_untagged_chainmail() {
         let mut host = FakeHost::new();
-        let chain = crate::armor_forge::CHAIN;
+        let chain = crate::jetpack::CHAIN;
         let boots = Kind::Vanilla("minecraft:chainmail_boots");
         let boots_id = "CHAIN_BOOTS";
         let saved = paper_selection(&Compound::from([(

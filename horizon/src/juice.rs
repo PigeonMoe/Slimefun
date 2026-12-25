@@ -7,9 +7,9 @@ use mod_api::{
 
 use crate::items::{
     CHRISTMAS_APPLE_CIDER, CHRISTMAS_CHOCOLATE_MILK, CHRISTMAS_EGG_NOG, CHRISTMAS_HOT_CHOCOLATE,
-    CHRISTMAS_MILK, GOLDEN_APPLE_JUICE, Kind,
+    CHRISTMAS_MILK, Kind,
 };
-use crate::recipes::{GOLDEN_POTION, JUICER, JUICING};
+use crate::recipes::{JUICING, output_research};
 use crate::research;
 
 const CHRISTMAS_DRINKS: &[Kind] = &[
@@ -30,13 +30,8 @@ pub(crate) fn start(host: &mut dyn ServerHost, event: &LivingEntityUseItemStartE
     let Some(player) = host.players().acting_player() else {
         return Flow::Continue;
     };
-    if CHRISTMAS_DRINKS.contains(&juice) {
+    let Some(required) = output_research(juice) else {
         return Flow::Continue;
-    }
-    let required = if juice == GOLDEN_APPLE_JUICE {
-        &GOLDEN_POTION
-    } else {
-        &JUICER
     };
     if !research::can_use(host, player, required) {
         let message = format!("Unlock this research with /sf research {}.", required.id);
@@ -91,6 +86,84 @@ mod tests {
     use mod_api::{Compound, Identifier, Tag, testing::FakeHost};
 
     use super::*;
+
+    #[test]
+    fn drink_research_tracks_the_current_profile_in_the_guide_and_on_use() {
+        use crate::guide::{Guide, available_researches};
+        use crate::hand_machine::craft_tests::CraftHost;
+        use crate::items::{
+            APPLE_JUICE, CARROT_JUICE, GLOW_BERRY_JUICE, GOLDEN_APPLE_JUICE, MELON_JUICE,
+            PUMPKIN_JUICE, SWEET_BERRY_JUICE,
+        };
+        use crate::ticker_policy::Tickers;
+        use mod_api::prelude::PlayersHost;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        host.game.players.acting = Some(1);
+        let player = host.player(1).unwrap();
+        let guide = Guide::default();
+
+        // ResearchSetup registers each topic once, even when several recipes share it.
+        for id in ["juicer", "golden_apple_juice"] {
+            assert_eq!(
+                available_researches(Tickers::current(), None)
+                    .filter(|topic| topic.id == id)
+                    .count(),
+                1,
+                "{id}"
+            );
+        }
+        for (drink, topic) in [
+            (APPLE_JUICE, Some("juicer")),
+            (CARROT_JUICE, Some("juicer")),
+            (MELON_JUICE, Some("juicer")),
+            (PUMPKIN_JUICE, Some("juicer")),
+            (SWEET_BERRY_JUICE, Some("juicer")),
+            (GLOW_BERRY_JUICE, Some("juicer")),
+            (GOLDEN_APPLE_JUICE, Some("golden_apple_juice")),
+            (CHRISTMAS_MILK, None),
+            (CHRISTMAS_CHOCOLATE_MILK, None),
+            (CHRISTMAS_EGG_NOG, None),
+            (CHRISTMAS_APPLE_CIDER, None),
+            (CHRISTMAS_HOT_CHOCOLATE, None),
+        ] {
+            let stack = drink.stack(&host, 1).unwrap();
+            for earned in [None, Some("juicer"), Some("golden_apple_juice"), None] {
+                let data = &mut host.game.players.get_mut(1).unwrap().persistent_data;
+                data.clear();
+                if let Some(id) = earned {
+                    let key = format!("slimefun:{id}");
+                    data.insert(
+                        "PlayerPersisted".into(),
+                        Tag::compound([(key.as_str(), Tag::Byte(1))]),
+                    );
+                }
+                let denied = topic.is_some() && topic != earned;
+                assert_eq!(
+                    guide.refuses_stack_use(&mut host, player, &stack),
+                    denied,
+                    "{} with {earned:?}",
+                    drink.id()
+                );
+                assert_eq!(
+                    start(
+                        &mut host,
+                        &LivingEntityUseItemStartEvent {
+                            stack: &stack,
+                            entity: None,
+                            hand: mod_api::Hand::Off,
+                            duration: 32,
+                            cancelled: false,
+                        }
+                    ),
+                    if denied { Flow::Cancel } else { Flow::Continue },
+                    "{} with {earned:?}",
+                    drink.id()
+                );
+            }
+        }
+    }
 
     #[test]
     fn stored_drinks_use_horizons_canonical_menu_effect_fields() {

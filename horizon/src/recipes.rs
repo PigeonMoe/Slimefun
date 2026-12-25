@@ -398,6 +398,7 @@ pub(crate) const RESEARCHES: &[Research] = &[
     SLIMEFUN_METALS,
     SMELTERY,
     STEEL,
+    STEEL_PLATING,
     TABLE_SAW,
     BASIC_CIRCUIT_BOARD_RESEARCH,
     ADVANCED_CIRCUIT_BOARD_RESEARCH,
@@ -1246,6 +1247,12 @@ pub(crate) const SYNTHETIC_DIAMONDS: Research = Research {
     cost: 10,
 };
 
+pub(crate) const COMPRESSOR: Research = Research {
+    id: "compressor_and_carbon",
+    name: "Carbon Creation",
+    cost: 9,
+};
+
 pub(crate) const POWER_ITEMS: Research = Research {
     id: "misc_power_items",
     name: "Important Power-Related Items",
@@ -1260,11 +1267,19 @@ pub(crate) const ORE_PURIFICATION: Research = Research {
 
 pub(crate) fn output_research(kind: Kind) -> Option<&'static Research> {
     match kind {
+        APPLE_JUICE | CARROT_JUICE | MELON_JUICE | PUMPKIN_JUICE | SWEET_BERRY_JUICE
+        | GLOW_BERRY_JUICE => Some(&JUICER),
+        GOLDEN_APPLE_JUICE => Some(&GOLDEN_POTION),
+        MAGIC_LUMP_1 | ENDER_LUMP_1 => Some(&LUMPS),
+        STONE_CHUNK => Some(&ORE_WASHER),
+        CARBON => Some(&COMPRESSOR),
+        COMPRESSED_CARBON | SYNTHETIC_DIAMOND => Some(&SYNTHETIC_DIAMONDS),
+        STEEL_PLATE => Some(&STEEL_PLATING),
         SULFATE => Some(&POWER_ITEMS),
         crate::heated_pressure::PLASTIC_SHEET => Some(&crate::heated_pressure::PLASTIC_RESEARCH),
         crate::heated_pressure::TINY_URANIUM => Some(&URANIUM_RESEARCH),
         CRUSHED_ORE | PULVERIZED_ORE | PURE_ORE_CLUSTER => Some(&ORE_PURIFICATION),
-        SALT => Some(&INGREDIENTS_AND_CHEESE),
+        SALT | WHEAT_FLOUR => Some(&INGREDIENTS_AND_CHEESE),
         GOLD_4K | GOLD_6K | GOLD_8K | GOLD_10K | GOLD_12K | GOLD_14K | GOLD_16K | GOLD_18K
         | GOLD_20K | GOLD_22K | GOLD_24K => Some(&GOLD_CARATS),
         ALUMINUM_BRASS_INGOT
@@ -1279,7 +1294,7 @@ pub(crate) fn output_research(kind: Kind) -> Option<&'static Research> {
         COBALT_INGOT | NICKEL_INGOT => Some(&NICKEL_AND_COBALT),
         HARDENED_METAL_INGOT | REINFORCED_ALLOY_INGOT => Some(&REINFORCED_ALLOY),
         FERROSILICON | SILICON => Some(&SILICON_RESEARCH),
-        RAW_CARBONADO => Some(&BLACK_DIAMONDS),
+        RAW_CARBONADO | CARBONADO => Some(&BLACK_DIAMONDS),
         MAGNET => Some(&MAGNET_RESEARCH),
         GILDED_IRON => Some(&GILDED_IRON_RESEARCH),
         REINFORCED_PLATE => Some(&crate::network_recipes::HARDENED_GLASS_RESEARCH),
@@ -1684,6 +1699,12 @@ pub(crate) const STEEL: Research = Research {
     id: "steel",
     name: "Steel Age",
     cost: 11,
+};
+
+pub(crate) const STEEL_PLATING: Research = Research {
+    id: "steel_plate",
+    name: "Steel Plating",
+    cost: 14,
 };
 
 pub(crate) const BASIC_CIRCUIT_BOARD_RESEARCH: Research = Research {

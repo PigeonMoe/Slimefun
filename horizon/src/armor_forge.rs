@@ -3,11 +3,13 @@
 use mod_api::{ActiveEffect, Compound, LevelRef, LivingRef, ServerHost, Tag};
 
 use crate::{
+    backpacks::CLOTH,
     items::{
         DAMASCUS_STEEL_INGOT, ENDER_LUMP_1, ENDER_LUMP_3, GILDED_IRON, GOLD_8K, GOLD_12K, Kind,
-        LEAD_INGOT, MAGIC_LUMP_2, MAGIC_LUMP_3, REINFORCED_ALLOY_INGOT, STEEL_INGOT, STEEL_PLATE,
+        LEAD_INGOT, MAGIC_LUMP_2, MAGIC_LUMP_3, REINFORCED_ALLOY_INGOT, STEEL_PLATE,
         item, text,
     },
+    jetpack::CHAIN,
     recipes::{CraftingRecipe, Research, Stack},
     research,
 };
@@ -27,8 +29,6 @@ macro_rules! armor_items {
 // These constants use Paper's actual on-disk item IDs.
 armor_items! {
     ARMOR_FORGE, "anvil", "Armor Forge", "gold";
-    CHAIN, "string", "Chain", "aqua";
-    CLOTH, "paper", "Cloth", "aqua";
     REINFORCED_CLOTH, "paper", "Reinforced Cloth", "aqua";
     ELYTRA_SCALE, "feather", "Elytra Scale", "aqua";
     RAINBOW_LEATHER, "rabbit_hide", "Rainbow Leather", "light_purple";
@@ -486,39 +486,9 @@ pub(crate) const RECIPES: &[CraftingRecipe] = &[
     ),
 ];
 
+// Jetpack and backpack recipes already register chain and cloth with
+// their Paper research. A second entry would shadow the first match.
 pub(crate) const CRAFTING: &[CraftingRecipe] = &[
-    craft(
-        [
-            None,
-            None,
-            Some(STEEL_INGOT),
-            None,
-            Some(STEEL_INGOT),
-            None,
-            Some(STEEL_INGOT),
-            None,
-            None,
-        ],
-        CHAIN,
-        8,
-        &UNLOCKED,
-    ),
-    craft(
-        [
-            Some(vanilla!("white_wool")),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ],
-        CLOTH,
-        8,
-        &UNLOCKED,
-    ),
     craft(
         [
             None,
@@ -639,7 +609,7 @@ pub(crate) fn paper_id(kind: Kind) -> &'static str {
 }
 
 pub(crate) fn registered_item(id: &str) -> Option<Kind> {
-    ([ARMOR_FORGE].into_iter().chain(
+    ([ARMOR_FORGE, CHAIN, CLOTH].into_iter().chain(
         RECIPES
             .iter()
             .chain(CRAFTING)
@@ -1214,8 +1184,7 @@ mod tests {
         ] {
             assert!(ingredients.contains(important));
             assert!(
-                CRAFTING
-                    .iter()
+                crate::recipes::crafting()
                     .chain(ALTAR_RECIPES)
                     .any(|r| r.output.kind.id() == important)
             );

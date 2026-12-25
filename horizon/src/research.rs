@@ -664,6 +664,36 @@ mod tests {
     }
 
     #[test]
+    fn steel_plating_accepts_legacy_number_and_named_research_without_a_second_payment() {
+        let mut topics =
+            guide::available_researches(crate::ticker_policy::Tickers::current(), None)
+                .filter(|topic| topic.id == "steel_plate");
+        let plate = topics.next().unwrap();
+        assert_eq!((plate.name, plate.cost), ("Steel Plating", 14));
+        assert!(topics.next().is_none());
+        for source in ["legacy:22", "slimefun:steel_plate"] {
+            let import = format!("slimefun-research-import-v2\n{ID}\n{source}\n");
+            let mut data = Compound::new();
+            let flags = saved_data(&mut data).unwrap();
+            flags.insert("slimefun:steel".into(), Tag::Byte(1));
+            flags.insert("other:keep".into(), Tag::Int(42));
+            assert!(!unlocked(&data, plate));
+            let merged = merge_import(data, ID, &import).unwrap();
+            assert!(unlocked(&merged, plate));
+            assert!(learned_key(&merged, "slimefun:steel_plate"));
+            assert!(learned_key(&merged, "slimefun:steel"));
+            assert_eq!(
+                merged.get(&PERSISTED.into()).unwrap().get("other:keep"),
+                Some(&Tag::Int(42))
+            );
+            assert!(merge_import(merged.clone(), ID, &import).is_none());
+            let mut copy = merged.clone();
+            assert!(store_payment(&mut copy, plate, false).is_err());
+            assert_eq!(copy, merged);
+        }
+    }
+
+    #[test]
     fn legacy_import_only_grants_research_even_when_settings_are_mixed_in() {
         let language = Tag::String("zh-CN".into());
         let mut original = Compound::new();

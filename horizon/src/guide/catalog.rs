@@ -392,11 +392,6 @@ const ORE_CRUSHER: Research = Research {
     name: "Ore Doubling",
     cost: 6,
 };
-const COMPRESSOR: Research = Research {
-    id: "compressor_and_carbon",
-    name: "Carbon Creation",
-    cost: 9,
-};
 const MAGIC: Research = Research {
     id: "magic_workbench",
     name: "Magic Workbench",
@@ -460,7 +455,7 @@ fn multiblocks(entries: &mut BTreeMap<String, Entry>) {
                 (7, "minecraft:dispenser"),
                 (8, "minecraft:piston"),
             ],
-            Some(&COMPRESSOR),
+            Some(&recipes::COMPRESSOR),
         ),
         (
             "MAKESHIFT_SMELTERY",
@@ -735,6 +730,16 @@ fn build() -> BTreeMap<String, Entry> {
         ("minecraft:cauldron", "洗矿机", "ore_washer", recipes::WASHING),
     ] {
         for recipe in recipes {
+            // These items have a dedicated Paper recipe later in the list.
+            // Keep alternate and reverse recipes on the machine pages only.
+            if !recipe.registered_by_output
+                && matches!(
+                    recipe.output.kind,
+                    items::MAGIC_LUMP_1 | items::ENDER_LUMP_1 | items::CARBON | items::SULFATE
+                )
+            {
+                continue;
+            }
             if matches!(recipe.output.kind, Kind::Slimefun(_)) {
                 let recipe_type = RecipeType::plain(material, name).local(key);
                 entries
@@ -800,6 +805,14 @@ fn stock_sources(entries: &mut BTreeMap<String, Entry>) {
         1,
         &[(0, Kind::Vanilla("minecraft:gravel"))],
         Some(&recipes::ORE_WASHER),
+        &[],
+    );
+    add(
+        WASHER,
+        items::STONE_CHUNK,
+        1,
+        &[(0, items::SIFTED_ORE)],
+        recipes::output_research(items::STONE_CHUNK),
         &[],
     );
     add(
@@ -945,6 +958,170 @@ mod tests {
         assert_eq!(hidden, ["RESTORED_BACKPACK", "FILLED_FLASK_OF_KNOWLEDGE"]);
         let visible: std::collections::BTreeSet<_> = search_entries().map(|(_, id, _, _)| id).collect();
         assert_eq!(visible.len(), 553);
+    }
+
+    #[test]
+    fn chain_and_cloth_have_one_research_gated_recipe_each() {
+        for (id, topic, cost) in [("CHAIN", "grappling_hook", 15), ("CLOTH", "first_aid", 2)] {
+            let mut recipes = recipes::crafting().filter(|r| r.output.kind.id() == id);
+            let recipe = recipes.next().unwrap();
+            assert!(recipes.next().is_none(), "duplicate recipe for {id}");
+            assert_eq!(recipe.output.count, 8);
+            assert_eq!(recipe.research.id, topic);
+            assert_eq!(items::network_item(id), Some(recipe.output.kind));
+            let entry = lookup(id).unwrap();
+            assert_eq!(entry.item.kind, recipe.output.kind);
+            assert_eq!(entry.item.count, 8);
+            assert_eq!(entry.research.map(|r| (r.id, r.cost)), Some((topic, cost)));
+        }
+    }
+
+    #[test]
+    fn processed_items_keep_paper_research_and_primary_recipes() {
+        use mod_api::{Compound, Tag};
+
+        // SlimefunItemSetup registers these ingredient counts for each item.
+        // A machine can have other recipes for the same output.
+        for (id, topic, method, input, cost, count) in [
+            (
+                "MAGIC_LUMP_1",
+                "lumps",
+                "grind_stone",
+                "minecraft:nether_wart",
+                1,
+                2,
+            ),
+            (
+                "ENDER_LUMP_1",
+                "lumps",
+                "grind_stone",
+                "minecraft:ender_eye",
+                1,
+                2,
+            ),
+            (
+                "WHEAT_FLOUR",
+                "ingredients_and_cheese",
+                "grind_stone",
+                "minecraft:wheat",
+                1,
+                1,
+            ),
+            (
+                "STONE_CHUNK",
+                "ore_washer",
+                "ore_washer",
+                "SIFTED_ORE",
+                1,
+                1,
+            ),
+            (
+                "CARBON",
+                "compressor_and_carbon",
+                "compressor",
+                "minecraft:coal",
+                8,
+                1,
+            ),
+            (
+                "COMPRESSED_CARBON",
+                "synthetic_diamond",
+                "compressor",
+                "CARBON",
+                4,
+                1,
+            ),
+            (
+                "STEEL_PLATE",
+                "steel_plate",
+                "compressor",
+                "STEEL_INGOT",
+                8,
+                1,
+            ),
+            (
+                "SYNTHETIC_DIAMOND",
+                "synthetic_diamond",
+                "pressure_chamber",
+                "CARBON_CHUNK",
+                1,
+                1,
+            ),
+            (
+                "CARBONADO",
+                "carbonado",
+                "pressure_chamber",
+                "RAW_CARBONADO",
+                1,
+                1,
+            ),
+            (
+                "SULFATE",
+                "misc_power_items",
+                "ore_crusher",
+                "minecraft:netherrack",
+                16,
+                1,
+            ),
+        ] {
+            let entry = lookup(id).unwrap();
+            assert_eq!(entry.item.kind.id(), id);
+            assert_eq!(entry.item.count, count, "{id}");
+            assert_eq!(entry.recipe_type.locale_key, Some(method), "{id}");
+            let ingredient = entry.ingredients[0].unwrap();
+            assert_eq!(
+                (ingredient.kind.id(), ingredient.count),
+                (input, cost),
+                "{id}"
+            );
+            assert!(entry.ingredients[1..].iter().all(Option::is_none), "{id}");
+            assert_eq!(entry.research.unwrap().id, topic, "{id}");
+            assert!(!crate::guide::unlocked(None, entry), "{id}");
+            let key = format!("slimefun:{topic}");
+            let learned = Compound::from([(
+                "PlayerPersisted".into(),
+                Tag::compound([(key.as_str(), Tag::Byte(1))]),
+            )]);
+            assert!(crate::guide::unlocked(Some(&learned), entry), "{id}");
+        }
+    }
+
+    #[test]
+    fn steel_plating_changes_the_survival_guide_after_unlock() {
+        use crate::guide::{Action, Availability, Page, render};
+        use mod_api::{Compound, Identifier, Tag, testing::FakeHost};
+
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                ["minecraft:barrier", "minecraft:paper"].map(|id| Identifier::parse(id).unwrap()),
+            )
+            .unwrap();
+        let screen = Page::Group(group_for_item("STEEL_PLATE").unwrap(), 1);
+        let available = Availability::for_dimension("minecraft:overworld");
+        let before = render(&host, None, &screen, 1, false, available, false);
+        let slot = before
+            .actions
+            .iter()
+            .position(|action| {
+                matches!(
+                    action, Some(Action::Research(topic, "STEEL_PLATE"))
+                        if topic.id == "steel_plate" && topic.cost == 14
+                )
+            })
+            .unwrap();
+        let learned = Compound::from([(
+            "PlayerPersisted".into(),
+            Tag::compound([("slimefun:steel_plate", Tag::Byte(1))]),
+        )]);
+        let after = render(&host, Some(&learned), &screen, 1, false, available, false);
+        assert!(
+            matches!(&after.actions[slot], Some(Action::Push(Page::Recipe(entry))) if entry.id == "STEEL_PLATE")
+        );
+        assert_eq!(
+            items::item_id(after.slots[slot].as_ref().unwrap()).as_deref(),
+            Some("STEEL_PLATE")
+        );
     }
 
     #[test]
