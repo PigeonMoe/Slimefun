@@ -217,6 +217,14 @@ impl KeysHost for CraftHost {
     }
 
     fn registry_entry(&self, registry: &str, id: &str) -> Option<RegistryEntry> {
+        if registry == "minecraft:entity_type"
+            && !matches!(
+                id,
+                "minecraft:cave_spider" | "minecraft:pig" | "minecraft:zombie"
+            )
+        {
+            return None;
+        }
         Some(RegistryEntry::new(
             Identifier::parse(registry).ok()?,
             Identifier::parse(id).ok()?,

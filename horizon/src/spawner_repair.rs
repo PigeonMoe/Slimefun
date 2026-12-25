@@ -182,7 +182,7 @@ fn parse_lore_type(line: &Tag) -> Option<String> {
         }
     }
     let name = plain.strip_prefix("Type: ")?.trim();
-    if name.is_empty() || name.contains('<') {
+    if name.contains("<Type>") {
         return None;
     }
     let name = name.to_ascii_lowercase().replace(' ', "_");
@@ -216,17 +216,17 @@ fn type_from_block_tag(data: &Compound) -> Option<String> {
     })
 }
 
-fn item_species(host: &dyn Host, stack: &ItemStack) -> Option<String> {
+fn item_species(stack: &ItemStack) -> Option<String> {
     let components = stack.components()?.as_nbt();
     if let Some(Tag::List(lines)) = components.get(&"minecraft:lore".into())
         && let Some(species) = lines.iter().find_map(parse_lore_type)
     {
-        return known_species(host, species);
+        return Some(species);
     }
     let Tag::Compound(payload) = components.get(&BLOCK_DATA.into())? else {
         return None;
     };
-    known_species(host, type_from_block_tag(payload)?)
+    type_from_block_tag(payload)
 }
 
 fn spawn_data(species: &str) -> Tag {
@@ -263,7 +263,12 @@ fn spawner_item(host: &dyn Host, species: &str, repaired: bool) -> Option<ItemSt
 
 /// The ritual's output carries the original Bukkit entity kind.
 pub(crate) fn repair(host: &dyn Host, catalyst: &ItemStack) -> Option<ItemStack> {
-    let species = item_species(host, catalyst).unwrap_or_else(|| "minecraft:pig".to_owned());
+    // Paper defaults to a pig only when no species was supplied. An explicit
+    // unknown type must stop the ritual before the catalyst is consumed.
+    let species = match item_species(catalyst) {
+        Some(id) => known_species(host, id)?,
+        None => "minecraft:pig".to_owned(),
+    };
     spawner_item(host, &species, true)
 }
 
@@ -315,7 +320,7 @@ pub(crate) fn place_repaired(
     let Some(entity) = host.block_entity(level, pos) else {
         return false;
     };
-    let species = item_species(host, stack);
+    let species = item_species(stack).and_then(|id| known_species(host, id));
     host.transaction(|host, _| {
         if let Some(species) = species
             && entity

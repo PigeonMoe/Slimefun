@@ -1115,7 +1115,11 @@ fn start_ritual(
         });
     }
     let output = if recipe.output.kind == crate::spawner_repair::REINFORCED_SPAWNER {
-        crate::spawner_repair::repair(host, &catalyst)
+        let Some(repaired) = crate::spawner_repair::repair(host, &catalyst) else {
+            guide.tell_use_message(host, player, "machines.ANCIENT_ALTAR.unknown-catalyst");
+            return Ok(());
+        };
+        Some(repaired)
     } else {
         recipe.output.kind.stack(host, recipe.output.count)
     }
@@ -2158,10 +2162,30 @@ mod tests {
         assert!(ritual_recipe(&host, &old, &ring).is_none());
     }
 
-    #[test]
-    fn legacy_spawner_repair_keeps_the_species_from_mixed_nbt_lore() {
+    fn repaired_species(
+        host: &crate::hand_machine::craft_tests::CraftHost,
+        old: &ItemStack,
+    ) -> Option<String> {
         use crate::spawner_repair::{REINFORCED_SPAWNER, repair};
 
+        let repaired = repair(host, old)?;
+        assert!(REINFORCED_SPAWNER.matches(host, &repaired));
+        let saved = repaired.to_nbt(host).unwrap();
+        let restored = ItemStack::from_nbt(host, &saved).unwrap();
+        let parts = restored.components().unwrap().as_nbt();
+        let Some(Tag::String(id)) = parts
+            .get(&"minecraft:block_entity_data".into())
+            .and_then(|data| data.get("SpawnData"))
+            .and_then(|spawn| spawn.get("entity"))
+            .and_then(|entity| entity.get("id"))
+        else {
+            panic!("repaired spawner lost its entity type");
+        };
+        Some(id.to_string().unwrap())
+    }
+
+    #[test]
+    fn legacy_spawner_repair_keeps_the_species_from_mixed_nbt_lore() {
         let host = crate::hand_machine::craft_tests::CraftHost::new("minecraft:oak_log", None);
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let line = Tag::String("§7Type: §bCave Spider".into());
@@ -2169,20 +2193,47 @@ mod tests {
             (line.clone(), "minecraft:cave_spider"),
             (Tag::compound([("", line)]), "minecraft:cave_spider"),
             (Tag::String("Type: <Type>".into()), "minecraft:pig"),
+            (Tag::String("Fractured".into()), "minecraft:pig"),
         ] {
             let old = old_spawner(&host, line);
-            let repaired = repair(&host, &old).unwrap();
-            assert!(REINFORCED_SPAWNER.matches(&host, &repaired));
-            let saved = repaired.to_nbt(&host).unwrap();
-            let restored = ItemStack::from_nbt(&host, &saved).unwrap();
-            let parts = restored.components().unwrap().as_nbt();
+            assert_eq!(repaired_species(&host, &old).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn altar_rejects_invalid_spawner_types_instead_of_repairing_them_as_pigs() {
+        use crate::spawner_repair::repair;
+
+        let host = crate::hand_machine::craft_tests::CraftHost::new("minecraft:oak_log", None);
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for line in ["Type: Not A Mob", "Type: Zombie!", "Type: <bad>", "Type: "] {
+            let old = old_spawner(&host, Tag::String(line.into()));
+            assert!(repair(&host, &old).is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn altar_uses_spawn_data_only_when_the_lore_does_not_specify_a_species() {
+        let host = crate::hand_machine::craft_tests::CraftHost::new("minecraft:oak_log", None);
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (line, id, expected) in [
+            ("Type: <Type>", "zombie", Some("minecraft:zombie")),
+            ("Type: Cave Spider", "zombie", Some("minecraft:cave_spider")),
+            ("Type: Not A Mob", "zombie", None),
+            ("Type: <Type>", "not_a_mob", None),
+        ] {
+            let mut old = old_spawner(&host, Tag::String(line.into()));
+            let entity = Tag::compound([("id", Tag::String(id.into()))]);
+            let spawn = Tag::compound([("entity", entity)]);
+            old.apply_components(&Compound::from([(
+                "minecraft:block_entity_data".into(),
+                Tag::compound([("SpawnData", spawn)]),
+            )]))
+            .unwrap();
             assert_eq!(
-                parts
-                    .get(&"minecraft:block_entity_data".into())
-                    .and_then(|data| data.get("SpawnData"))
-                    .and_then(|spawn| spawn.get("entity"))
-                    .and_then(|entity| entity.get("id")),
-                Some(&Tag::String(expected.into()))
+                repaired_species(&host, &old).as_deref(),
+                expected,
+                "{line} / {id}"
             );
         }
     }
