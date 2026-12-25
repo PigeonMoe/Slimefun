@@ -33,7 +33,7 @@ pub(crate) use cooler::CoolerFeed;
 
 #[path = "special_backpacks.rs"]
 mod special;
-pub(crate) use special::NECROMANCY;
+pub(crate) use special::{NECROMANCY, open_ender_chest};
 pub(crate) use special::{ESSENCE_OF_AFTERLIFE, MAGIC_CRAFTING, NECROTIC_SKULL, keep_on_death};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

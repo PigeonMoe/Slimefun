@@ -187,22 +187,40 @@ impl Climbing {
         else {
             return;
         };
+        self.climb(
+            host,
+            player,
+            (event.click.hand, tool),
+            (event.click.pos, event.click.hit.face),
+            rolls,
+            guide,
+        );
+    }
+
+    pub(crate) fn climb(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        (held_hand, tool): (Hand, &ItemStack),
+        (pos, face): ([i32; 3], [i32; 3]),
+        rolls: &Rolls,
+        guide: &crate::guide::Guide,
+    ) {
         let entity = player.entity();
-        let pos = event.click.pos;
         let (Some(level), Some(position)) = (entity.level(host), entity.position(host)) else {
             return;
         };
         if !near_wall(position, pos) {
             return;
         }
-        if !research::can_use(host, player, &RESEARCH) {
+        // The caller already checked the multi tool's own research.
+        if !crate::multi_tool::is_tool(host, tool) && !research::can_use(host, player, &RESEARCH) {
             let _ = player.tell(
                 host,
                 Text::literal("Unlock Block Raider with /sf research climbing_pick."),
             );
             return;
         }
-        let held_hand = event.click.hand;
         let other_hand = match held_hand {
             Hand::Main => Hand::Off,
             Hand::Off => Hand::Main,
@@ -227,7 +245,7 @@ impl Climbing {
             let _ = player.tell(host, guide.prefixed_message(message));
             return;
         }
-        if event.click.hit.face[1] != 0 {
+        if face[1] != 0 {
             return;
         }
         let Some(state) = level.block_state(host, pos) else {

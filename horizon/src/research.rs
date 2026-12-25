@@ -546,17 +546,25 @@ static RESEARCH_IDS: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
         .collect()
 });
 
-fn parse_legacy_import(uuid: &str, text: &str) -> Option<(bool, Vec<String>)> {
+fn parse_legacy_import(uuid: &str, text: &str) -> Option<(Option<bool>, Vec<String>)> {
     let mut lines = text.lines();
-    let (has_numbers, guide_issued) = match lines.next()? {
-        "slimefun-research-import-v1" => (false, false),
-        "slimefun-research-import-v2" => (true, false),
-        "slimefun-research-import-v3" => (true, true),
-        _ => return None,
-    };
-    if lines.next()? != uuid || (guide_issued && lines.next()? != "pm-guide-issued=true") {
+    let version = lines.next()?;
+    if lines.next()? != uuid {
         return None;
     }
+    let (has_numbers, guide_issued) = match version {
+        "slimefun-research-import-v1" => (false, None),
+        "slimefun-research-import-v2" => (true, None),
+        "slimefun-research-import-v3" => {
+            let issued = match lines.next()? {
+                "pm-guide-issued=true" => true,
+                "pm-guide-issued=false" => false,
+                _ => return None,
+            };
+            (true, Some(issued))
+        }
+        _ => return None,
+    };
     let mut keys = Vec::new();
     let mut numbers = BTreeSet::new();
     for line in lines {
@@ -588,11 +596,7 @@ fn merge_import(data: Compound, uuid: &str, text: &str) -> Option<Compound> {
     let (guide_issued, keys) = parse_legacy_import(uuid, text)?;
     // Use the same owner-local merge as SFP1. A manual research reset leaves
     // guide initialization intact, while a committed transfer owns both.
-    merge_synchronized_profile(
-        data,
-        guide_issued.then_some(true),
-        &keys.into_iter().collect(),
-    )
+    merge_synchronized_profile(data, guide_issued, &keys.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -734,6 +738,34 @@ mod tests {
     #[test]
     fn an_unissued_sfp1_guide_initializes_once_for_a_returning_player() {
         use crate::pm_profile::Profile;
+
+        let bytes = Profile::default().encode(1).unwrap();
+        let profile = Profile::decode(1, &bytes).unwrap();
+        check_unissued_guide(|data| {
+            merge_synchronized_profile(
+                data,
+                Some(profile.guide_issued),
+                &profile.slimefun_researches(),
+            )
+        });
+    }
+
+    #[test]
+    fn an_unissued_normalized_guide_initializes_once_for_a_returning_player() {
+        let archive = format!("slimefun-research-import-v3\n{ID}\npm-guide-issued=false\n");
+        check_unissued_guide(|data| merge_import(data, ID, &archive));
+        assert!(legacy_research_ids(ID, &archive).unwrap().is_empty());
+        assert!(merge_import(Compound::new(), "different", &archive).is_none());
+        let replacement = stage_replacement(&Compound::new(), &BTreeSet::new(), false).unwrap();
+        assert!(merge_import(replacement, ID, &archive).is_none());
+        let mixed = format!("{archive}slimefun:lumps\nlegacy:269\n");
+        let mut imported = merge_import(Compound::new(), ID, &mixed).unwrap();
+        assert!(unlocked(&imported, &LUMPS));
+        assert!(mark_transferred_guide_initialized(&mut imported));
+        assert!(merge_import(imported, ID, &mixed).is_none());
+    }
+
+    fn check_unissued_guide(merge: impl Fn(Compound) -> Option<Compound>) {
         use mod_api::testing::FakeHost;
 
         mod_api::__private::initialize().unwrap();
@@ -745,20 +777,11 @@ mod tests {
         host.players.join(1, 1, host.level.level());
         let player = (&host as &dyn Host).player(1).unwrap();
         let guide = guide::Guide::default();
-        let bytes = Profile::default().encode(1).unwrap();
-        let profile = Profile::decode(1, &bytes).unwrap();
-        let merge = |data| {
-            merge_synchronized_profile(
-                data,
-                Some(profile.guide_issued),
-                &profile.slimefun_researches(),
-            )
-        };
         // A player with a previous .dat has no first-join callback. A plain
         // research list must not opt that player into the PM-Sync lifecycle.
         let mut old = merge_import(Compound::new(), ID, IMPORT).unwrap();
         assert!(!mark_transferred_guide_initialized(&mut old));
-        let data = merge(old).expect("an empty SFP1 still records guide initialization");
+        let data = merge(old).expect("empty profiles still record guide initialization");
         assert!(merge(data.clone()).is_none());
         // A guide already issued by another snapshot takes precedence even
         // if its research list is empty and the two files arrive in reverse.

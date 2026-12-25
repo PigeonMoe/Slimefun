@@ -372,7 +372,7 @@ impl Slimefun {
         player: mod_api::PlayerRef,
         hand: mod_api::Hand,
         stack: &mod_api::ItemStack,
-        block: Option<[i32; 3]>,
+        block: Option<([i32; 3], [i32; 3])>,
     ) -> bool {
         use multi_tool::Mode;
 
@@ -382,9 +382,30 @@ impl Slimefun {
         let Some((mode, charged)) = self.multi_tools.use_held(host, player, hand, stack, &self.guide) else {
             return true;
         };
+        // Paper invokes the target's ItemUseHandler with the original tool.
+        // Only the tool's permission and research gate the click. The action
+        // still observes its own world constraints (e.g. GPS signal or PvP).
+        let clicked = |host: &dyn ServerHost| {
+            let (pos, face) = block?;
+            Some((player.level(host)?, pos, face))
+        };
         match mode {
             Mode::Crafter => portable_crafter::open(host, player),
             Mode::Eye => magic_eye::shoot(host, player),
+            Mode::Water => elemental_staves::extinguish(host, player, &self.guide),
+            Mode::Storm => storm_staff::use_multi_tool(host, player, hand, &charged, &self.guide),
+            Mode::Dustbin => network_runtime::trash::open_portable(host, player),
+            Mode::EnderBackpack => backpacks::open_ender_chest(host, player),
+            Mode::SeismicAxe => seismic_axe::use_axe(host, player, hand, &charged, &self.rolls),
+            Mode::Seeker => {
+                self.ore_tools.point_to_ore(&self.guide, host, player, hand, &charged, &self.rolls);
+            }
+            Mode::ClimbingPick => {
+                if let Some(hit) = block {
+                    self.climbing.climb(host, player, (hand, &charged), hit, &self.rolls, &self.guide);
+                }
+            }
+            Mode::Teleposition => self.teleposition_scroll.turn_nearby(host, player),
             Mode::Wind => elemental_staves::use_wind(
                 host,
                 player,
@@ -395,17 +416,44 @@ impl Slimefun {
             Mode::Grapple if block.is_none() => {
                 self.grapple.launch(host, player, hand, &charged);
             }
+            Mode::Scanner => {
+                if let Some((level, pos, _)) = clicked(host) {
+                    let complexity = self.networks.lock().unwrap().gps_complexity(player.uuid());
+                    geology::open_scanner(
+                        &self.guide, host, player, level, pos, None, complexity, &self.rolls,
+                    );
+                }
+            }
+            Mode::Marker => {
+                if let Some((level, pos, face)) = clicked(host) {
+                    self.gps.prompt_waypoint(&self.guide, host, player, level, pos, face);
+                }
+            }
+            Mode::Teleporter => {
+                self.transport.activate_portable(
+                    &self.networks, host, player, hand, &charged, &self.guide,
+                );
+            }
+            Mode::TapeMeasure => {
+                // Shift-click is already reserved for mode selection.
+                if let Some((level, pos, _)) = clicked(host) {
+                    tape_measure::measure(&self.guide, host, player, level, pos, &charged);
+                }
+            }
+            Mode::Multimeter => {
+                if let Some((level, pos, _)) = clicked(host) {
+                    energy_gadgets::show_measurement(&self.guide, host, player, level, pos);
+                }
+            }
             Mode::GoldPan | Mode::NetherPan => {
-                if let Some(pos) = block
-                    && let Some(level) = player.level(host)
-                {
+                if let Some((level, pos, _)) = clicked(host) {
                     let _permitted = multi_tool::PanUse::new(player, level, pos);
                     let pan = &gold_pan::PANS[usize::from(mode == Mode::NetherPan)];
                     let weights = self.settings.lock().unwrap().pan_weights;
                     pan.use_on(host, player, level, pos, &self.rolls, &weights);
                 }
             }
-            Mode::Grapple => {}
+            Mode::Grapple | Mode::Registered { .. } => {}
         }
         true
     }
@@ -429,7 +477,7 @@ impl Slimefun {
         }
         let mut settings = self.settings.lock().unwrap();
         if fresh {
-            ticker_policy::load(true, None);
+            ticker_policy::load(true, None, &mut settings.block_ticker_delay);
             availability::configure(&toml::Table::new());
             self.guide.item_permissions.configure(&toml::Table::new());
             research::policy::configure(None);
@@ -601,15 +649,7 @@ impl Slimefun {
         {
             settings.golem_drop_chance = value;
         }
-        ticker_policy::load(fresh, table.get("URID"));
-        if let Some(delay) = table
-            .get("URID")
-            .and_then(|section| section.get("custom-ticker-delay"))
-            .and_then(toml::Value::as_integer)
-            .and_then(|value| u32::try_from(value.max(1)).ok())
-        {
-            settings.block_ticker_delay = delay;
-        }
+        ticker_policy::load(fresh, table.get("URID"), &mut settings.block_ticker_delay);
         settings.solar_night_in_other_dimensions = table
             .get("solar-generator-4")
             .and_then(|section| section.get("other-dimensions-use-night-energy"))
@@ -2005,7 +2045,9 @@ impl Hooks for Slimefun {
                 *event.cancellation_result = InteractionResult::Consume;
                 return Flow::Cancel;
             }
-            if self.use_multi_tool(host, player, event.click.hand, held, Some(event.click.pos)) {
+            if self.use_multi_tool(
+                host, player, event.click.hand, held, Some((event.click.pos, event.click.hit.face)),
+            ) {
                 *event.cancellation_result = InteractionResult::Consume;
                 return Flow::Cancel;
             }
@@ -2937,7 +2979,8 @@ impl Hooks for Slimefun {
             let time = world_running
                 .then(|| host.level(host.dimension())?.game_time(host))
                 .flatten();
-            self.profiler.begin_tick(time);
+            let interval = self.settings.lock().unwrap().block_ticker_delay;
+            self.profiler.begin_tick(time, interval);
             self.armor_schedule.lock().unwrap().begin_tick();
             self.radiation.begin_tick(|| host.server_monotonic_millis());
             self.smelters_pickaxes.begin_tick();
@@ -2989,9 +3032,7 @@ impl Hooks for Slimefun {
             item_spawn::tick(host, event.level);
             self.delayed_crafts.tick(host, event.level);
             let settings = *self.settings.lock().unwrap();
-            let mut cycle =
-                self.profiler
-                    .after_level(host, event.level, settings.block_ticker_delay);
+            let mut cycle = self.profiler.after_level(host, event.level);
             self.magic_weapons
                 .tick(host, event.level, &self.rolls, &self.guide.item_permissions);
             self.grapple.tick(host, event.level);
@@ -3049,8 +3090,7 @@ impl Hooks for Slimefun {
                 settings.cargo_delete_excess_items,
                 &self.profiler,
             );
-            let interval = settings.block_ticker_delay;
-            if let Some(mut cycle) = self.profiler.before_level(host, event.level, interval) {
+            if let Some(mut cycle) = self.profiler.before_level(host, event.level) {
                 network_runtime::tick_enhanced_furnaces(
                     &self.networks,
                     host,

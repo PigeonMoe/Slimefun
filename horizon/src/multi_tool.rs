@@ -251,8 +251,23 @@ pub(crate) enum Mode {
     Grapple,
     GoldPan,
     NetherPan,
+    Water,
+    Storm,
+    Scanner,
+    Dustbin,
+    EnderBackpack,
+    Multimeter,
+    Marker,
+    SeismicAxe,
+    Teleporter,
+    TapeMeasure,
+    Seeker,
+    ClimbingPick,
+    Teleposition,
+    Registered { id: &'static str, name: &'static str },
 }
 
+// Custom targets use the same saved slots. They never extend the default cycle.
 const MODES: [Mode; 6] = [
     Mode::Crafter,
     Mode::Eye,
@@ -263,6 +278,31 @@ const MODES: [Mode; 6] = [
 ];
 
 impl Mode {
+    fn configured(id: &str) -> Option<Self> {
+        let mode = MODES
+            .into_iter()
+            .chain([
+                Self::Water,
+                Self::Storm,
+                Self::Scanner,
+                Self::Dustbin,
+                Self::EnderBackpack,
+                Self::Multimeter,
+                Self::Marker,
+                Self::SeismicAxe,
+                Self::Teleporter,
+                Self::TapeMeasure,
+                Self::Seeker,
+                Self::ClimbingPick,
+                Self::Teleposition,
+            ])
+            .find(|mode| mode.item_id() == id);
+        mode.or_else(|| {
+            let (id, name) = crate::guide::stock_identity(id)?;
+            Some(Self::Registered { id, name })
+        })
+    }
+
     fn item_id(self) -> &'static str {
         match self {
             Self::Crafter => "PORTABLE_CRAFTER",
@@ -271,6 +311,20 @@ impl Mode {
             Self::Grapple => "GRAPPLING_HOOK",
             Self::GoldPan => "GOLD_PAN",
             Self::NetherPan => "NETHER_GOLD_PAN",
+            Self::Water => "STAFF_ELEMENTAL_WATER",
+            Self::Storm => "STAFF_ELEMENTAL_STORM",
+            Self::Scanner => "PORTABLE_GEO_SCANNER",
+            Self::Dustbin => "PORTABLE_DUSTBIN",
+            Self::EnderBackpack => "ENDER_BACKPACK",
+            Self::Multimeter => "MULTIMETER",
+            Self::Marker => "GPS_MARKER_TOOL",
+            Self::SeismicAxe => "SEISMIC_AXE",
+            Self::Teleporter => "PORTABLE_TELEPORTER",
+            Self::TapeMeasure => "TAPE_MEASURE",
+            Self::Seeker => "PICKAXE_OF_THE_SEEKER",
+            Self::ClimbingPick => "CLIMBING_PICK",
+            Self::Teleposition => "SCROLL_OF_DIMENSIONAL_TELEPOSITION",
+            Self::Registered { id, .. } => id,
         }
     }
 
@@ -282,6 +336,20 @@ impl Mode {
             Self::Grapple => "Grappling Hook",
             Self::GoldPan => "Gold Pan",
             Self::NetherPan => "Nether Gold Pan",
+            Self::Water => "Elemental Staff - Water",
+            Self::Storm => "Elemental Staff - Storm",
+            Self::Scanner => "Portable Geo-Scanner",
+            Self::Dustbin => "Portable Dustbin",
+            Self::EnderBackpack => "Ender Backpack",
+            Self::Multimeter => "Multimeter",
+            Self::Marker => "GPS Marker Tool",
+            Self::SeismicAxe => "Seismic Axe",
+            Self::Teleporter => "Portable Teleporter",
+            Self::TapeMeasure => "Tape Measure",
+            Self::Seeker => "Pickaxe of the Seeker",
+            Self::ClimbingPick => "Climbing Pick",
+            Self::Teleposition => "Scroll of Dimensional Teleposition",
+            Self::Registered { name, .. } => name,
         }
     }
 }
@@ -325,7 +393,7 @@ fn mode_settings(table: Option<&toml::Value>) -> [ModeSetting; 6] {
             .and_then(|row| row.get("item"))
             .and_then(toml::Value::as_str)
         {
-            MODES.into_iter().find(|mode| mode.item_id() == id)
+            Mode::configured(id)
         } else {
             Some(MODES[index])
         };
@@ -466,7 +534,12 @@ impl MultiTools {
             let _ = player.tell(host, guide.prefixed_message(&message));
             None
         } else {
-            result.map(|action| (action, replacement))
+            // Paper resolves the registered target before payment, but looks
+            // for its ItemUseHandler afterwards. Disabled items still exist in
+            // the registry with their handlers cleared. Unknown IDs never pay.
+            result
+                .filter(|action| crate::availability::globally_enabled(action.item_id()))
+                .map(|action| (action, replacement))
         }
     }
 }
@@ -546,6 +619,53 @@ mod tests {
             );
         }
         assert_eq!(MODES[3], Mode::Grapple);
+    }
+
+    #[test]
+    fn custom_modes_resolve_paper_actions_at_their_original_indices() {
+        let tools = MultiTools::default();
+        for (id, name) in [
+            ("STAFF_ELEMENTAL_WATER", "Elemental Staff - Water"),
+            ("STAFF_ELEMENTAL_STORM", "Elemental Staff - Storm"),
+            ("PORTABLE_GEO_SCANNER", "Portable Geo-Scanner"),
+            ("PORTABLE_DUSTBIN", "Portable Dustbin"),
+            ("ENDER_BACKPACK", "Ender Backpack"),
+            ("MULTIMETER", "Multimeter"),
+            ("GPS_MARKER_TOOL", "GPS Marker Tool"),
+            ("SEISMIC_AXE", "Seismic Axe"),
+            ("PORTABLE_TELEPORTER", "Portable Teleporter"),
+            ("TAPE_MEASURE", "Tape Measure"),
+            ("PICKAXE_OF_THE_SEEKER", "Pickaxe of the Seeker"),
+            ("CLIMBING_PICK", "Climbing Pick"),
+            ("SCROLL_OF_DIMENSIONAL_TELEPOSITION", "Scroll of Dimensional Teleposition"),
+            ("STEEL_INGOT", "Steel Ingot"),
+        ] {
+            let settings: toml::Value = toml::from_str(&format!(
+                r#"
+                [STEEL_MULTI_TOOL.mode.0]
+                item = "{id}"
+                enabled = false
+                [STEEL_MULTI_TOOL.mode.1]
+                item = "MISSING_ADDON_ITEM"
+                "#
+            ))
+            .unwrap();
+            tools.configure(Some(&settings));
+            let modes = tools.modes_for(tool("STEEL_MULTI_TOOL").unwrap());
+            let selected = modes[0].action.unwrap_or_else(|| panic!("unrecognized {id}"));
+            assert_eq!(selected.item_id(), id);
+            assert_eq!(selected.name(), name);
+            assert_eq!(matches!(selected, Mode::Registered { .. }), id == "STEEL_INGOT");
+            assert_eq!(modes[1].action, None);
+            assert_eq!(modes[2].action, Some(Mode::Wind));
+            assert_eq!(next_index(3, &modes[..4]), 1);
+            assert_eq!(tools.modes_for(&TIERS[0])[0].action, Some(Mode::Crafter));
+        }
+        tools.configure(None);
+        assert_eq!(
+            tools.modes_for(tool("STEEL_MULTI_TOOL").unwrap())[0].action,
+            Some(Mode::Crafter)
+        );
     }
 
     #[test]

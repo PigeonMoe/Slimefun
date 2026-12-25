@@ -351,6 +351,13 @@ fn stock_items() -> impl Iterator<Item = StockItem> {
         })
 }
 
+/// MultiToolMode resolves the configured ID literally, never a search alias.
+pub(crate) fn stock_identity(id: &str) -> Option<(&'static str, &'static str)> {
+    stock_items()
+        .find(|item| item.id == id)
+        .map(|item| (item.id, item.name))
+}
+
 pub(super) fn items_for_research(id: &str) -> impl Iterator<Item = &'static str> {
     CATALOG.values().filter_map(move |entry| {
         entry

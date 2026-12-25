@@ -267,6 +267,35 @@ pub(crate) fn use_held(
         guide.tell_missing_research(host, player, STAFF_ELEMENTAL_STORM.id());
         return Some(true);
     }
+    strike(host, player, hand, stack, guide, mode, shears)
+}
+
+/// The tool has already paid its charge and checked its own research. Paper
+/// targets the same block but returns before food and wear for shears.
+pub(crate) fn use_multi_tool(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    stack: &ItemStack,
+    guide: &Guide,
+) {
+    if let Some(mode) = player.game_mode(host)
+        && mode != GameMode::Spectator
+        && crate::multi_tool::is_tool(host, stack)
+    {
+        let _ = strike(host, player, hand, stack, guide, mode, true);
+    }
+}
+
+fn strike(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    stack: &ItemStack,
+    guide: &Guide,
+    mode: GameMode,
+    shears: bool,
+) -> Option<bool> {
     let food = player.food(host)?.level;
     if food < 4 && mode != GameMode::Creative {
         guide.tell_use_message(host, player, "hungry");

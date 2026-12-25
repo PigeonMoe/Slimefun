@@ -327,7 +327,7 @@ impl Transport {
         if cost == 0 {
             return Err(ChargeError::ZeroCost);
         }
-        charging_bench::discharge(host, stack, cost as f32).ok_or(ChargeError::Insufficient)
+        charging_bench::pay_teleport(host, stack, cost).ok_or(ChargeError::Insufficient)
     }
 
     fn active(&self, uuid: u128) -> bool {
@@ -353,31 +353,52 @@ impl Transport {
         else {
             return false;
         };
+        self.activate_portable(networks, host, player, hand, &stack, guide);
+        true
+    }
+
+    // Callers have verified the compass or paid for the selected multi-tool
+    // mode. The second payment always applies to that exact held stack.
+    pub(crate) fn activate_portable(
+        &self,
+        networks: &Mutex<Networks>,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        hand: Hand,
+        stack: &ItemStack,
+        guide: &Guide,
+    ) {
+        let via_tool = crate::multi_tool::is_tool(host, stack);
+        let held = ItemPlace::PlayerHand {
+            player: player.uuid(),
+            hand,
+        };
         // A second use cannot open a new teleporter while this player's
         // menu or journey is active. Do not charge for that rejected use.
         if self.active(player.uuid()) {
-            return true;
+            return;
         }
-        if !research::can_use(host, player, &PORTABLE_RESEARCH) {
+        if !via_tool && !research::can_use(host, player, &PORTABLE_RESEARCH) {
             tell(
                 host,
                 player,
                 "Unlock Teleportation from Anywhere to use the Portable Teleporter.",
             );
-            return true;
+            return;
         }
         let Some(level) = player.entity().level(host) else {
-            return true;
+            return;
         };
         let Some([x, y, z]) = player.entity().block_position(host) else {
-            return true;
+            return;
         };
-        let replacement = match self.debit_portable(host, &stack) {
+        let replacement = match self.debit_portable(host, stack) {
             Ok(stack) => stack,
+            Err(_) if via_tool => return,
             Err(error) => {
                 let message = error.message(guide.player_language(host, player));
                 let _ = player.tell(host, guide.prefixed_message(message));
-                return true;
+                return;
             }
         };
         let paid = host.transaction(|host, tx| {
@@ -385,7 +406,7 @@ impl Transport {
             // Paper edits the held stack in place, including its shared charge.
             let mut matched = false;
             if !held.edit(host, tx, |live| {
-                if live == &stack {
+                if live == stack {
                     live.copy_component_from(&replacement, "minecraft:custom_data");
                     live.copy_component_from(&replacement, "minecraft:lore");
                     matched = true;
@@ -413,7 +434,6 @@ impl Transport {
                 0,
             );
         }
-        true
     }
 
     pub fn step(&self, dimension: &str, player: u128, pos: Position) {
@@ -1117,6 +1137,52 @@ mod tests {
         check(&mut host);
         transport.logout(11);
         assert!(!transport.active(11));
+    }
+
+    #[test]
+    fn a_multi_tool_teleport_pays_both_costs_and_validates_the_teleporters_capacity() {
+        use crate::multi_tool::{CARBONADO_MULTI_TOOL, DURALUMIN_MULTI_TOOL};
+        use mod_api::{Identifier, Tag, testing::FakeHost};
+
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:shears").unwrap()])
+            .unwrap();
+        let transport = Transport::default();
+        for (tier, initial, expected) in [
+            (DURALUMIN_MULTI_TOOL, 10.29, None),
+            (DURALUMIN_MULTI_TOOL, 10.30, Some(0.0_f32)),
+            (DURALUMIN_MULTI_TOOL, 20.00, Some(9.7)),
+            (CARBONADO_MULTI_TOOL, 60.30, Some(50.0)),
+            (CARBONADO_MULTI_TOOL, 60.31, None),
+            (CARBONADO_MULTI_TOOL, 100.00, None),
+        ] {
+            let empty = tier.stack(&host, 1).unwrap();
+            let charged = charging_bench::recharge(&host, &empty, initial).unwrap();
+            let selected = charging_bench::discharge(&host, &charged, 0.3).unwrap();
+            let result = transport.debit_portable(&host, &selected);
+            let Some(remaining) = expected else {
+                assert_eq!(result, Err(ChargeError::Insufficient), "{initial}");
+                continue;
+            };
+            let paid = result.unwrap();
+            assert!(tier.matches(&host, &paid));
+            let components = paid.components().unwrap().as_nbt();
+            let values = components[&"minecraft:custom_data".into()]
+                .get("PublicBukkitValues")
+                .unwrap();
+            assert_eq!(
+                values.get("slimefun:item_charge"),
+                Some(&Tag::Float(remaining.to_bits()))
+            );
+            let Tag::List(lines) = &components[&"minecraft:lore".into()] else {
+                panic!()
+            };
+            assert!(
+                lines.contains(&charging_bench::charge_lore(remaining, 50.0)),
+                "{initial}"
+            );
+        }
     }
 
     #[test]

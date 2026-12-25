@@ -15,16 +15,42 @@ import yaml
 
 # Keep this metadata separate from namespaced unlocks and numeric aliases.
 GUIDE_ISSUED = "pm-guide-issued=true"
+GUIDE_PENDING = "pm-guide-issued=false"
+
+
+class ProfileLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ValueError(f"Duplicate YAML key near line {node.start_mark.line + 1}.")
+        return mapping
+
+
+def catalog_object(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate field in the Paper catalog.")
+    return fields
+
+
+def research_number(value, source):
+    # PlayerSyncService.bootstrap parses string keys with Integer.valueOf.
+    # Negative Java ints are valid. Python booleans also compare equal to 0/1.
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value):
+        value = int(value, 10)
+    if type(value) is not int or not -(1 << 31) <= value < (1 << 31):
+        raise ValueError(f"Invalid Paper research ID {value!r} in {source}.")
+    return value
 
 
 def read_research_ids(path):
-    catalog = json.loads(path.read_text(encoding="utf-8"))
+    catalog = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=catalog_object)
     if catalog.get("format") != 1:
         raise ValueError("Expected a version 1 Paper catalog from runtime-smoke.")
     keys = defaultdict(set)
     for research in catalog["researches"]:
         identifier = research["id"]
-        aliases = keys[research["legacy_id"]]
+        aliases = keys[research_number(research["legacy_id"], path.name)]
         if identifier.startswith("slimefun:"):
             aliases.add(identifier)
     return keys
@@ -50,10 +76,17 @@ def collect(players, keys):
         if player_id in seen:
             raise ValueError(f"Duplicate source profiles for player {player_id}.")
         seen.add(player_id)
-        profile = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
+        try:
+            profile = yaml.load(source.read_text(encoding="utf-8"), Loader=ProfileLoader)
+        except ValueError as error:
+            raise ValueError(f"{source.name}: {error}") from error
+        if profile is None:
+            continue
         if not isinstance(profile, dict):
             raise ValueError(f"{source.name} must contain a player profile mapping.")
-        researches = profile.get("researches") or {}
+        researches = profile.get("researches")
+        if researches is None:
+            researches = {}
         if not isinstance(researches, dict):
             raise ValueError(f"{source.name} must contain research IDs as a mapping.")
 
@@ -68,18 +101,24 @@ def collect(players, keys):
                            for key in keys_in_snapshot)
                     or len(set(keys_in_snapshot)) != len(keys_in_snapshot)):
                 raise ValueError(f"{source.name} contains invalid PM-Sync research metadata.")
-            if guide_issued:
-                unlocked.add(GUIDE_ISSUED)
+            # Explicit false requests the first network initialization, even
+            # for returning players. Older lists without the field do not.
+            if "pm-guide-issued" in profile:
+                unlocked.add(GUIDE_ISSUED if guide_issued else GUIDE_PENDING)
             for identifier in keys_in_snapshot:
                 if identifier in namespaced or identifier in stock:
                     unlocked.add(identifier)
                 elif identifier.startswith("slimefun:"):
                     raise ValueError(f"The Paper catalog is missing research {identifier} in {source.name}.")
+        numbers = set()
         for legacy_id, stored in researches.items():
+            key = research_number(legacy_id, source.name)
+            if key in numbers:
+                raise ValueError(f"Duplicate research ID {key} in {source.name}.")
+            numbers.add(key)
             # LegacyStorage checks key presence rather than the stored Boolean value.
             if stored is None:
                 continue
-            key = int(legacy_id)
             if keys.get(key):
                 unlocked.update(keys[key])
             elif key not in keys and key in stock_numbers:
@@ -96,9 +135,12 @@ def write_imports(path, exports):
     path.mkdir(parents=True, exist_ok=True)
     rows = {}
     for player_id, ids in exports.items():
-        if GUIDE_ISSUED in ids:
+        guide = ids.intersection({GUIDE_ISSUED, GUIDE_PENDING})
+        if guide:
+            if len(guide) != 1:
+                raise ValueError(f"Conflicting PM-Sync guide state for {player_id}.")
             version = 3
-            lines = [GUIDE_ISSUED, *sorted(ids - {GUIDE_ISSUED})]
+            lines = [*guide, *sorted(ids - guide)]
         else:
             version = 2 if any(key.startswith("legacy:") for key in ids) else 1
             lines = sorted(ids)

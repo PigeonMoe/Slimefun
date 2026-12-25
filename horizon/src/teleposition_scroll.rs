@@ -105,14 +105,19 @@ impl Scroll {
             );
             return true;
         }
+        self.turn_nearby(host, caster);
+        true
+    }
+
+    pub(crate) fn turn_nearby(&self, host: &mut dyn ServerHost, caster: PlayerRef) {
         let (Some(level), Some(bounds)) = (caster.level(host), caster.entity().bounding_box(host))
         else {
-            return true;
+            return;
         };
         let radius = f64::from(self.0.load(Ordering::Relaxed));
         let search = expanded(bounds, radius);
         let Some(mut targets) = level.entities_in(host, search[0], search[1]) else {
-            return true;
+            return;
         };
         // The CraftEntity nearby-entity predicate includes spectators. The
         // generic Horizon intersection query leaves them out.
@@ -127,7 +132,7 @@ impl Scroll {
             }
         }
         let Some(dimension) = level.dimension().id(host) else {
-            return true;
+            return;
         };
         for entity in targets {
             if entity == caster.entity()
@@ -163,7 +168,6 @@ impl Scroll {
                 let _ = entity.teleport_to(host, position, rotation);
             }
         }
-        true
     }
 }
 

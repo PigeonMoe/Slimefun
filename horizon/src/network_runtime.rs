@@ -1710,8 +1710,10 @@ pub(crate) fn open_scanner(
         };
         Some(entity)
     };
-    let complexity = networks.lock().unwrap().gps_complexity(player.uuid());
-    geology::open_scanner(guide, host, player, level, pos, entity, complexity, rolls);
+    if geology::can_scan(host, player) {
+        let complexity = networks.lock().unwrap().gps_complexity(player.uuid());
+        geology::open_scanner(guide, host, player, level, pos, entity, complexity, rolls);
+    }
     true
 }
 

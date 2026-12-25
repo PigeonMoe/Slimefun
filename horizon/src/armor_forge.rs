@@ -809,41 +809,45 @@ const RAINBOW: [i32; 7] = [
 #[derive(Clone, Copy)]
 pub(crate) struct ArmorOptions {
     pub enabled: bool,
-    pub armor_interval: Option<u64>,
-    rainbow_interval: Option<u64>,
+    pub solar_ticks: Option<u64>,
+    armor_ticks: Option<u64>,
+    rainbow_ticks: Option<u64>,
 }
 
 impl Default for ArmorOptions {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            armor_interval: Some(10),
-            rainbow_interval: Some(3),
-        }
+        Self::read(None)
     }
 }
 
 impl ArmorOptions {
     pub(crate) fn read(options: Option<&toml::Value>) -> Self {
-        let defaults = Self::default();
-        let interval = |key, default| {
-            options
+        let enabled = options
+            .and_then(|options| options.get("enable-armor-effects"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(true);
+        let interval = |key: &str, default| {
+            let value = options
                 .and_then(|options| options.get(key))
                 .and_then(toml::Value::as_integer)
-                .map_or(default, |value| {
-                    i32::try_from(value)
-                        .ok()
-                        .filter(|value| *value > 0)
-                        .map(|value| value as u64)
-                })
+                .unwrap_or(default);
+            let value = i32::try_from(value).ok()?;
+            if enabled && value <= 0 {
+                mod_api::log_info(&format!(
+                    "[Slimefun] options.{key} = {value} is invalid, using a one-tick interval."
+                ));
+            }
+            Some(value.max(0) as u64)
         };
+        // AbstractArmorTask applies the one-tick minimum *after* conversion.
+        // SolarHelmetTask alone receives the unscaled armor setting.
+        let armor = interval("armor-update-interval", 10);
+        let seconds_to_ticks = |seconds: u64| (seconds * TICKS_PER_SECOND).max(1);
         Self {
-            enabled: options
-                .and_then(|options| options.get("enable-armor-effects"))
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(defaults.enabled),
-            armor_interval: interval("armor-update-interval", defaults.armor_interval),
-            rainbow_interval: interval("rainbow-armor-update-interval", defaults.rainbow_interval),
+            enabled,
+            solar_ticks: armor.map(|ticks| ticks.max(1)),
+            armor_ticks: armor.map(seconds_to_ticks),
+            rainbow_ticks: interval("rainbow-armor-update-interval", 3).map(seconds_to_ticks),
         }
     }
 }
@@ -874,12 +878,11 @@ impl EquipmentSchedule {
         let tick = self.tick.filter(|_| self.options.enabled)?;
         let effects = self
             .options
-            .armor_interval
-            .is_some_and(|seconds| tick.is_multiple_of(seconds * TICKS_PER_SECOND));
+            .armor_ticks
+            .is_some_and(|interval| tick.is_multiple_of(interval));
         let color = self
             .options
-            .rainbow_interval
-            .map(|seconds| seconds * TICKS_PER_SECOND)
+            .rainbow_ticks
             .filter(|interval| tick.is_multiple_of(*interval))
             .map(|interval| {
                 // AbstractArmorTask visits players before RainbowArmorTask advances its index.
@@ -1278,6 +1281,51 @@ mod tests {
     }
 
     #[test]
+    fn nonpositive_armor_periods_run_each_tick_without_resetting_the_color_index() {
+        for interval in [0, -1, i32::MIN] {
+            let options = toml::from_str(&format!(
+                "armor-update-interval = {interval}\nrainbow-armor-update-interval = {interval}"
+            ))
+            .unwrap();
+            let mut schedule = EquipmentSchedule {
+                options: ArmorOptions::read(Some(&options)),
+                ..Default::default()
+            };
+            for tick in 0..=20 {
+                schedule.begin_tick();
+                let sample = schedule.sample().unwrap();
+                assert!(sample.effects);
+                assert_eq!(sample.color, Some(RAINBOW[tick % RAINBOW.len()]));
+            }
+        }
+    }
+
+    #[test]
+    fn armor_periods_use_wide_tick_counts_and_reject_values_outside_java_int() {
+        for seconds in [
+            i64::from(i32::MAX),
+            i64::from(i32::MAX) + 1,
+            i64::from(i32::MIN) - 1,
+        ] {
+            let options = toml::from_str(&format!(
+                "armor-update-interval = {seconds}\nrainbow-armor-update-interval = {seconds}"
+            ))
+            .unwrap();
+            let mut schedule = EquipmentSchedule {
+                options: ArmorOptions::read(Some(&options)),
+                tick: Some(i32::MAX as u64 * TICKS_PER_SECOND - 1),
+            };
+            let before = schedule.sample().unwrap();
+            assert!(!before.effects && before.color.is_none());
+            schedule.begin_tick();
+            let sample = schedule.sample().unwrap();
+            let valid = seconds == i64::from(i32::MAX);
+            assert_eq!(sample.effects, valid);
+            assert_eq!(sample.color, valid.then_some(RAINBOW[1]));
+        }
+    }
+
+    #[test]
     fn equipment_uses_the_configured_paper_intervals_and_master_switch() {
         let options =
             toml::from_str("armor-update-interval = 2\nrainbow-armor-update-interval = 0").unwrap();
@@ -1289,7 +1337,7 @@ mod tests {
         for tick in 0..=82 {
             schedule.begin_tick();
             let sample = schedule.sample().unwrap();
-            assert_eq!(sample.color, None);
+            assert_eq!(sample.color, Some(RAINBOW[tick % RAINBOW.len()]));
             if sample.effects {
                 effect_ticks.push(tick);
             }

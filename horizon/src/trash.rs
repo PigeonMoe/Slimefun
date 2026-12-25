@@ -141,19 +141,23 @@ pub(crate) fn portable(host: &mut dyn ServerHost, player: PlayerRef, hand: Hand)
         return false;
     }
     if check_research(host, player, PORTABLE_RESEARCH) {
-        let mut title = Text::literal("Delete Items");
-        title.style.color = Some("dark_red".into());
-        if menu::open_portable(host, player, title) {
-            player.play_sound(
-                host,
-                "minecraft:block.anvil.land",
-                SoundSource::Master,
-                1.0,
-                1.0,
-            );
-        }
+        open_portable(host, player);
     }
     true
+}
+
+pub(crate) fn open_portable(host: &mut dyn ServerHost, player: PlayerRef) {
+    let mut title = Text::literal("Delete Items");
+    title.style.color = Some("dark_red".into());
+    if menu::open_portable(host, player, title) {
+        player.play_sound(
+            host,
+            "minecraft:block.anvil.land",
+            SoundSource::Master,
+            1.0,
+            1.0,
+        );
+    }
 }
 
 fn check_research(host: &mut dyn ServerHost, player: PlayerRef, requirement: Research) -> bool {

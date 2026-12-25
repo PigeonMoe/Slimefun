@@ -324,8 +324,19 @@ pub(crate) fn activate(
         );
         return false;
     }
+    use_axe(host, player, hand, stack, rolls);
+    true
+}
+
+pub(crate) fn use_axe(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    stack: &ItemStack,
+    rolls: &Rolls,
+) {
     let Some(level) = player.level(host) else {
-        return true;
+        return;
     };
     shockwave(host, player, level);
     let mut actual = stack.clone();
@@ -335,7 +346,6 @@ pub(crate) fn activate(
         };
         actual = next;
     }
-    true
 }
 
 #[cfg(test)]

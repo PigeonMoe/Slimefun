@@ -283,13 +283,17 @@ pub(crate) fn use_staff(
         return true;
     }
     if kind == STAFF_ELEMENTAL_WATER {
-        if player.entity().set_remaining_fire_ticks(host, 0) {
-            guide.tell_use_message(host, player, "fire-extinguish");
-        }
+        extinguish(host, player, guide);
         return true;
     }
     use_wind(host, player, guide, power, mode != GameMode::Creative);
     true
+}
+
+pub(crate) fn extinguish(host: &mut dyn ServerHost, player: PlayerRef, guide: &Guide) {
+    if player.entity().set_remaining_fire_ticks(host, 0) {
+        guide.tell_use_message(host, player, "fire-extinguish");
+    }
 }
 
 pub(crate) fn use_wind(

@@ -155,11 +155,17 @@ class BlockStorageTest(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_normalized_sync_profile_keeps_issued_guide_even_without_research(self):
+        self.check_normalized_guide(True, "pm-guide-issued=true")
+
+    def test_normalized_sync_profile_retains_an_explicit_unissued_guide(self):
+        self.check_normalized_guide(False, "pm-guide-issued=false")
+
+    def check_normalized_guide(self, issued, line):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             owner = "341da016f6464030af466e652265fa34"
             profile = root / f"{owner}.yml"
-            record = {"pm-snapshot-revision": 12, "pm-research-keys": [], "pm-guide-issued": True}
+            record = {"pm-snapshot-revision": 12, "pm-research-keys": [], "pm-guide-issued": issued}
             for suffix, extra in (("empty", []), ("mixed", ["legacy:269", "slimefun:lumps"])):
                 with self.subTest(suffix=suffix):
                     if extra:
@@ -171,21 +177,90 @@ class BlockStorageTest(unittest.TestCase):
                     for _ in range(2):
                         RESEARCH.write_imports(output, records)
                     self.assertEqual((output / f"{owner}.txt").read_text().splitlines(), [
-                        "slimefun-research-import-v3", owner, "pm-guide-issued=true", *extra,
+                        "slimefun-research-import-v3", owner, line, *extra,
                     ])
-            record["pm-guide-issued"] = False
+
+    def test_normalized_sync_profile_distinguishes_missing_and_invalid_guide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = "341da016f6464030af466e652265fa34"
+            profile = root / f"{owner}.yml"
+            record = {"pm-snapshot-revision": 12, "pm-research-keys": []}
+            profile.write_text(yaml.safe_dump(record))
+            self.assertEqual(RESEARCH.collect(root, {}), ({}, set()))
+            record.update({"pm-research-keys": ["slimefun:lumps"], "researches": {269: True}})
             profile.write_text(yaml.safe_dump(record))
             records, _ = RESEARCH.collect(root, {3: {"slimefun:lumps"}})
-            RESEARCH.write_imports(root / "unissued", records)
-            self.assertEqual((root / "unissued" / f"{owner}.txt").read_text().splitlines(), [
+            RESEARCH.write_imports(root / "legacy", records)
+            self.assertEqual((root / "legacy" / f"{owner}.txt").read_text().splitlines(), [
                 "slimefun-research-import-v2", owner, "legacy:269", "slimefun:lumps",
             ])
+            with self.assertRaisesRegex(ValueError, "Conflicting PM-Sync guide state"):
+                RESEARCH.write_imports(root / "conflict", {
+                    owner: {"pm-guide-issued=true", "pm-guide-issued=false"},
+                })
+            self.assertFalse((root / "conflict" / f"{owner}.txt").exists())
             for invalid in ("true", 1, None):
                 with self.subTest(invalid=invalid):
                     record["pm-guide-issued"] = invalid
                     profile.write_text(yaml.safe_dump(record))
                     with self.assertRaisesRegex(ValueError, "PM-Sync"):
                         RESEARCH.collect(root, {})
+
+    def test_research_ids_follow_signed_paper_integers_and_preserve_shared_numbers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = "341da016f6464030af466e652265fa34"
+            profile = root / f"{owner}.yml"
+            catalog = root / "catalog.json"
+            catalog.write_text(json.dumps({"format": 1, "researches": [
+                {"id": "slimefun:lumps", "legacy_id": 8},
+                {"id": "slimefun:portable_crafter", "legacy_id": 8},
+                {"id": "addon:negative", "legacy_id": -1},
+            ]}))
+            keys = RESEARCH.read_research_ids(catalog)
+            for numeric in ("8", "'8'", "'+008'"):
+                with self.subTest(numeric=numeric):
+                    profile.write_text(
+                        f"researches:\n  {numeric}: false\n  '-1': true\n  -2147483648: true\n"
+                        "  '2147483647': true\n  0: null\n"
+                    )
+                    records, unknown = RESEARCH.collect(root, keys)
+                    self.assertEqual(records, {owner: {"slimefun:lumps", "slimefun:portable_crafter"}})
+                    self.assertEqual(unknown, {-1, -2147483648, 2147483647})
+
+    def test_research_ids_refuse_coercion_or_duplicate_grants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / "341da016f6464030af466e652265fa34.yml"
+            keys = {0: {"slimefun:walking_sticks"}, 1: {"slimefun:portable_crafter"}}
+            for number in ("true", "false", "1.0", "1.9", "-0.5", "' 1'", "'0_1'",
+                           "-2147483649", "'2147483648'"):
+                with self.subTest(number=number):
+                    profile.write_text(f"researches:\n  {number}: true\n")
+                    with self.assertRaisesRegex(ValueError, "research ID"):
+                        RESEARCH.collect(root, keys)
+            for body in (
+                "researches: {}\nresearches: {1: true}",
+                "researches: {1: false, 1: true}",
+                "researches: {1: true, '1': true}",
+                "researches: {'+01': true, '1': false}",
+                "pm-snapshot-revision: 1\npm-research-keys: []\npm-guide-issued: true\npm-guide-issued: false",
+            ):
+                with self.subTest(body=body):
+                    profile.write_text(body)
+                    with self.assertRaisesRegex(ValueError, "Duplicate"):
+                        RESEARCH.collect(root, keys)
+
+    def test_research_ids_in_the_catalog_reject_invalid_or_repeated_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = Path(tmp) / "catalog.json"
+            for fields in ('"legacy_id": true', '"legacy_id": 1.0', '"legacy_id": 2147483648',
+                           '"legacy_id": 8, "legacy_id": 1'):
+                with self.subTest(fields=fields):
+                    catalog.write_text('{"format":1,"researches":[{"id":"slimefun:lumps",' + fields + '}]}')
+                    with self.assertRaises(ValueError):
+                        RESEARCH.read_research_ids(catalog)
 
     def test_research_migration_keeps_disabled_stock_keys_and_unresolved_stock_numbers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -393,6 +468,33 @@ another-addon:
                 "solar-helmet": data["SOLAR_HELMET"],
             })
 
+    def test_multi_tool_actions_survive_export_including_unknown_and_disabled_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot"
+            (snapshot / "stored-blocks").mkdir(parents=True)
+            config = root / "Items.yml"
+            output = root / "import"
+            actions = ["STAFF_ELEMENTAL_WATER", "PORTABLE_GEO_SCANNER", "PORTABLE_DUSTBIN",
+                       "ENDER_BACKPACK", "MULTIMETER", "GPS_MARKER_TOOL", "SEISMIC_AXE",
+                       "STAFF_ELEMENTAL_STORM", "TAPE_MEASURE", "PORTABLE_TELEPORTER",
+                       "PICKAXE_OF_THE_SEEKER", "CLIMBING_PICK", "SCROLL_OF_DIMENSIONAL_TELEPOSITION"]
+            modes = {str(i): {"item": action} for i, action in enumerate(actions[:6])}
+            other = {"0": {"item": actions[6]}, "1": {"item": "MISSING_ADDON_ITEM"},
+                     "2": {"enabled": False, "item": "LONG_FALL_BOOTS"}, "3": {"enabled": True}}
+            more = {str(i): {"item": action} for i, action in enumerate(actions[7:11])}
+            extras = {str(i): {"item": action} for i, action in enumerate(actions[11:])}
+            tools = {"CARBONADO_MULTI_TOOL": {"mode": modes}, "STEEL_MULTI_TOOL": {"mode": other},
+                     "SOLDER_MULTI_TOOL": {"mode": more}, "BILLON_MULTI_TOOL": {"mode": extras}}
+            config.write_text(yaml.safe_dump(tools))
+            run = subprocess.run([sys.executable, MODULE_PATH, snapshot, output, "--item-config", config],
+                                 check=True, capture_output=True, text=True)
+            fragment = tomllib.loads((output / "settings-item-availability.toml").read_text())
+            self.assertEqual(fragment["multi-tool"], tools)
+            self.assertIn("MISSING_ADDON_ITEM", run.stderr)
+            for action in actions:
+                self.assertNotIn(action, run.stderr)
+
     def test_armor_intervals_reach_the_runtime_once_without_shadowing_the_solar_helmet(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.yml"
@@ -400,6 +502,8 @@ another-addon:
                 {"armor-update-interval": 10, "rainbow-armor-update-interval": 3},
                 {"armor-update-interval": 1},
                 {"rainbow-armor-update-interval": 7},
+                {"armor-update-interval": 0, "rainbow-armor-update-interval": 0, "radiation-update-interval": 0},
+                {"armor-update-interval": -1, "rainbow-armor-update-interval": -2147483648},
                 {"armor-update-interval": 2147483647, "rainbow-armor-update-interval": 2147483647},
             ]:
                 with self.subTest(options=options):
@@ -471,7 +575,9 @@ another-addon:
             })
             self.assertEqual(tomllib.loads((output / "settings-item-availability.toml").read_text()), {
                 "solar-helmet": {"charge-amount": 0.125},
-                "multi-tool": {"STEEL_MULTI_TOOL": {"mode": {"0": {"enabled": False}}}},
+                "multi-tool": {"STEEL_MULTI_TOOL": {"mode": {
+                    "0": {"enabled": False, "item": "LONG_FALL_BOOTS"},
+                }}},
             })
             self.assertEqual(tomllib.loads((output / "settings-researches.toml").read_text()),
                              {"researches": {"enable-researching": False}})
@@ -503,7 +609,13 @@ another-addon:
             output = root / "storage-import"
             config = root / "paper.yml"
             for option, payload, diagnostic in (
-                ("--server-config", {"options": {"armor-update-interval": 0}}, "armor-update-interval"),
+                ("--server-config", {"options": {"armor-update-interval": -2147483649}}, "armor-update-interval"),
+                ("--server-config", {"options": {"armor-update-interval": False}}, "armor-update-interval"),
+                ("--server-config", {"options": {"rainbow-armor-update-interval": 0.5}}, "rainbow-armor"),
+                ("--server-config", {"options": {"radiation-update-interval": -1}}, "radiation-update"),
+                ("--server-config", {"options": {"radiation-update-interval": 107374182}}, "radiation-update"),
+                ("--server-config", {"URID": {"info-delay": True}}, "info-delay"),
+                ("--server-config", {"options": {"log-duplicate-block-entries": 1}}, "log-duplicate"),
                 ("--server-config", {"options": {"armor-update-interval": 2147483648}}, "armor-update-interval"),
                 ("--server-config", {"networks": {"max-size": False}}, "networks.max-size"),
                 ("--server-config", {"guide": []}, "guide must be a mapping"),
@@ -964,6 +1076,136 @@ addon:
             self.assertEqual(block_file.read_text(), source_text)
             self.assertEqual(paper_inventory.read_bytes(), original_inventory.encode())
             self.assertEqual(tomllib.loads(chunk.read_text())["records"][0], row)
+
+    def test_paper_duplicate_mode_preserves_first_block_inventory_and_conflict_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "world.zip"
+            config = root / "config.yml"
+            output = root / "output"
+            key = "world;-1;64;7"
+            with ZipFile(archive, "w") as backup:
+                for name in ["LAST", "FIRST"]:
+                    raw = json.dumps({"id": name, "owner": name.lower()})
+                    backup.writestr(f"stored-blocks/world/{name}.sfb", yaml.safe_dump({key: raw}))
+                backup.writestr(f"stored-inventories/{key}.sfi", "preset: FIRST\n")
+            command = [sys.executable, MODULE_PATH, archive, output, "--server-config", config]
+            config.write_text("options: {log-duplicate-block-entries: true}\n")
+            strict = subprocess.run(command, text=True, capture_output=True)
+            self.assertNotEqual(strict.returncode, 0)
+            self.assertFalse(output.exists())
+            for enabled in [True, False]:
+                config.write_text(yaml.safe_dump({"options": {"log-duplicate-block-entries": enabled}}))
+                result = subprocess.run([*command, "--duplicate-blocks", "first"], check=True,
+                                        text=True, capture_output=True)
+                self.assertEqual("'LAST' -> 'FIRST'" in result.stderr, enabled)
+                row, = tomllib.loads((output / "minecraft:overworld".encode().hex()
+                                      / "-1_0.toml").read_text())["records"]
+                self.assertEqual(row["metadata"], {"id": "FIRST", "owner": "first"})
+                self.assertEqual(row["inventory_preset"], "FIRST")
+                self.assertFalse((output / "settings-server.toml").exists())
+                conflict, = json.loads((output / "duplicate-blocks.json").read_text())
+                self.assertEqual(conflict["location"], key)
+                self.assertEqual(conflict["kept"], "FIRST.sfb")
+                self.assertEqual(conflict["ignored"], "LAST.sfb")
+                self.assertEqual(json.loads(conflict["raw"]), {"id": "LAST", "owner": "last"})
+
+    def test_first_block_policy_cannot_merge_worlds_or_hide_broken_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocks = root / "stored-blocks"
+            worlds = {**IMPORT.WORLDS, "survival": "minecraft:overworld"}
+            for world in ["world", "survival"]:
+                (blocks / world).mkdir(parents=True)
+                key = f"{world};1;64;7"
+                (blocks / world / "A.sfb").write_text(yaml.safe_dump({key: '{"id":"A"}'}))
+            with self.assertRaisesRegex(ValueError, "different Paper worlds"):
+                IMPORT.collect(root, worlds, duplicate_blocks="first")
+            (blocks / "survival/A.sfb").unlink()
+            inventories = root / "stored-inventories"
+            inventories.mkdir()
+            menu = inventories / "survival;1;64;7.sfi"
+            menu.write_text("preset: A\n")
+            with self.assertRaisesRegex(ValueError, "different Paper worlds"):
+                IMPORT.collect(root, worlds, duplicate_blocks="first")
+            menu.unlink()
+            (blocks / "world/B.sfb").write_text(yaml.safe_dump({"world;1;64;7": '{"id":1}'}))
+            with self.assertRaisesRegex(ValueError, "has no Slimefun ID"):
+                IMPORT.collect(root, worlds, duplicate_blocks="first")
+
+    def test_duplicate_block_cannot_inherit_a_different_machines_menu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocks = root / "source/stored-blocks/world"
+            menus = root / "source/stored-inventories"
+            blocks.mkdir(parents=True)
+            menus.mkdir()
+            key = "world;8;64;-1"
+            for machine in ("ELECTRIC_FURNACE", "ELECTRIC_FURNACE_2"):
+                (blocks / f"{machine}.sfb").write_text(yaml.safe_dump({key: json.dumps({"id": machine})}))
+            menu = menus / f"{key}.sfi"
+            menu.write_text("preset: ELECTRIC_FURNACE_2\n")
+            output = root / "output"
+            result = subprocess.run([sys.executable, MODULE_PATH, root / "source", output,
+                                     "--duplicate-blocks", "first"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+            self.assertIn(menu.name, result.stderr)
+            self.assertIn("'ELECTRIC_FURNACE_2'", result.stderr)
+            self.assertIn("'ELECTRIC_FURNACE'", result.stderr)
+
+    def test_legacy_menu_without_preset_needs_one_unambiguous_machine_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocks = root / "source/stored-blocks/world"
+            menus = root / "source/stored-inventories"
+            blocks.mkdir(parents=True)
+            menus.mkdir()
+            key = "world;8;64;-1"
+            first = yaml.safe_dump({key: '{"id":"ELECTRIC_FURNACE"}'})
+            (blocks / "1.sfb").write_text(first)
+            (blocks / "2.sfb").write_text(first)
+            menu = menus / f"{key}.sfi"
+            contents = "'0': {id: minecraft:iron_ore, count: 3}\n"
+            menu.write_text(contents)
+            records = IMPORT.collect(root / "source", IMPORT.WORLDS, duplicate_blocks="first")
+            row, = records.values()
+            self.assertEqual(row["inventory"], contents)
+            self.assertEqual(row["inventory_slots"], 1)
+            (blocks / "3.sfb").write_text(yaml.safe_dump({key: '{"id":"ELECTRIC_FURNACE_2"}'}))
+            for index, prefix in enumerate(("", "preset: null\n")):
+                with self.subTest(prefix=prefix):
+                    output = root / f"output-{index}"
+                    menu.write_text(prefix + contents)
+                    result = subprocess.run([sys.executable, MODULE_PATH, root / "source", output,
+                                             "--duplicate-blocks", "first"], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+                    self.assertIn(menu.name, result.stderr)
+                    self.assertIn("preset", result.stderr)
+                    self.assertIn("'ELECTRIC_FURNACE_2'", result.stderr)
+                    self.assertIn("'ELECTRIC_FURNACE'", result.stderr)
+                    self.assertEqual(menu.read_text(), prefix + contents)
+
+    def test_block_progress_delay_is_in_milliseconds_per_world(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for world in ["world", "world_nether"]:
+                blocks = root / "stored-blocks" / world
+                blocks.mkdir(parents=True)
+                for x in range(4):
+                    (blocks / f"{x}.sfb").write_text(yaml.safe_dump({f"{world};{x};65;0": '{"id":"A"}'}))
+            clock = [0, 0, 100, 101, 102, 300, 300, 301, 302, 303]
+            log = StringIO()
+            with patch.object(IMPORT, "monotonic_ns", side_effect=[ms * 1_000_000 for ms in clock]), \
+                    redirect_stderr(log):
+                records = IMPORT.collect(root, IMPORT.WORLDS, info_delay=100)
+            self.assertEqual(len(records), 8)
+            self.assertEqual(log.getvalue().splitlines(), ["Loading blocks in world: 50%"])
 
     def test_refuses_a_duplicate_yml_location(self):
         with tempfile.TemporaryDirectory() as tmp:

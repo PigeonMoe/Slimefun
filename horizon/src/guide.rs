@@ -33,7 +33,7 @@ mod processing;
 mod vanilla;
 mod wiki;
 use catalog::{Entry, GROUPS, Group, MultiblockItem, group_entries, lookup, search_entries};
-pub(crate) use catalog::is_stock_id;
+pub(crate) use catalog::{is_stock_id, stock_identity};
 use learning::Preference;
 pub(crate) use learning::launch_random_fireworks;
 pub(crate) use locale::{Language, localize_item_components};

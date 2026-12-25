@@ -53,11 +53,10 @@ pub(crate) struct Cycle {
 }
 
 impl Cycle {
-    fn for_level(host: &dyn ServerHost, level: LevelRef, time: i64, interval: u32) -> Option<Self> {
+    fn for_level(host: &dyn ServerHost, level: LevelRef, round: i64) -> Option<Self> {
         if !level.in_place(host) {
             return None;
         }
-        let round = round_at(time, interval)?;
         let dimension = level.dimension().id(host)?;
         Some(Self::new(dimension, round))
     }
@@ -105,13 +104,19 @@ impl Cycle {
     }
 }
 
-fn round_at(time: i64, interval: u32) -> Option<i64> {
-    let interval = i64::from(interval.max(1));
-    (time.rem_euclid(interval) == 0).then_some(time)
+// TickerTask.start schedules one repeating task for all worlds. Its first
+// run is delayed by 100 ticks, independent of the saved world's game time.
+const START_DELAY: u64 = 100;
+
+fn round_due(active_ticks: u64, interval: u32) -> bool {
+    active_ticks
+        .checked_sub(START_DELAY)
+        .is_some_and(|elapsed| elapsed.is_multiple_of(u64::from(interval.max(1))))
 }
 
 #[derive(Default)]
 struct State {
+    active_ticks: u64,
     upcoming_tick: Option<i64>,
     running: Vec<Cycle>,
     completed: Vec<Cycle>,
@@ -121,38 +126,40 @@ struct State {
 pub(crate) struct Profiler(Mutex<State>);
 
 impl Profiler {
-    pub(crate) fn begin_tick(&self, time: Option<i64>) {
+    pub(crate) fn begin_tick(&self, time: Option<i64>, interval: u32) {
         let mut state = self.0.lock().unwrap();
-        state.upcoming_tick = time.and_then(|time| time.checked_add(1));
         state.running.clear();
+        // Frozen worlds still receive level hooks. Do not advance the
+        // scheduler or replay the last active cycle while paused.
+        state.upcoming_tick = time.and_then(|time| {
+            state.active_ticks = state.active_ticks.saturating_add(1);
+            if round_due(state.active_ticks, interval) {
+                time.checked_add(1)
+            } else {
+                None
+            }
+        });
     }
 
-    pub(crate) fn before_level(
-        &self,
-        host: &dyn ServerHost,
-        level: LevelRef,
-        interval: u32,
-    ) -> Option<Cycle> {
-        let time = self.0.lock().unwrap().upcoming_tick?;
-        Cycle::for_level(host, level, time, interval)
+    pub(crate) fn before_level(&self, host: &dyn ServerHost, level: LevelRef) -> Option<Cycle> {
+        let round = self.0.lock().unwrap().upcoming_tick?;
+        Cycle::for_level(host, level, round)
     }
 
-    pub(crate) fn after_level(
-        &self,
-        host: &dyn ServerHost,
-        level: LevelRef,
-        interval: u32,
-    ) -> Option<Cycle> {
-        let fresh = Cycle::for_level(host, level, level.game_time(host)?, interval)?;
+    pub(crate) fn after_level(&self, host: &dyn ServerHost, level: LevelRef) -> Option<Cycle> {
+        let fresh = self.before_level(host, level)?;
+        // The level may advance to a different time than predicted at the
+        // server hook. Preserve pre-hook samples and label deferred work
+        // (including cargo) with the actual game time.
+        let actual = level.game_time(host)?;
         let mut state = self.0.lock().unwrap();
-        // Level hooks still run while the world is frozen. Its unchanged
-        // game time must not start another periodic round.
-        state.upcoming_tick?;
         let earlier = state
             .running
             .iter()
             .position(|cycle| cycle.dimension == fresh.dimension && cycle.round == fresh.round);
-        Some(earlier.map_or(fresh, |index| state.running.swap_remove(index)))
+        let mut cycle = earlier.map_or(fresh, |index| state.running.swap_remove(index));
+        cycle.round = actual;
+        Some(cycle)
     }
 
     pub(crate) fn collect(&self, cycle: Cycle) {
@@ -417,13 +424,53 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_cycle_uses_the_configured_interval_on_the_signed_server_clock() {
-        assert_eq!(round_at(10, 10), Some(10));
-        assert_eq!(round_at(10, 25), None);
-        assert_eq!(round_at(40, 25), None);
-        assert_eq!(round_at(25, 25), Some(25));
-        assert_eq!(round_at(50, 25), Some(50));
-        assert_eq!(round_at(-25, 25), Some(-25));
+    fn machine_rounds_start_after_one_hundred_active_ticks_regardless_of_saved_time() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let profiler = Profiler::default();
+        for start in [2307, -250, 0] {
+            profiler.clear();
+            let mut host = ClockHost {
+                level: FakeLevel::new("minecraft:overworld"),
+                dimension: "minecraft:overworld",
+                time: start,
+            };
+            let mut observed = Vec::new();
+            for tick in 1..=135 {
+                if tick == 50 || tick == 101 {
+                    for _ in 0..5 {
+                        profiler.begin_tick(None, 17);
+                        assert!(profiler.before_level(&host, host.level.level()).is_none());
+                        assert!(profiler.after_level(&host, host.level.level()).is_none());
+                        profiler.finish_tick();
+                    }
+                }
+                profiler.begin_tick(Some(host.time), 17);
+                let before = profiler.before_level(&host, host.level.level());
+                host.time += 1;
+                let after = profiler.after_level(&host, host.level.level());
+                assert_eq!(before.is_some(), after.is_some());
+                if let Some(cycle) = after {
+                    observed.push((tick, cycle.round));
+                    profiler.collect(cycle);
+                }
+                profiler.finish_tick();
+            }
+            assert_eq!(
+                observed,
+                [(100, start + 100), (117, start + 117), (134, start + 134)]
+            );
+        }
+    }
+
+    #[test]
+    fn the_shared_cycle_uses_the_configured_interval_after_startup() {
+        assert!(!round_due(99, 1));
+        assert!(round_due(100, u32::MAX));
+        assert!(round_due(101, 1));
+        assert!(!round_due(110, 25));
+        assert!(round_due(125, 25));
+        assert!(round_due(150, 25));
     }
 
     #[test]
@@ -436,38 +483,28 @@ mod tests {
             dimension: "minecraft:overworld",
             time: 24,
         };
-        profiler.begin_tick(Some(23));
-        assert!(
-            profiler
-                .before_level(&host, host.level.level(), 25)
-                .is_none()
-        );
+        for time in -75..=23 {
+            profiler.begin_tick(Some(time), 25);
+        }
+        assert!(profiler.before_level(&host, host.level.level()).is_none());
 
-        profiler.begin_tick(Some(24));
-        let mut overworld = profiler
-            .before_level(&host, host.level.level(), 25)
-            .unwrap();
+        profiler.begin_tick(Some(24), 25);
+        let mut overworld = profiler.before_level(&host, host.level.level()).unwrap();
         overworld.record("ENHANCED_FURNACE_2", [1, 64, 1], 100);
         profiler.collect(overworld);
         host.time = 25;
-        let overworld = profiler.after_level(&host, host.level.level(), 25).unwrap();
+        let overworld = profiler.after_level(&host, host.level.level()).unwrap();
         assert_eq!(overworld.locations[&[1, 64, 1]].1, 100);
 
         host.level = FakeLevel::new("minecraft:the_nether");
         host.dimension = "minecraft:the_nether";
-        let nether = profiler
-            .before_level(&host, host.level.level(), 25)
-            .unwrap();
+        let nether = profiler.before_level(&host, host.level.level()).unwrap();
         assert_eq!(overworld.round, 25);
         assert_eq!(nether.round, 25);
         assert_ne!(overworld.dimension, nether.dimension);
 
-        profiler.begin_tick(None);
-        assert!(
-            profiler
-                .before_level(&host, host.level.level(), 25)
-                .is_none()
-        );
+        profiler.begin_tick(None, 25);
+        assert!(profiler.before_level(&host, host.level.level()).is_none());
     }
 
     #[test]
@@ -481,24 +518,35 @@ mod tests {
             time: 1420,
         };
 
-        profiler.begin_tick(Some(1419));
-        let stepped = profiler.after_level(&host, host.level.level(), 10).unwrap();
+        for time in 1320..=1419 {
+            profiler.begin_tick(Some(time), 10);
+        }
+        let stepped = profiler.after_level(&host, host.level.level()).unwrap();
         assert_eq!(stepped.round, 1420);
         profiler.collect(stepped);
         profiler.finish_tick();
 
         for _ in 0..3 {
-            profiler.begin_tick(None);
-            let repeated = profiler.after_level(&host, host.level.level(), 10);
+            profiler.begin_tick(None, 10);
+            let repeated = profiler.after_level(&host, host.level.level());
             assert!(repeated.is_none());
             profiler.finish_tick();
         }
 
         // The active level's time can differ from the time seen at server tick start.
-        profiler.begin_tick(Some(1420));
-        host.time = 1430;
-        let resumed = profiler.after_level(&host, host.level.level(), 10).unwrap();
-        assert_eq!(resumed.round, 1430);
+        for time in 1420..1429 {
+            profiler.begin_tick(Some(time), 10);
+            assert!(profiler.after_level(&host, host.level.level()).is_none());
+            profiler.finish_tick();
+        }
+        profiler.begin_tick(Some(1429), 10);
+        let mut pending = profiler.before_level(&host, host.level.level()).unwrap();
+        pending.record("ENHANCED_FURNACE_2", [1, 64, 1], 100);
+        profiler.collect(pending);
+        host.time = 1431;
+        let resumed = profiler.after_level(&host, host.level.level()).unwrap();
+        assert_eq!(resumed.round, 1431);
+        assert_eq!(resumed.locations[&[1, 64, 1]].1, 100);
     }
 
     #[test]

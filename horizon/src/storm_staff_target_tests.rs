@@ -68,6 +68,10 @@ struct CastHost {
     language: &'static str,
     fire_ticks: Option<i32>,
     messages: Vec<Text>,
+    multi_tool_researched: bool,
+    sneaking: bool,
+    ender_opens: usize,
+    scroll_box: std::cell::Cell<Option<[[f64; 3]; 2]>>,
 }
 
 impl Host for CastHost {
@@ -112,6 +116,24 @@ impl KeysBackend for CastHost {
 impl mod_api::prelude::LevelsClientBackend for CastHost {}
 
 impl LevelsBackend for CastHost {
+    fn dimension_key_id(&self, _: mod_api::DimensionKey) -> Option<String> {
+        Some("minecraft:overworld".into())
+    }
+    fn level_loaded_chunks(&self, _: LevelRef) -> Option<Vec<mod_api::ChunkRef>> {
+        Some(Vec::new())
+    }
+    fn level_entities_in(
+        &self,
+        _: LevelRef,
+        min: [f64; 3],
+        max: [f64; 3],
+    ) -> Option<Vec<EntityRef>> {
+        self.scroll_box.set(Some([min, max]));
+        Some(vec![self.player.entity()])
+    }
+    fn level_online_players(&self, _: LevelRef) -> Option<Vec<PlayerRef>> {
+        Some(Vec::new())
+    }
     fn level_random(&self, _: LevelRef) -> Option<mod_api::LegacyRandom> {
         None
     }
@@ -136,6 +158,15 @@ impl LevelsBackend for CastHost {
     }
 }
 impl EntitiesBackend for CastHost {
+    fn entity_level(&self, _: EntityRef) -> Option<LevelRef> {
+        Some(self.game.level.level())
+    }
+    fn entity_bounding_box(&self, _: EntityRef) -> Option<[[f64; 3]; 2]> {
+        Some([[3., 64., 6.], [4., 66., 7.]])
+    }
+    fn entity_is_shift_key_down(&self, _: EntityRef) -> Option<bool> {
+        Some(self.sneaking)
+    }
     fn entity_position(&self, _: EntityRef) -> Option<[f64; 3]> {
         Some([3.5, 64.0, 6.5])
     }
@@ -173,15 +204,21 @@ impl PlayersBackend for CastHost {
         Some(Compound::from([(
             "PlayerPersisted".into(),
             Tag::compound([
-                ("slimefun:storm_staff", Tag::Byte(1)),
+                ("slimefun:storm_staff", Tag::Byte(i8::from(!self.multi_tool_researched))),
                 ("slimefun:wind_staff", Tag::Byte(1)),
-                ("slimefun:water_staff", Tag::Byte(1)),
+                ("slimefun:water_staff", Tag::Byte(i8::from(!self.multi_tool_researched))),
+                ("slimefun:multitools", Tag::Byte(i8::from(self.multi_tool_researched))),
                 ("slimefun:language", Tag::String(self.language.into())),
             ]),
         )]))
     }
 }
 impl PlayersBackendMut for CastHost {
+    fn player_open_ender_chest(&mut self, _: PlayerRef) -> bool {
+        self.ender_opens += 1;
+        true
+    }
+
     fn player_set_food_level(&mut self, _: PlayerRef, level: i32) -> bool {
         self.food = level;
         true
@@ -210,6 +247,10 @@ impl PlayersBackendMut for CastHost {
         _: f32,
         _: f32,
     ) -> bool {
+        if sound == "minecraft:entity.enderman.teleport" {
+            assert!(self.ender_opens > 0);
+            return true;
+        }
         assert_eq!(sound, "minecraft:entity.item.break");
         self.breaks += 1;
         true
@@ -337,7 +378,7 @@ fn fixture() -> (CastHost, PlayerRef, ItemStack) {
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
     let mut game = FakeHost::new();
     game.registries
-        .resolve_items([Identifier::parse("minecraft:stick").unwrap()])
+        .resolve_items(["minecraft:stick", "minecraft:shears"].map(|id| Identifier::parse(id).unwrap()))
         .unwrap();
     game.join(13, 13);
     let player = game.player(13).unwrap();
@@ -367,6 +408,10 @@ fn fixture() -> (CastHost, PlayerRef, ItemStack) {
         language: "en",
         fire_ticks: Some(40),
         messages: Vec::new(),
+        multi_tool_researched: false,
+        sneaking: false,
+        ender_opens: 0,
+        scroll_box: Default::default(),
     };
     (host, player, staff)
 }
@@ -380,6 +425,185 @@ fn staff_guide() -> Guide {
     let options = toml::from_str::<toml::Value>("chat-prefix = '&6SF &7> '").unwrap();
     guide.configure_languages(Some(&options));
     guide
+}
+
+#[test]
+fn multi_tool_uses_its_own_research_and_requires_payment_before_extinguishing() {
+    use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
+
+    let (mut host, player, _) = fixture();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = crate::Slimefun::default();
+    let settings = toml::from_str(
+        r#"[STEEL_MULTI_TOOL.mode.0]
+        item = "STAFF_ELEMENTAL_WATER"
+        enabled = false"#,
+    )
+    .unwrap();
+    plugin.multi_tools.configure(Some(&settings));
+    let empty = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+    let charged = charging_bench::recharge(&host, &empty, 0.3).unwrap();
+    let paid = charging_bench::discharge(&host, &charged, 0.3).unwrap();
+    for (hand, slot) in [(Hand::Main, 0), (Hand::Off, 40)] {
+        host.fire_ticks = Some(40);
+        host.messages.clear();
+        host.slots.insert(slot, charged.clone());
+        host.multi_tool_researched = false;
+        assert!(plugin.use_multi_tool(&mut host, player, hand, &charged, None));
+        assert_eq!(host.slots[&slot], charged);
+        host.multi_tool_researched = true;
+        host.refused_slot = Some(slot);
+        assert!(plugin.use_multi_tool(&mut host, player, hand, &charged, None));
+        assert_eq!(host.slots[&slot], charged);
+        assert_eq!(host.fire_ticks, Some(40));
+        assert!(host.messages.is_empty());
+        // The disabled flag is consulted when cycling, not on a saved selection.
+        host.refused_slot = None;
+        assert!(plugin.use_multi_tool(&mut host, player, hand, &charged, None));
+        assert_eq!(host.slots[&slot], paid);
+        assert_eq!(host.fire_ticks, Some(0));
+        assert_eq!(host.messages.len(), 1);
+        host.fire_ticks = Some(40);
+        assert!(plugin.use_multi_tool(&mut host, player, hand, &charged, None));
+        assert!(plugin.use_multi_tool(&mut host, player, hand, &paid, None));
+        assert_eq!(host.fire_ticks, Some(40));
+        assert_eq!(host.messages.len(), 1);
+    }
+}
+
+#[test]
+fn multi_tool_changes_modes_for_free_and_keeps_the_saved_slot_through_reconfiguration() {
+    use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
+
+    let (mut host, player, _) = fixture();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = crate::Slimefun::default();
+    let config = |target| {
+        toml::from_str(&format!(
+            r#"[STEEL_MULTI_TOOL.mode.1]
+            enabled = false
+            [STEEL_MULTI_TOOL.mode.2]
+            item = "{target}""#
+        ))
+        .unwrap()
+    };
+    plugin.multi_tools.configure(Some(&config("MISSING_ADDON_ITEM")));
+    let empty = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+    let charged = charging_bench::recharge(&host, &empty, 0.3).unwrap();
+    host.multi_tool_researched = true;
+    host.sneaking = true;
+    host.slots.insert(40, charged.clone());
+    assert!(plugin.use_multi_tool(&mut host, player, Hand::Off, &charged, None));
+    assert!(host.messages[0].plain().contains("Unknown"));
+    let selected = host.slots[&40].clone();
+    let patch = selected.components().unwrap().as_nbt();
+    assert_eq!(
+        patch[&"minecraft:custom_data".into()]
+            .get("PublicBukkitValues")
+            .unwrap()
+            .get("slimefun:multitool_mode"),
+        Some(&Tag::Int(2)),
+    );
+    host.sneaking = false;
+    assert!(plugin.use_multi_tool(&mut host, player, Hand::Off, &selected, None));
+    assert_eq!(host.slots[&40], selected);
+    plugin.multi_tools.configure(Some(&config("STAFF_ELEMENTAL_WATER")));
+    let paid = charging_bench::discharge(&host, &selected, 0.3).unwrap();
+    assert!(plugin.use_multi_tool(&mut host, player, Hand::Off, &selected, None));
+    assert_eq!(host.slots[&40], paid);
+    assert_eq!(host.fire_ticks, Some(0));
+}
+
+#[test]
+fn multi_tool_charges_known_targets_only_and_the_scanner_still_needs_a_gps_network() {
+    use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
+
+    let (mut host, player, _) = fixture();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = crate::Slimefun::default();
+    host.multi_tool_researched = true;
+    let empty = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+    let charged = charging_bench::recharge(&host, &empty, 0.3).unwrap();
+    let paid = charging_bench::discharge(&host, &charged, 0.3).unwrap();
+    let hit = Some((TARGET, [0, 1, 0]));
+    for (target, block) in [
+        ("MISSING_ADDON_ITEM", None),
+        ("STEEL_INGOT", None),
+        ("PORTABLE_GEO_SCANNER", None),
+        ("PORTABLE_GEO_SCANNER", hit),
+        ("TAPE_MEASURE", None),
+        ("TAPE_MEASURE", hit),
+        ("ENDER_BACKPACK", hit),
+    ] {
+        let settings = toml::from_str(&format!(
+            r#"[STEEL_MULTI_TOOL.mode.0]
+            item = "{target}""#
+        ))
+        .unwrap();
+        plugin.multi_tools.configure(Some(&settings));
+        host.slots.insert(40, charged.clone());
+        host.messages.clear();
+        assert!(plugin.use_multi_tool(&mut host, player, Hand::Off, &charged, block));
+        if target == "MISSING_ADDON_ITEM" {
+            assert_eq!(host.slots[&40], charged);
+        } else {
+            assert_eq!(host.slots[&40], paid);
+        }
+        if target == "PORTABLE_GEO_SCANNER" && block.is_some() {
+            assert!(host.messages.iter().any(|line| line.plain().contains("600")));
+        } else if target == "TAPE_MEASURE" && block.is_some() {
+            assert!(host.messages.iter().any(|line| line.plain().contains("set an anchor")));
+        } else {
+            assert!(host.messages.is_empty());
+        }
+        assert_eq!(host.ender_opens, usize::from(target == "ENDER_BACKPACK"));
+    }
+}
+
+#[test]
+fn multi_tool_seeker_climbing_and_scroll_reuse_actions_with_only_the_tool_researched() {
+    use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
+    let (mut host, player, _) = fixture();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = crate::Slimefun::default();
+    plugin.teleposition_scroll.configure(Some(&toml::from_str("radius = 3").unwrap()));
+    host.multi_tool_researched = true;
+    let empty = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+    let charged = charging_bench::recharge(&host, &empty, 0.3).unwrap();
+    let paid = charging_bench::discharge(&host, &charged, 0.3).unwrap();
+    let near_wall = Some(([3, 64, 7], [0, 0, -1]));
+    let far_wall = Some((TARGET, [0, 0, -1]));
+    for (target, block, message) in [
+        ("PICKAXE_OF_THE_SEEKER", None, Some("nearby ores")),
+        ("PICKAXE_OF_THE_SEEKER", near_wall, Some("nearby ores")),
+        ("CLIMBING_PICK", None, None),
+        ("CLIMBING_PICK", far_wall, None),
+        ("CLIMBING_PICK", near_wall, Some("both hands")),
+        ("SCROLL_OF_DIMENSIONAL_TELEPOSITION", None, None),
+        ("SCROLL_OF_DIMENSIONAL_TELEPOSITION", near_wall, None),
+    ] {
+        let settings = toml::from_str(&format!(
+            r#"[STEEL_MULTI_TOOL.mode.0]
+            item = "{target}""#
+        ))
+        .unwrap();
+        plugin.multi_tools.configure(Some(&settings));
+        host.slots.insert(40, charged.clone());
+        host.messages.clear();
+        host.scroll_box.set(None);
+        assert!(plugin.use_multi_tool(&mut host, player, Hand::Off, &charged, block));
+        assert_eq!(host.slots[&40], paid, "{target}");
+        if let Some(message) = message {
+            assert!(host.messages.iter().any(|line| line.plain().contains(message)), "{target}");
+        } else {
+            assert!(host.messages.is_empty(), "{target}");
+        }
+        assert_eq!(
+            host.scroll_box.get(),
+            (target == "SCROLL_OF_DIMENSIONAL_TELEPOSITION")
+                .then_some([[0., 61., 3.], [7., 69., 10.]]),
+        );
+    }
 }
 
 #[test]
@@ -452,6 +676,48 @@ fn hungry_staves_and_wind_multi_tool_share_the_paper_message_without_spending_fo
             colored_label("&6SF &7> &c你太饿了, 先吃点东西再试试吧!"),
         ]
     );
+}
+
+#[test]
+fn multi_tool_storm_pays_before_the_gate_but_never_spends_hunger_or_staff_uses() {
+    use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
+
+    let (mut host, player, _) = fixture();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = crate::Slimefun::default();
+    let settings = toml::from_str(
+        r#"[STEEL_MULTI_TOOL.mode.0]
+        item = "STAFF_ELEMENTAL_STORM""#,
+    )
+    .unwrap();
+    plugin.multi_tools.configure(Some(&settings));
+    host.multi_tool_researched = true;
+    let empty = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+    let charged = charging_bench::recharge(&host, &empty, 0.3).unwrap();
+    let paid = charging_bench::discharge(&host, &charged, 0.3).unwrap();
+    for (mode, food, allowed, veto, checks, strikes) in [
+        (GameMode::Survival, 3, true, false, 0, 0),
+        (GameMode::Survival, 4, false, false, 1, 0),
+        (GameMode::Survival, 4, true, true, 1, 0),
+        (GameMode::Survival, 4, true, false, 1, 1),
+        (GameMode::Creative, 0, true, false, 1, 1),
+    ] {
+        host.slots.insert(40, charged.clone());
+        host.mode = mode;
+        host.food = food;
+        host.allowed = allowed;
+        host.veto_strike = veto;
+        host.queries.borrow_mut().clear();
+        host.strikes.clear();
+        host.messages.clear();
+        let clicked = Some(([0, 64, 0], [0, 1, 0]));
+        assert!(plugin.use_multi_tool(&mut host, player, Hand::Off, &charged, clicked));
+        assert_eq!(host.slots[&40], paid);
+        assert_eq!((host.food, host.breaks), (food, 0));
+        assert_eq!(*host.queries.borrow(), vec![TARGET; checks]);
+        assert_eq!(host.strikes, vec![TARGET.map(f64::from); strikes]);
+        assert_eq!(host.messages.len(), usize::from(!allowed || checks == 0));
+    }
 }
 
 #[test]

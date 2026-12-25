@@ -172,8 +172,12 @@ pub(super) fn open_ender(host: &mut dyn ServerHost, player: PlayerRef, stack: &I
         );
         return true;
     }
-    let opened = player.open_ender_chest(host);
-    if opened {
+    open_ender_chest(host, player);
+    true
+}
+
+pub(crate) fn open_ender_chest(host: &mut dyn ServerHost, player: PlayerRef) {
+    if player.open_ender_chest(host) {
         let _ = player.play_sound(
             host,
             "minecraft:entity.enderman.teleport",
@@ -182,5 +186,4 @@ pub(super) fn open_ender(host: &mut dyn ServerHost, player: PlayerRef, stack: &I
             1.0,
         );
     }
-    true
 }

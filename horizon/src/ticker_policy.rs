@@ -177,7 +177,9 @@ impl Tickers {
     }
 }
 
-fn load_into(current: &AtomicBool, fresh: bool, urid: Option<&toml::Value>) {
+fn load_into(current: &AtomicBool, delay: &mut u32, fresh: bool, urid: Option<&toml::Value>) {
+    // TickerTask.start registers one repeating task. A configuration reload
+    // cannot change its period or move the next scheduled update.
     if fresh {
         current.store(
             urid.and_then(|table| table.get("enable-tickers"))
@@ -185,11 +187,18 @@ fn load_into(current: &AtomicBool, fresh: bool, urid: Option<&toml::Value>) {
                 .unwrap_or(true),
             Ordering::Relaxed,
         );
+        if let Some(period) = urid
+            .and_then(|table| table.get("custom-ticker-delay"))
+            .and_then(toml::Value::as_integer)
+            .and_then(|value| u32::try_from(value.max(1)).ok())
+        {
+            *delay = period;
+        }
     }
 }
 
-pub(crate) fn load(fresh: bool, urid: Option<&toml::Value>) {
-    load_into(&ENABLED, fresh, urid);
+pub(crate) fn load(fresh: bool, urid: Option<&toml::Value>, delay: &mut u32) {
+    load_into(&ENABLED, delay, fresh, urid);
 }
 
 #[cfg(test)]
@@ -200,21 +209,26 @@ mod tests {
     fn ticker_availability_is_reloaded_only_on_a_fresh_start() {
         let slot = AtomicBool::new(false);
         let setting = |line: &str| toml::Value::Table(line.parse::<toml::Table>().unwrap());
-        let off = setting("enable-tickers = false");
-        let on = setting("enable-tickers = true");
+        let mut delay = 10;
+        let off = setting("enable-tickers = false\ncustom-ticker-delay = 11");
+        let on = setting("enable-tickers = true\ncustom-ticker-delay = 20");
         let malformed = setting("enable-tickers = 0");
-        load_into(&slot, true, None);
+        load_into(&slot, &mut delay, true, None);
         assert!(slot.load(Ordering::Relaxed));
-        load_into(&slot, false, Some(&off));
+        load_into(&slot, &mut delay, false, Some(&off));
+        assert_eq!(delay, 10);
         assert!(slot.load(Ordering::Relaxed));
-        load_into(&slot, true, Some(&off));
+        load_into(&slot, &mut delay, true, Some(&off));
+        assert_eq!(delay, 11);
         assert!(!slot.load(Ordering::Relaxed));
-        load_into(&slot, false, Some(&on));
+        load_into(&slot, &mut delay, false, Some(&on));
+        assert_eq!(delay, 11);
         assert!(!slot.load(Ordering::Relaxed));
-        load_into(&slot, true, Some(&on));
+        load_into(&slot, &mut delay, true, Some(&on));
+        assert_eq!(delay, 20);
         assert!(slot.load(Ordering::Relaxed));
-        load_into(&slot, true, Some(&off));
-        load_into(&slot, true, Some(&malformed));
+        load_into(&slot, &mut delay, true, Some(&off));
+        load_into(&slot, &mut delay, true, Some(&malformed));
         assert!(slot.load(Ordering::Relaxed));
     }
 

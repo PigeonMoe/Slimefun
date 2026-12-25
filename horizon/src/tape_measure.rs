@@ -259,11 +259,10 @@ pub(crate) fn use_at(
         );
         return true;
     }
-    let Some(dimension) = level.dimension().id(host) else {
-        return true;
-    };
     if player.is_secondary_use_active(host) == Some(true) {
-        if set_held_anchor(host, &held, stack, &dimension, pos) {
+        if let Some(dimension) = level.dimension().id(host)
+            && set_held_anchor(host, &held, stack, &dimension, pos)
+        {
             let [x, y, z] = pos;
             let message = guide
                 .player_language(host, player)
@@ -273,9 +272,26 @@ pub(crate) fn use_at(
         }
         return true;
     }
-    let error = match anchor(&stack) {
+    measure(guide, host, player, level, pos, &stack);
+    true
+}
+
+pub(crate) fn measure(
+    guide: &crate::guide::Guide,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    level: LevelRef,
+    pos: [i32; 3],
+    stack: &ItemStack,
+) {
+    let error = match anchor(stack) {
         None => "tape-measure.no-anchor",
-        Some(anchor) if matches_world(host, &anchor.world, &dimension) => {
+        Some(anchor)
+            if level
+                .dimension()
+                .id(host)
+                .is_some_and(|dimension| matches_world(host, &anchor.world, &dimension)) =>
+        {
             let _ = level.play_sound(
                 host,
                 "minecraft:item.book.put",
@@ -289,12 +305,11 @@ pub(crate) fn use_at(
                 .command_message("tape-measure.distance")
                 .replace("%distance%", &distance(anchor.pos, pos));
             let _ = player.tell(host, guide.prefixed_message(&message));
-            return true;
+            return;
         }
         Some(_) => "tape-measure.wrong-world",
     };
     guide.tell_use_message(host, player, error);
-    true
 }
 
 #[cfg(test)]

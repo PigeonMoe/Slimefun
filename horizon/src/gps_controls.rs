@@ -180,6 +180,18 @@ impl Controls {
         if guide.refuses_activation(host, player, crate::geology::GPS_MARKER_TOOL.id()) {
             return;
         }
+        self.prompt_waypoint(guide, host, player, level, pos, face);
+    }
+
+    pub(crate) fn prompt_waypoint(
+        &self,
+        guide: &Guide,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        level: LevelRef,
+        pos: Position,
+        face: Position,
+    ) {
         match gps_waypoints::load(host, player.uuid()) {
             Ok(waypoints) if waypoints.entries.len() >= MAX_PLAYER_WAYPOINTS => {
                 let message = guide

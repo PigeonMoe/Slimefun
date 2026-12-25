@@ -435,6 +435,17 @@ pub(crate) const CRAFTING: &[CraftingRecipe] = &[
     ),
 ];
 
+pub(crate) fn can_scan(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    if research::can_use(host, player, &SCANNING) {
+        return true;
+    }
+    let _ = player.tell(
+        host,
+        Text::literal("Unlock GEO-Scans with /sf research geo_scanner."),
+    );
+    false
+}
+
 pub(crate) fn open_scanner(
     guide: &Guide,
     host: &mut dyn ServerHost,
@@ -445,13 +456,6 @@ pub(crate) fn open_scanner(
     complexity: u32,
     rolls: &Rolls,
 ) {
-    if !research::can_use(host, player, &SCANNING) {
-        let _ = player.tell(
-            host,
-            Text::literal("Unlock GEO-Scans with /sf research geo_scanner."),
-        );
-        return;
-    }
     let language = guide.player_language(host, player);
     if complexity < REQUIRED_COMPLEXITY {
         for line in language.geo_insufficient_complexity() {

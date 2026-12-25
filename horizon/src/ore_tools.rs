@@ -325,9 +325,22 @@ impl OreTools {
         if !unlocked(host, player, &SEEKER_RESEARCH) {
             return true;
         }
+        self.point_to_ore(guide, host, player, used_hand, tool, rolls);
+        true
+    }
+
+    pub(crate) fn point_to_ore(
+        &self,
+        guide: &crate::guide::Guide,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        used_hand: Hand,
+        tool: &ItemStack,
+        rolls: &Rolls,
+    ) {
         let entity = player.entity();
         let (Some(level), Some(position)) = (player.level(host), entity.position(host)) else {
-            return true;
+            return;
         };
         let origin = position.map(|coordinate| coordinate.floor() as i32);
         let range = self.max_range.load(Ordering::Relaxed) as i32;
@@ -342,7 +355,6 @@ impl OreTools {
             guide.tell_use_message(host, player, "pickaxe-of-the-seeker.no-ores");
         }
         let _ = paper_tool_wear(host, player, level, used_hand, tool, rolls);
-        true
     }
 }
 

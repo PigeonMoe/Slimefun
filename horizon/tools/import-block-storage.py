@@ -12,6 +12,7 @@ import shutil
 import stat
 import sys
 import tempfile
+from time import monotonic_ns
 from uuid import UUID
 from zipfile import BadZipFile, ZipFile
 
@@ -176,17 +177,34 @@ def inventory_record(data, size=54):
     }
 
 
-def collect(source, mappings):
-    records = {}
-    for file in sorted((source / "stored-blocks").glob("*/*.sfb")):
-        if file.name == "null.sfb":
-            print(f"Skipped Paper's corrupt-block quarantine file {file.relative_to(source)}.")
+def block_files(source, info_delay):
+    for folder in sorted((source / "stored-blocks").glob("*")):
+        files = sorted(folder.glob("*.sfb"))
+        if not files:
             continue
+        previous = monotonic_ns() // 1_000_000
+        done = 0
+        for file in files:
+            if file.name == "null.sfb":
+                print(f"Skipped Paper's corrupt-block quarantine file {file.relative_to(source)}.")
+                continue
+            now = monotonic_ns() // 1_000_000
+            if now - previous > info_delay:
+                percent = (200 * done + len(files)) // (2 * len(files))
+                print(f"Loading blocks in {folder.name}: {percent}%", file=sys.stderr)
+                previous = now
+            yield file
+            done += 1
+
+
+def collect(source, mappings, *, duplicate_blocks="error", log_duplicates=True, info_delay=3000):
+    records = {}
+    origins = {}
+    conflicting_ids = {}
+    for file in block_files(source, info_delay):
         try:
             for key, raw in mapping(file.read_text(encoding="utf-8"), file).items():
                 address = location(key, mappings, file.parent.name)
-                if address in records:
-                    raise ValueError(f"More than one block record resolves to {address}.")
                 if not isinstance(raw, str):
                     raise ValueError(f"Block metadata for {key!r} must be a JSON string.")
                 data = storage_metadata(raw)
@@ -194,17 +212,51 @@ def collect(source, mappings):
                     raise ValueError(f"Block metadata for {key!r} has no Slimefun ID.")
                 if not all(value is None or isinstance(value, str) for value in data.values()):
                     raise ValueError(f"Block metadata for {key!r} contains a non-scalar value.")
+                if address in origins:
+                    first = origins[address]
+                    if first.parent != file.parent:
+                        raise ValueError(f"Blocks from different Paper worlds resolve to {address}.")
+                    if duplicate_blocks != "first" or first == file:
+                        raise ValueError(f"More than one block record resolves to {address}.")
+                    # Paper's putIfAbsent keeps the first valid marker. Inventory
+                    # files are separate, so never combine two block markers.
+                    record = records[address]
+                    if data["id"] != record["metadata"]["id"]:
+                        conflicting_ids.setdefault(address, data["id"])
+                    record.setdefault("duplicates", []).append({
+                        "location": key, "kept": first.name, "ignored": file.name, "raw": raw,
+                    })
+                    if log_duplicates:
+                        print(f"Ignoring duplicate block at {key!r} "
+                              f"({data['id']!r} -> {record['metadata']['id']!r})", file=sys.stderr)
+                    continue
+                origins[address] = file
                 records[address] = {"metadata": data}
         except (ValueError, TypeError, yaml.YAMLError) as error:
             raise ValueError(f"{file.relative_to(source)}: {error}") from error
     for file in sorted((source / "stored-inventories").glob("*.sfi")):
         try:
             address = location(file.stem, mappings)
+            if address in origins and file.stem.partition(";")[0] != origins[address].parent.name:
+                raise ValueError(f"Inventory and block from different Paper worlds resolve to {address}.")
             record = records.setdefault(address, {})
             if "inventory" in record:
                 raise ValueError(f"More than one inventory resolves to {address}.")
             raw = file.read_bytes().decode("utf-8")
             data = mapping(raw, file)
+            if "duplicates" in record:
+                kept = record["metadata"]["id"]
+                if data.get("preset") is None and address in conflicting_ids:
+                    raise ValueError(
+                        f"Menu without a preset cannot distinguish {kept!r} from "
+                        f"{conflicting_ids[address]!r} at {file.stem!r}. "
+                        "Resolve the duplicate in a snapshot copy before importing."
+                    )
+                if data.get("preset") is not None and data["preset"] != kept:
+                    raise ValueError(
+                        f"Menu preset {data['preset']!r} disagrees with first block {kept!r} at "
+                        f"{file.stem!r}. Resolve the duplicate in a snapshot copy before importing."
+                    )
             record["inventory"] = raw
             record.update(inventory_record(data))
         except (ValueError, TypeError, yaml.YAMLError) as error:
@@ -239,6 +291,7 @@ def collect_universal(source):
 GEO_KEYS = ("slimefun-oil", "slimefun-nether_ice", "slimefun-uranium", "slimefun-salt")
 PAPER_ITEM_ID = re.compile(r"[A-Z][A-Z0-9_]*\Z")
 JAVA_INT_MAX = (1 << 31) - 1
+JAVA_INT_MIN = -(1 << 31)
 JAVA_DOUBLE_MAX = float.fromhex("0x1.fffffffffffffp+1023")
 TICKS_PER_SECOND = 20
 
@@ -305,10 +358,10 @@ SERVER_SETTINGS = {
         "auto-detect-language": bool, "enable-armor-effects": bool,
         # As in Paper, armor tasks multiply these seconds by 20 at runtime.
         # SolarHelmetTask uses the same armor setting directly as a tick count.
-        "armor-update-interval": (1, JAVA_INT_MAX),
-        "rainbow-armor-update-interval": (1, JAVA_INT_MAX),
+        "armor-update-interval": (JAVA_INT_MIN, JAVA_INT_MAX),
+        "rainbow-armor-update-interval": (JAVA_INT_MIN, JAVA_INT_MAX),
         "enable-radiation": bool,
-        "radiation-update-interval": (1, JAVA_INT_MAX // TICKS_PER_SECOND - 1),
+        "radiation-update-interval": (0, JAVA_INT_MAX // TICKS_PER_SECOND - 1),
         "radiation-grace-period": (0, JAVA_INT_MAX),
         "drop-excess-sf-give-items": bool, "drop-block-creative": bool,
     },
@@ -329,10 +382,11 @@ SERVER_SETTINGS = {
 }
 
 
-def server_settings_fragment(config):
+def server_settings_fragment(config, settings=None):
     if config is None:
         return None
-    settings = mapping(config.read_text(encoding="utf-8"), config)
+    if settings is None:
+        settings = mapping(config.read_text(encoding="utf-8"), config)
     options = settings_table(settings, "options", config)
     lines = list(setting_lines(options, f"{config}.options", {
         "legacy-ore-washer": bool, "legacy-dust-washer": bool, "legacy-ore-grinder": bool,
@@ -344,6 +398,23 @@ def server_settings_fragment(config):
         if lines:
             sections.append("\n".join((f"[{section}]", *lines)))
     return "\n\n".join(sections) + "\n" if sections else None
+
+
+def migration_settings(config):
+    if config is None:
+        return None, {}
+    settings = mapping(config.read_text(encoding="utf-8"), config)
+    fragment = server_settings_fragment(config, settings)
+    options = settings.get("options", {})
+    delay = settings.get("URID", {}).get("info-delay", 3000)
+    if type(delay) is not int or not JAVA_INT_MIN <= delay <= JAVA_INT_MAX:
+        raise ValueError(f"{config}.URID.info-delay must be a signed 32-bit integer in milliseconds.")
+    log = options.get("log-duplicate-block-entries", True)
+    boolean_setting(log, f"{config}.options.log-duplicate-block-entries")
+    for name in ("armor-update-interval", "rainbow-armor-update-interval", "radiation-update-interval"):
+        if options.get(name, 1) <= 0:
+            print(f"{config}.options.{name} schedules an update every tick.", file=sys.stderr)
+    return fragment, {"log_duplicates": log, "info_delay": delay}
 
 
 def permission_fragment(config):
@@ -487,7 +558,10 @@ MULTI_TOOLS = {
 }
 MULTI_TOOL_ACTIONS = {
     "PORTABLE_CRAFTER", "MAGIC_EYE_OF_ENDER", "STAFF_ELEMENTAL_WIND", "GRAPPLING_HOOK",
-    "GOLD_PAN", "NETHER_GOLD_PAN",
+    "GOLD_PAN", "NETHER_GOLD_PAN", "STAFF_ELEMENTAL_WATER", "PORTABLE_GEO_SCANNER",
+    "PORTABLE_DUSTBIN", "ENDER_BACKPACK", "MULTIMETER", "GPS_MARKER_TOOL", "SEISMIC_AXE",
+    "STAFF_ELEMENTAL_STORM", "TAPE_MEASURE", "PORTABLE_TELEPORTER",
+    "PICKAXE_OF_THE_SEEKER", "CLIMBING_PICK", "SCROLL_OF_DIMENSIONAL_TELEPOSITION",
 }
 
 
@@ -516,10 +590,10 @@ def nested_item_sections(item, data, path):
             fields = {"enabled": bool, "item": str}
             if isinstance(action := settings.get("item"), str) and action not in MULTI_TOOL_ACTIONS:
                 print(
-                    f"{path}.mode.{key}.item: unsupported Horizon action {action!r}; kept in the Paper config.",
+                    f"{path}.mode.{key}.item: unsupported Horizon action {action!r}. "
+                    "Keeping the configured ID to prevent fallback to the default action.",
                     file=sys.stderr,
                 )
-                del fields["item"]
             lines = list(setting_lines(settings, f"{path}.mode.{key}", fields))
             if lines:
                 yield "\n".join((f'[multi-tool.{item}.mode."{key}"]', *lines))
@@ -783,6 +857,9 @@ def render(records, universal=None, players=None, geo=None, geo_settings=None, a
     yield "index.toml", "\n".join(
         ["format = 1", *(f"{key} = {value}" for key, value in summary.items()), ""]
     )
+    duplicates = [row for record in records.values() for row in record.get("duplicates", ())]
+    if duplicates:
+        yield "duplicate-blocks.json", json.dumps(duplicates, ensure_ascii=False, indent=2) + "\n"
     for (dimension, chunk_x, chunk_z), entries in sorted(chunks.items()):
         lines = ["format = 1", f"dimension = {string(dimension)}", ""]
         for position, record in entries:
@@ -915,6 +992,9 @@ def main():
     parser.add_argument("paper_storage", type=Path)
     parser.add_argument("horizon_import_dir", type=Path)
     parser.add_argument("--map-world", action="append", default=[], metavar="PAPER=DIMENSION")
+    parser.add_argument("--duplicate-blocks", choices=("error", "first"), default="error",
+                        help="fail on duplicate block locations (default) or keep the first .sfb "
+                             "in filename order and record conflicts in duplicate-blocks.json")
     parser.add_argument("--player-profiles", type=Path, metavar="PLAYERS_DIRECTORY",
                         help="explicitly replace the source Players directory with an exported snapshot")
     parser.add_argument("--resources-config", type=Path, metavar="RESOURCES_YML",
@@ -949,17 +1029,17 @@ def main():
             parser.error("The import directory and Paper data must be separate.")
     try:
         geo_settings = collect_geo_settings(args.resources_config) if args.resources_config else None
+        server_settings, loading = migration_settings(args.server_config)
         with paper_snapshot(source) as root:
             environments = collect_world_environments(root)
             availability = availability_fragment(args.item_config, world_settings, worlds, environments)
             if not availability and args.item_config is None and world_settings is None:
                 availability = None
-            records = collect(root, worlds)
+            records = collect(root, worlds, duplicate_blocks=args.duplicate_blocks, **loading)
             universal = collect_universal(root)
             players = collect_backpacks(root, profiles)
             geo = collect_geo(root, worlds)
         research_settings = research_fragment(args.research_config) if args.research_config else None
-        server_settings = server_settings_fragment(args.server_config)
         permissions = permission_fragment(permission_config) if permission_config else None
         publish(output, records, universal, players, geo, geo_settings, availability, research_settings, server_settings, permissions)
     except (OSError, ValueError, BadZipFile, yaml.YAMLError) as error:
@@ -967,6 +1047,10 @@ def main():
     print(f"Prepared an import with {len(records)} block or inventory locations, "
           f"{len(universal)} universal inventories, {len(players)} backpack profiles, "
           f"and {len(geo)} GEO chunks.")
+    if (output / "duplicate-blocks.json").is_file():
+        print(f"Review the duplicate block records in {output / 'duplicate-blocks.json'} before restoring.")
+    if server_settings is not None:
+        print(f"Merge the server settings in {output / 'settings-server.toml'} into slimefun-server.toml.")
     if geo_settings is not None:
         print(f"Merge the stock GEO resource settings in {output / 'settings-geo.toml'} "
               "into slimefun-server.toml.")

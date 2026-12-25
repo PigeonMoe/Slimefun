@@ -48,7 +48,7 @@ static EXPOSURE: AttachmentType<u8> = AttachmentType {
 #[derive(Clone, Copy)]
 struct Rules {
     enabled: bool,
-    interval: u32,
+    configured_ticks: u32,
     grace_ms: u64,
 }
 
@@ -56,7 +56,7 @@ impl Default for Rules {
     fn default() -> Self {
         Self {
             enabled: true,
-            interval: TICKS_PER_SECOND,
+            configured_ticks: TICKS_PER_SECOND,
             grace_ms: 15_000,
         }
     }
@@ -78,22 +78,28 @@ impl Rules {
                     .and_then(toml::Value::as_bool)
             })
             .unwrap_or(defaults.enabled);
-        let interval = |value: i64| {
+        let to_ticks = |value: i64| {
             u32::try_from(value)
                 .ok()
-                .filter(|value| (1..=MAX_INTERVAL_SECONDS).contains(value))
+                .filter(|value| *value <= MAX_INTERVAL_SECONDS)
                 .map(|seconds| seconds * TICKS_PER_SECOND)
         };
-        let interval = section
+        let configured_ticks = section
             .and_then(|section| section.get("interval-seconds"))
             .and_then(toml::Value::as_integer)
-            .and_then(interval)
+            .filter(|seconds| *seconds > 0)
+            .and_then(to_ticks)
             .or_else(|| {
                 options
                     .and_then(|options| options.get("radiation-update-interval"))
                     .and_then(toml::Value::as_integer)
-                    .map_or(Some(defaults.interval), interval)
+                    .map_or(Some(defaults.configured_ticks), to_ticks)
             });
+        if armor_enabled && enabled && configured_ticks == Some(0) {
+            mod_api::log_info(
+                "[Slimefun] options.radiation-update-interval = 0 is invalid, using a one-tick interval.",
+            );
+        }
         let grace_seconds = |table: &toml::Value, key| {
             table
                 .get(key)
@@ -108,14 +114,16 @@ impl Rules {
             })
             .unwrap_or(defaults.grace_ms);
         Self {
-            enabled: armor_enabled && enabled && interval.is_some(),
-            interval: interval.unwrap_or(defaults.interval),
+            enabled: armor_enabled && enabled && configured_ticks.is_some(),
+            configured_ticks: configured_ticks.unwrap_or(defaults.configured_ticks),
             grace_ms,
         }
     }
 
     fn duration(self) -> i32 {
-        (self.interval + TICKS_PER_SECOND) as i32
+        // RadiationSymptom reads the original period, even when the task
+        // scheduler has clamped a zero period to a single tick.
+        (self.configured_ticks + TICKS_PER_SECOND) as i32
     }
 }
 
@@ -147,7 +155,7 @@ impl Radiation {
         let mut state = self.0.lock().unwrap();
         state.due = state.rules.enabled && state.ticks_until_sample == 0;
         if state.due {
-            state.ticks_until_sample = state.rules.interval;
+            state.ticks_until_sample = state.rules.configured_ticks.max(1);
             if !state.grace.is_empty() {
                 let now = now();
                 state.grace.retain(|_, deadline| now <= *deadline);
@@ -693,6 +701,44 @@ mod tests {
         radiation.clear();
         assert!(radiation.0.lock().unwrap().grace.is_empty());
         assert_eq!(Rules::default().duration(), 40);
+    }
+
+    #[test]
+    fn zero_radiation_interval_samples_every_tick_with_twenty_tick_symptoms() {
+        let options = toml::from_str("radiation-update-interval = 0").unwrap();
+        let radiation = Radiation::default();
+        radiation.configure(true, Some(&options), None);
+        for _ in 0..=20 {
+            radiation.begin_tick(|| 0);
+            let state = radiation.0.lock().unwrap();
+            assert!(state.due);
+            assert_eq!(state.rules.duration(), 20);
+        }
+        let legacy = toml::from_str("interval-seconds = 2").unwrap();
+        radiation.configure(true, Some(&options), Some(&legacy));
+        for tick in 0..=40 {
+            radiation.begin_tick(|| 0);
+            let state = radiation.0.lock().unwrap();
+            assert_eq!(state.due, tick % 40 == 0);
+            assert_eq!(state.rules.duration(), 60);
+        }
+        radiation.configure(false, Some(&options), None);
+        radiation.begin_tick(|| 0);
+        assert!(!radiation.0.lock().unwrap().due);
+    }
+
+    #[test]
+    fn paper_radiation_duration_must_be_positive_and_fit_a_java_int() {
+        let read = |seconds: i64| {
+            let options =
+                toml::from_str(&format!("radiation-update-interval = {seconds}")).unwrap();
+            Rules::read(true, Some(&options), None)
+        };
+        let max = read(107_374_181);
+        assert!(max.enabled);
+        assert_eq!(max.duration(), 2_147_483_640);
+        assert!(!read(107_374_182).enabled);
+        assert!(!read(-1).enabled);
     }
 
     #[test]

@@ -143,6 +143,16 @@ pub(crate) fn measure(
     if !MULTIMETER.matches(host, held) || !research::can_use(host, player, &MULTIMETER_RESEARCH) {
         return false;
     }
+    show_measurement(guide, host, player, level, pos)
+}
+
+pub(crate) fn show_measurement(
+    guide: &crate::guide::Guide,
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    level: LevelRef,
+    pos: [i32; 3],
+) -> bool {
     let Some((stored, capacity)) = network_runtime::energy_buffer(host, level, pos) else {
         return false;
     };
@@ -186,8 +196,7 @@ impl SolarHelmet {
         table: Option<&toml::Value>,
     ) {
         let mut config = SolarSettings {
-            // Paper feeds the global armor interval directly to this tick scheduler.
-            interval: armor.armor_interval,
+            interval: armor.solar_ticks,
             ..SolarSettings::default()
         };
         if let Some(table) = table {
@@ -289,6 +298,19 @@ fn sunlight_hours(day: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonpositive_armor_intervals_keep_the_solar_helmet_running_each_tick() {
+        let helmet = SolarHelmet::default();
+        for interval in [0, -1, i32::MIN] {
+            let options = toml::from_str(&format!("armor-update-interval = {interval}")).unwrap();
+            let armor = crate::armor_forge::ArmorOptions::read(Some(&options));
+            helmet.configure(armor, None);
+            let config = *helmet.0.lock().unwrap();
+            assert!(config.enabled);
+            assert_eq!(config.interval, Some(1));
+        }
+    }
 
     #[test]
     fn solar_helmet_uses_paper_tick_interval_and_retains_horizon_overrides() {

@@ -61,15 +61,28 @@ pub(crate) const CRAFTING: CraftingRecipe = CraftingRecipe {
     research: &RESEARCH,
 };
 
+const TELEPORTER_CAPACITY: f32 = 50.0;
+
 fn rechargeable(id: &str) -> Option<(&'static str, f32)> {
     Some(match id {
-        "PORTABLE_TELEPORTER" => ("minecraft:compass", 50.0),
+        "PORTABLE_TELEPORTER" => ("minecraft:compass", TELEPORTER_CAPACITY),
         _ => {
             return crate::jet_boots::charge_spec(id)
                 .or_else(|| crate::jetpack::charge_spec(id))
                 .or_else(|| crate::multi_tool::charge_spec(id));
         }
     })
+}
+
+/// PortableTeleporter.getMaxItemCharge applies its own limit to a multi-tool.
+pub(crate) fn pay_teleport(host: &dyn Host, stack: &ItemStack, cost: u32) -> Option<ItemStack> {
+    if cost == 0 || cost as f32 > TELEPORTER_CAPACITY {
+        return None;
+    }
+    match update_charge(host, stack, Change::Teleport(cost as f32))? {
+        Action::Charge(stack) => Some(stack),
+        _ => None,
+    }
 }
 
 pub(crate) enum Action {
@@ -266,6 +279,7 @@ pub(crate) fn fully_charge(host: &dyn Host, stack: &ItemStack) -> Option<ItemSta
 enum Change {
     Add(f32),
     Remove(f32),
+    Teleport(f32),
     Fill,
 }
 
@@ -277,6 +291,15 @@ fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change) -> Option<A
     if stack.item().id(host) != carrier {
         return None;
     }
+    let maximum = match change {
+        Change::Teleport(_)
+            if id == "PORTABLE_TELEPORTER" || crate::multi_tool::charge_spec(&id).is_some() =>
+        {
+            TELEPORTER_CAPACITY
+        }
+        Change::Teleport(_) => return None,
+        _ => maximum,
+    };
     let mut patch = stack.components()?.as_nbt().clone();
     let mut lines = match patch.remove(&LORE.into()) {
         Some(Tag::List(lines)) => lines,
@@ -308,8 +331,12 @@ fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change) -> Option<A
             _ => return None,
         };
         match change {
-            Change::Remove(amount) if current >= amount => current - amount,
-            Change::Remove(_) => return None,
+            Change::Remove(amount) | Change::Teleport(amount) => {
+                if current < amount {
+                    return None;
+                }
+                current - amount
+            }
             Change::Add(_) if current >= maximum => return Some(Action::ReturnFull),
             Change::Add(amount) => (current + amount).min(maximum),
             Change::Fill => unreachable!(),

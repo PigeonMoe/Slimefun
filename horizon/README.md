@@ -1,6 +1,14 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.69` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.70` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.70 更新
+
+- 多功能工具保留 6 个默认动作，新增 13 个可选动作。迁移时保留每个槽位的物品 ID 和开关，找不到的附属插件物品不会变成默认动作。已用旧版导入器迁移自定义模式的服主，请从原始 Items.yml 重新生成配置并核对各槽位。
+- 修复 PM-Sync 旧档明确标记未发书、但玩家已经有世界存档时漏发指南的问题。离线导入不会撤销已发书记录。导入器拒绝重复键、冲突编号和无法按 Java 整数解析的研究编号，避免将布尔值或小数误作已解锁的研究。
+- 机器在启动后第 100 个运行刻首次更新，后续按配置周期运行。非正的盔甲和彩虹盔甲间隔、零秒的辐射间隔按每刻更新处理。太阳能头盔仍按刻读取盔甲间隔。
+- 旧档迁移可用 `--duplicate-blocks first` 处理多个文件指向同一方块的情况。默认遇到冲突停止，选用首条时也会保留被忽略的记录供核对。
+- 沿用 dev.69 的引擎要求，服务端须包含 [Horizon `04106a947`](https://github.com/PigeonMoe/horizon/commit/04106a947e7edb60109df61c5315e3b325625755)。与 PurtmarsArea .36 共用一份标准库。
 
 ## dev.69 更新
 
@@ -471,7 +479,21 @@ Angel 在鞋靴、缓降和受伤冷却已处理后，按 Paper 的 0–75 随�
 
 用多功能工具发射抓钩时，剪刀留在手里，命中后直接牵引。风杖模式要求至少两点饥饿值。工具的淘金模式沿用领地挖掘权限。
 
-服主可在例如 `[multi-tool.DURALUMIN_MULTI_TOOL.mode.1]` 下设置 `enabled = false`，潜行切换时会跳过这项。用 `item` 可指定已移植的模式物品 ID。
+服主可在例如 `[multi-tool.DURALUMIN_MULTI_TOOL.mode.1]` 下设置 `enabled = false`，潜行切换时会跳过这项。用 `item` 可指定已移植的模式物品 ID。已有工具按槽位编号保留当前模式。`enabled` 只控制切换时是否跳过该槽位。重新配置后，已选槽位按新绑定的物品执行。
+
+除六个默认动作外，可选以下物品。替换已有槽位不会增加工具的槽位数量。
+
+| 动作 | 物品 ID |
+| --- | --- |
+| 灭火、落雷、地震 | `STAFF_ELEMENTAL_WATER`、`STAFF_ELEMENTAL_STORM`、`SEISMIC_AXE` |
+| 开启便携垃圾桶、末影箱 | `PORTABLE_DUSTBIN`、`ENDER_BACKPACK` |
+| 扫描地质、查看电量、测距 | `PORTABLE_GEO_SCANNER`、`MULTIMETER`、`TAPE_MEASURE` |
+| 标记 GPS 航点、开启传送菜单 | `GPS_MARKER_TOOL`、`PORTABLE_TELEPORTER` |
+| 探矿、攀爬、旋转周围实体 | `PICKAXE_OF_THE_SEEKER`、`CLIMBING_PICK`、`SCROLL_OF_DIMENSIONAL_TELEPOSITION` |
+
+普通使用先核对多功能工具的权限和研究。找到已注册的目标后，先扣工具的 0.3 J，再调用动作。目标没有对应处理器或已全局禁用时，仍扣这一次电。未注册的 ID 切换后显示 Unknown，使用时不扣电。
+
+雷杖模式仍需足够的饥饿值及目标位置的攻击许可，成功后不额外扣饥饿值或耐久。卷尺模式使用工具已有的锚点，潜行右键仍用于切换。便携传送器另扣设置的传送费用，默认 10 J。第二次扣费按传送器的 50 J 容量核算。电量不足或扣费后仍超过 50 J 时，传送菜单不会打开，只扣工具的 0.3 J。
 
 ## 本地开发增量
 
@@ -542,6 +564,8 @@ python3 horizon/tools/import-block-storage.py \
 
 工具默认识别 `world`、`world_nether` 和 `world_the_end`。使用 `--map-world survival=minecraft:overworld` 指定其他世界名。也可以直接传入 Paper `block-backups` 生成的 ZIP，或压缩完整导出目录的内容，让 `Players/`、`stored-blocks/` 等位于 ZIP 根目录。完整快照中的玩家档案按 UUID 文件名读取，显式指定 `--player-profiles` 时只使用指定来源。原始 ZIP、`.sfb` 和 `.sfi` 保持原样。导入目录已有不同数据时，工具会保留该目录并报错。使用旧版工具生成的目录需要先备份，再用新版工具重新生成。
 
+两个 `.sfb` 文件指向同一位置时，默认停止导入。若要按 Paper 先读到的记录优先处理，添加 `--duplicate-blocks first`。工具按文件名排序，顺序可能与原服文件系统不同。请在恢复前核对 `duplicate-blocks.json` 中的坐标、保留文件、忽略文件及原始记录。不同世界映射到同一位置、重复 YAML 键、损坏的元数据或冲突位置的菜单预设与首条不符时，仍会停止。若同一位置有多种机器 ID，且旧库存文件没有标明菜单预设，工具也会停止。请在快照副本中核实库存归属并移除错误的方块记录后重试。将原 `config.yml` 传给 `--server-config` 后，`URID.info-delay` 控制各世界的进度提示间隔，单位为毫秒，默认 3000。`options.log-duplicate-block-entries` 控制逐条提示，关闭后仍写冲突报告。这两个选项只用于导入。
+
 二级及以上 OP 可用 `/sf storage` 查看统计，再使用 `/sf storage inspect minecraft:overworld -1 64 -17` 查看具体位置。对于已迁移且仍是普通箱子的输出箱，使用 `/sf storage restore-output minecraft:overworld -1 64 -17` 恢复路由标记，原有箱内物品保持原样。目标需位于当前维度的已加载区块。
 
 导入对应 `.sfb` 后，`restore-network` 和 `restore-chunk` 可恢复原位置头颅上的能量水晶、石块、人造蓝宝石、黑金刚石和黑金刚石原矿标记。保留已有头颅的皮肤和朝向，生存破坏时掉落对应的 Slimefun 物品。
@@ -571,7 +595,7 @@ ORDER BY player_uuid;
 
 使用支持版本化 gzip 物品 NBT 的 Horizon SDK 时，可以把导出的 `SFP1` 目录内容直接放进世界内的 `horizon-mod-data/slimefun/pm-sync-import/`。原玩家进入时，插件会合并已知的研究键和历史数字 ID，并保留档案中的首次发书状态。用 `/sf restore-backpack` 或 `/sf backpack` 恢复背包时，Horizon 会按原编号、原容量和原槽位读取该档案，并用对应的 DataVersion 转换物品。已有的标准 TOML 背包档案优先，已恢复的当前背包不会被旧档覆盖。未识别的附属插件研究仍保存在原始 SFP1 文件中。
 
-导入归一化的玩家研究档案时，只有明确包含 `pm-guide-issued: true` 的档案写成 v3。v3 在 UUID 后保存 `pm-guide-issued=true`，把发书状态与研究键分开。未发过指南的档案继续使用 v1 或 v2。已完成实时同步的档案优先于离线快照。
+归一化的研究档案明确包含 `pm-guide-issued` 时，导入器写出 v3，在 UUID 后保存 `pm-guide-issued=true` 或 `pm-guide-issued=false`。后者即使没有研究也会导出。已有世界存档的玩家会按首次发书设置初始化一次。已发书记录与已完成的实时同步优先，不会因重连或重导重复发书。缺少该字段的旧档仍按 v1 或 v2 处理。若用旧工具导出过明确为 false 的档案，请从原始快照重新导出到新目录，旧的 v1/v2 文件无法区分缺省和未发。
 
 给方块导入脚本附加 `--player-profiles normalized-pm/Players`，可从同一时间点的方块快照或 ZIP 导入方块，并使用 PM-Sync 导出的背包。该参数指定唯一的玩家档案来源。研究通过 `import-research.py <Paper 配方目录 JSON> normalized-pm/Players <Horizon 研究导入目录>` 转换，保留原命名空间解锁并按原目录映射历史数字 ID。备份、PM-Sync 快照和导出的 Players 文件都应保留以供核对。
 
@@ -618,7 +642,7 @@ slots = [0, 8, 17]
 
 货运过滤区分普通、延长和增强等药水基型，包括药箭。开启比较物品说明时，仍检查两件物品是否都有说明，再比较灰色灵魂绑定行以外的内容。同一档 Slimefun 背包按其物品 ID 匹配，所有者和背包编号由背包库存单独保存。
 
-`[networks]` 的 `max-size` 默认为 200，控制每轮发现扫描的位置数。空位也占用扫描额度，尚未扫完的位置留到下一轮，已连接的节点继续工作。电力、货运及同轮运行的设备默认每 10 游戏刻更新，可在 `[URID]` 的 `custom-ticker-delay` 调整。货运的 `cargo-ticker-delay` 按这个设备周期计数。货运设备轮记录节点和频道顺序，下一运行刻读取实时库存并检查端点权限，因此同轮完成的机器产物可参加搬运。输入节点首次检查库存时记住挂载方向，输出节点在实际尝试送货时记住方向。原地转动墙头后，关闭输入或高级输出的菜单会让对应节点重新读取方向。普通输出沿用已记录的方向。
+`[networks]` 的 `max-size` 默认为 200，控制每轮发现扫描的位置数。空位也占用扫描额度，尚未扫完的位置留到下一轮，已连接的节点继续工作。电力、货运及同轮运行的设备从启动后第 100 个运行刻开始，默认每 10 游戏刻更新。所有维度共用周期，世界冻结时暂停计数。可在 `[URID]` 的 `custom-ticker-delay` 调整，重启后生效。货运的 `cargo-ticker-delay` 按这个设备周期计数。货运设备轮记录节点和频道顺序，下一运行刻读取实时库存并检查端点权限，因此同轮完成的机器产物可参加搬运。输入节点首次检查库存时记住挂载方向，输出节点在实际尝试送货时记住方向。原地转动墙头后，关闭输入或高级输出的菜单会让对应节点重新读取方向。普通输出沿用已记录的方向。
 
 货运余量优先退回原槽。原槽被占用时，原版容器先合并物品和组件均一致的堆叠，再使用空槽。最终无法退回的余量默认在输入容器上方掉落。将 `[networks]` 的 `delete-excess-items` 设为 `true` 可销毁这部分余量。
 
@@ -636,7 +660,7 @@ slots = [0, 8, 17]
 
 穿着蜂翅开始滑翔后，向下飞至露天表面以上四格内会触发三秒缓降。在屋檐下，蜂翅检查脚下六格内是否有阻挡移动的方块。解锁对应研究后，农夫鞋阻止踩坏农田，黏液靴、加固黏液靴和蜜蜂靴阻止普通坠落伤害并播放原落地音效，末影靴保留末影珍珠传送并阻止此次伤害。解锁滑翔帽后，装备它可抵消滑翔撞墙或滑翔结束时的落地伤害，并按 Paper 的耐久和耐久附魔规则磨损帽子，音效只给佩戴者。解锁践踏者靴后，普通坠落会使玩家反弹，并击退附近具有重力的存活实体。PvP 和领地权限只限制反击伤害。反击沿用原版无攻击者的伤害来源，装备交互需要真实客户端验证。
 
-`[options]` 中的 `enable-armor-effects` 控制定期盔甲效果、彩虹盔甲换色、辐射计算和太阳能头盔充电。盔甲药水效果默认每 10 秒刷新，彩虹盔甲默认每 3 秒换色，各维度共用同一个换色周期。可分别调整 `armor-update-interval` 和 `rainbow-armor-update-interval`。
+`[options]` 中的 `enable-armor-effects` 控制定期盔甲效果、彩虹盔甲换色、辐射计算和太阳能头盔充电。盔甲药水效果默认每 10 秒刷新，彩虹盔甲默认每 3 秒换色，各维度共用同一个换色周期。可分别调整 `armor-update-interval` 和 `rainbow-armor-update-interval`。两项设为非正数时，按每刻更新处理。辐射间隔设为 0 时每刻计算，单次症状持续 20 刻。导入器拒绝会产生无效效果时长的负数辐射间隔。
 
 携带放射性物品会按 Paper 原物品的辐射等级和实际数量增加暴露，最高 100。穿齐深潜头盔、防护服胸甲、护腿和橡胶靴，或处于创造与旁观模式时，不再增加暴露或施加新症状，暴露每轮下降一级。原 Paper 玩家存档里的 `slimefun:radiation` 会被读取一次，随后由 Horizon 玩家存档保存。死亡将暴露清零，默认保护 15 秒，该保护期按实际经过的时间计算。可在 `[options]` 设置 Paper 的 `enable-radiation`、`radiation-update-interval` 和 `radiation-grace-period`，默认每 20 游戏刻计算一次。已有的 `[radiation]` 中 `enabled`、`interval-seconds` 和 `grace-seconds` 可覆盖对应设置。完整防护服也能抵消蜂蜇的直接伤害，每件按 Paper 耐久规则磨损。获准的蜇击仍会留下蜂针并施加原版毒素。
 
@@ -818,7 +842,7 @@ lore = ["&4你没有权限使用此物品"]
 
 给同一命令添加 `--server-config <Paper 的 config.yml>` 会另写 `settings-server.toml`。片段包含服务器语言、指南、研究显示、网络与设备更新、护甲和辐射等设置。普通和彩虹护甲周期保留 Paper 的秒数，由插件在运行时换算为游戏刻。太阳能头盔与原版相同，直接按普通护甲周期的数值计算游戏刻。合并时把顶层键放在首个表头之前，并把分属不同片段的同名表合并成一张表，例如 `[solar-helmet]` 下的充电量和更新周期。
 
-工具保留原始 YAML 和已运行服务端的配置。Paper 的备份与更新开关、`burn-players-when-radioactive`、`URID.info-delay`、PM-Sync 服务标识及 Bukkit 扩展的设置保留在原档。矿工 Android 的 `reduced-block-updates` 和 `trigger-event-for-generators` 两个开关会分别导出到 `[miner-android]`。多功能工具可迁移六种已有的内置动作，其他动作会在转换时报告。原导入目录有差异时，使用新目录生成片段后再合并。
+工具保留原始 YAML 和已运行服务端的配置。Paper 的备份与更新开关、PM-Sync 服务标识及 Bukkit 扩展的设置保留在原档。对照版本没有读取 `burn-players-when-radioactive`，迁移时不会据此点燃玩家。矿工 Android 的 `reduced-block-updates` 和 `trigger-event-for-generators` 两个开关会分别导出到 `[miner-android]`。多功能工具会保留配置的物品 ID，未接入的动作会在转换时报告。原导入目录有差异时，使用新目录生成片段后再合并。
 
 迁移会带入物品的附魔和去附魔许可、三档冷冻机的冰块比例、三档电动淘金机的输出限制、四级太阳能发电机在其他维度的开关、产物收集器的半径，以及装订机和自动附魔机、去附魔机的专属配置。附魔机忽略的物品说明逐行保留，包含原有顺序、中文和颜色代码。
 
