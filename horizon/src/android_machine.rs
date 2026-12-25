@@ -1089,6 +1089,18 @@ fn harvest(
     }
 }
 
+pub(crate) fn blocks_interface_dispense(host: &dyn Host, level: LevelRef, pos: Position) -> bool {
+    // Paper skips the interface's dispense handler for a hopper directly below
+    // the dispenser, regardless of which way the dispenser faces.
+    crate::network_runtime::saved_android_interface(host, level, pos)
+        && level
+            .block(host, pos)
+            .is_some_and(|block| block.id(host) == "minecraft:dispenser")
+        && !offset(pos, [0, -1, 0])
+            .and_then(|below| level.block(host, below))
+            .is_some_and(|block| block.id(host) == "minecraft:hopper")
+}
+
 fn interface_items(host: &mut dyn ServerHost, level: LevelRef, from: Position, target: Position) {
     if !crate::network_runtime::android_interface_at(host, level, target, "ANDROID_INTERFACE_ITEMS")
     {

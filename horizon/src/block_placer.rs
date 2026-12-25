@@ -351,7 +351,6 @@ fn placeable_custom(id: &str) -> Option<CustomBlock> {
             | Component::EnergyRegulator
             | Component::CargoInput
             | Component::CargoOutput { .. }
-            | Component::CargoConnector
             | Component::GpsTransmitter { .. }
     ) || matches!(
         id,
@@ -763,7 +762,12 @@ mod tests {
     #[test]
     fn only_paper_placeable_custom_machines_can_be_installed_by_the_placer() {
         assert_eq!(placeable_custom("BLOCK_PLACER"), None);
+        assert_eq!(
+            placeable_custom("CARGO_NODE"),
+            Some(CustomBlock::Network(crate::network_recipes::CARGO_NODE))
+        );
         assert_eq!(placeable_custom("CARGO_NODE_INPUT"), None);
+        assert_eq!(placeable_custom("CARGO_NODE_OUTPUT_ADVANCED"), None);
         assert_eq!(placeable_custom("CARGO_NODE_OUTPUT"), None);
         assert_eq!(placeable_custom("ENERGY_REGULATOR"), None);
         assert_eq!(placeable_custom("DUCT_TAPE"), None);

@@ -115,6 +115,37 @@ fn point(host: &Fixture, owner: u128, dimension: &str) {
     gps_waypoints::save(host, owner, &points).unwrap();
 }
 
+fn merge_twenty_into_two(host: &Fixture, owner: u128) {
+    let points = |range: std::ops::Range<u8>| {
+        let mut points = gps_waypoints::Waypoints::default();
+        for i in range {
+            points.entries.insert(
+                format!("P{i:02}"),
+                Waypoint {
+                    name: format!("&aP{i:02}"),
+                    location: Location {
+                        dimension: WORLD.into(),
+                        position: [f64::from(i), 65.0, 3.0],
+                        rotation: [45.0, 0.0],
+                    },
+                },
+            );
+        }
+        points
+    };
+    gps_waypoints::save(host, owner, &points(2..22)).unwrap();
+    {
+        let mut files = host.gps.files.lock().unwrap();
+        let archive = files
+            .remove(&format!("waypoints/{owner:032x}.toml"))
+            .unwrap();
+        files.insert(format!("waypoints-import/{owner:032x}.toml"), archive);
+    }
+    gps_waypoints::save(host, owner, &points(0..2)).unwrap();
+    gps_waypoints::import(host, owner).unwrap();
+    assert_eq!(gps_waypoints::load(host, owner).unwrap().entries.len(), 22);
+}
+
 fn click(window: i32, slot: i32, mode: i32, button: i32) -> MenuClickedEvent {
     MenuClickedEvent {
         uuid: 1,
@@ -239,6 +270,92 @@ fn shift_panel_navigation_and_deletion_preserve_replaced_waypoints() {
 }
 
 #[test]
+fn merged_waypoints_show_a_localized_last_page_and_return_after_deletion() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host) = setup();
+    plugin.guide.configure_languages(Some(
+        &toml::from_str("language='zh-CN'\nauto-detect-language=false").unwrap(),
+    ));
+    host.mark_crafter("GPS_CONTROL_PANEL");
+    merge_twenty_into_two(&host, 1);
+    host.next_window = Some(11);
+    host.block_click(
+        &plugin,
+        Hand::Main,
+        TriState::Default,
+        TriState::Default,
+        false,
+        None,
+    );
+    host.next_window = Some(12);
+    plugin.menu_clicked(&mut host, &mut click(11, 6, 0, 0));
+    assert_eq!(button(&host, 19), "§aP00");
+    assert_eq!(button(&host, 43), "§aP20");
+    assert_eq!(button(&host, 47), "§8⇦ 上一页");
+    assert_eq!(button(&host, 51), "§f下一页 ⇨");
+    host.next_window = Some(13);
+    plugin.menu_clicked(&mut host, &mut click(12, 47, 0, 0));
+    assert_eq!(host.active_window, Some(12));
+    plugin.menu_clicked(&mut host, &mut click(12, 51, 1, 0));
+    assert_eq!(button(&host, 19), "§aP21");
+    assert!(host.gps.items[20].is_none());
+    assert_eq!(button(&host, 47), "§f⇦ 上一页");
+    assert_eq!(button(&host, 51), "§8下一页 ⇨");
+    host.next_window = Some(14);
+    plugin.menu_clicked(&mut host, &mut click(12, 19, 0, 0));
+    plugin.menu_clicked(&mut host, &mut click(13, 19, 0, 0));
+    assert_eq!(host.active_window, Some(14));
+    assert_eq!(button(&host, 19), "§aP00");
+    assert_eq!(button(&host, 43), "§aP20");
+    for slot in [47, 51] {
+        assert_eq!(host.gps.items[slot], host.gps.items[0]);
+        plugin.menu_clicked(&mut host, &mut click(14, slot as i32, 0, 0));
+    }
+    assert_eq!(host.active_window, Some(14));
+    gps_waypoints::import(&host, 1).unwrap();
+    let remaining = gps_waypoints::load(&host, 1).unwrap();
+    assert_eq!(remaining.entries.len(), 21);
+    assert!(!remaining.entries.contains_key("P21"));
+}
+
+#[test]
+fn teleporter_pages_keep_the_target_owner_and_reject_old_windows_or_movement() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host) = setup();
+    merge_twenty_into_two(&host, 9);
+    point(&host, 1, NETHER);
+    open(&plugin, &mut host, 9, 41);
+    for (window, slot, expected) in [(41, 51, "§aP21"), (42, 47, "§aP00"), (43, 51, "§aP21")] {
+        host.next_window = Some(window + 1);
+        plugin.menu_clicked(&mut host, &mut click(window, slot, 0, 0));
+        plugin.menu_closed(&mut host, &mut mod_api::MenuClosedEvent { uuid: 1, window });
+        plugin.menu_clicked(&mut host, &mut click(window, 19, 0, 0));
+        assert_eq!(host.active_window, Some(window + 1));
+        assert_eq!(button(&host, 19), expected);
+        assert!(host.gps.titles.is_empty());
+    }
+    plugin.menu_clicked(&mut host, &mut click(44, 51, 0, 0));
+    assert_eq!(host.active_window, Some(44));
+    plugin.menu_clicked(&mut host, &mut click(44, 19, 0, 0));
+    host.gps.result = Some(Ok(PlayerTeleportStatus::Moved));
+    tick(&plugin, &mut host, 10);
+    assert_eq!(
+        host.gps.moves,
+        [(WORLD.into(), [21.0, 65.0, 3.0], [45.0, 0.0])]
+    );
+
+    open(&plugin, &mut host, 9, 45);
+    host.next_window = Some(46);
+    host.gps.position = Some([2.5, 64.0, 0.5]);
+    plugin.menu_clicked(&mut host, &mut click(45, 51, 0, 0));
+    assert_eq!(host.active_window, None);
+    assert_eq!(host.gps.titles.last().unwrap(), "Teleportation cancelled!");
+    assert_eq!(host.gps.moves.len(), 1);
+}
+
+#[test]
 fn stacked_portable_teleporters_pay_once_on_open_even_when_travel_is_interrupted() {
     use crate::{factory::charging_bench, gps_transport::PORTABLE_TELEPORTER};
 
@@ -254,7 +371,11 @@ fn stacked_portable_teleporters_pay_once_on_open_even_when_travel_is_interrupted
             let (plugin, mut host) = setup();
             host.mode = Some(mode);
             host.blocks = &[(POS, "minecraft:chest")];
-            point(&host, 1, NETHER);
+            if count > 1 {
+                merge_twenty_into_two(&host, 1);
+            } else {
+                point(&host, 1, NETHER);
+            }
             plugin.transport.configure(
                 &"[portable-teleporter]\nteleportation-cost = 17"
                     .parse()
@@ -289,7 +410,15 @@ fn stacked_portable_teleporters_pay_once_on_open_even_when_travel_is_interrupted
                 assert_eq!(host.active_window, Some(12));
                 assert_eq!(host.game.players.get(1).unwrap().slots, expected);
             }
-            plugin.menu_clicked(&mut host, &mut click(12, 19, 0, 0));
+            if count > 1 {
+                host.next_window = Some(13);
+                plugin.menu_clicked(&mut host, &mut click(12, 51, 0, 0));
+                assert_eq!(host.active_window, Some(13));
+                assert_eq!(button(&host, 19), "§aP21");
+                assert_eq!(host.game.players.get(1).unwrap().slots, expected);
+            }
+            let window = host.active_window.unwrap();
+            plugin.menu_clicked(&mut host, &mut click(window, 19, 0, 0));
             host.gps.position = Some([1.5, 64.0, 0.5]);
             tick(&plugin, &mut host, 10);
             assert_eq!(host.gps.titles.last().unwrap(), "Teleportation cancelled!");

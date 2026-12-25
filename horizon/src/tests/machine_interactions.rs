@@ -210,6 +210,51 @@ fn adventure_workbench_checks_the_multiblock_event_even_when_sneaking() {
 }
 
 #[test]
+fn android_interfaces_allow_vanilla_dispensing_only_over_a_hopper_and_leave_pedestals_protected() {
+    use mod_api::{BlockDispensePreEvent, Compound, Hooks};
+
+    const BELOW: [i32; 3] = [0, 63, 0];
+    const FRONT: [i32; 3] = [0, 64, -1];
+    const OVER_HOPPER: &[([i32; 3], &str)] =
+        &[(POS, "minecraft:dispenser"), (BELOW, "minecraft:hopper")];
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = Slimefun::default();
+    let mut host = click_world();
+    host.game.level.block_entity(POS);
+    let dispense = |host: &Fixture| {
+        plugin.block_dispense_pre(
+            host,
+            &mut BlockDispensePreEvent {
+                dimension: "minecraft:overworld",
+                pos: POS,
+                target: FRONT,
+                item: "minecraft:iron_ingot",
+                cancelled: false,
+            },
+        )
+    };
+
+    host.blocks = &[(POS, "minecraft:dispenser")];
+    assert_eq!(dispense(&host), Flow::Continue);
+    for id in ["ANDROID_INTERFACE_ITEMS", "ANDROID_INTERFACE_FUEL"] {
+        host.saved_network = Some(Compound::from([("id".into(), Tag::String(id.into()))]));
+        host.blocks = &[(POS, "minecraft:dispenser")];
+        assert_eq!(dispense(&host), Flow::Cancel, "{id}");
+        host.blocks = &[(POS, "minecraft:dispenser"), (FRONT, "minecraft:hopper")];
+        assert_eq!(dispense(&host), Flow::Cancel, "{id}");
+        host.blocks = OVER_HOPPER;
+        assert_eq!(dispense(&host), Flow::Continue, "{id}");
+        host.blocks = &[(POS, "minecraft:dropper")];
+        assert_eq!(dispense(&host), Flow::Continue, "{id}");
+    }
+    host.saved_network = None;
+    host.marked_pedestal = true;
+    host.blocks = OVER_HOPPER;
+    assert_eq!(dispense(&host), Flow::Cancel);
+}
+
+#[test]
 fn restored_android_pauses_on_edit_and_rejects_a_stale_or_revoked_edit() {
     use crate::{android_machine, android_program::Script};
     mod_api::__private::initialize().unwrap();

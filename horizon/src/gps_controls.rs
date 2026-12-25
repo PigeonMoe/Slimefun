@@ -24,6 +24,73 @@ type Position = [i32; 3];
 pub(crate) const VISIBLE: [usize; 21] = [
     19, 20, 21, 22, 23, 24, 25, 28, 29, 30, 31, 32, 33, 34, 37, 38, 39, 40, 41, 42, 43,
 ];
+const PREVIOUS: usize = 47;
+const NEXT: usize = 51;
+
+// A Paper import can merge with existing points and exceed the creation limit.
+// Bind each click to the IDs and locations actually shown in this window.
+#[derive(Clone, Default)]
+pub(super) struct WaypointPage {
+    index: usize,
+    last: usize,
+    pub(super) entries: BTreeMap<usize, (String, Waypoint)>,
+}
+
+impl WaypointPage {
+    pub(super) fn render(
+        host: &dyn Host,
+        language: Language,
+        items: &mut [Option<ItemStack>],
+        points: gps_waypoints::Waypoints,
+        requested: usize,
+        lore: impl Fn(&Waypoint) -> Vec<String>,
+    ) -> Self {
+        // The last page may have disappeared after a deletion or an external edit.
+        let last = points.entries.len().saturating_sub(1) / VISIBLE.len();
+        let index = requested.min(last);
+        let mut page = Self {
+            index,
+            last,
+            entries: BTreeMap::new(),
+        };
+        let visible = points.entries.into_iter().skip(index * VISIBLE.len());
+        for (slot, (id, point)) in VISIBLE.into_iter().zip(visible) {
+            items[slot] = waypoint_icon(host, &point, &lore(&point));
+            page.entries.insert(slot, (id, point));
+        }
+        if last > 0 {
+            let position = [String::new(), format!("&7({} / {})", index + 1, last + 1)];
+            for (slot, label) in [
+                (
+                    PREVIOUS,
+                    format!("⇦ {}", language.message("pages.previous")),
+                ),
+                (NEXT, format!("{} ⇨", language.message("pages.next"))),
+            ] {
+                let (material, color) = if page.target(slot).is_some() {
+                    ("minecraft:lime_stained_glass_pane", "&f")
+                } else {
+                    ("minecraft:black_stained_glass_pane", "&8")
+                };
+                items[slot] = panel_icon(
+                    host,
+                    Kind::Vanilla(material),
+                    &format!("{color}{label}"),
+                    &position,
+                );
+            }
+        }
+        page
+    }
+
+    pub(super) fn target(&self, slot: usize) -> Option<usize> {
+        match slot {
+            PREVIOUS => self.index.checked_sub(1),
+            NEXT if self.index < self.last => Some(self.index + 1),
+            _ => None,
+        }
+    }
+}
 
 const CONTROL_TEXTURE: HeadTexture = HeadTexture {
     profile: [592909255, 967260779, -1631022274, -772334848],
@@ -92,7 +159,7 @@ struct View {
     window: i32,
     anchor: Anchor,
     tab: Tab,
-    entries: BTreeMap<usize, (String, Waypoint)>,
+    page: WaypointPage,
 }
 
 #[derive(Default)]
@@ -180,6 +247,7 @@ impl Controls {
                 player,
                 Anchor { level, pos, entity },
                 Tab::Transmitters,
+                0,
             );
         }
         true
@@ -193,6 +261,7 @@ impl Controls {
         player: PlayerRef,
         anchor: Anchor,
         tab: Tab,
+        requested: usize,
     ) {
         let (complexity, signals) = {
             let networks = networks.lock().unwrap();
@@ -215,8 +284,7 @@ impl Controls {
             items[slot] = None;
         }
         panel_header(host, &mut items, language, tab, complexity);
-        let mut entries = BTreeMap::new();
-        match tab {
+        let page = match tab {
             Tab::Transmitters => {
                 for (slot, (dim, [x, y, z], strength)) in VISIBLE.into_iter().zip(signals) {
                     let mut lines = coordinates(language, &dim, [x, y, z].map(f64::from));
@@ -230,10 +298,11 @@ impl Controls {
                     lines.push(format!("&8⇨ &7{ping}: &f{}ms", latency(y)));
                     items[slot] = panel_icon(host, GPS_TRANSMITTER, name, &lines);
                 }
+                WaypointPage::default()
             }
             Tab::Waypoints => match gps_waypoints::load(host, player.uuid()) {
                 Ok(points) => {
-                    for (slot, (id, point)) in VISIBLE.into_iter().zip(points.entries) {
+                    WaypointPage::render(host, language, &mut items, points, requested, |point| {
                         let mut lore = coordinates(
                             language,
                             &point.location.dimension,
@@ -245,16 +314,15 @@ impl Controls {
                         } else {
                             "&8⇨ &cClick to delete".into()
                         });
-                        items[slot] = waypoint_icon(host, &point, &lore);
-                        entries.insert(slot, (id, point));
-                    }
+                        lore
+                    })
                 }
                 Err(error) => {
                     tell(host, player, error);
                     return;
                 }
             },
-        }
+        };
         let title = colored_label(&format!(
             "&9{}",
             language.command_message("machines.GPS_CONTROL_PANEL.title")
@@ -280,7 +348,7 @@ impl Controls {
                     window,
                     anchor,
                     tab,
-                    entries,
+                    page,
                 },
             );
         }
@@ -315,16 +383,18 @@ impl Controls {
             || !crate::network_runtime::gps_panel_at(host, anchor.level, anchor.pos)
             || guide.refuses_activation(host, player, GPS_CONTROL_PANEL.id())
         {
+            self.views.lock().unwrap().remove(&event.uuid);
             host.close_menu(event.uuid);
             return;
         }
 
-        let tab = match (view.tab, event.slot) {
-            (Tab::Transmitters, 6) => Tab::Waypoints,
-            (Tab::Waypoints, 2) => Tab::Transmitters,
-            (Tab::Waypoints, slot)
-                if let Some((id, selected)) = view.entries.get(&(slot as usize)) =>
-            {
+        let (tab, page) = match (view.tab, event.slot as usize) {
+            (Tab::Transmitters, 6) => (Tab::Waypoints, 0),
+            (Tab::Waypoints, 2) => (Tab::Transmitters, 0),
+            (Tab::Waypoints, slot) if let Some(target) = view.page.target(slot) => {
+                (Tab::Waypoints, target)
+            }
+            (Tab::Waypoints, slot) if let Some((id, selected)) = view.page.entries.get(&slot) => {
                 let removed = (|| {
                     let mut points = gps_waypoints::load(host, event.uuid)?;
                     if points.entries.get(id) == Some(selected) {
@@ -343,11 +413,11 @@ impl Controls {
                 if let Err(error) = removed {
                     tell(host, player, error);
                 }
-                Tab::Waypoints
+                (Tab::Waypoints, view.page.index)
             }
             _ => return,
         };
-        self.open_panel(guide, networks, host, player, anchor, tab);
+        self.open_panel(guide, networks, host, player, anchor, tab, page);
     }
 
     pub fn close(&self, event: &MenuClosedEvent) {

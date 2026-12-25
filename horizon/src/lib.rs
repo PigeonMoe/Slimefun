@@ -1156,7 +1156,7 @@ impl Hooks for Slimefun {
     ) -> Flow {
         if host.level(event.dimension).is_some_and(|level| {
             ancient_altar::is_pedestal(host, level, event.pos)
-                || network_runtime::saved_android_interface(host, level, event.pos)
+                || android_machine::blocks_interface_dispense(host, level, event.pos)
         }) {
             Flow::Cancel
         } else {
@@ -3492,6 +3492,7 @@ mod tests {
             pub(super) click_reply: Option<serde_json::Value>,
             pub(super) block_events: Vec<(String, serde_json::Value)>,
             pub(super) marked_output: bool,
+            pub(super) marked_pedestal: bool,
             pub(super) saved_network: Option<mod_api::Compound>,
             pub(super) gps: super::gps_journeys::State,
             pub(crate) handler_messages: Vec<Text>,
@@ -3556,11 +3557,18 @@ mod tests {
                 self.game.block_entity(level, pos)
             }
 
+            fn block_entity_identity(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockEntityRef> {
+                self.game.block_entity(level, pos)
+            }
+
             fn block_entity_saved_attachment(
                 &self, _: BlockEntityRef, namespace: &str, name: &str,
             ) -> Option<mod_api::Compound> {
                 if namespace == "slimefun" && name == "network_state" {
                     return self.saved_network.clone();
+                }
+                if self.marked_pedestal && namespace == "slimefun" && name == "ancient_altar_device" {
+                    return Some(mod_api::Compound::from([("id".into(), mod_api::Tag::String("ANCIENT_PEDESTAL".into()))]));
                 }
                 (self.marked_output && namespace == "slimefun" && name == "output_chest")
                     .then(|| mod_api::Compound::from([("placed".into(), mod_api::Tag::Byte(1))]))
@@ -3999,6 +4007,7 @@ mod tests {
             click_reply: None,
             block_events: Vec::new(),
             marked_output: false,
+            marked_pedestal: false,
             saved_network: None,
             gps: Default::default(),
             handler_messages: Vec::new(),

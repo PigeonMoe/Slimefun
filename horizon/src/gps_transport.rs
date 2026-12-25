@@ -9,17 +9,17 @@ use std::{
 };
 
 use mod_api::{
-    GameMode, Hand, Host, HostTransaction, ItemPlace, ItemStack, LevelRef,
-    MenuClickedEvent, MenuClosedEvent, MenuReplace, MenuSlotPlace, ParticleKey, ParticleOptions,
-    PlayerRef, PlayerTeleportStatus, Registrar, ServerHost, SoundSource, Text,
+    GameMode, Hand, Host, HostTransaction, ItemPlace, ItemStack, LevelRef, MenuClickedEvent,
+    MenuClosedEvent, MenuReplace, MenuSlotPlace, ParticleKey, ParticleOptions, PlayerRef,
+    PlayerTeleportStatus, Registrar, ServerHost, SoundSource, Text,
 };
 
 use crate::{
     elevator::on_plate,
     factory::charging_bench,
     geology::{GPS_TRANSMITTER, GPS_TRANSMITTER_3},
-    gps_controls::{self, GPS_CONTROL_PANEL, VISIBLE},
-    gps_waypoints::{self, Location, Waypoint},
+    gps_controls::{self, GPS_CONTROL_PANEL, VISIBLE, WaypointPage},
+    gps_waypoints::{self, Location},
     guide::{Guide, Language},
     hologram_projector::colored_label,
     items::{
@@ -233,15 +233,27 @@ pub(crate) fn register(registrar: &mut dyn Registrar) {
     let _ = PORTAL.set(registrar.particle_key("minecraft:portal"));
 }
 
-#[derive(Clone)]
-struct View {
-    window: i32,
+#[derive(Clone, Copy)]
+struct Source {
     owner: u128,
     level: LevelRef,
-    dimension: String,
-    source: [f64; 3],
+    origin: Position,
+    plate: Option<Position>,
     complexity: u32,
-    entries: BTreeMap<usize, (String, Waypoint)>,
+}
+
+impl Source {
+    fn position(self) -> [f64; 3] {
+        let [x, y, z] = self.origin;
+        [f64::from(x) + 0.5, f64::from(y) + 2.0, f64::from(z) + 0.5]
+    }
+}
+
+struct View {
+    window: i32,
+    source: Source,
+    dimension: String,
+    page: WaypointPage,
 }
 
 #[derive(Clone)]
@@ -391,11 +403,14 @@ impl Transport {
                 guide,
                 host,
                 player,
-                level,
-                player.uuid(),
-                [x, y.saturating_sub(1), z],
-                None,
-                complexity,
+                Source {
+                    level,
+                    owner: player.uuid(),
+                    origin: [x, y.saturating_sub(1), z],
+                    plate: None,
+                    complexity,
+                },
+                0,
             );
         }
         true
@@ -429,11 +444,14 @@ impl Transport {
             guide,
             host,
             player,
-            level,
-            owner,
-            [x, below, z],
-            None,
-            ADMIN_COMPLEXITY,
+            Source {
+                level,
+                owner,
+                origin: [x, below, z],
+                plate: None,
+                complexity: ADMIN_COMPLEXITY,
+            },
+            0,
         );
         Ok(())
     }
@@ -443,26 +461,18 @@ impl Transport {
         guide: &Guide,
         host: &mut dyn ServerHost,
         player: PlayerRef,
-        level: LevelRef,
-        owner: u128,
-        origin: Position,
-        plate: Option<Position>,
-        complexity: u32,
+        source: Source,
+        requested: usize,
     ) {
         let uuid = player.uuid();
         if self.active(uuid) {
             return;
         }
-        let Some(dimension) = level.dimension().id(host) else {
+        let Some(dimension) = source.level.dimension().id(host) else {
             return;
         };
-        let source = [
-            f64::from(origin[0]) + 0.5,
-            f64::from(origin[1]) + 2.0,
-            f64::from(origin[2]) + 0.5,
-        ];
-        let points = match gps_waypoints::import(host, owner)
-            .and_then(|()| gps_waypoints::load(host, owner))
+        let points = match gps_waypoints::import(host, source.owner)
+            .and_then(|()| gps_waypoints::load(host, source.owner))
         {
             Ok(waypoints) => waypoints,
             Err(error) => {
@@ -483,13 +493,16 @@ impl Transport {
         let language = guide.player_language(host, player);
         let header = language.command_message("machines.TELEPORTER.gui.title");
         items[4] = gps_controls::world_icon(host, &format!("&e{header}"));
-        let mut entries = BTreeMap::new();
-        for (slot, (id, waypoint)) in VISIBLE.into_iter().zip(points.entries) {
-            let time = time_steps(complexity, source, &dimension, &waypoint.location);
-            let lore = destination_lore(language, &waypoint.location, time);
-            items[slot] = gps_controls::waypoint_icon(host, &waypoint, &lore);
-            entries.insert(slot, (id, waypoint));
-        }
+        let page =
+            WaypointPage::render(host, language, &mut items, points, requested, |waypoint| {
+                let time = time_steps(
+                    source.complexity,
+                    source.position(),
+                    &dimension,
+                    &waypoint.location,
+                );
+                destination_lore(language, &waypoint.location, time)
+            });
 
         let mut title = Text::literal(if language == Language::CHINESE {
             "传送器"
@@ -497,10 +510,10 @@ impl Transport {
             "Teleporter"
         });
         title.style.color = Some("dark_aqua".into());
-        let opened = match plate {
+        let opened = match source.plate {
             Some(plate) => host.open_inventory_menu_at(
                 player,
-                level,
+                source.level,
                 plate,
                 6,
                 title,
@@ -521,12 +534,9 @@ impl Transport {
                 uuid,
                 View {
                     window,
-                    owner,
-                    level,
                     dimension,
                     source,
-                    complexity,
-                    entries,
+                    page,
                 },
             );
             play(host, player, "minecraft:ui.button.click", 1.0);
@@ -537,10 +547,9 @@ impl Transport {
         crate::menu_click::classify(event)?;
         let mut viewers = self.viewers.lock().unwrap();
         let view = viewers.get(&event.uuid)?;
+        let slot = usize::try_from(event.slot).ok()?;
         if view.window != event.window
-            || !view
-                .entries
-                .contains_key(&usize::try_from(event.slot).ok()?)
+            || (view.page.target(slot).is_none() && !view.page.entries.contains_key(&slot))
         {
             return None;
         }
@@ -554,21 +563,36 @@ impl Transport {
             return;
         };
         host.close_menu(event.uuid);
-        let Some((id, point)) = view.entries.get(&(event.slot as usize)) else {
-            return;
-        };
         let Some(player) = host.player(event.uuid) else {
             return;
         };
-        let Some(now) = view
+        let source = view.source;
+        let position = source.position();
+        let Some(now) = source
             .level
             .game_time(host)
-            .filter(|_| stays_near(host, player, view.level, view.source))
+            .filter(|_| stays_near(host, player, source.level, position))
         else {
             cancelled(guide, host, player);
             return;
         };
-        if !gps_waypoints::load(host, view.owner)
+        if let Some(plate) = source.plate
+            && self.activate(host, player, source.level, plate, guide)
+                != Some((source.owner, source.origin))
+        {
+            cancelled(guide, host, player);
+            return;
+        }
+        let slot = event.slot as usize;
+        if let Some(target) = view.page.target(slot) {
+            // Keep the original matrix/owner and paid portable activation.
+            self.open(guide, host, player, source, target);
+            return;
+        }
+        let Some((id, point)) = view.page.entries.get(&slot) else {
+            return;
+        };
+        if !gps_waypoints::load(host, source.owner)
             .is_ok_and(|points| points.entries.get(id) == Some(point))
         {
             let message = if guide.player_language(host, player) == Language::CHINESE {
@@ -580,22 +604,22 @@ impl Transport {
             return;
         }
         let time = time_steps(
-            view.complexity,
-            view.source,
+            source.complexity,
+            position,
             &view.dimension,
             &point.location,
         );
         let journey = Journey {
             location: point.location.clone(),
-            origin: view.level,
-            source: view.source,
+            origin: source.level,
+            source: position,
             progress: 0,
             step: (100 / time).max(1),
             due: now.saturating_add(INTERVAL),
             waiting: false,
         };
         self.journeys.lock().unwrap().insert(event.uuid, journey);
-        progress(guide, host, player, view.level, view.source, 0);
+        progress(guide, host, player, source.level, position, 0);
     }
 
     pub fn tick(
@@ -648,11 +672,14 @@ impl Transport {
                 guide,
                 host,
                 player,
-                level,
-                owner,
-                origin,
-                Some(plate),
-                complexity,
+                Source {
+                    level,
+                    owner,
+                    origin,
+                    plate: Some(plate),
+                    complexity,
+                },
+                0,
             );
         }
 
@@ -1003,11 +1030,14 @@ mod tests {
                 guide,
                 host,
                 player,
-                level,
-                player.uuid(),
-                [0, 63, 0],
-                None,
-                complexity,
+                Source {
+                    level,
+                    owner: player.uuid(),
+                    origin: [0, 63, 0],
+                    plate: None,
+                    complexity,
+                },
+                0,
             );
         }
     }
@@ -1047,12 +1077,15 @@ mod tests {
             11,
             View {
                 window: 5,
-                owner: 12,
-                level,
+                source: Source {
+                    owner: 12,
+                    level,
+                    origin: [0; 3],
+                    plate: None,
+                    complexity: 100,
+                },
                 dimension: "minecraft:overworld".into(),
-                source: [0.0; 3],
-                complexity: 100,
-                entries: BTreeMap::new(),
+                page: WaypointPage::default(),
             },
         );
         transport.close(&MenuClosedEvent {
