@@ -204,29 +204,43 @@ fn known_species(host: &dyn Host, species: String) -> Option<String> {
     Some(species)
 }
 
-fn type_from_block_tag(data: &Compound) -> Option<String> {
-    let Tag::String(id) = data.get(&"SpawnData".into())?.get("entity")?.get("id")? else {
-        return None;
+// Only an absent path means "untyped". A present value of the wrong NBT
+// type must not let the altar replace a damaged spawner with a pig spawner.
+fn type_from_block_tag(mut data: &Compound) -> Result<Option<String>, ()> {
+    for key in ["SpawnData", "entity"] {
+        match data.get(&key.into()) {
+            Some(Tag::Compound(child)) => data = child,
+            None => return Ok(None),
+            _ => return Err(()),
+        }
+    }
+    let id = match data.get(&"id".into()) {
+        Some(Tag::String(id)) => id.to_string().map_err(|_| ())?,
+        None => return Ok(None),
+        _ => return Err(()),
     };
-    let id = id.to_string().ok()?;
-    Some(if id.contains(':') {
+    Ok(Some(if id.contains(':') {
         id
     } else {
         format!("minecraft:{id}")
-    })
+    }))
 }
 
-fn item_species(stack: &ItemStack) -> Option<String> {
-    let components = stack.components()?.as_nbt();
+fn item_species(stack: &ItemStack) -> Result<Option<String>, ()> {
+    let Some(components) = stack.components() else {
+        return Ok(None);
+    };
+    let components = components.as_nbt();
     if let Some(Tag::List(lines)) = components.get(&"minecraft:lore".into())
         && let Some(species) = lines.iter().find_map(parse_lore_type)
     {
-        return Some(species);
+        return Ok(Some(species));
     }
-    let Tag::Compound(payload) = components.get(&BLOCK_DATA.into())? else {
-        return None;
-    };
-    type_from_block_tag(payload)
+    match components.get(&BLOCK_DATA.into()) {
+        Some(Tag::Compound(payload)) => type_from_block_tag(payload),
+        None => Ok(None),
+        _ => Err(()),
+    }
 }
 
 fn spawn_data(species: &str) -> Tag {
@@ -265,7 +279,7 @@ fn spawner_item(host: &dyn Host, species: &str, repaired: bool) -> Option<ItemSt
 pub(crate) fn repair(host: &dyn Host, catalyst: &ItemStack) -> Option<ItemStack> {
     // Paper defaults to a pig only when no species was supplied. An explicit
     // unknown type must stop the ritual before the catalyst is consumed.
-    let species = match item_species(catalyst) {
+    let species = match item_species(catalyst).ok()? {
         Some(id) => known_species(host, id)?,
         None => "minecraft:pig".to_owned(),
     };
@@ -320,12 +334,15 @@ pub(crate) fn place_repaired(
     let Some(entity) = host.block_entity(level, pos) else {
         return false;
     };
-    let species = item_species(stack).and_then(|id| known_species(host, id));
+    let species = item_species(stack)
+        .ok()
+        .flatten()
+        .and_then(|id| known_species(host, id));
     host.transaction(|host, _| {
         if let Some(species) = species
             && entity
                 .data(host)
-                .and_then(|data| type_from_block_tag(&data))
+                .and_then(|data| type_from_block_tag(&data).ok().flatten())
                 .as_deref()
                 != Some(species.as_str())
             && entity.merge_data(
@@ -530,7 +547,7 @@ impl Spawners {
         let species = event
             .block_entity
             .as_ref()
-            .and_then(type_from_block_tag)
+            .and_then(|data| type_from_block_tag(data).ok().flatten())
             .and_then(|id| known_species(host, id));
         let stack = match species {
             Some(species) => spawner_item(host, &species, candidate.repaired),
@@ -637,7 +654,7 @@ mod tests {
                 panic!("expected a spawner data component");
             };
             assert_eq!(
-                type_from_block_tag(data).as_deref(),
+                type_from_block_tag(data).unwrap().as_deref(),
                 Some("minecraft:cave_spider")
             );
             let Tag::List(lore) = components.get(&"minecraft:lore".into()).unwrap() else {

@@ -2115,8 +2115,128 @@ mod tests {
         assert!(paper_ingredient(&host, ANCIENT_PEDESTAL, &wrong).is_err());
     }
 
-    fn old_spawner(host: &crate::hand_machine::craft_tests::CraftHost, line: Tag) -> ItemStack {
-        let mut stack = host.stock("minecraft:spawner", 1);
+    #[test]
+    fn survival_altar_keeps_all_offerings_on_bad_data_then_repairs_a_legacy_spawner() {
+        use crate::spawner_repair::{ALTAR, REINFORCED_SPAWNER};
+        use mod_api::prelude::{ConfigHost, PlayersHost};
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = crate::Slimefun::default();
+        let mut host = crate::tests::click_world();
+        let center = [0, 64, 0];
+        let level = host.game.level.level();
+        let player = host.player(1).unwrap();
+        let ring = pedestals(center).unwrap();
+        host.blocks = &[
+            ([0, 64, 0], "minecraft:enchanting_table"),
+            ([2, 64, -2], "minecraft:dispenser"),
+            ([3, 64, 0], "minecraft:dispenser"),
+            ([2, 64, 2], "minecraft:dispenser"),
+            ([0, 64, 3], "minecraft:dispenser"),
+            ([-2, 64, 2], "minecraft:dispenser"),
+            ([-3, 64, 0], "minecraft:dispenser"),
+            ([-2, 64, -2], "minecraft:dispenser"),
+            ([0, 64, -3], "minecraft:dispenser"),
+        ];
+        let offerings = PEDESTAL_PATTERN.map(|i| ALTAR.inputs[i].unwrap().stack(&host, 1).unwrap());
+        for (pos, item) in ring
+            .into_iter()
+            .zip(&offerings)
+            .map(|(p, s)| (p, Some(s)))
+            .chain([(center, None)])
+        {
+            host.game.level.block_entity(pos);
+            let kind = if item.is_some() {
+                ANCIENT_PEDESTAL
+            } else {
+                ANCIENT_ALTAR
+            };
+            let mut data = Compound::from([("id".into(), Tag::String(kind.id().into()))]);
+            if let Some(item) = item {
+                data.insert("item".into(), Tag::Compound(item.to_nbt(&host).unwrap()));
+            }
+            let store = host.devices.entry(pos).or_default();
+            DEVICE.set(store, Holder::BlockEntity(pos), data).unwrap();
+        }
+
+        let unknown = old_spawner(&host, Tag::String("Type: Not A Mob".into()));
+        let mut damaged = old_spawner(&host, Tag::String("Type: <Type>".into()));
+        let entity = Tag::compound([("id", Tag::Int(42))]);
+        let spawn = Tag::compound([("entity", entity)]);
+        damaged
+            .apply_components(&Compound::from([(
+                "minecraft:block_entity_data".into(),
+                Tag::compound([("SpawnData", spawn)]),
+            )]))
+            .unwrap();
+        for catalyst in [unknown, damaged] {
+            host.game
+                .players
+                .get_mut(1)
+                .unwrap()
+                .slots
+                .insert(0, catalyst.clone());
+            assert!(use_at(
+                &plugin.guide,
+                &mut host,
+                player,
+                level,
+                center,
+                true
+            ));
+            assert_eq!(
+                host.game.players.get(1).unwrap().slots.get(&0),
+                Some(&catalyst)
+            );
+            assert!(rituals(&mut host).unwrap().is_empty());
+            assert_eq!(host.handler_messages.len(), 1);
+            host.handler_messages.clear();
+            for (pos, expected) in ring.into_iter().zip(&offerings) {
+                let (_, data) = device(&mut host, level, pos).unwrap();
+                assert_eq!(ingredient(&host, &data).as_ref(), Some(expected));
+            }
+        }
+
+        let legacy = old_spawner(
+            &host,
+            Tag::compound([("", Tag::String("§7Type: §bCave Spider".into()))]),
+        );
+        host.game
+            .players
+            .get_mut(1)
+            .unwrap()
+            .slots
+            .insert(0, legacy);
+        assert!(use_at(
+            &plugin.guide,
+            &mut host,
+            player,
+            level,
+            center,
+            true
+        ));
+        assert!(!host.game.players.get(1).unwrap().slots.contains_key(&0));
+        let active = dimension_rituals(&rituals(&mut host).unwrap(), host.dimension()).unwrap();
+        assert_eq!(active.len(), 1);
+        let Some(Tag::Compound(nbt)) = active.get(&"0,64,0".into()) else {
+            panic!("missing ritual")
+        };
+        let saved = Ritual::from_nbt(nbt).unwrap();
+        assert_eq!(saved.creator, Some(player.uuid()));
+        for (data, expected) in saved.ring.iter().zip(&offerings) {
+            assert_eq!(ItemStack::from_nbt(&host, data).as_ref(), Some(expected));
+        }
+        let output = ItemStack::from_nbt(&host, &saved.output).unwrap();
+        assert!(REINFORCED_SPAWNER.matches(&host, &output));
+        assert_eq!(
+            species_of(&output).as_deref(),
+            Some("minecraft:cave_spider")
+        );
+    }
+
+    fn old_spawner(host: &dyn Host, line: Tag) -> ItemStack {
+        let mut stack = Kind::Vanilla("minecraft:spawner").stack(host, 1).unwrap();
         stack
             .set_components(Compound::from([
                 (
@@ -2172,7 +2292,11 @@ mod tests {
         assert!(REINFORCED_SPAWNER.matches(host, &repaired));
         let saved = repaired.to_nbt(host).unwrap();
         let restored = ItemStack::from_nbt(host, &saved).unwrap();
-        let parts = restored.components().unwrap().as_nbt();
+        species_of(&restored)
+    }
+
+    fn species_of(stack: &ItemStack) -> Option<String> {
+        let parts = stack.components().unwrap().as_nbt();
         let Some(Tag::String(id)) = parts
             .get(&"minecraft:block_entity_data".into())
             .and_then(|data| data.get("SpawnData"))
@@ -2234,6 +2358,34 @@ mod tests {
                 repaired_species(&host, &old).as_deref(),
                 expected,
                 "{line} / {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn altar_distinguishes_malformed_spawn_data_from_an_untyped_spawner() {
+        let host = crate::hand_machine::craft_tests::CraftHost::new("minecraft:oak_log", None);
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let untyped = Tag::Compound(Compound::new());
+        for (spawn, expected) in [
+            (Tag::compound([("entity", untyped)]), Some("minecraft:pig")),
+            (
+                Tag::compound([("entity", Tag::compound([("id", Tag::Int(42))]))]),
+                None,
+            ),
+            (Tag::compound([("entity", Tag::Byte(0))]), None),
+            (Tag::String("zombie".into()), None),
+        ] {
+            let mut old = old_spawner(&host, Tag::String("Type: <Type>".into()));
+            old.apply_components(&Compound::from([(
+                "minecraft:block_entity_data".into(),
+                Tag::compound([("SpawnData", spawn.clone())]),
+            )]))
+            .unwrap();
+            assert_eq!(
+                repaired_species(&host, &old).as_deref(),
+                expected,
+                "{spawn:?}"
             );
         }
     }

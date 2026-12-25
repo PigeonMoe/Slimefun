@@ -3481,7 +3481,8 @@ mod tests {
         pub(crate) struct Fixture {
             pub(crate) game: FakeHost,
             pub(super) level: LevelRef,
-            pub(super) blocks: &'static [([i32; 3], &'static str)],
+            pub(crate) devices: std::collections::BTreeMap<[i32; 3], mod_api::Attachments>,
+            pub(crate) blocks: &'static [([i32; 3], &'static str)],
             pub(crate) mode: Option<GameMode>,
             pub(super) crouching: bool,
             pub(super) shift_key: Option<bool>,
@@ -3493,7 +3494,7 @@ mod tests {
             pub(super) marked_output: bool,
             pub(super) saved_network: Option<mod_api::Compound>,
             pub(super) gps: super::gps_journeys::State,
-            pub(super) handler_messages: Vec<Text>,
+            pub(crate) handler_messages: Vec<Text>,
             pub(super) xp_levels: i32,
             pub(super) fills: usize,
             pub(crate) breaks: usize,
@@ -3523,7 +3524,14 @@ mod tests {
         );
         mod_api::impl_server_host_areas!(Fixture, except(config, entities, menus, mod_state, services, players));
         mod_api::impl_backend_areas!(Fixture, except(entities, items, keys, levels, living, players));
-        mod_api::impl_backend_mut_areas!(Fixture, except(items, players));
+        mod_api::impl_backend_mut_areas!(Fixture, except(items, levels, players));
+        impl mod_api::prelude::LevelsBackendMut for Fixture {
+            fn level_play_sound(
+                &mut self, _: LevelRef, _: &str, _: [f64; 3], _: mod_api::SoundSource, _: f32, _: f32,
+            ) -> bool {
+                true
+            }
+        }
         impl PlayersClientBackend for Fixture {}
         impl PlayersClientBackendMut for Fixture {}
 
@@ -3752,8 +3760,11 @@ mod tests {
                     .map(|index| block_key(index as u32))
             }
 
-            fn registry_entry(&self, _: &str, _: &str) -> Option<RegistryEntry> {
-                None
+            fn registry_entry(&self, registry: &str, id: &str) -> Option<RegistryEntry> {
+                if registry != "minecraft:entity_type" || id != "minecraft:cave_spider" {
+                    return None;
+                }
+                Some(RegistryEntry::new(Identifier::parse(registry).ok()?, Identifier::parse(id).ok()?))
             }
         }
         impl KeysBackend for Fixture {
@@ -3837,7 +3848,19 @@ mod tests {
         }
         impl ModStateHost for Fixture {
             fn attachments(&mut self) -> &mut dyn AttachmentStore {
-                &mut self.game.attachments
+                self
+            }
+        }
+        impl mod_api::AttachmentHost for Fixture {
+            fn attachments(
+                &mut self, holder: mod_api::Holder, _: mod_api::AttachmentAccess,
+            ) -> Result<&mut mod_api::Attachments, mod_api::AttachmentError> {
+                if let mod_api::Holder::BlockEntity(pos) = holder
+                    && let Some(device) = self.devices.get_mut(&pos)
+                {
+                    return Ok(device);
+                }
+                Ok(&mut self.game.attachments)
             }
         }
         impl PlayersBackendMut for Fixture {
@@ -3943,6 +3966,8 @@ mod tests {
                     factory::experience_collector::FLASK_OF_KNOWLEDGE.material(),
                     factory::experience_collector::FILLED_FLASK_OF_KNOWLEDGE.material(),
                 ]
+                    .into_iter()
+                    .chain(spawner_repair::ALTAR.inputs.into_iter().flatten().map(items::Kind::material))
                     .map(|id| Identifier::parse(id).unwrap()),
             )
             .unwrap();
@@ -3955,6 +3980,7 @@ mod tests {
                 ("slimefun:multimeter", mod_api::Tag::Byte(1)),
                 ("slimefun:copper_wire", mod_api::Tag::Byte(1)),
                 ("slimefun:ancient_altar", mod_api::Tag::Byte(1)),
+                ("slimefun:repaired_spawner", mod_api::Tag::Byte(1)),
                 ("slimefun:ingredients_and_cheese", mod_api::Tag::Byte(1)),
                 ("slimefun:flask_of_knowledge", mod_api::Tag::Byte(1)),
             ]),
@@ -3962,6 +3988,7 @@ mod tests {
         click_fixture::Fixture {
             level: game.level.level(),
             game,
+            devices: Default::default(),
             blocks: &[],
             mode: Some(GameMode::Survival),
             crouching: true,
