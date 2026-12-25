@@ -379,6 +379,43 @@ fn saved(host: &mut CargoHost) -> CargoSettings {
 }
 
 #[test]
+fn a_channel_edit_before_unload_preserves_the_new_turn_while_storage_is_busy() {
+    use crate::network_runtime::network_saved_nodes::cargo_member;
+
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let dimension = "minecraft:overworld";
+    for (id, center) in [
+        ("CARGO_NODE_OUTPUT", 13usize),
+        ("CARGO_NODE_OUTPUT_ADVANCED", 42),
+        ("CARGO_NODE_INPUT", 42),
+    ] {
+        let (mut host, networks) = open_at_channel(id, false, 0);
+        networks
+            .lock()
+            .unwrap()
+            .cargo_relays
+            .entry(dimension.into())
+            .or_default()
+            .observe_channels([(POS, 0)]);
+        press(&mut host, &networks, WINDOW, center - 1, 0, 0);
+        press(&mut host, &networks, WINDOW - 1, center + 1, 0, 0);
+        assert_eq!(saved(&mut host).channel, 15);
+        let mut state = networks.lock().unwrap();
+        let nodes = state.nodes(&host, dimension).unwrap();
+        let cold = state.cargo_relays.get_mut(dimension).unwrap().connect(
+            &nodes,
+            &mut BTreeMap::new(),
+            1,
+            cargo_member,
+            |_| false,
+            |_| Err(mod_api::SavedBlockReadError::Busy),
+        );
+        assert_eq!(cold.get(&POS), Some(&15), "{id}");
+    }
+}
+
+#[test]
 fn cargo_channel_buttons_wrap_on_hotkeys_drop_clone_and_double_click() {
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);

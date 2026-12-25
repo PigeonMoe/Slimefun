@@ -157,8 +157,13 @@ impl<'a> LinkedPort<'a> {
         if self.reactor.is_none() {
             let storage = self.reactor_storage;
             self.reactor = network_runtime::saved_reactor_endpoint(
-                host, storage.level, storage.pos, storage.fuel_generator.ok_or(())?, self.reactor_before.generation,
-            );
+                host,
+                storage.level,
+                storage.pos,
+                storage.fuel_generator.ok_or(())?,
+                self.reactor_before.generation,
+            )
+            .map_err(|_| ())?;
         }
         let reactor = self.reactor.as_ref().ok_or(())?;
         let (from, to) = match direction {

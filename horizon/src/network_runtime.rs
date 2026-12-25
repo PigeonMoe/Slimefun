@@ -1172,7 +1172,7 @@ impl Networks {
             None
         };
         if let Some(saved_nodes) = saved_nodes {
-            saved_nodes.forget_column([pos[0].div_euclid(16), pos[2].div_euclid(16)]);
+            saved_nodes.forget(pos);
         }
         if let Some(discovery) = self.discoveries.get_mut(&dimension) {
             if fresh_cargo_node {
@@ -1570,7 +1570,7 @@ pub(crate) fn observe_saved_network_change(
         networks.cargo_relays.get_mut(dimension)
     };
     if let Some(saved_nodes) = saved_nodes {
-        saved_nodes.forget_column([event.pos.x.div_euclid(16), event.pos.z.div_euclid(16)]);
+        saved_nodes.forget([event.pos.x, event.pos.y, event.pos.z]);
     }
 }
 
@@ -1765,6 +1765,19 @@ pub(crate) fn factory_identity(
     .then_some(data.id)
 }
 
+// Paper looks for an optional port three blocks above the core. Only a
+// verified in-bounds core can have a port known to be above the build limit.
+fn reactor_port_in_bounds(
+    port: Position,
+    in_bounds: impl Fn(Position) -> Option<bool>,
+) -> Option<bool> {
+    let [x, y, z] = port;
+    if !in_bounds([x, y.checked_sub(3)?, z])? {
+        return None;
+    }
+    in_bounds(port)
+}
+
 /// The outer `None` defers an unknown port, including an unmigrated saved menu.
 /// A known port is witnessed against its installation generation before use.
 pub(crate) fn saved_reactor_port(
@@ -1772,6 +1785,9 @@ pub(crate) fn saved_reactor_port(
     level: LevelRef,
     pos: Position,
 ) -> Option<Option<InventoryTransferEndpoint>> {
+    if !reactor_port_in_bounds(pos, |at| level.in_world_bounds(host, at))? {
+        return Some(None);
+    }
     let saved = level
         .saved_block_at(
             host,
@@ -1799,17 +1815,15 @@ pub(crate) fn saved_reactor_endpoint(
     pos: Position,
     id: &str,
     generation: i64,
-) -> Option<InventoryTransferEndpoint> {
-    let saved = level
-        .saved_block_at(
-            host,
-            pos,
-            SavedBlockAttachment::BlockEntity,
-            NETWORK_STATE.namespace,
-            NETWORK_STATE.name,
-        )
-        .ok()??;
-    reactor_inventory_endpoint(pos, saved, id, generation)
+) -> Result<Option<InventoryTransferEndpoint>, mod_api::SavedBlockReadError> {
+    let saved = level.saved_block_at(
+        host,
+        pos,
+        SavedBlockAttachment::BlockEntity,
+        NETWORK_STATE.namespace,
+        NETWORK_STATE.name,
+    )?;
+    Ok(saved.and_then(|saved| reactor_inventory_endpoint(pos, saved, id, generation)))
 }
 
 pub(crate) fn reactor_replacement_endpoint(
@@ -1820,7 +1834,9 @@ pub(crate) fn reactor_replacement_endpoint(
     generation: i64,
 ) -> Option<InventoryTransferEndpoint> {
     if !level.is_loaded(host, pos) {
-        return saved_reactor_endpoint(host, level, pos, id, generation);
+        return saved_reactor_endpoint(host, level, pos, id, generation)
+            .ok()
+            .flatten();
     }
     if reactor_authority(host, level, pos, id)?.0 != generation {
         return None;
@@ -2447,6 +2463,7 @@ pub(crate) fn tick(
         };
         (nodes, networks.machine_recipes.clone())
     };
+    let mut live_cargo_channels = Vec::new();
     let active: BTreeMap<_, _> = nodes
         .iter()
         .filter_map(|(&pos, node)| {
@@ -2454,7 +2471,16 @@ pub(crate) fn tick(
                 .then(|| read_data(host, level, pos, true))
                 .flatten()
                 .filter(|data| data.id == node.id)
-                .map(|data| (pos, (node, data.charge)))
+                .map(|data| {
+                    if matches!(
+                        node.component,
+                        Component::CargoInput | Component::CargoOutput { .. }
+                    ) {
+                        let channel = data.cargo.map_or(node.channel, |cargo| cargo.channel);
+                        live_cargo_channels.push((pos, channel));
+                    }
+                    (pos, (node, data.charge))
+                })
         })
         .collect();
     let mut labels = BTreeMap::new();
@@ -2569,22 +2595,20 @@ pub(crate) fn tick(
                 NETWORK_STATE.name,
             )
         };
-        let cold_channels = networks
-            .cargo_relays
-            .entry(dimension.clone())
-            .or_default()
-            .connect(
-                &nodes,
-                &mut connected,
-                if scan_cargo {
-                    settings.network_discovery_budget
-                } else {
-                    0
-                },
-                network_saved_nodes::cargo_member,
-                &mut is_loaded,
-                &mut read,
-            );
+        let cargo_relays = networks.cargo_relays.entry(dimension.clone()).or_default();
+        let cold_channels = cargo_relays.connect(
+            &nodes,
+            &mut connected,
+            if scan_cargo {
+                settings.network_discovery_budget
+            } else {
+                0
+            },
+            network_saved_nodes::cargo_member,
+            &mut is_loaded,
+            &mut read,
+        );
+        cargo_relays.observe_channels(live_cargo_channels);
         if scan_solar {
             networks
                 .solar_sources
@@ -2618,6 +2642,7 @@ pub(crate) fn tick(
         });
         (groups, world_uuid, cold_channels)
     };
+    let mut reactor_round = reactors::ReactorRound::default();
     for (start, family, group) in groups {
         if !active.contains_key(&start) {
             let conflict = match family {
@@ -2657,6 +2682,7 @@ pub(crate) fn tick(
                         &machine_recipes.fuels,
                         profile,
                         &mut generators,
+                        &mut reactor_round,
                     )
                 };
                 profile.record_parent(host, &active[&start].0.id, start, started, generators);
@@ -2741,6 +2767,7 @@ pub(crate) fn tick(
             labels.insert(pos, Some(conflict));
         }
     }
+    reactor_round.finish(host, level, rolls);
     for (&pos, &(node, _)) in &active {
         if let Some(spec) = reactors::reactor(&node.id)
             && let Some(cooling) = reactors::cooling_percent(host, level, pos, spec)
@@ -3010,6 +3037,7 @@ fn tick_energy(
     tagged_fuels: &crate::fuel_generators::TagFuels,
     profile: &mut crate::timings::Cycle,
     generator_elapsed: &mut u64,
+    reactor_round: &mut reactors::ReactorRound,
 ) -> Option<Status> {
     let time = level.day_time(host).map(|time| time.rem_euclid(24_000));
     let day = time.is_some_and(|time| !(12_300..=23_850).contains(&time))
@@ -3024,7 +3052,6 @@ fn tick_energy(
             let mut completions = Vec::new();
             let mut surviving = Vec::with_capacity(group.len());
             for &pos in group {
-                // An earlier regulator may already have melted a shared reactor.
                 let Some(&(node, charge)) = active.get(&pos) else {
                     continue;
                 };
@@ -3038,28 +3065,22 @@ fn tick_energy(
                     Component::FuelGenerator { capacity, .. } => {
                         let (production, elapsed) = profile.measure(host, &node.id, pos, |host| {
                             if let Some(spec) = reactors::reactor(&node.id) {
-                                let outcome = if !loaded.contains_key(&pos) {
-                                    let Some(outcome) =
-                                        reactors::poll_cold(host, level, pos, spec, charge)?
-                                    else {
-                                        return Ok(None);
-                                    };
-                                    outcome
-                                } else {
-                                    let focus = reactor_production(host, level, pos).ok_or(())?;
-                                    reactors::poll(
-                                        host, tx, level, pos, spec, charge, focus, rolls,
-                                    )?
+                                let Some(step) = reactor_round.poll(
+                                    host,
+                                    tx,
+                                    level,
+                                    pos,
+                                    spec,
+                                    charge,
+                                    loaded.contains_key(&pos),
+                                    rolls,
+                                )?
+                                else {
+                                    return Ok(None);
                                 };
-                                let (energy, melt) = (outcome.energy, outcome.melt);
-                                if outcome.wither
-                                    || melt
-                                    || outcome.deferred.is_some()
-                                    || outcome.finished.is_some()
-                                {
-                                    effects.push((pos, spec, outcome));
-                                }
-                                return Ok((!melt).then_some(energy));
+                                let energy = (!step.outcome.melt).then_some(step.outcome.energy);
+                                effects.push(step);
+                                return Ok(energy);
                             }
                             crate::factory::generate(
                                 host,
@@ -3127,11 +3148,8 @@ fn tick_energy(
             *balance = charge;
         }
     }
-    for (pos, reactor, poll) in reactors {
-        if poll.melt {
-            active.remove(&pos);
-        }
-        reactors::apply_effects(host, level, pos, reactor, rolls, poll);
+    for step in reactors {
+        reactor_round.commit(host, level, rolls, step);
     }
     for (pos, machine, completion) in completions {
         completion.publish(host, level, pos, machine);
@@ -3292,6 +3310,41 @@ fn capacity_updates(
 mod tests {
     use super::*;
     use mod_api::{Identifier, testing::FakeHost};
+
+    #[test]
+    fn a_cold_reactor_at_the_build_limit_has_no_possible_access_port() {
+        for (bottom, height) in [(-64, 384), (0, 256), (32, 128)] {
+            let top = bottom + height;
+            let check = |core_y| {
+                reactor_port_in_bounds([15, core_y + 3, -16], |[x, y, z]| {
+                    assert_eq!([x, z], [15, -16]);
+                    Some((bottom..top).contains(&y))
+                })
+            };
+            assert_eq!(check(bottom), Some(true));
+            assert_eq!(check(top - 4), Some(true));
+            for core_y in top - 3..top {
+                assert_eq!(check(core_y), Some(false));
+            }
+            assert_eq!(check(bottom - 1), None);
+            assert_eq!(check(top), None);
+        }
+    }
+
+    #[test]
+    fn unknown_bounds_or_an_invalid_core_defer_the_saved_port_check() {
+        let port = [1, 320, 2];
+        assert_eq!(reactor_port_in_bounds(port, |_| None), None);
+        assert_eq!(
+            reactor_port_in_bounds(port, |p| (p != port).then_some(true)),
+            None
+        );
+        assert_eq!(reactor_port_in_bounds(port, |_| Some(false)), None);
+        assert_eq!(
+            reactor_port_in_bounds([1, i32::MIN, 2], |_| unreachable!()),
+            None
+        );
+    }
 
     #[test]
     fn fluid_flow_protects_paper_stock_markers_and_leaves_ordinary_blocks_to_vanilla() {

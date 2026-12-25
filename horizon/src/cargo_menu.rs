@@ -291,6 +291,13 @@ pub(crate) fn menu_click(
         if node.filters_items() {
             networks.invalidate_cargo_configuration(&dimension, pos, block);
         }
+        // A chunk can unload before the next network tick. Publish only the
+        // saved selector, leaving already queued transfers on their old channel.
+        networks
+            .cargo_relays
+            .entry(dimension)
+            .or_default()
+            .observe_channels([(pos, cargo.channel)]);
         networks
             .menus
             .iter()

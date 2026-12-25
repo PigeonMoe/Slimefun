@@ -1441,7 +1441,7 @@ mod tests {
     struct EnergyHost<'a>(&'a mut FakeHost);
 
     use mod_api::{
-        __private::game::BackendRefOf,
+        __private::game::{BackendMutRefOf, BackendRefOf},
         Backend, BackendRef, BlockEntityRef, ItemKey, Transaction, TransactionSeal,
         prelude::{
             BlockEntitiesHost, ConfigServerHost, ItemsHost, KeysBackend, LevelsBackend,
@@ -1455,13 +1455,39 @@ mod tests {
     }
     impl ServerHost for EnergyHost<'_> {
         fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
-            self.0.backend_mut()
+            Some(mod_api::BackendMutRef::of(self))
         }
     }
     impl Backend for EnergyHost<'_> {}
-    mod_api::impl_host_areas!(EnergyHost<'_>, except(block_entities, items, mod_state));
+    mod_api::impl_host_areas!(
+        EnergyHost<'_>,
+        except(block_entities, block_states, items, mod_state)
+    );
     mod_api::impl_server_host_areas!(EnergyHost<'_>, except(config, mod_state));
     mod_api::impl_backend_areas!(EnergyHost<'_>, except(levels, keys));
+
+    impl mod_api::BackendMut for EnergyHost<'_> {}
+    mod_api::impl_backend_mut_areas!(EnergyHost<'_>, except(levels));
+    impl mod_api::prelude::LevelsBackendMut for EnergyHost<'_> {
+        fn level_set_block(
+            &mut self,
+            _: LevelRef,
+            pos: Position,
+            _: mod_api::BlockState,
+            _: mod_api::BlockUpdateFlags,
+        ) -> Result<bool, mod_api::LevelWriteError> {
+            assert_eq!(pos, [40, 317, 40]);
+            // A busy replacement must retry the block write only.
+            Ok(false)
+        }
+        fn level_materialize_saved_full_block(
+            &mut self,
+            _: LevelRef,
+            _: Position,
+        ) -> Result<mod_api::ExistingFullBlock, mod_api::SavedBlockReadError> {
+            Err(mod_api::SavedBlockReadError::Busy)
+        }
+    }
 
     impl ConfigServerHost for EnergyHost<'_> {
         fn server_monotonic_nanos(&self) -> u64 {
@@ -1477,7 +1503,43 @@ mod tests {
             self.0.level_block(level, pos)
         }
         fn level_block_state(&self, level: LevelRef, pos: Position) -> Option<mod_api::BlockState> {
+            if pos[1] == 317
+                && (pos[0] - 40).abs().max((pos[2] - 40).abs()) == 1
+                && self.0.block_entity(level, [40, 317, 40]).is_some()
+            {
+                let water = mod_api::__private::parts_installation::block_key(23);
+                return Some(mod_api::BlockStateRecord::new(water, 0).into());
+            }
             self.0.level_block_state(level, pos)
+        }
+        fn level_world_uid(&self, _: LevelRef) -> Option<u128> {
+            Some(1)
+        }
+        fn dimension_key_id(&self, _: mod_api::DimensionKey) -> Option<String> {
+            Some(OVERWORLD.into())
+        }
+        fn level_game_time(&self, _: LevelRef) -> Option<i64> {
+            Some(150)
+        }
+        fn level_is_loaded(&self, level: LevelRef, pos: Position) -> bool {
+            self.level_block_state(level, pos).is_some()
+                || self.0.block_entity(level, pos).is_some()
+        }
+        fn level_in_world_bounds(&self, _: LevelRef, pos: Position) -> Option<bool> {
+            Some((-64..320).contains(&pos[1]))
+        }
+        fn level_saved_block_at(
+            &self,
+            _: LevelRef,
+            _: Position,
+            _: mod_api::SavedBlockAttachment,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<SavedBlock>, mod_api::SavedBlockReadError> {
+            Ok(None)
+        }
+        fn level_random(&self, _: LevelRef) -> Option<mod_api::LegacyRandom> {
+            Some(mod_api::LegacyRandom::new(17))
         }
         fn level_day_time(&self, _: LevelRef) -> Option<i64> {
             Some(6000)
@@ -1497,6 +1559,18 @@ mod tests {
             Some(15)
         }
     }
+    impl mod_api::prelude::BlockStatesHost for EnergyHost<'_> {
+        fn block_state_id(&self, id: &str) -> Option<mod_api::BlockState> {
+            assert_eq!(id, "minecraft:lava");
+            Some(
+                mod_api::BlockStateRecord::new(
+                    mod_api::__private::parts_installation::block_key(24),
+                    0,
+                )
+                .into(),
+            )
+        }
+    }
     impl BlockEntitiesHost for EnergyHost<'_> {
         fn block_entity(&self, level: LevelRef, pos: Position) -> Option<BlockEntityRef> {
             self.0.block_entity(level, pos)
@@ -1507,6 +1581,9 @@ mod tests {
             self.0.item_key_id(item)
         }
         fn block_key_id(&self, block: mod_api::BlockKey) -> String {
+            if block == mod_api::__private::parts_installation::block_key(23) {
+                return "minecraft:water".into();
+            }
             self.0.block_key_id(block)
         }
     }
@@ -1545,6 +1622,24 @@ mod tests {
         group: &[Position],
         round: i64,
     ) -> Option<(u64, u64)> {
+        supply_in_round(
+            host,
+            connected,
+            loaded,
+            group,
+            round,
+            &mut Default::default(),
+        )
+    }
+
+    fn supply_in_round(
+        host: &mut FakeHost,
+        connected: &mut BTreeMap<Position, (&Node, u32)>,
+        loaded: &BTreeMap<Position, (&Node, u32)>,
+        group: &[Position],
+        round: i64,
+        reactors: &mut crate::factory::reactors::ReactorRound,
+    ) -> Option<(u64, u64)> {
         use crate::network_runtime::{Status, tick_energy};
 
         let level = host.level.level();
@@ -1560,11 +1655,219 @@ mod tests {
             &crate::fuel_generators::TagFuels::default(),
             &mut crate::timings::Cycle::new(OVERWORLD.into(), round),
             &mut 0,
+            reactors,
         ) {
             Some(Status::Energy { supply, demand }) => Some((supply, demand)),
             None => None,
             _ => panic!("unexpected regulator status"),
         }
+    }
+
+    #[test]
+    fn a_shared_reactor_excludes_only_the_network_that_detected_the_melt() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for spare in [false, true] {
+            shared_reactor_round(Some(49), spare, Site::Saved);
+        }
+    }
+
+    #[test]
+    fn a_second_regulator_can_advance_a_cold_reactor_ignited_this_round() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        shared_reactor_round(None, true, Site::Saved);
+    }
+
+    #[test]
+    fn shared_live_melt_never_replaces_a_new_core_at_the_same_position() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        shared_reactor_round(Some(49), false, Site::Replaced);
+    }
+
+    #[test]
+    fn a_failed_live_melt_cannot_repeat_the_shared_round_on_retry() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        shared_reactor_round(Some(49), false, Site::Live);
+    }
+
+    enum Site {
+        Saved,
+        Live,
+        Replaced,
+    }
+
+    fn shared_reactor_round(progress: Option<u32>, spare: bool, site: Site) {
+        use crate::factory::reactors;
+
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let level = host.level.level();
+        // The core is above the last height where a port can exist. Only
+        // the first polling network sees the failure at the 50th fuel step.
+        let live = !matches!(site, Site::Saved);
+        let core = [40, 317, 40];
+        let a = [33, 317, 40];
+        let b = [47, 317, 40];
+        let c = [40, 317, 47];
+        let mut nodes = Nodes::new();
+        let mut balances = BTreeMap::new();
+        let id = "NUCLEAR_REACTOR";
+        for (pos, kind, charge) in [
+            (core, id, 37),
+            (a, "ELECTRIC_FURNACE", 0),
+            (b, "ELECTRIC_FURNACE", 53),
+            (c, "ELECTRIC_FURNACE", 0),
+        ] {
+            let (node, mut marker) = imported(kind, &toml::Table::new()).unwrap();
+            marker.charge = charge;
+            create(&mut host, &key(OVERWORLD, pos), &mut marker).unwrap();
+            if live && pos == core {
+                host.level.set_block(core, "minecraft:player_head");
+                host.level.block_entity(core);
+                write_marker(&mut host, core, marker).unwrap();
+            }
+            nodes.insert(pos, node);
+            balances.insert(pos, charge);
+        }
+        reactors::seed_nuclear_reactor(&mut host, level, core, progress, spare);
+        let mut connected = balances
+            .into_iter()
+            .map(|(p, charge)| (p, (&nodes[&p], charge)))
+            .collect::<BTreeMap<_, _>>();
+        let loaded = if live {
+            BTreeMap::from([(core, connected[&core])])
+        } else {
+            BTreeMap::new()
+        };
+        let mut round = reactors::ReactorRound::default();
+        let melted = progress.is_some();
+        let first = supply_in_round(
+            &mut host,
+            &mut connected,
+            &loaded,
+            &[core, a],
+            150,
+            &mut round,
+        );
+        assert_eq!(first, Some((if melted { 0 } else { 37 }, 64)));
+        if melted && spare {
+            // A stale consumer balance makes the outer transaction roll
+            // back after ignition. Retrying must still see the spare fuel.
+            connected.get_mut(&b).unwrap().1 = 51;
+            assert!(
+                supply_in_round(
+                    &mut host,
+                    &mut connected,
+                    &loaded,
+                    &[core, b],
+                    150,
+                    &mut round
+                )
+                .is_none()
+            );
+            let inventory = fuel_inventory(&mut host, &key(OVERWORLD, core), id).unwrap();
+            assert!(inventory.contains_key(&"19".into()));
+            assert_eq!(connected[&core].1, 37);
+            connected.get_mut(&b).unwrap().1 = 53;
+        }
+        let second = supply_in_round(
+            &mut host,
+            &mut connected,
+            &loaded,
+            &[core, b],
+            150,
+            &mut round,
+        );
+        assert_eq!(second, Some((if melted { 37 } else { 250 }, 11)));
+        let third = supply_in_round(
+            &mut host,
+            &mut connected,
+            &loaded,
+            &[core, c],
+            150,
+            &mut round,
+        );
+        let supply_c = match (melted, spare) {
+            (true, false) => 26,
+            (true, true) => 276,
+            (false, _) => 489,
+        };
+        assert_eq!(third, Some((supply_c, 64)));
+        for (pos, expected) in [
+            (a, if melted { 0 } else { 37 }),
+            (b, 64),
+            (c, if melted && !spare { 26 } else { 64 }),
+        ] {
+            assert_eq!(
+                offline_charge(&mut host, &key(OVERWORLD, pos), "ELECTRIC_FURNACE"),
+                Some(expected)
+            );
+        }
+        let name = key(OVERWORLD, core);
+        if matches!(site, Site::Replaced) {
+            assert_eq!(read_data(&mut host, level, core, true).unwrap().charge, 0);
+            let (_, mut replacement) = imported(id, &toml::Table::new()).unwrap();
+            replacement.charge = 99;
+            create(&mut host, &name, &mut replacement).unwrap();
+            write_marker(&mut host, core, replacement).unwrap();
+            round.finish(
+                &mut EnergyHost(&mut host),
+                level,
+                &crate::random::Rolls::default(),
+            );
+            assert_eq!(read_data(&mut host, level, core, true).unwrap().charge, 99);
+            return;
+        }
+        round.finish(
+            &mut EnergyHost(&mut host),
+            level,
+            &crate::random::Rolls::default(),
+        );
+        if melted {
+            // No receiver may draw from a melted buffer while the engine
+            // is still retrying the lava write. Include a positive balance.
+            assert_eq!(
+                supply(&mut host, &mut connected, &loaded, &[core, a], 160),
+                Some((0, 64))
+            );
+            assert_eq!(
+                supply(&mut host, &mut connected, &loaded, &[core, a], 170),
+                Some((0, 64))
+            );
+        }
+        reactors::assert_pending(core, melted, if melted { 0 } else { 2 });
+        assert_eq!(
+            offline_charge(&mut host, &name, id),
+            Some(if !melted {
+                425
+            } else if spare {
+                212
+            } else {
+                0
+            })
+        );
+        assert!(
+            !fuel_inventory(&mut host, &name, id)
+                .unwrap()
+                .contains_key(&"19".into())
+        );
     }
 
     #[test]

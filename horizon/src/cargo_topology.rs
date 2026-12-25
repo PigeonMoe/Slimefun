@@ -1962,6 +1962,120 @@ mod tests {
     }
 
     #[test]
+    fn cargo_keeps_the_last_live_channel_only_until_a_cold_read_completes() {
+        use crate::network_runtime::network_saved_nodes::cargo_member;
+
+        let (mut host, stone, _, mut outputs) = round_robin_fixture();
+        let level = host.level.level();
+        let root = [14, 70, 0];
+        // World UUID 0 puts these three positions in buckets 5, 7 and 9.
+        let [first, middle, last] = [10, 18, 12].map(|x| [x, 70, 0]);
+        let device = |id| imported(id, &toml::Table::new()).unwrap();
+        let mut nodes = Nodes::from([(root, device("CARGO_MANAGER").0)]);
+        for (pos, output) in [first, middle, last].into_iter().zip(&mut outputs) {
+            output.as_mut().unwrap().pos = pos;
+            nodes.insert(pos, device("CARGO_NODE_OUTPUT").0);
+            host.level.block_entity(pos);
+        }
+        let mut live: BTreeMap<_, _> = nodes.iter().map(|(&pos, node)| (pos, (node, 0))).collect();
+        let mut cache = SavedNetworkNodes::default();
+        let mut graph = Discovery::default();
+        cache.connect(&nodes, &mut live, 0, cargo_member, |_| true, |_| panic!());
+        cache.observe_channels([(first, 0), (middle, 0), (last, 0)]);
+        let groups = graph.discover(&live, 200, |_| true);
+        assert_eq!(
+            graph.ordered_members(root, Order::CargoOutput, &groups[0].2),
+            [first, middle, last]
+        );
+        // Replacing another head in the same column cannot invalidate
+        // the observed terminal just before its chunk is unloaded.
+        cache.forget([middle[0], middle[1] + 1, middle[2]]);
+        live.remove(&middle);
+        let loaded = |pos| pos != middle;
+        for budget in [0, 1] {
+            let mut connected = live.clone();
+            let cold = cache.connect(&nodes, &mut connected, budget, cargo_member, loaded, |_| {
+                assert_eq!(budget, 1);
+                Err(SavedBlockReadError::Busy)
+            });
+            let groups = graph.discover(&connected, 200, |_| true);
+            let order = graph.ordered_members(root, Order::CargoOutput, &groups[0].2);
+            let plan = plan(&mut host, level, &connected, &cold, (&[], &order), 0);
+            let destinations = &plan.outputs[&0];
+            // Dropping the middle position would wrap cursor 2 to the first chest.
+            let mut delivered = None;
+            let (next, rest) = distribute(
+                &mut host,
+                destinations,
+                |_, node| {
+                    node.block?;
+                    outputs
+                        .iter()
+                        .flatten()
+                        .find(|output| output.pos == node.pos)
+                },
+                2,
+                ItemStack::of(stone),
+                |_, output, stack| {
+                    delivered = Some(output.pos);
+                    stack.count()
+                },
+            );
+            assert_eq!(delivered, Some(last));
+            assert_eq!(next, Some(0));
+            assert!(rest.is_none());
+            assert_eq!(destinations[1].pos, middle);
+            assert!(destinations[1].block.is_none());
+        }
+        let saved = |id, channel| {
+            let mut data = device(id).1;
+            data.cargo.as_mut().unwrap().channel = channel;
+            Some(SavedBlock {
+                block: "minecraft:player_wall_head".into(),
+                attachment: Some((NETWORK_STATE.codec.as_ref().unwrap().encode)(&data).unwrap()),
+            })
+        };
+        let mut connected = live.clone();
+        let cold = cache.connect(&nodes, &mut connected, 1, cargo_member, loaded, |_| {
+            Ok(saved("CARGO_NODE_OUTPUT", 7))
+        });
+        assert_eq!(cold[&middle], 7);
+        for invalid in [
+            Ok(None),
+            Ok(saved("CARGO_NODE_INPUT", 3)),
+            Err(SavedBlockReadError::ReadFailed),
+        ] {
+            cache.forget_column([1, 0]);
+            cache.observe_channels([(middle, 9)]);
+            let mut connected = live.clone();
+            let cold = cache.connect(
+                &nodes,
+                &mut connected,
+                0,
+                cargo_member,
+                loaded,
+                |_| panic!(),
+            );
+            assert_eq!(cold[&middle], 9);
+            let mut connected = live.clone();
+            let cold = cache.connect(&nodes, &mut connected, 1, cargo_member, loaded, |_| {
+                invalid.clone()
+            });
+            assert!(!connected.contains_key(&middle));
+            assert!(cold.is_empty());
+            cache.connect(
+                &nodes,
+                &mut connected,
+                0,
+                cargo_member,
+                loaded,
+                |_| panic!(),
+            );
+            assert!(!connected.contains_key(&middle));
+        }
+    }
+
+    #[test]
     fn cold_cargo_terminals_keep_their_channel_and_turn_without_moving_items() {
         use crate::network_runtime::network_saved_nodes::cargo_member;
         let (mut host, item, input, mut outputs) = round_robin_fixture();

@@ -11,6 +11,9 @@ enum Witness {
     Missing,
     Present,
     CargoTerminal(u8),
+    // Preserves Paper's ordering until the saved selector can be read.
+    // This is never proof of a loaded inventory or a completed cold scan.
+    LastLiveChannel(u8),
 }
 
 pub(super) fn cargo_member(component: Component) -> bool {
@@ -52,6 +55,26 @@ impl SavedNetworkNodes {
         self.verified.remove(&column);
     }
 
+    pub(super) fn forget(&mut self, pos: Position) {
+        let column = [pos[0].div_euclid(16), pos[2].div_euclid(16)];
+        if let Some(entries) = self.verified.get_mut(&column) {
+            entries.remove(&pos);
+            if entries.is_empty() {
+                self.verified.remove(&column);
+            }
+        }
+    }
+
+    pub(super) fn observe_channels(&mut self, channels: impl IntoIterator<Item = (Position, u8)>) {
+        for (pos, channel) in channels {
+            let [x, _, z] = pos;
+            self.verified
+                .entry([x.div_euclid(16), z.div_euclid(16)])
+                .or_default()
+                .insert(pos, Witness::LastLiveChannel(channel));
+        }
+    }
+
     pub(super) fn connect<'a>(
         &mut self,
         nodes: &'a Nodes,
@@ -75,8 +98,8 @@ impl SavedNetworkNodes {
                     node.component,
                     Component::CargoInput | Component::CargoOutput { .. }
                 ) {
-                    // The selector can change between the last live tick and unload.
-                    // Read its saved channel once on the next cold scan.
+                    // Only terminals with a valid current marker are remembered
+                    // by observe_channels after this scan.
                     if let Some(entries) = self.verified.get_mut(&column) {
                         entries.remove(&pos);
                     }
@@ -96,29 +119,36 @@ impl SavedNetworkNodes {
                 .and_then(|positions| positions.get(&pos))
                 .copied();
             let state = match verified {
-                Some(state) => state,
-                None => {
-                    if budget == 0 {
-                        self.next.get_or_insert(pos);
-                        continue;
-                    }
-                    budget -= 1;
-                    match read(pos) {
+                Some(state) if !matches!(state, Witness::LastLiveChannel(_)) => state,
+                pending => {
+                    let saved = if budget == 0 {
+                        Err(SavedBlockReadError::Busy)
+                    } else {
+                        budget -= 1;
+                        read(pos)
+                    };
+                    match saved {
                         Ok(saved) => {
                             let state = witness(node, saved);
                             self.verified.entry(column).or_default().insert(pos, state);
                             state
                         }
                         Err(SavedBlockReadError::Busy) => {
-                            self.next = Some(pos);
+                            self.next.get_or_insert(pos);
                             budget = 0;
+                            let Some(last) = pending else { continue };
+                            last
+                        }
+                        Err(_) => {
+                            if let Some(entries) = self.verified.get_mut(&column) {
+                                entries.remove(&pos);
+                            }
                             continue;
                         }
-                        Err(_) => continue,
                     }
                 }
             };
-            if let Witness::CargoTerminal(channel) = state {
+            if let Witness::CargoTerminal(channel) | Witness::LastLiveChannel(channel) = state {
                 cold_channels.insert(pos, channel);
             }
             if !matches!(state, Witness::Missing) {
