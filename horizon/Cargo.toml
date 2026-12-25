@@ -1,12 +1,12 @@
 [package]
 name = "slimefun-horizon"
-version = "0.1.0-dev.65"
+version = "0.1.0-dev.66"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
 [package.metadata.horizon]
-sdk = "91525262771ecc3080507ea7a64e43140c028d69"
+sdk = "b61eb5ff9a0c3235b333b7037db291842aef2e34"
 
 [lib]
 crate-type = ["rlib", "cdylib"]

@@ -2556,10 +2556,10 @@ impl Hooks for Slimefun {
     }
 
     #[listener(priority = -100)]
-    fn container_click(
+    fn menu_input_pre(
         &self,
         host: &mut dyn ServerHost,
-        event: &mut mod_api::ContainerClickEvent<'_>,
+        event: &mut mod_api::MenuInputPreEvent<'_>,
     ) -> Flow {
         player_sync::inventory_access(host, event.player)
     }

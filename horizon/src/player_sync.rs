@@ -205,29 +205,32 @@ mod tests {
                 expected,
                 "open a chest"
             );
-            for (window, slot, button, mode) in [
-                (0, 9, 0, 0),
-                (1, 0, 0, 1),
-                (1, 0, 40, 2),
-                (0, 36, 1, 4),
-                (1, 0, 0, 6),
+            for (window, action) in [
+                (0, "click"),
+                (0, "drag"),
+                (1, "click"),
+                (1, "drag"),
+                (1, "button"),
+                (1, "slot_state"),
+                (1, "rename"),
+                (1, "set_beacon"),
+                (1, "select_trade"),
+                (1, "select_bundle_item"),
+                (1, "place_recipe"),
+                (1, "recipe_transfer"),
             ] {
                 assert_eq!(
-                    plugin.container_click(
+                    plugin.menu_input_pre(
                         host,
-                        &mut mod_api::ContainerClickEvent {
+                        &mut mod_api::MenuInputPreEvent {
                             player,
                             window,
-                            slot,
-                            button,
-                            mode,
-                            carried: None,
-                            clicked: None,
+                            action,
                             cancelled: false,
                         },
                     ),
                     expected,
-                    "window {window}, mode {mode}"
+                    "window {window}, action {action}"
                 );
             }
             for slot in [36, -1] {
