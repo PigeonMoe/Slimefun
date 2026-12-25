@@ -1436,6 +1436,316 @@ mod tests {
         assert!(read_data(&mut restarted, level, remote, true).is_none());
     }
 
+    // Keep FakeHost's real transaction journal and inventories. A regulator
+    // also reads weather for solar panels and a clock for the profiler.
+    struct EnergyHost<'a>(&'a mut FakeHost);
+
+    use mod_api::{
+        __private::game::BackendRefOf,
+        Backend, BackendRef, BlockEntityRef, ItemKey, Transaction, TransactionSeal,
+        prelude::{
+            BlockEntitiesHost, ConfigServerHost, ItemsHost, KeysBackend, LevelsBackend,
+            LevelsClientBackend, ModStateServerHost,
+        },
+    };
+    impl Host for EnergyHost<'_> {
+        fn backend(&self) -> Option<BackendRef<'_>> {
+            Some(BackendRef::of(self))
+        }
+    }
+    impl ServerHost for EnergyHost<'_> {
+        fn backend_mut(&mut self) -> Option<mod_api::BackendMutRef<'_>> {
+            self.0.backend_mut()
+        }
+    }
+    impl Backend for EnergyHost<'_> {}
+    mod_api::impl_host_areas!(EnergyHost<'_>, except(block_entities, items, mod_state));
+    mod_api::impl_server_host_areas!(EnergyHost<'_>, except(config, mod_state));
+    mod_api::impl_backend_areas!(EnergyHost<'_>, except(levels, keys));
+
+    impl ConfigServerHost for EnergyHost<'_> {
+        fn server_monotonic_nanos(&self) -> u64 {
+            0
+        }
+    }
+    impl LevelsClientBackend for EnergyHost<'_> {}
+    impl LevelsBackend for EnergyHost<'_> {
+        fn level_in_place(&self, level: LevelRef) -> bool {
+            self.0.level_in_place(level)
+        }
+        fn level_block(&self, level: LevelRef, pos: Position) -> Option<mod_api::BlockKey> {
+            self.0.level_block(level, pos)
+        }
+        fn level_block_state(&self, level: LevelRef, pos: Position) -> Option<mod_api::BlockState> {
+            self.0.level_block_state(level, pos)
+        }
+        fn level_day_time(&self, _: LevelRef) -> Option<i64> {
+            Some(6000)
+        }
+        fn level_is_raining(&self, _: LevelRef) -> Option<bool> {
+            Some(false)
+        }
+        fn level_is_thundering(&self, _: LevelRef) -> Option<bool> {
+            Some(false)
+        }
+        fn level_brightness(
+            &self,
+            _: LevelRef,
+            _: mod_api::LightLayer,
+            _: Position,
+        ) -> Option<i32> {
+            Some(15)
+        }
+    }
+    impl BlockEntitiesHost for EnergyHost<'_> {
+        fn block_entity(&self, level: LevelRef, pos: Position) -> Option<BlockEntityRef> {
+            self.0.block_entity(level, pos)
+        }
+    }
+    impl KeysBackend for EnergyHost<'_> {
+        fn item_key_id(&self, item: ItemKey) -> String {
+            self.0.item_key_id(item)
+        }
+        fn block_key_id(&self, block: mod_api::BlockKey) -> String {
+            self.0.block_key_id(block)
+        }
+    }
+    impl ItemsHost for EnergyHost<'_> {
+        fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
+            self.0.item_key(id)
+        }
+        fn max_stack_size(&self, item: ItemKey) -> Option<u32> {
+            self.0.max_stack_size(item)
+        }
+        fn item_default_component(&self, item: ItemKey, name: &str) -> Option<Tag> {
+            self.0.item_default_component(item, name)
+        }
+    }
+    impl ModStateHost for EnergyHost<'_> {
+        fn attachments(&mut self) -> &mut dyn mod_api::AttachmentStore {
+            &mut self.0.attachments
+        }
+    }
+    impl ModStateServerHost for EnergyHost<'_> {
+        fn transaction_open(&mut self) -> TransactionSeal {
+            self.0.transaction_open()
+        }
+        fn transaction_close(&mut self, seal: &TransactionSeal, commit: bool) {
+            self.0.transaction_close(seal, commit);
+        }
+        fn transaction_depth(&self, tx: &Transaction) -> Option<u32> {
+            self.0.transaction_depth(tx)
+        }
+    }
+
+    fn supply(
+        host: &mut FakeHost,
+        connected: &mut BTreeMap<Position, (&Node, u32)>,
+        loaded: &BTreeMap<Position, (&Node, u32)>,
+        group: &[Position],
+        round: i64,
+    ) -> Option<(u64, u64)> {
+        use crate::network_runtime::{Status, tick_energy};
+
+        let level = host.level.level();
+        match tick_energy(
+            &mut EnergyHost(host),
+            level,
+            OVERWORLD,
+            connected,
+            loaded,
+            group,
+            &crate::random::Rolls::default(),
+            false,
+            &crate::fuel_generators::TagFuels::default(),
+            &mut crate::timings::Cycle::new(OVERWORLD.into(), round),
+            &mut 0,
+        ) {
+            Some(Status::Energy { supply, demand }) => Some((supply, demand)),
+            None => None,
+            _ => panic!("unexpected regulator status"),
+        }
+    }
+
+    #[test]
+    fn two_regulators_can_feed_the_same_loaded_furnace_from_daylight() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let furnace = [7, 70, 0];
+        let solar = [7, 71, 0];
+        let (machine, mut marker) = imported("ELECTRIC_FURNACE", &toml::Table::new()).unwrap();
+        let panel = imported("SOLAR_GENERATOR", &toml::Table::new()).unwrap().0;
+        marker.charge = 61;
+        create(&mut host, &key(OVERWORLD, furnace), &mut marker).unwrap();
+        host.level.block_entity(furnace);
+        write_marker(&mut host, furnace, marker).unwrap();
+        let loaded = BTreeMap::from([(furnace, (&machine, 61)), (solar, (&panel, 0))]);
+        let mut connected = loaded.clone();
+        for demand in [3, 1] {
+            assert_eq!(
+                supply(&mut host, &mut connected, &loaded, &[solar, furnace], 1),
+                Some((2, demand))
+            );
+        }
+        assert_eq!(connected[&furnace].1, 64);
+        assert_eq!(
+            read_data(&mut host, level, furnace, false).unwrap().charge,
+            64
+        );
+    }
+
+    #[test]
+    fn a_shared_coal_generator_spends_its_buffer_once_then_advances_one_burn_per_network() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:coal").unwrap()])
+            .unwrap();
+        let level = host.level.level();
+        let generator = [47, 69, 47];
+        // Keep one resident marker (FakeHost has a single attachment map).
+        // The two furnaces across the chunk edge have separate saved accounts.
+        let left = [40, 69, 48];
+        let right = [54, 69, 48];
+        let mut nodes = Nodes::new();
+        for (pos, id, charge) in [
+            (generator, "COAL_GENERATOR", 8),
+            (left, "ELECTRIC_FURNACE", 0),
+            (right, "ELECTRIC_FURNACE", 0),
+        ] {
+            let (node, mut marker) = imported(id, &toml::Table::new()).unwrap();
+            marker.charge = charge;
+            create(&mut host, &key(OVERWORLD, pos), &mut marker).unwrap();
+            if pos == generator {
+                host.level.block_entity(pos);
+                write_marker(&mut host, pos, marker).unwrap();
+            }
+            nodes.insert(pos, node);
+        }
+        let loaded = BTreeMap::from([(generator, (&nodes[&generator], 8))]);
+        let mut connected = connected_nodes(&mut host, level, &nodes, &loaded, |_, _| false, None);
+        let mut run = |host: &mut FakeHost, receiver, round| {
+            supply(host, &mut connected, &loaded, &[generator, receiver], round).unwrap()
+        };
+        let balances = |host: &mut FakeHost| {
+            [
+                offline_charge(host, &key(OVERWORLD, left), "ELECTRIC_FURNACE").unwrap(),
+                read_data(host, level, generator, false).unwrap().charge,
+                offline_charge(host, &key(OVERWORLD, right), "ELECTRIC_FURNACE").unwrap(),
+            ]
+        };
+        assert_eq!(run(&mut host, left, 1), (8, 64));
+        assert_eq!(run(&mut host, right, 1), (0, 64));
+        assert_eq!(balances(&mut host), [8, 0, 0]);
+
+        // The first network consumes the single coal to ignite. The second
+        // advances that operation; neither network has a private copy of it.
+        let fuel = crate::items::Kind::Vanilla("minecraft:coal")
+            .stack(&host, 1)
+            .unwrap();
+        let menu = Compound::from([("19".into(), Tag::Compound(fuel.to_nbt(&host).unwrap()))]);
+        let name = key(OVERWORLD, generator);
+        save_fuel_inventory(&mut host, &name, "COAL_GENERATOR", menu).unwrap();
+        assert_eq!(run(&mut host, left, 2), (0, 56));
+        assert!(
+            !fuel_inventory(&mut host, &name, "COAL_GENERATOR")
+                .unwrap()
+                .contains_key(&"19".into())
+        );
+        assert_eq!(run(&mut host, right, 2), (8, 64));
+        assert_eq!(balances(&mut host), [8, 0, 8]);
+        assert_eq!(run(&mut host, left, 3), (8, 56));
+        assert_eq!(run(&mut host, right, 3), (8, 56));
+        assert_eq!(balances(&mut host), [16, 0, 16]);
+    }
+
+    #[test]
+    fn independent_regulators_share_one_cold_furnace_and_publish_only_committed_charge() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        // The two arms meet at a terminal, not a relay. Only the regulators'
+        // chunks are loaded. Both capacitors and the furnace are in (10, 10).
+        let left = [159, 70, 166];
+        let right = [166, 70, 159];
+        let furnace = [166, 70, 166];
+        let a = [162, 70, 166];
+        let b = [166, 70, 162];
+        let device = |id| imported(id, &toml::Table::new()).unwrap();
+        let mut nodes = Nodes::from([
+            (left, device("ENERGY_REGULATOR").0),
+            (right, device("ENERGY_REGULATOR").0),
+        ]);
+        for (pos, id, charge) in [
+            (furnace, "ELECTRIC_FURNACE", 9),
+            (a, "SMALL_CAPACITOR", 20),
+            (b, "SMALL_CAPACITOR", 40),
+        ] {
+            let (node, mut marker) = device(id);
+            marker.charge = charge;
+            create(&mut host, &key(OVERWORLD, pos), &mut marker).unwrap();
+            nodes.insert(pos, node);
+        }
+        let loaded = BTreeMap::from([(left, (&nodes[&left], 0)), (right, (&nodes[&right], 0))]);
+        let snapshot =
+            |host: &mut FakeHost| connected_nodes(host, level, &nodes, &loaded, |_, _| false, None);
+        let balances = |host: &mut FakeHost| {
+            [a, furnace, b]
+                .map(|pos| offline_charge(host, &key(OVERWORLD, pos), &nodes[&pos].id).unwrap())
+        };
+        let mut graph = Discovery::default();
+        let mut connected = snapshot(&mut host);
+        let groups = graph.discover(&connected, 200, |_| false);
+        assert_eq!(groups.len(), 2);
+        let members = |root, capacitor| {
+            let group = &groups.iter().find(|g| g.0 == root).unwrap().2;
+            let mut ordered = graph.ordered_members(root, Order::Capacitor, group);
+            assert_eq!(ordered, [capacitor]);
+            ordered.extend(graph.ordered_members(root, Order::Consumer, group));
+            assert_eq!(ordered, [capacitor, furnace]);
+            ordered
+        };
+        let first = members(left, a);
+        let second = members(right, b);
+        let run = |host: &mut FakeHost,
+                   connected: &mut BTreeMap<_, _>,
+                   group: &[Position],
+                   round| { supply(host, connected, &loaded, group, round) };
+        assert_eq!(run(&mut host, &mut connected, &first, 1), Some((20, 55)));
+        assert_eq!(balances(&mut host), [0, 29, 40]);
+        assert_eq!(connected[&furnace].1, 29);
+
+        // The furnace credit happens before the capacitor debit. A stale
+        // debit must roll back that credit in both the ledger and the snapshot.
+        let mut stale = connected.clone();
+        stale.get_mut(&b).unwrap().1 = 41;
+        assert_eq!(run(&mut host, &mut stale, &second, 1), None);
+        assert_eq!(stale[&furnace].1, 29);
+        assert_eq!(balances(&mut host), [0, 29, 40]);
+        assert_eq!(run(&mut host, &mut connected, &second, 1), Some((40, 35)));
+        assert_eq!(connected[&furnace].1, 64);
+        assert_eq!(balances(&mut host), [0, 64, 5]);
+
+        // The next round sees only the five joules that did not fit.
+        let mut next = snapshot(&mut host);
+        assert_eq!(run(&mut host, &mut next, &first, 2), Some((0, 0)));
+        assert_eq!(run(&mut host, &mut next, &second, 2), Some((5, 0)));
+        assert_eq!(balances(&mut host), [0, 64, 5]);
+    }
+
     #[test]
     fn the_loaded_regulator_charges_a_remote_consumer_and_uses_its_post_restart_balance_once() {
         let mut host = FakeHost::new();

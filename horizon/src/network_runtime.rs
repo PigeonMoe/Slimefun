@@ -2632,7 +2632,9 @@ pub(crate) fn tick(
             Network::Energy => {
                 let started = host.server_monotonic_nanos();
                 let mut generators = 0;
-                let status = if group.iter().all(|pos| connected[pos].0.regulator()) {
+                let status = if group.iter().all(|pos| {
+                    connected.get(pos).is_none_or(|(node, _)| node.regulator())
+                }) {
                     Some(Status::EnergyEmpty)
                 } else {
                     let ordered = {
@@ -2647,7 +2649,7 @@ pub(crate) fn tick(
                         host,
                         level,
                         &dimension,
-                        &connected,
+                        &mut connected,
                         &active,
                         &ordered,
                         rolls,
@@ -2732,7 +2734,9 @@ pub(crate) fn tick(
         labels.insert(start, status);
         for pos in group
             .into_iter()
-            .filter(|&pos| pos != start && connected[&pos].0.regulator())
+            .filter(|pos| {
+                *pos != start && connected.get(pos).is_some_and(|(node, _)| node.regulator())
+            })
         {
             labels.insert(pos, Some(conflict));
         }
@@ -2998,7 +3002,7 @@ fn tick_energy(
     host: &mut dyn ServerHost,
     level: LevelRef,
     dimension: &str,
-    active: &BTreeMap<Position, (&Node, u32)>,
+    active: &mut BTreeMap<Position, (&Node, u32)>,
     loaded: &BTreeMap<Position, (&Node, u32)>,
     group: &[Position],
     rolls: &Rolls,
@@ -3012,7 +3016,7 @@ fn tick_energy(
         && level.is_raining(host) == Some(false)
         && level.is_thundering(host) == Some(false);
     let normal_environment = OnceCell::new();
-    let (status, reactors, completions) = host
+    let (status, reactors, completions, updates) = host
         .transaction(|host, tx| {
             let mut available = 0;
             let mut demand = 0;
@@ -3020,7 +3024,10 @@ fn tick_energy(
             let mut completions = Vec::new();
             let mut surviving = Vec::with_capacity(group.len());
             for &pos in group {
-                let (node, charge) = active[&pos];
+                // An earlier regulator may already have melted a shared reactor.
+                let Some(&(node, charge)) = active.get(&pos) else {
+                    continue;
+                };
                 let energy = match node.component {
                     Component::ElectricMachine { capacity, .. }
                     | Component::GpsTransmitter { capacity } => {
@@ -3100,7 +3107,8 @@ fn tick_energy(
                 available = add_power(available, energy);
                 surviving.push(pos);
             }
-            distribute_charge(host, level, dimension, active, loaded, available, &surviving)?;
+            let updates =
+                distribute_charge(host, level, dimension, active, loaded, available, &surviving)?;
             Ok::<_, ()>((
                 Status::Energy {
                     supply: u64::from(available),
@@ -3108,10 +3116,21 @@ fn tick_energy(
                 },
                 effects,
                 completions,
+                updates,
             ))
         })
         .ok()?;
+    // Later regulators read the same consumer and generator buffers. Publish
+    // only after the paired credits and debits have committed together.
+    for (pos, charge) in updates {
+        if let Some((_, balance)) = active.get_mut(&pos) {
+            *balance = charge;
+        }
+    }
     for (pos, reactor, poll) in reactors {
+        if poll.melt {
+            active.remove(&pos);
+        }
         reactors::apply_effects(host, level, pos, reactor, rolls, poll);
     }
     for (pos, machine, completion) in completions {
@@ -3202,8 +3221,9 @@ fn distribute_charge(
     loaded: &BTreeMap<Position, (&Node, u32)>,
     available: u32,
     group: &[Position],
-) -> Result<(), ()> {
-    for (pos, stored) in capacity_updates(available, connected, group) {
+) -> Result<Vec<(Position, u32)>, ()> {
+    let updates = capacity_updates(available, connected, group);
+    for &(pos, stored) in &updates {
         let (node, previous) = connected[&pos];
         if !loaded.contains_key(&pos) {
             energy_store::update_offline(host, &energy_store::key(dimension, pos), &node.id, previous, stored)
@@ -3222,7 +3242,7 @@ fn distribute_charge(
         data.charge = stored;
         write_data(host, level, pos, data).map_err(|_| ())?;
     }
-    Ok(())
+    Ok(updates)
 }
 
 fn capacity_updates(

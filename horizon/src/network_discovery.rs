@@ -209,10 +209,10 @@ impl Discovery {
                     graph.advance(&self.topology, root, family, budget, self.world_uuid);
                     members.extend(graph.members.iter().copied().filter(|pos| {
                         active.get(pos).is_some_and(|(node, _)| {
-                            // Each Paper CargoNet owns its own input/output sets. A terminal
-                            // within range of two managers does not join their networks.
+                            // Paper tracks terminals per network. A machine in range
+                            // of two roots belongs to both without linking the roots.
                             *pos == root
-                                || (family == Network::Cargo && !node.relays())
+                                || !node.relays()
                                 || (!node.regulator() && claimed_members.insert(*pos))
                         })
                     }));
@@ -710,6 +710,51 @@ mod tests {
             discovery.ordered_members(root, Order::CargoOutput, &groups[0].2),
             [target]
         );
+    }
+
+    #[test]
+    fn independent_regulators_each_see_the_same_terminal_without_relaying_through_it() {
+        let regulator = node("ENERGY_REGULATOR");
+        let left = [0, 70, 0];
+        let middle = [7, 70, 0];
+        let right = [14, 70, 0];
+        let mut discovery = Discovery::default();
+        for (id, kind) in [
+            ("ELECTRIC_FURNACE", Order::Consumer),
+            ("GPS_TRANSMITTER", Order::Consumer),
+            ("SOLAR_GENERATOR", Order::Generator),
+            ("COAL_GENERATOR", Order::Generator),
+            ("NUCLEAR_REACTOR", Order::Generator),
+        ] {
+            let terminal = node(id);
+            let active = BTreeMap::from([
+                (left, (&regulator, 0)),
+                (middle, (&terminal, 0)),
+                (right, (&regulator, 0)),
+            ]);
+            let groups = discovery.discover(&active, 200, |_| true);
+            assert_eq!(groups.len(), 2, "{id}");
+            for (root, _, group) in &groups {
+                assert_eq!(group.len(), 2, "{id} at {root:?}");
+                assert!(group.contains(root));
+                assert_eq!(
+                    discovery.ordered_members(*root, kind, group),
+                    [middle],
+                    "{id}"
+                );
+            }
+        }
+
+        // A capacitor in the same spot connects the regulators instead.
+        let capacitor = node("SMALL_CAPACITOR");
+        let active = BTreeMap::from([
+            (left, (&regulator, 0)),
+            (middle, (&capacitor, 12)),
+            (right, (&regulator, 0)),
+        ]);
+        let groups = discovery.discover(&active, 200, |_| true);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].2, [left, middle, right]);
     }
 
     #[test]
