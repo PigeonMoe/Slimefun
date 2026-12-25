@@ -1338,7 +1338,18 @@ fn bind_paper(
 ) -> Result<Restored, String> {
     if let Some(data) = store.load(host, id)? {
         let current = Backpack::from_nbt(host, &data)?;
-        return if current.paper && expected_size.is_none_or(|size| current.size == size) {
+        // SFP1 carries the bag IDs but not the local Paper recovery flag.
+        // A committed ID remains installed after inventory edits or upgrades.
+        // Newly created bags in the same generation are not part of that import.
+        let installed = match crate::pm_profile::committed_generation(host, id.owner)? {
+            Some(generation) => {
+                crate::pm_profile::with_committed_profile(host, id.owner, generation, |profile| {
+                    Ok(profile.backpacks.contains_key(&id.number))
+                })?
+            }
+            None => current.paper,
+        };
+        return if installed && expected_size.is_none_or(|size| current.size == size) {
             Ok(Restored::AlreadyInstalled)
         } else {
             Err("A different live backpack already has this identity.".into())
@@ -2202,6 +2213,81 @@ mod tests {
         assert_eq!(destination.stack(&mut host), Some(diamond));
         assert_eq!(bag.amount(&mut host, 8), 0);
         assert_eq!(bag.amount(&mut host, 0), 2);
+    }
+
+    #[test]
+    fn repeated_restore_recognizes_only_bags_in_the_current_transfer() {
+        let mut host = fixture();
+        let held = bag(&host, "SMALL_BACKPACK", tagged_lines());
+        host.join(OWNER, 6).slots.insert(0, held.clone());
+        let owner = (&host as &dyn Host).player(OWNER).unwrap();
+        let restore = |host: &mut FakeHost| {
+            restore_held(
+                host,
+                &GlobalBackpacks,
+                owner,
+                Hand::Main,
+                PermissionLevel::All,
+            )
+        };
+        let conflict = Err("A different live backpack already has this identity.".into());
+        let diamond = material(&host, "minecraft:diamond", 2);
+        let local = Backpack {
+            size: 9,
+            paper: false,
+            slots: BTreeMap::from([(8, diamond.clone())]),
+        }
+        .to_nbt(&host)
+        .unwrap();
+        let save = |host: &mut FakeHost| {
+            host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, local.clone()))
+                .unwrap();
+        };
+        save(&mut host);
+        assert_eq!(restore(&mut host), conflict);
+
+        let key = (OWNER, Identifier::parse("slimefun:profile").unwrap());
+        let snapshot = crate::pm_profile::Profile {
+            backpacks: BTreeMap::from([(ID.number, vec![std::borrow::Cow::Borrowed(&[][..]); 9])]),
+            ..Default::default()
+        };
+        host.transfer_profiles
+            .insert(key.clone(), (301, snapshot.encode(OWNER).unwrap()));
+        let before = host.attachments.to_nbt();
+        assert_eq!(restore(&mut host), Ok(Restored::AlreadyInstalled));
+        assert_eq!(before, host.attachments.to_nbt());
+        assert!(load_bag(&mut host, ID).unwrap().unwrap().slots.is_empty());
+
+        // The player edited the incoming bag. Retrying must not reset its live slots.
+        save(&mut host);
+        host.attachments = mod_api::Attachments::from_nbt(host.attachments.to_nbt());
+        let before = host.attachments.to_nbt();
+        assert_eq!(restore(&mut host), Ok(Restored::AlreadyInstalled));
+        let wrong_tier = bag(&host, "MEDIUM_BACKPACK", tagged_lines());
+        host.players
+            .get_mut(OWNER)
+            .unwrap()
+            .slots
+            .insert(0, wrong_tier);
+        assert_eq!(restore(&mut host), conflict);
+        assert_eq!(before, host.attachments.to_nbt());
+        assert_eq!(
+            live_bag(&mut host, ID, 9).unwrap().unwrap().slots[&8],
+            diamond
+        );
+
+        // Another transfer without this number cannot vouch for a locally created bag.
+        host.players.get_mut(OWNER).unwrap().slots.insert(0, held);
+        host.transfer_profiles.insert(
+            key,
+            (
+                302,
+                crate::pm_profile::Profile::default().encode(OWNER).unwrap(),
+            ),
+        );
+        save(&mut host);
+        assert_eq!(restore(&mut host), conflict);
+        assert_eq!(GlobalBackpacks.load(&mut host, ID).unwrap(), Some(local));
     }
 
     #[test]

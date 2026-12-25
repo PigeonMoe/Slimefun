@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 use mod_api::{
     Compound, ConfigFileError, ConfigPath, Host, HostTransaction, Identifier, PlayerRef,
@@ -401,7 +401,7 @@ pub(crate) fn import_synchronized_profile(host: &mut dyn ServerHost, player: Pla
             return;
         }
     };
-    if let Some(data) = merge_synchronized_profile(data, guide_issued, &researches) {
+    if let Some(data) = merge_synchronized_profile(data, Some(guide_issued), &researches) {
         let stored = player.set_persistent_data(host, data).is_ok();
         crate::developer_commands::log(crate::developer_commands::PLAYER_PROFILE_DATA, || {
             format!("Imported synchronized profile for {:032x}: stored={stored}", player.uuid())
@@ -411,7 +411,7 @@ pub(crate) fn import_synchronized_profile(host: &mut dyn ServerHost, player: Pla
 
 fn merge_synchronized_profile(
     mut data: Compound,
-    guide_issued: bool,
+    guide_issued: Option<bool>,
     researches: &BTreeSet<String>,
 ) -> Option<Compound> {
     if has_synchronized_replacement(&data) {
@@ -419,10 +419,17 @@ fn merge_synchronized_profile(
     }
     let saved = saved_data(&mut data)?;
     let skip = saved.get(&SKIP_LEGACY_IMPORT.into()) == Some(&Tag::Byte(1));
-    let mut changed = false;
-    if guide_issued {
-        changed = saved.insert(SYNC_GUIDE_ISSUED.into(), Tag::Byte(1)) != Some(Tag::Byte(1));
-    }
+    // Legacy v1/v2 lists carry no guide state. An explicit false in SFP1
+    // requests onSyncLoaded even for a returning player with an existing .dat.
+    // Never let the same offline snapshot undo a completed initialization.
+    let mut changed = match guide_issued {
+        Some(true) => saved.insert(SYNC_GUIDE_ISSUED.into(), Tag::Byte(1)) != Some(Tag::Byte(1)),
+        Some(false) if !saved.contains_key(&SYNC_GUIDE_ISSUED.into()) => {
+            saved.insert(SYNC_GUIDE_ISSUED.into(), Tag::Byte(0));
+            true
+        }
+        _ => false,
+    };
     if !skip {
         changed |= grant_shared(&mut data, researches).is_ok_and(|learned| !learned.is_empty());
     }
@@ -453,7 +460,13 @@ pub(crate) fn transferred_guide_managed(host: &dyn Host, player: PlayerRef) -> b
 /// Mark the first network guide initialization on the candidate player data.
 /// The caller publishes this with any inventory change in a single transaction.
 pub(crate) fn mark_transferred_guide_initialized(data: &mut Compound) -> bool {
-    has_synchronized_replacement(data)
+    // The offline SFP1 import shares the guide transaction, never the
+    // committed transfer marker used for strict admission.
+    let pending = data
+        .get(&PERSISTED.into())
+        .and_then(|saved| saved.get(SYNC_GUIDE_ISSUED))
+        == Some(&Tag::Byte(0));
+    (has_synchronized_replacement(data) || pending)
         && saved_data(data).is_some_and(|saved| {
             saved.insert(SYNC_GUIDE_ISSUED.into(), Tag::Byte(1)) != Some(Tag::Byte(1))
         })
@@ -522,6 +535,17 @@ fn legacy_research_ids(uuid: &str, text: &str) -> Option<Vec<String>> {
     parse_legacy_import(uuid, text).map(|(_, keys)| keys)
 }
 
+// Explicit Paper keys survive disabled topics. Unknown add-on research stays
+// in the source archive and must not become arbitrary PlayerPersisted flags.
+static RESEARCH_IDS: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
+    crate::pm_profile::paper_researches()
+        .map(|(id, _)| id)
+        .chain(recipes::researches().map(|topic| topic.id))
+        .chain(guide::research_topics().map(|topic| topic.id))
+        .filter(|id| !id.is_empty())
+        .collect()
+});
+
 fn parse_legacy_import(uuid: &str, text: &str) -> Option<(bool, Vec<String>)> {
     let mut lines = text.lines();
     let (has_numbers, guide_issued) = match lines.next()? {
@@ -547,7 +571,9 @@ fn parse_legacy_import(uuid: &str, text: &str) -> Option<(bool, Vec<String>)> {
             if id.namespace() != "slimefun" || !line.starts_with("slimefun:") {
                 return None;
             }
-            keys.push(line.to_owned());
+            if RESEARCH_IDS.contains(id.path()) {
+                keys.push(line.to_owned());
+            }
         }
     }
     if !numbers.is_empty() {
@@ -562,7 +588,11 @@ fn merge_import(data: Compound, uuid: &str, text: &str) -> Option<Compound> {
     let (guide_issued, keys) = parse_legacy_import(uuid, text)?;
     // Use the same owner-local merge as SFP1. A manual research reset leaves
     // guide initialization intact, while a committed transfer owns both.
-    merge_synchronized_profile(data, guide_issued, &keys.into_iter().collect())
+    merge_synchronized_profile(
+        data,
+        guide_issued.then_some(true),
+        &keys.into_iter().collect(),
+    )
 }
 
 #[cfg(test)]
@@ -575,9 +605,9 @@ mod tests {
     #[test]
     fn synchronized_research_does_not_regrant_manually_cleared_research_or_a_guide() {
         let flags = BTreeSet::from(["slimefun:lumps".to_owned()]);
-        let imported = merge_synchronized_profile(Compound::new(), true, &flags).unwrap();
+        let imported = merge_synchronized_profile(Compound::new(), Some(true), &flags).unwrap();
         assert!(unlocked(&imported, &LUMPS));
-        assert!(merge_synchronized_profile(imported.clone(), true, &flags).is_none());
+        assert!(merge_synchronized_profile(imported.clone(), Some(true), &flags).is_none());
 
         let mut cleared = imported;
         apply_bulk_change(&mut cleared, BulkChange::Clear, |_| true).unwrap();
@@ -589,7 +619,7 @@ mod tests {
                 .get(SYNC_GUIDE_ISSUED),
             Some(&Tag::Byte(1))
         );
-        assert!(merge_synchronized_profile(cleared, true, &flags).is_none());
+        assert!(merge_synchronized_profile(cleared, Some(true), &flags).is_none());
     }
 
     #[test]
@@ -631,6 +661,107 @@ mod tests {
             Some(&Tag::Byte(1))
         );
         assert!(merge_import(merged, ID, IMPORT).is_none());
+    }
+
+    #[test]
+    fn legacy_import_only_grants_research_even_when_settings_are_mixed_in() {
+        let language = Tag::String("zh-CN".into());
+        let mut original = Compound::new();
+        let saved = saved_data(&mut original).unwrap();
+        saved.insert("slimefun:language".into(), language.clone());
+        saved.insert("slimefun:research_fireworks".into(), Tag::Byte(0));
+        for (version, meta) in [(1, ""), (2, "legacy:0\n"), (3, "pm-guide-issued=true\n")] {
+            let text = format!(
+                "slimefun-research-import-v{version}\n{ID}\n{meta}slimefun:lumps\n\
+                 slimefun:language\nslimefun:research_fireworks\n{PENDING}\n{SKIP_LEGACY_IMPORT}\n\
+                 {SYNC_GUIDE_ISSUED}\n{SYNC_PROFILE_REPLACED}\nslimefun:future_topic\n"
+            );
+            let imported = merge_import(original.clone(), ID, &text).unwrap();
+            let saved = imported.get(&PERSISTED.into()).unwrap();
+            assert_eq!(saved.get("slimefun:language"), Some(&language));
+            assert_eq!(
+                saved.get("slimefun:research_fireworks"),
+                Some(&Tag::Byte(0))
+            );
+            for key in [
+                PENDING,
+                SKIP_LEGACY_IMPORT,
+                SYNC_PROFILE_REPLACED,
+                "slimefun:future_topic",
+            ] {
+                assert!(saved.get(key).is_none(), "{key}");
+            }
+            assert_eq!(learned_key(&imported, SYNC_GUIDE_ISSUED), version == 3);
+            assert!(unlocked(&imported, &LUMPS));
+            assert_eq!(
+                learned_key(&imported, "slimefun:walking_sticks"),
+                version == 2
+            );
+            assert!(merge_import(imported, ID, &text).is_none());
+        }
+    }
+
+    #[test]
+    fn an_unissued_sfp1_guide_initializes_once_for_a_returning_player() {
+        use crate::pm_profile::Profile;
+        use mod_api::testing::FakeHost;
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:enchanted_book").unwrap()])
+            .unwrap();
+        host.players.join(1, 1, host.level.level());
+        let player = (&host as &dyn Host).player(1).unwrap();
+        let guide = guide::Guide::default();
+        let bytes = Profile::default().encode(1).unwrap();
+        let profile = Profile::decode(1, &bytes).unwrap();
+        let merge = |data| {
+            merge_synchronized_profile(
+                data,
+                Some(profile.guide_issued),
+                &profile.slimefun_researches(),
+            )
+        };
+        // A player with a previous .dat has no first-join callback. A plain
+        // research list must not opt that player into the PM-Sync lifecycle.
+        let mut old = merge_import(Compound::new(), ID, IMPORT).unwrap();
+        assert!(!mark_transferred_guide_initialized(&mut old));
+        let data = merge(old).expect("an empty SFP1 still records guide initialization");
+        assert!(merge(data.clone()).is_none());
+        // A guide already issued by another snapshot takes precedence even
+        // if its research list is empty and the two files arrive in reverse.
+        let issued = format!("slimefun-research-import-v3\n{ID}\npm-guide-issued=true\n");
+        let marked = merge_import(data.clone(), ID, &issued).unwrap();
+        assert!(learned_key(&marked, SYNC_GUIDE_ISSUED));
+        assert!(merge(marked).is_none());
+        player.set_persistent_data(&mut host, data).unwrap();
+        assert!(!transferred_guide_managed(&host, player));
+        assert!(!sync_guide_already_issued(&host, player));
+        host.frozen_player_handovers.insert(1, 17);
+        assert!(
+            guide
+                .initialize_transferred_guide(&mut host, player)
+                .is_err()
+        );
+        assert!(host.players.get(1).unwrap().slots.is_empty());
+        assert!(!sync_guide_already_issued(&host, player));
+        host.frozen_player_handovers.remove(&1);
+        guide
+            .initialize_transferred_guide(&mut host, player)
+            .unwrap();
+        assert!(sync_guide_already_issued(&host, player));
+        let saved = player.persistent_data(&host).unwrap();
+        assert!(unlocked(&saved, &LUMPS));
+        assert!(merge(saved).is_none());
+        guide
+            .initialize_transferred_guide(&mut host, player)
+            .unwrap();
+        let slots = &host.players.get(1).unwrap().slots;
+        assert_eq!(slots.len(), 1);
+        assert!(guide::is_guide_book(&host, &slots[&0]));
+        assert_eq!(slots[&0].count(), 1);
     }
 
     #[test]
@@ -698,7 +829,7 @@ mod tests {
     #[test]
     fn a_transferred_replacement_ignores_both_older_local_imports() {
         let old_research = BTreeSet::from(["slimefun:lumps".to_owned()]);
-        let old = merge_synchronized_profile(Compound::new(), true, &old_research).unwrap();
+        let old = merge_synchronized_profile(Compound::new(), Some(true), &old_research).unwrap();
         let replaced = stage_replacement(&old, &BTreeSet::new(), false).unwrap();
 
         assert!(!unlocked(&replaced, &LUMPS));
@@ -707,7 +838,7 @@ mod tests {
             None
         );
         assert!(merge_import(replaced.clone(), ID, IMPORT).is_none());
-        assert!(merge_synchronized_profile(replaced, true, &old_research).is_none());
+        assert!(merge_synchronized_profile(replaced, Some(true), &old_research).is_none());
     }
 
     #[test]
