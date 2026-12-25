@@ -403,25 +403,18 @@ impl Menus {
                 );
                 return;
             }
-            let moved = if event.mode == 4 {
+            let refresh = if event.mode == 4 {
                 if event.slot < 54 && source(host, event.slot as usize).is_none() {
                     return;
                 }
                 crate::menu_swap::throw(host, event, 54, None, |_, _| true)
             } else {
-                crate::menu_swap::quick_swap(host, event, 54, None, |host, _, slot, incoming| {
-                    let index = source(host, slot as usize).ok_or(())?;
-                    android_machine::swap_menu_slot(
-                        host,
-                        level,
-                        pos,
-                        machine.owner,
-                        index,
-                        incoming,
-                    )
+                crate::menu_swap::quick_swap(host, event, 54, None, |host, _, swap| {
+                    let index = source(host, swap.slot as usize).ok_or(())?;
+                    android_machine::swap_menu_slot(host, level, pos, machine.owner, index, swap)
                 })
             };
-            if moved
+            if refresh
                 && current(host, FUEL)
                 && let Some(latest) = android_machine::data(host, level, pos)
                 && latest.owner == machine.owner

@@ -240,6 +240,19 @@ impl MenusBackend for CargoHost {
     fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
         Some(self.backing.len() + 36)
     }
+    fn menu_slot(&self, _: MenuRef, slot: usize) -> Option<Option<ItemStack>> {
+        self.shown.get(slot).cloned()
+    }
+    fn menu_slot_gives(&self, _: MenuRef, slot: usize) -> Option<bool> {
+        Some(!self.backing.get(slot)?.is_decoration())
+    }
+    fn menu_slot_holds(&self, _: MenuRef, slot: usize, _: &ItemStack) -> Option<u32> {
+        Some(if self.backing.get(slot)?.allows_insertion() {
+            64
+        } else {
+            0
+        })
+    }
     fn menu_slot_backing(&self, _: MenuRef, slot: usize) -> Option<MenuSlotBacking> {
         Some(MenuSlotBacking::Place(self.backing.get(slot)?.clone()))
     }
@@ -566,6 +579,7 @@ fn cargo_node_hotkeys_swap_live_samples_without_changing_filter_controls() {
             let mut expected = before.clone();
             expected.filters.insert(slot, sample.to_nbt(&host).unwrap());
             assert_eq!(saved(&mut host), expected);
+            host.shown[slot] = Some(sample.clone());
             assert!(
                 !host
                     .game
@@ -579,7 +593,9 @@ fn cargo_node_hotkeys_swap_live_samples_without_changing_filter_controls() {
             expected.filters.insert(slot, dirt.to_nbt(&host).unwrap());
             assert_eq!(saved(&mut host), expected);
             assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&-106], sample);
+            host.shown[slot] = Some(dirt.clone());
             click(&mut host, &networks, WINDOW, slot, 40);
+            host.shown[slot] = Some(sample.clone());
             click(&mut host, &networks, WINDOW, slot, 8);
             assert_eq!(saved(&mut host), before);
             assert_eq!(
@@ -589,6 +605,41 @@ fn cargo_node_hotkeys_swap_live_samples_without_changing_filter_controls() {
         }
         assert!(!host.closed);
     }
+}
+
+#[test]
+fn cargo_swap_rejects_an_outdated_sample_with_the_same_item_and_count() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, networks) = open("CARGO_NODE_INPUT", false);
+    let shown = Kind::Vanilla("minecraft:stone").stack(&host, 5).unwrap();
+    let mut sample = shown.clone();
+    sample
+        .set_components(Compound::from([(
+            "minecraft:custom_name".into(),
+            Tag::String("New shipment".into()),
+        )]))
+        .unwrap();
+    host.game
+        .players
+        .get_mut(PLAYER)
+        .unwrap()
+        .slots
+        .insert(2, sample.clone());
+    click(&mut host, &networks, WINDOW, 19, 2);
+    let before = saved(&mut host);
+    assert_eq!(before.filters[&19], sample.to_nbt(&host).unwrap());
+    host.shown[19] = Some(shown);
+    click(&mut host, &networks, WINDOW, 19, 40);
+    assert_eq!(saved(&mut host), before);
+    assert!(host.game.players.get(PLAYER).unwrap().slots.is_empty());
+    host.shown[19] = Some(sample.clone());
+    click(&mut host, &networks, WINDOW, 19, 40);
+    assert!(!saved(&mut host).filters.contains_key(&19));
+    assert_eq!(
+        host.game.players.get(PLAYER).unwrap().slots,
+        BTreeMap::from([(-106, sample)])
+    );
 }
 
 #[test]

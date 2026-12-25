@@ -442,16 +442,9 @@ pub(crate) fn swap_menu_slot(
     pos: Position,
     owner: u128,
     index: usize,
-    incoming: Option<ItemStack>,
+    swap: crate::menu_swap::StorageSwap<'_>,
 ) -> Result<Option<ItemStack>, ()> {
-    // Paper accepts ordinary stacks in slot 43. Only consumeFuel decides
-    // whether they actually power the Android. Output slots are take-only.
-    if index >= PAPER_SLOTS.len()
-        || incoming.as_ref().is_some_and(|stack| {
-            index != FUEL
-                || stack.count() > crate::factory::max_stack(host, &ItemResource::of(stack))
-        })
-    {
+    if index >= PAPER_SLOTS.len() {
         return Err(());
     }
     let mut machine = data(host, level, pos)
@@ -463,6 +456,14 @@ pub(crate) fn swap_menu_slot(
         .get(&index)
         .map(|saved| ItemStack::from_nbt(host, saved).ok_or(()))
         .transpose()?;
+    // Paper accepts ordinary stacks in slot 43. Only consumeFuel decides
+    // whether they actually power the Android. Output slots are take-only.
+    let incoming = swap.checked_incoming(host, previous.as_ref())?;
+    if incoming.as_ref().is_some_and(|stack| {
+        index != FUEL || stack.count() > crate::factory::max_stack(host, &ItemResource::of(stack))
+    }) {
+        return Err(());
+    }
     replace_slot(host, &mut machine, index, incoming).ok_or(())?;
     save(host, pos, machine).then_some(previous).ok_or(())
 }

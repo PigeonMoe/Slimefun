@@ -28,6 +28,7 @@ struct TrashHost {
     game: FakeHost,
     cursor_reads: std::cell::Cell<usize>,
     backing: Vec<MenuSlotPlace>,
+    shown: Vec<Option<ItemStack>>,
     generation: u64,
     closed: bool,
     ignore_write: bool,
@@ -207,6 +208,7 @@ impl MenusServerHost for TrashHost {
         assert_eq!((uuid, rows, items.len()), (PLAYER, 3, 0));
         assert_eq!(title.plain(), "Delete Items");
         self.backing.clear();
+        self.shown = vec![None; 27];
         self.closed = false;
         self.generation += 1;
         Ok(Some(WINDOW))
@@ -226,10 +228,11 @@ impl MenusServerHost for TrashHost {
         );
         assert_eq!((player.uuid(), rows, items.len()), (PLAYER, 3, 27));
         assert_eq!(title.plain(), "Trash Can");
-        for (index, item) in items.into_iter().enumerate() {
+        self.shown = items;
+        for (index, item) in self.shown.iter().enumerate() {
             if !(10..=16).contains(&index) {
                 assert_eq!(
-                    item.unwrap().item().id(self),
+                    item.as_ref().unwrap().item().id(self),
                     "minecraft:red_stained_glass_pane"
                 );
             }
@@ -257,6 +260,19 @@ impl MenusBackend for TrashHost {
     }
     fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
         Some(self.backing.len() + 36)
+    }
+    fn menu_slot(&self, _: MenuRef, slot: usize) -> Option<Option<ItemStack>> {
+        self.shown.get(slot).cloned()
+    }
+    fn menu_slot_gives(&self, _: MenuRef, slot: usize) -> Option<bool> {
+        Some(!self.backing.get(slot)?.is_decoration())
+    }
+    fn menu_slot_holds(&self, _: MenuRef, slot: usize, _: &ItemStack) -> Option<u32> {
+        Some(if self.backing.get(slot)?.allows_insertion() {
+            64
+        } else {
+            0
+        })
     }
     fn menu_slot_backing(&self, _: MenuRef, slot: usize) -> Option<MenuSlotBacking> {
         Some(MenuSlotBacking::Place(*self.backing.get(slot)?))
@@ -301,6 +317,7 @@ fn bin() -> (crate::Slimefun, TrashHost, TrashInventory) {
         cursor_reads: Default::default(),
         game,
         backing: Vec::new(),
+        shown: Vec::new(),
         generation: 0,
         closed: true,
         ignore_write: false,
@@ -426,6 +443,7 @@ fn trash_can_hotkeys_bind_only_seven_slots_and_tick_voids_the_live_contents() {
             .insert(index as i32, stack.clone());
         swap(&plugin, &mut host, 10 + index as i32, index as i32);
         assert_eq!(inventory.stack(&mut host, index).as_ref(), Some(stack));
+        host.shown[10 + index] = Some(stack.clone());
     }
     assert_eq!(host.game.players.get(PLAYER).unwrap().slots.len(), 1);
     let initial = inventory.data(&mut host).unwrap();
@@ -441,6 +459,7 @@ fn trash_can_hotkeys_bind_only_seven_slots_and_tick_voids_the_live_contents() {
         batch[6]
     );
     assert_eq!(inventory.stack(&mut host, 6), Some(saved.clone()));
+    host.shown[16] = Some(saved.clone());
     swap(&plugin, &mut host, 16, 8);
     assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&8], saved);
     assert!(inventory.stack(&mut host, 6).is_none());
@@ -449,8 +468,10 @@ fn trash_can_hotkeys_bind_only_seven_slots_and_tick_voids_the_live_contents() {
         inventory.data(&mut host).unwrap(),
         Compound::from([(RESTORED.into(), Tag::Byte(1))])
     );
-    // The window is still open. A key on a just-cleared slot cannot resurrect its preview.
+    // The stale preview must neither resurrect a voided stack nor eat an incoming stack.
     swap(&plugin, &mut host, 10, 0);
+    swap(&plugin, &mut host, 10, 8);
+    assert!(inventory.stack(&mut host, 0).is_none());
     let slots = &host.game.players.get(PLAYER).unwrap().slots;
     assert_eq!(slots.len(), 2);
     assert_eq!(slots[&8], saved);
@@ -588,6 +609,7 @@ fn dustbin_retains_items_until_close_and_never_saves_or_reopens_them() {
             .contains_key(&8)
     );
     assert_eq!(host.game.attachments.to_nbt(), before);
+    host.shown[26] = Some(item.clone());
     let close = |host: &mut TrashHost, window| {
         plugin.menu_closed(
             host,
@@ -632,12 +654,17 @@ fn dustbin_refuses_stale_bindings_and_rolls_back_each_side_of_a_swap() {
     host.backing.swap(1, 2);
     assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&1], stone);
     swap(&plugin, &mut host, 1, 1);
+    // The newly inserted stack has not reached this viewer's mirror yet.
+    swap(&plugin, &mut host, 1, 2);
+    assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&2], diamond);
+    host.shown[1] = Some(stone.clone());
     host.ignore_write = true;
     swap(&plugin, &mut host, 1, 2);
     host.ignore_write = false;
     assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&2], diamond);
     swap(&plugin, &mut host, 1, 2);
     assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&2], stone);
+    host.shown[1] = Some(diamond.clone());
     swap(&plugin, &mut host, 1, 1);
     assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&1], diamond);
     swap(&plugin, &mut host, 27, 1);

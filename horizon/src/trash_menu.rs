@@ -217,26 +217,32 @@ pub(crate) fn clicked(
         }
         return true;
     }
-    quick_swap(host, event, SIZE, None, |host, _, slot, incoming| {
+    quick_swap(host, event, SIZE, None, |host, _, swap| {
+        let slot = swap.slot;
         if !bound(host, slot) {
             return Err(());
         }
-        if incoming
-            .as_ref()
-            .is_some_and(|s| s.count() > capacity(host, &ItemResource::of(s)))
-        {
-            return Err(());
-        }
+        let replacement = |host: &dyn Host, old: Option<&ItemStack>| {
+            let incoming = swap.checked_incoming(host, old)?;
+            if incoming
+                .as_ref()
+                .is_some_and(|s| s.count() > capacity(host, &ItemResource::of(s)))
+            {
+                return Err(());
+            }
+            Ok(incoming)
+        };
         if let Some(block) = view.block {
             let index = slot.checked_sub(10).ok_or(())? as usize;
             let old = block.checked_slot(host, index).ok_or(())?;
+            let incoming = replacement(host, old.as_ref())?;
             block.write(host, index, incoming).ok_or(())?;
             Ok(old)
         } else {
             let holder = Holder::Player(event.uuid);
             let mut bin = load(host, holder, id).ok_or(())?;
             let old = bin.slots.remove(&slot);
-            if let Some(stack) = incoming {
+            if let Some(stack) = replacement(host, old.as_ref())? {
                 bin.slots.insert(slot, stack);
             }
             BIN.set(host, holder, bin).map_err(|_| ())?;

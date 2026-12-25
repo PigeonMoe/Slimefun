@@ -93,6 +93,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stored_drinks_use_horizons_canonical_menu_effect_fields() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:potion").unwrap()])
+            .unwrap();
+        for drink in JUICING
+            .iter()
+            .map(|recipe| recipe.output.kind)
+            .chain(CHRISTMAS_DRINKS.iter().copied())
+        {
+            let profile = drink.juice().unwrap();
+            let stack = drink.stack(&host, 1).unwrap();
+            let saved = stack.to_nbt(&host).unwrap();
+            let potion = saved
+                .get(&"components".into())
+                .unwrap()
+                .get("minecraft:potion_contents")
+                .unwrap();
+            // Horizon's canon_mob_effect omits default particles and amplifier,
+            // but always emits show_icon, including for smeltery hot chocolate.
+            let effect = Tag::compound([
+                ("id", Tag::String(profile.effect.into())),
+                ("duration", Tag::Int(profile.duration)),
+                ("ambient", Tag::Byte(1)),
+                ("show_icon", Tag::Byte(1)),
+            ]);
+            assert_eq!(
+                potion.get("custom_effects"),
+                Some(&Tag::List(vec![effect])),
+                "{}",
+                drink.id()
+            );
+        }
+    }
+
+    #[test]
     fn christmas_drinks_keep_paper_effects_and_split_the_crafted_batches() {
         use mod_api::HostTransaction;
 

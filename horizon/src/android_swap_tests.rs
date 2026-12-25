@@ -243,6 +243,19 @@ impl MenusBackend for RobotHost {
     fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
         Some(self.backing.len() + 36)
     }
+    fn menu_slot(&self, _: MenuRef, slot: usize) -> Option<Option<ItemStack>> {
+        self.shown.get(slot).cloned()
+    }
+    fn menu_slot_gives(&self, _: MenuRef, slot: usize) -> Option<bool> {
+        Some(!self.backing.get(slot)?.is_decoration())
+    }
+    fn menu_slot_holds(&self, _: MenuRef, slot: usize, _: &ItemStack) -> Option<u32> {
+        Some(if self.backing.get(slot)?.allows_insertion() {
+            64
+        } else {
+            0
+        })
+    }
     fn menu_slot_backing(&self, _: MenuRef, slot: usize) -> Option<MenuSlotBacking> {
         Some(MenuSlotBacking::Place(*self.backing.get(slot)?))
     }
@@ -422,6 +435,26 @@ fn android_number_and_offhand_keys_swap_fuel_and_only_take_from_output() {
             .slots
             .contains_key(&-106)
     );
+}
+
+#[test]
+fn android_swap_refreshes_stale_fuel_before_exchanging_any_stack() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host) = robot();
+    let original = host.game.players.get(PLAYER).unwrap().slots.clone();
+    let fuel = host.shown[43].take().unwrap();
+    let before = host.game.attachments.to_nbt();
+    swap(&plugin, &mut host, 43, 8);
+    assert_eq!(host.game.attachments.to_nbt(), before);
+    assert_eq!(host.game.players.get(PLAYER).unwrap().slots, original);
+    assert_eq!(host.shown[43].as_ref(), Some(&fuel));
+    swap(&plugin, &mut host, 43, 8);
+    assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&8], fuel);
+    assert_eq!(host.shown[43].as_ref(), Some(&original[&8]));
 }
 
 #[test]

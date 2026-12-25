@@ -251,14 +251,15 @@ pub(crate) fn menu_click(
             }
             return;
         }
-        crate::menu_swap::quick_swap(host, event, size as u32, None, |host, _, at, incoming| {
-            let slot = source(host, at as usize).ok_or(())?;
+        crate::menu_swap::quick_swap(host, event, size as u32, None, |host, _, swap| {
+            let slot = source(host, swap.slot as usize).ok_or(())?;
             let inventory = FilterInventory {
                 level,
                 pos,
                 entity: block,
             };
             let previous = inventory.stack(host, slot)?;
+            let incoming = swap.checked_incoming(host, previous.as_ref())?;
             if let Some(stack) = &incoming
                 && stack.count() > crate::factory::max_stack(host, &ItemResource::of(stack))
             {

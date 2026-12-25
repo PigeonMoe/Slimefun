@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use mod_api::{
-    Host, HostTransaction, ItemResource, ItemStack, MenuClickedEvent, ServerHost,
+    Host, HostTransaction, ItemResource, ItemStack, MenuClickedEvent, MenuRef, ServerHost,
     Transaction,
 };
 use std::collections::BTreeMap;
@@ -13,9 +13,45 @@ fn at(slots: &[(u32, ItemStack)], index: u32) -> Option<&ItemStack> {
         .map(|(_, stack)| stack)
 }
 
+pub(crate) struct StorageSwap<'a> {
+    pub(crate) slot: u32,
+    menu: MenuRef,
+    incoming: Option<&'a ItemStack>,
+    stale: &'a mut bool,
+}
+
+impl StorageSwap<'_> {
+    /// Call after validating the binding and decoding the live stack, before
+    /// writing either inventory. The native menu mirror can lag a machine
+    /// tick, another viewer's click or a cooler feed.
+    pub(crate) fn checked_incoming(
+        self,
+        host: &dyn Host,
+        current: Option<&ItemStack>,
+    ) -> Result<Option<ItemStack>, ()> {
+        let at = self.slot as usize;
+        let shown = self.menu.slot(host, at).ok_or(())?;
+        if shown.as_ref() != current {
+            *self.stale = true;
+            return Err(());
+        }
+        if current == self.incoming
+            || (current.is_some() && self.menu.slot_gives(host, at) != Some(true))
+            || self.incoming.is_some_and(|stack| {
+                self.menu.slot_holds(host, at, stack).unwrap_or(0) < stack.count()
+            })
+        {
+            return Err(());
+        }
+        Ok(self.incoming.cloned())
+    }
+}
+
 /// Horizon handles PICKUP and QUICK_MOVE on backed menus. SWAP is delivered
 /// untouched to menu_clicked. The storage callback replaces one top slot
 /// and returns its old contents, or refuses the entire exchange.
+/// Returns whether a manually rendered menu needs a refresh, including
+/// stale clicks that moved nothing.
 pub(crate) fn quick_swap(
     host: &mut dyn ServerHost,
     event: &MenuClickedEvent,
@@ -24,8 +60,7 @@ pub(crate) fn quick_swap(
     swap_storage: impl FnOnce(
         &mut dyn ServerHost,
         &Transaction,
-        u32,
-        Option<ItemStack>,
+        StorageSwap<'_>,
     ) -> Result<Option<ItemStack>, ()>,
 ) -> bool {
     if event.mode != 2 || !matches!(event.button, 0..=8 | 40) || !(1..=54).contains(&size) {
@@ -55,7 +90,8 @@ pub(crate) fn quick_swap(
     if host.player_frozen_handover(event.uuid).is_some() {
         return false;
     }
-    host.transaction(|host, tx| {
+    let mut stale = false;
+    let result = host.transaction(|host, tx| {
         let before = player.inventory_slots(host).ok_or(())?;
         let incoming = at(&before, hotkey);
         // BackpackListener also forbids sending an identical copy of the
@@ -69,7 +105,16 @@ pub(crate) fn quick_swap(
         }
         let outgoing = match other {
             Some(index) => at(&before, index).cloned(),
-            None => swap_storage(host, tx, slot, incoming.cloned())?,
+            None => swap_storage(
+                host,
+                tx,
+                StorageSwap {
+                    slot,
+                    menu,
+                    incoming,
+                    stale: &mut stale,
+                },
+            )?,
         };
         if outgoing.as_ref() == incoming {
             return Err(());
@@ -94,8 +139,8 @@ pub(crate) fn quick_swap(
             return Err(());
         }
         Ok(())
-    })
-    .is_ok()
+    });
+    result.is_ok() || stale
 }
 
 /// THROW is a manual drop, never an inventory replacement. Keep the exact

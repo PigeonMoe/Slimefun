@@ -595,6 +595,9 @@ impl SlimefunItem {
                             ("id", string(juice.effect)),
                             ("duration", Tag::Int(juice.duration)),
                             ("ambient", Tag::Byte(1)),
+                            // Horizon writes the default icon flag into its menu mirror.
+                            // Keep machine output identical before the first player pickup.
+                            ("show_icon", Tag::Byte(1)),
                         ])]),
                     ),
                 ]),

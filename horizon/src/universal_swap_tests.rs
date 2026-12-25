@@ -2,7 +2,7 @@
 
 use super::*;
 use mod_api::{
-    __private::game::{BackendMutRefOf, BackendRefOf, menu_ref},
+    __private::game::{BackendMutRefOf, BackendRefOf, Fields, menu_ref},
     BackendMutRef, BackendRef, Hooks, Identifier, MenuClickedEvent, MenuRef, MenuSlotBacking,
     PlayerDataRefusal, StackWriteError, TransactionSeal,
     prelude::{
@@ -21,6 +21,7 @@ struct SharedHost {
     game: FakeHost,
     cursor_reads: std::cell::Cell<usize>,
     menus: BTreeMap<u128, (MenuRef, Vec<MenuSlotPlace>)>,
+    shown: BTreeMap<u128, Vec<Option<ItemStack>>>,
     deopped: Option<u128>,
     refuse_write: bool,
     attempts: usize,
@@ -157,6 +158,7 @@ impl MenusServerHost for SharedHost {
     }
     fn close_menu(&mut self, uuid: u128) {
         self.menus.remove(&uuid);
+        self.shown.remove(&uuid);
     }
 }
 impl MenusBackend for SharedHost {
@@ -175,6 +177,20 @@ impl MenusBackend for SharedHost {
         let places = &self.menus.values().find(|v| v.0 == menu)?.1;
         Some(MenuSlotBacking::Place(*places.get(slot)?))
     }
+    fn menu_slot(&self, menu: MenuRef, slot: usize) -> Option<Option<ItemStack>> {
+        self.shown
+            .get(&menu.fields().player.uuid())?
+            .get(slot)
+            .cloned()
+    }
+    fn menu_slot_gives(&self, menu: MenuRef, slot: usize) -> Option<bool> {
+        self.menu_slot_backing(menu, slot)?;
+        Some(slot == 8)
+    }
+    fn menu_slot_holds(&self, menu: MenuRef, slot: usize, _: &ItemStack) -> Option<u32> {
+        self.menu_slot_backing(menu, slot)?;
+        Some(if slot == 8 { 64 } else { 0 })
+    }
 }
 
 fn shared_menu() -> (crate::Slimefun, SharedHost, ItemStack) {
@@ -183,6 +199,7 @@ fn shared_menu() -> (crate::Slimefun, SharedHost, ItemStack) {
         cursor_reads: Default::default(),
         game: FakeHost::new(),
         menus: BTreeMap::new(),
+        shown: BTreeMap::new(),
         deopped: None,
         refuse_write: false,
         attempts: 0,
@@ -213,6 +230,9 @@ fn shared_menu() -> (crate::Slimefun, SharedHost, ItemStack) {
         host.game.join(uuid, uuid as u32);
         let player = host.player(uuid).unwrap();
         plugin.universal.open(&mut host, player, PRESET).unwrap();
+        let mut shown = vec![None; 9];
+        shown[8] = Some(archived.clone());
+        host.shown.insert(uuid, shown);
     }
     (plugin, host, archived)
 }
@@ -284,9 +304,25 @@ fn universal_swaps_share_one_live_stack_and_refuse_stale_or_unauthorized_moves()
     assert!(host.game.players.get(FIRST).unwrap().slots.is_empty());
     host.refuse_write = false;
     click(&mut host, FIRST, WINDOW, 8, 2);
+    host.shown.get_mut(&FIRST).unwrap()[8] = None;
     click(&mut host, SECOND, WINDOW, 8, 40);
     assert_eq!(host.game.players.get(FIRST).unwrap().slots[&2], archived);
     assert!(host.game.players.get(SECOND).unwrap().slots.is_empty());
+    assert!(live_stack(&mut host, PRESET, 8).is_none());
+
+    // The second viewer has not seen the removal. Even a nonempty hotkey
+    // must not deposit anything or trigger a player write on a stale view.
+    let spare = ItemStack::of(archived.item());
+    host.game
+        .players
+        .get_mut(SECOND)
+        .unwrap()
+        .slots
+        .insert(3, spare.clone());
+    let attempts = host.attempts;
+    click(&mut host, SECOND, WINDOW, 8, 3);
+    assert_eq!(host.attempts, attempts);
+    assert_eq!(host.game.players.get(SECOND).unwrap().slots[&3], spare);
     assert!(live_stack(&mut host, PRESET, 8).is_none());
 
     // A decoration must also refuse a nonempty incoming stack.
@@ -300,8 +336,8 @@ fn universal_swaps_share_one_live_stack_and_refuse_stale_or_unauthorized_moves()
     assert_eq!(live_stack(&mut host, PRESET, 8).as_ref(), Some(&archived));
     click(&mut host, SECOND, WINDOW, 8, 40);
     assert_eq!(
-        host.game.players.get(SECOND).unwrap().slots[&-106],
-        archived
+        host.game.players.get(SECOND).unwrap().slots,
+        BTreeMap::from([(-106, archived), (3, spare)])
     );
     assert!(live_stack(&mut host, PRESET, 8).is_none());
 }

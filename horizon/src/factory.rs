@@ -301,10 +301,10 @@ impl FactoryViewers {
             }
             return;
         }
-        crate::menu_swap::quick_swap(host, event, size, None, |host, _, at, incoming| {
-            let index = source(host, at).ok_or(())?;
+        crate::menu_swap::quick_swap(host, event, size, None, |host, _, swap| {
+            let index = source(host, swap.slot).ok_or(())?;
             let mut data = data_at(host, viewer.storage).ok_or(())?;
-            let previous = machine.swap_stack(host, &mut data, index, incoming)?;
+            let previous = machine.swap_stack(host, &mut data, index, swap)?;
             save(host, viewer.storage, data)
                 .then_some(previous)
                 .ok_or(())
@@ -856,16 +856,17 @@ impl ElectricMachine {
         host: &dyn Host,
         data: &mut Compound,
         index: usize,
-        incoming: Option<ItemStack>,
+        swap: crate::menu_swap::StorageSwap<'_>,
     ) -> Result<Option<ItemStack>, ()> {
+        let key = *self.slot_keys().get(index).ok_or(())?;
+        let old = checked_slot(host, data, key)?;
+        let incoming = swap.checked_incoming(host, old.as_ref())?;
         if let Some(stack) = &incoming
             && (!self.input_slot(index)
                 || stack.count() > max_stack(host, &ItemResource::of(stack)))
         {
             return Err(());
         }
-        let key = *self.slot_keys().get(index).ok_or(())?;
-        let old = checked_slot(host, data, key)?;
         write_slot(host, data, key, incoming)
             .then_some(old)
             .ok_or(())

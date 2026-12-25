@@ -32,6 +32,8 @@ struct FurnaceHost {
     block: BlockKey,
     backing: Vec<MenuSlotPlace>,
     shown: Vec<Option<ItemStack>>,
+    pickup: Option<bool>,
+    limit: Option<u32>,
     generation: u64,
     closed: bool,
     ignore_write: bool,
@@ -276,10 +278,17 @@ impl MenusBackend for FurnaceHost {
         )
     }
     fn menu_slot_gives(&self, menu: MenuRef, slot: usize) -> Option<bool> {
-        Some(!matches!(
-            self.menu_slot_backing(menu, slot)?,
-            MenuSlotBacking::Place(place) if place.is_decoration()
-        ))
+        match self.menu_slot_backing(menu, slot)? {
+            MenuSlotBacking::Place(place) if place.is_decoration() => Some(false),
+            _ => self.pickup,
+        }
+    }
+    fn menu_slot_holds(&self, _: MenuRef, slot: usize, _: &ItemStack) -> Option<u32> {
+        if self.backing.get(slot)?.allows_insertion() {
+            self.limit
+        } else {
+            Some(0)
+        }
     }
 }
 
@@ -333,6 +342,8 @@ fn machine_menu(id: &str) -> (FurnaceHost, FactoryViewers, Storage) {
         carrier: furnace.carrier,
         block: block_key(0),
         shown: vec![None; size],
+        pickup: Some(true),
+        limit: Some(64),
         backing,
         generation: 1,
         closed: false,
@@ -680,6 +691,7 @@ fn furnace_menu_swaps_hotbar_and_offhand_without_allowing_output_deposits() {
     let mut data = Compound::new();
     assert!(write_stack(&host, &mut data, 2, Some(ingots.clone())));
     assert!(save(&mut host, storage, data));
+    host.shown[24] = Some(ingots.clone());
     host.game
         .players
         .get_mut(PLAYER)
@@ -692,6 +704,7 @@ fn furnace_menu_swaps_hotbar_and_offhand_without_allowing_output_deposits() {
     };
     click(&mut host, &viewers, WINDOW, 19, 3);
     assert_eq!(machine(&mut host, 0), Some(ore.clone()));
+    host.shown[19] = Some(ore.clone());
     assert!(
         !host
             .game
@@ -703,6 +716,7 @@ fn furnace_menu_swaps_hotbar_and_offhand_without_allowing_output_deposits() {
     );
     click(&mut host, &viewers, WINDOW, 19, 40);
     assert_eq!(machine(&mut host, 0), Some(sand.clone()));
+    host.shown[19] = Some(sand.clone());
     assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&-106], ore);
     click(&mut host, &viewers, WINDOW, 24, 40);
     assert_eq!(machine(&mut host, 2), Some(ingots.clone()));
@@ -717,6 +731,45 @@ fn furnace_menu_swaps_hotbar_and_offhand_without_allowing_output_deposits() {
     assert_eq!(player.slots, BTreeMap::from([(3, sand), (-106, ingots)]));
     assert!(player.given.is_empty());
     assert!(!host.closed);
+}
+
+#[test]
+fn furnace_swaps_require_exact_mirror_pickup_and_full_slot_capacity() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, viewers, storage) = furnace();
+    let ore = Kind::Vanilla("minecraft:iron_ore").stack(&host, 6).unwrap();
+    let sand = Kind::Vanilla("minecraft:sand").stack(&host, 8).unwrap();
+    let mut data = Compound::new();
+    assert!(write_stack(&host, &mut data, 0, Some(ore.clone())));
+    assert!(save(&mut host, storage, data.clone()));
+    let before = BTreeMap::from([(-106, sand.clone())]);
+    host.game.players.get_mut(PLAYER).unwrap().slots = before.clone();
+    let refuse = |host: &mut FurnaceHost| {
+        click(host, &viewers, WINDOW, 19, 40);
+        assert_eq!(data_at(host, storage).unwrap(), data);
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots, before);
+    };
+    refuse(&mut host); // The slot still looks empty.
+    host.shown[19] = ItemResource::of(&ore).to_stack(5);
+    refuse(&mut host);
+    host.shown[19] = Some(ore.clone());
+    for pickup in [None, Some(false)] {
+        host.pickup = pickup;
+        refuse(&mut host);
+    }
+    host.pickup = Some(true);
+    for limit in [None, Some(0), Some(7)] {
+        host.limit = limit;
+        refuse(&mut host);
+    }
+    host.limit = Some(8);
+    click(&mut host, &viewers, WINDOW, 19, 40);
+    let after = data_at(&mut host, storage).unwrap();
+    assert_eq!(stack_in(&host, &after, 0), Some(sand));
+    let player = host.game.players.get(PLAYER).unwrap();
+    assert_eq!(player.slots, BTreeMap::from([(-106, ore)]));
+    assert!(player.given.is_empty());
 }
 
 #[test]

@@ -491,7 +491,8 @@ impl UniversalStorage {
         }
         // The visible contents can be stale when a second viewer is editing.
         // Always fetch the current record inside the transaction.
-        crate::menu_swap::quick_swap(host, event, size, None, |host, _, slot, incoming| {
+        crate::menu_swap::quick_swap(host, event, size, None, |host, _, swap| {
+            let slot = swap.slot;
             if !bound(host, slot) {
                 return Err(());
             }
@@ -503,6 +504,7 @@ impl UniversalStorage {
                 return Err(());
             }
             let old = current.items.remove(&slot);
+            let incoming = swap.checked_incoming(host, old.as_ref())?;
             if let Some(stack) = incoming
                 && insert_slot(
                     host,
