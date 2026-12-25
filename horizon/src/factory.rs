@@ -2768,7 +2768,7 @@ fn miner_fits(host: &dyn Host, data: &Compound, output: &ItemStack) -> bool {
 }
 
 fn find_produce(
-    host: &dyn Host,
+    host: &dyn ServerHost,
     data: &Compound,
     has_animal: impl Fn(produce_collector::Produce) -> bool,
 ) -> Option<RecipeRun> {
@@ -2777,7 +2777,7 @@ fn find_produce(
             continue;
         };
         for &recipe in produce_collector::RECIPES {
-            if recipe.input.matches(host, &input)
+            if advanced_processing::matches_input(host, recipe.input, &input)
                 && let Some(output) = recipe.output.stack(host, 1)
                 && fits(host, data, &output)
                 && has_animal(recipe)
@@ -3767,6 +3767,39 @@ mod tests {
         }
         assert_eq!(charge, 176);
         assert_eq!(pending_charge(machine, 0, 0), Some(0));
+    }
+
+    #[test]
+    fn produce_collector_accepts_restored_plain_containers_but_skips_renamed_ones() {
+        let mut host = recipe_host([
+            "minecraft:bucket",
+            "minecraft:bowl",
+            "minecraft:milk_bucket",
+            "minecraft:mushroom_stew",
+        ]);
+        let limit = "minecraft:max_stack_size";
+        for (recipe, max) in produce_collector::RECIPES.iter().zip([16, 64]) {
+            host.registries
+                .item_component(recipe.input.material(), limit, Tag::Int(max));
+            let mut saved = recipe.input.stack(&host, 3).unwrap();
+            saved
+                .set_components(Compound::from([(limit.into(), Tag::Int(max))]))
+                .unwrap();
+            let mut renamed = saved.clone();
+            renamed
+                .apply_components(&Compound::from([(
+                    "minecraft:custom_name".into(),
+                    Tag::String("Keepsake".into()),
+                )]))
+                .unwrap();
+            let mut data = Compound::new();
+            assert!(write_stack(&host, &mut data, INPUT[0], Some(renamed)));
+            assert!(find_produce(&host, &data, |_| true).is_none());
+            assert!(write_stack(&host, &mut data, INPUT[1], Some(saved.clone())));
+            let run = find_produce(&host, &data, |_| true).unwrap();
+            assert_eq!(run.inputs, [(INPUT[1], saved, 1)]);
+            assert!(recipe.output.matches(&host, &run.outputs[0]));
+        }
     }
 
     #[test]

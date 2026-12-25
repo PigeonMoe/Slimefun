@@ -685,7 +685,9 @@ fn structure(host: &dyn Host, level: LevelRef, origin: Pos) -> Option<(bool, [Po
 }
 
 pub(crate) fn fuel_value(host: &dyn Host, stack: &ItemStack, advanced: bool) -> Option<u32> {
-    fuel_duration(host, stack, advanced, |kind| kind.matches(host, stack))
+    fuel_duration(host, stack, advanced, |kind| {
+        crate::android_machine::matches_fuel_template(host, kind, stack)
+    })
 }
 
 fn fuel_duration(
@@ -703,7 +705,7 @@ fn fuel_duration(
         ]
         .into_iter()
         .find_map(|(kind, value)| matches(kind).then_some(value))
-    } else if stack.components().is_some() || stack.damage_component().is_some() {
+    } else if !crate::auto_crafter::plain_ingredient(host, stack) {
         // Basic MachineFuel entries are plain vanilla items, including the logs tag.
         None
     } else {

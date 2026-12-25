@@ -18,7 +18,7 @@ use crate::{
     fuel_generators::BUCKET_OF_FUEL,
     heated_pressure::{BOOSTED_URANIUM, BUCKET_OF_OIL, URANIUM},
     item_action::edit_output,
-    items::{Kind, item_id},
+    items::Kind,
     random::Rolls,
 };
 
@@ -620,7 +620,18 @@ const NUCLEAR_FUELS: &[(Kind, u32)] =
     &[(URANIUM, 2500), (NEPTUNIUM, 1200), (BOOSTED_URANIUM, 3000)];
 
 pub(crate) fn fuel_ticks(host: &dyn Host, tier: Tier, stack: &ItemStack) -> Option<u32> {
-    fuel_duration(host, tier, stack, |fuel| fuel.matches(host, stack))
+    fuel_duration(host, tier, stack, |fuel| matches_fuel_template(host, fuel, stack))
+}
+
+// Paper compares effective item meta. A component equal to the material's
+// default can be written explicitly in a restored stack.
+pub(crate) fn matches_fuel_template(host: &dyn Host, fuel: Kind, stack: &ItemStack) -> bool {
+    match fuel {
+        Kind::Vanilla(id) => {
+            stack.item().id(host) == id && crate::auto_crafter::plain_ingredient(host, stack)
+        }
+        _ => fuel.matches(host, stack),
+    }
 }
 
 fn fuel_duration(
@@ -640,6 +651,9 @@ fn fuel_duration(
 }
 
 pub(crate) fn matches_fuel(host: &dyn ServerHost, fuel: Kind, stack: &ItemStack) -> bool {
+    if matches!(fuel, Kind::Vanilla(_)) {
+        return matches_fuel_template(host, fuel, stack);
+    }
     // MachineFuel.test uses SlimefunUtils.isItemSimilar with lore enabled.
     // This also recognizes a legacy radioactive fuel with no modern item ID.
     if !matches!(
@@ -689,10 +703,7 @@ pub(crate) fn matches_head(host: &dyn ServerHost, kind: Kind, stack: &ItemStack)
 }
 
 fn solid_fuel(host: &dyn Host, stack: &ItemStack) -> Option<u32> {
-    if item_id(stack).is_some()
-        || stack.components().is_some()
-        || stack.damage_component().is_some()
-    {
+    if !crate::auto_crafter::plain_ingredient(host, stack) {
         return None;
     }
     let id = stack.item().id(host);

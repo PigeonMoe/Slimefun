@@ -36,7 +36,10 @@ mod energy_store;
 mod cargo_menu;
 #[path = "cargo_topology.rs"]
 mod cargo_topology;
+#[cfg(test)]
+pub(crate) use cargo_topology::with_cargo_check;
 pub(crate) use cargo_topology::{
+    cargo_item_move, cargo_stack_move,
     paper_model_data, paper_text, same_text as same_paper_text, similar as paper_item_similar,
     unwrap_list_item,
 };

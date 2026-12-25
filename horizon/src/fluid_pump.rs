@@ -6,6 +6,7 @@ use mod_api::{
 };
 
 use crate::{
+    advanced_processing::matches_input,
     geology::OIL_PUMP,
     items::{Kind, item},
     network_recipes::{CARGO_MOTOR, MEDIUM_CAPACITOR},
@@ -118,6 +119,19 @@ impl Drain {
     }
 }
 
+fn input_slot(host: &dyn ServerHost, data: &Compound) -> Option<(usize, ItemStack, bool)> {
+    INPUT.into_iter().find_map(|slot| {
+        let input = stack_in(host, data, slot)?;
+        if matches_input(host, BUCKET, &input) {
+            Some((slot, input, false))
+        } else if matches_input(host, BOTTLE, &input) {
+            Some((slot, input, true))
+        } else {
+            None
+        }
+    })
+}
+
 pub(crate) fn stage(
     host: &mut dyn ServerHost,
     tx: &Transaction,
@@ -137,19 +151,7 @@ pub(crate) fn stage(
         },
     )
     .ok_or(())?;
-    let (slot, input, bottle) = INPUT
-        .into_iter()
-        .find_map(|slot| {
-            let input = stack_in(host, &data, slot)?;
-            if BUCKET.matches(host, &input) {
-                Some((slot, input, false))
-            } else if BOTTLE.matches(host, &input) {
-                Some((slot, input, true))
-            } else {
-                None
-            }
-        })
-        .ok_or(())?;
+    let (slot, input, bottle) = input_slot(host, &data).ok_or(())?;
     let output = fluid.output(host, bottle).ok_or(())?;
     let source = match fluid {
         Fluid::Water => is_source.then_some(below),
@@ -214,8 +216,48 @@ fn lava_source(
 
 #[cfg(test)]
 mod tests {
+    use super::super::write_stack;
     use super::*;
     use mod_api::{Identifier, testing::FakeHost};
+
+    #[test]
+    fn pump_respects_slot_order_with_restored_plain_containers() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([BUCKET, BOTTLE].map(|kind| Identifier::parse(kind.material()).unwrap()))
+            .unwrap();
+        let limit = "minecraft:max_stack_size";
+        let cases = [(BUCKET, BOTTLE, 16, false), (BOTTLE, BUCKET, 64, true)];
+        for (kind, other, max, bottle) in cases {
+            host.registries
+                .item_component(kind.material(), limit, Tag::Int(max));
+            let mut first = kind.stack(&host, 3).unwrap();
+            let second = other.stack(&host, 1).unwrap();
+            let mut data = Compound::new();
+            assert!(write_stack(
+                &host,
+                &mut data,
+                INPUT[1],
+                Some(second.clone())
+            ));
+            first
+                .set_components(Compound::from([(limit.into(), Tag::Int(max))]))
+                .unwrap();
+            assert!(write_stack(&host, &mut data, INPUT[0], Some(first.clone())));
+            assert_eq!(
+                input_slot(&host, &data),
+                Some((INPUT[0], first.clone(), bottle))
+            );
+
+            first
+                .set_components(Compound::from([(limit.into(), Tag::Int(8))]))
+                .unwrap();
+            assert!(write_stack(&host, &mut data, INPUT[0], Some(first)));
+            assert_eq!(input_slot(&host, &data), Some((INPUT[1], second, !bottle)));
+            assert!(write_stack(&host, &mut data, INPUT[1], None));
+            assert_eq!(input_slot(&host, &data), None);
+        }
+    }
 
     #[test]
     fn lava_search_takes_the_last_reached_source_and_limits_to_42_cells() {

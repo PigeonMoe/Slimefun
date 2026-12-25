@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{cell::OnceCell, collections::BTreeMap, ops::Range, sync::Mutex};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::BTreeMap,
+    ops::Range,
+    sync::Mutex,
+};
 
 use mod_api::{
     AttachmentError, BlockEntityItemError, BlockEntityRef, BlockItemPlacePreEvent, Compound,
@@ -695,6 +700,7 @@ impl Filter {
 enum InventoryKind {
     Unavailable,
     Ordinary,
+    Hopper,
     Chest,
     Shulker,
     TrashCan,
@@ -715,10 +721,8 @@ impl InventoryKind {
             "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => Self::Smelter,
             "minecraft:brewing_stand" => Self::Brewer,
             "minecraft:chest" | "minecraft:trapped_chest" => Self::Chest,
-            "minecraft:barrel"
-            | "minecraft:hopper"
-            | "minecraft:dispenser"
-            | "minecraft:dropper" => Self::Ordinary,
+            "minecraft:hopper" => Self::Hopper,
+            "minecraft:barrel" | "minecraft:dispenser" | "minecraft:dropper" => Self::Ordinary,
             id if Self::is_shulker(id) => Self::Shulker,
             _ => return None,
         })
@@ -731,7 +735,7 @@ impl InventoryKind {
 
     fn extract(self, size: usize) -> Range<usize> {
         match self {
-            Self::Ordinary | Self::Chest | Self::Shulker => 0..size,
+            Self::Ordinary | Self::Hopper | Self::Chest | Self::Shulker => 0..size,
             Self::Unavailable | Self::TrashCan => 0..0,
             Self::ReactorPort => 6.min(size)..7.min(size),
             Self::ExperienceCollector => 0..3.min(size),
@@ -749,7 +753,7 @@ impl InventoryKind {
             // CargoUtils checks InvUtils.isItemAllowed before scanning any destination
             // slots, even when a block's ITEMS handler would accept another box.
             Self::Shulker if Self::is_shulker(&stack.item().id(host)) => 0..0,
-            Self::Ordinary | Self::Chest | Self::Shulker | Self::TrashCan => 0..size,
+            Self::Ordinary | Self::Hopper | Self::Chest | Self::Shulker | Self::TrashCan => 0..size,
             Self::Factory { smeltery: true } | Self::HeatedPressure => 0..0,
             Self::Factory { smeltery: false } => 0..2.min(size),
             Self::ReactorPort => {
@@ -1306,6 +1310,7 @@ fn restore_withdrawal(
     if matches!(
         kind,
         InventoryKind::Ordinary
+            | InventoryKind::Hopper
             | InventoryKind::Chest
             | InventoryKind::Shulker
             | InventoryKind::Smelter
@@ -1474,6 +1479,81 @@ enum TransferSource {
     Withdrawn(Position),
 }
 
+// Paper cargo writes the target inventory directly. Horizon asks the normal
+// transfer listeners first, including Slimefun's own hopper rules. Recognize
+// only this synchronous pair of callbacks. Other listeners can still veto it.
+struct CargoCheck {
+    route: (LevelRef, Position, Position),
+    item: Option<String>,
+    stack: ItemStack,
+}
+
+std::thread_local! {
+    static CARGO_CHECK: RefCell<Option<CargoCheck>> = const { RefCell::new(None) };
+}
+
+struct CargoScope(Option<CargoCheck>);
+
+impl Drop for CargoScope {
+    fn drop(&mut self) {
+        CARGO_CHECK.set(self.0.take());
+    }
+}
+
+pub(crate) fn with_cargo_check<T>(
+    level: LevelRef,
+    source: Position,
+    destination: Position,
+    item: String,
+    stack: &ItemStack,
+    check: impl FnOnce() -> T,
+) -> T {
+    let request = CargoCheck {
+        route: (level, source, destination),
+        item: Some(item),
+        stack: stack.clone(),
+    };
+    let _scope = CargoScope(CARGO_CHECK.replace(Some(request)));
+    check()
+}
+
+pub(crate) fn cargo_item_move(
+    level: LevelRef,
+    source: Position,
+    destination: Position,
+    item: &str,
+) -> bool {
+    CARGO_CHECK.with_borrow_mut(|pending| {
+        let Some(check) = pending.as_mut() else {
+            return false;
+        };
+        if check.route != (level, source, destination) || check.item.as_deref() != Some(item) {
+            return false;
+        }
+        // The first hook carries just the registry name. Accept a stack
+        // callback only after that name has matched, and only once.
+        check.item = None;
+        true
+    })
+}
+
+pub(crate) fn cargo_stack_move(
+    level: LevelRef,
+    source: Position,
+    destination: Position,
+    stack: &ItemStack,
+) -> bool {
+    CARGO_CHECK.with_borrow_mut(|pending| {
+        pending
+            .take_if(|check| {
+                check.item.is_none()
+                    && check.route == (level, source, destination)
+                    && &check.stack == stack
+            })
+            .is_some()
+    })
+}
+
 fn move_to_first(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -1583,10 +1663,20 @@ fn move_to_first(
                 .kind
                 .slot_position(host, level, output.inventory, size, slot)
                 .ok_or(())?;
-            if !*endpoint_allowed
-                .entry(to)
-                .or_insert_with(|| permit(host, from, to, stack))
-            {
+            if !*endpoint_allowed.entry(to).or_insert_with(|| {
+                if matches!(output.kind, InventoryKind::Brewer)
+                    || matches!(
+                        (input.kind, output.kind),
+                        (InventoryKind::Hopper, InventoryKind::Factory { .. })
+                    )
+                {
+                    with_cargo_check(level, from, to, stack.item().id(host), stack, || {
+                        permit(host, from, to, stack)
+                    })
+                } else {
+                    permit(host, from, to, stack)
+                }
+            }) {
                 continue;
             }
             // An in-place source has not yet been withdrawn. A partial delivery
@@ -3148,6 +3238,111 @@ mod tests {
             restore_furnace(taken, 2, incoming, |_, _| Err(BlockEntityItemError::Stale)),
             Err(BlockEntityItemError::Stale)
         );
+    }
+
+    #[test]
+    fn cargo_policy_distinguishes_a_potion_delivery_from_hopper_insertion() {
+        use crate::medical::MEDICINE;
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let id = MEDICINE.material();
+        let (mut host, _, input, mut outputs) = cargo_fixture(&[id]);
+        let level = host.level.level();
+        let brewer = outputs[0].as_mut().unwrap();
+        brewer.kind = InventoryKind::Brewer;
+        let (source, target) = (input.inventory, brewer.inventory);
+        host.level.block_entity(target).with_items(5);
+        let medicine = MEDICINE.stack(&host, 1).unwrap();
+        assert!(crate::guide::blocks_vanilla_station(&medicine));
+        stock_cargo_slot(&mut host, source, medicine.clone());
+
+        // A veto by another listener still leaves the medicine in the source.
+        for allow in [false, true] {
+            let mut checks = 0;
+            let moved = route(
+                &mut host,
+                level,
+                &input,
+                &outputs[..1],
+                0,
+                |_, from, to, stack| {
+                    checks += 1;
+                    assert_eq!((from, to, stack), (source, target, &medicine));
+                    assert!(cargo_item_move(level, from, to, id));
+                    assert!(cargo_stack_move(level, from, to, stack));
+                    allow
+                },
+            );
+            assert_eq!(checks, 1);
+            assert_eq!(moved, allow.then_some(0));
+            assert_eq!(cargo_test_slot(&host, source), (!allow).then_some(&medicine));
+            let slots = &host
+                .level
+                .block_entity_at(target)
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap()
+                .slots;
+            assert_eq!(slots[0].as_ref(), allow.then_some(&medicine));
+            assert!(!cargo_item_move(level, source, target, id));
+            assert!(!cargo_stack_move(level, source, target, &medicine));
+        }
+    }
+
+    #[test]
+    fn cargo_policy_scopes_both_callbacks_to_the_exact_shipment() {
+        let (mut host, item, mut input, mut outputs) = round_robin_fixture();
+        input.kind = InventoryKind::from_block("minecraft:hopper").unwrap();
+        outputs[0].as_mut().unwrap().kind = InventoryKind::Factory { smeltery: false };
+        let level = host.level.level();
+        let other = LevelRef::new(
+            level.epoch(),
+            mod_api::__private::dimension_key("minecraft:the_nether"),
+        );
+        let id = "minecraft:stone";
+        stock_cargo_slot(&mut host, input.inventory, ItemStack::new(item, 2).unwrap());
+        let moved = route(
+            &mut host,
+            level,
+            &input,
+            &outputs[..1],
+            0,
+            |_, from, to, selected| {
+                assert!(!cargo_item_move(other, from, to, id));
+                assert!(!cargo_item_move(level, to, from, id));
+                assert!(!cargo_item_move(level, from, to, "minecraft:dirt"));
+                assert!(!cargo_stack_move(level, from, to, selected));
+                assert!(cargo_item_move(level, from, to, id));
+                assert!(!cargo_item_move(level, from, to, id));
+
+                // Simulate a nested query that is denied before its second callback.
+                with_cargo_check(level, to, from, id.into(), selected, || {
+                    assert!(!cargo_stack_move(level, from, to, selected));
+                    assert!(cargo_item_move(level, to, from, id));
+                });
+
+                let mut marked = selected.clone();
+                marked
+                    .set_components(Compound::from([(
+                        "minecraft:custom_name".into(),
+                        Tag::String("Other shipment".into()),
+                    )]))
+                    .unwrap();
+                assert!(!cargo_stack_move(other, from, to, selected));
+                assert!(!cargo_stack_move(level, to, from, selected));
+                assert!(!cargo_stack_move(level, from, to, &ItemStack::of(item)));
+                assert!(!cargo_stack_move(level, from, to, &marked));
+                let mut damaged = selected.clone();
+                damaged.set_damage(1);
+                assert!(!cargo_stack_move(level, from, to, &damaged));
+                assert!(cargo_stack_move(level, from, to, selected));
+                assert!(!cargo_stack_move(level, from, to, selected));
+                true
+            },
+        );
+        assert_eq!(moved, Some(0));
     }
 
     #[test]

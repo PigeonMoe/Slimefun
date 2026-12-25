@@ -962,6 +962,8 @@ fn chosen_key<'a>(saved: &'a Selection, candidate: Option<&'a Pages>) -> Option<
 #[derive(Debug)]
 enum MenuError {
     Notice(&'static str),
+    MissingResearch(&'static str),
+    Silent,
     Problem(&'static str),
 }
 
@@ -975,6 +977,8 @@ impl MenuError {
     fn report(self, guide: &Guide, host: &mut dyn ServerHost, player: PlayerRef) {
         match self {
             Self::Notice(key) => guide.tell_use_message(host, player, key),
+            Self::MissingResearch(id) => guide.tell_missing_research(host, player, id),
+            Self::Silent => {}
             Self::Problem(message) => tell(host, player, message),
         }
     }
@@ -1012,14 +1016,23 @@ fn check_candidate(
     if crate::availability::falls_back_to_vanilla(id) {
         return Ok(());
     }
-    if crate::availability::use_denial(host.dimension(), id).is_some() {
-        return Err("This item is unavailable for a new Auto-Crafter selection.".into());
+    if let Some(denied) = crate::availability::use_denial(host.dimension(), id) {
+        return Err(MenuError::Notice(denied.message_key()));
     }
     if guide.item_permissions.denial(host, player, id).is_some() {
-        return Err("You do not have permission to select this Auto-Crafter recipe.".into());
+        return Err(MenuError::Notice("no-permission"));
     }
-    if !recipe.research.id.is_empty() && !research::can_use(host, player, recipe.research) {
-        return Err("Unlock this recipe in your Slimefun research before selecting it.".into());
+    let topic = recipe.research;
+    if !topic.id.is_empty() && research::policy::registered(topic.id) {
+        // SlimefunItem.canUse refuses an unloaded profile silently. VanillaItem
+        // also suppresses the research hint, even when its topic is locked.
+        let saved = player.persistent_data(host).ok_or(MenuError::Silent)?;
+        if !research::unlocked(&saved, topic) {
+            return Err(match recipe.output.kind {
+                Kind::Vanilla(_) => MenuError::Silent,
+                _ => MenuError::MissingResearch(id),
+            });
+        }
     }
     Ok(())
 }
@@ -1100,6 +1113,9 @@ fn candidates(host: &dyn Host, variant: Variant, item: &ItemStack) -> Option<Pag
                         // select a recipe if the material matches its registered output.
                         match recipe.output.kind {
                             Kind::Vanilla(material) => item.item().id(host) == material,
+                            // A smithing upgrade retains its Paper ID. Only the
+                            // sample can be upgraded, never the ingredients.
+                            kind @ Kind::Slimefun(_) => kind.matches_tool(host, item),
                             kind => kind.matches(host, item),
                         }
                     })
@@ -1362,6 +1378,122 @@ mod tests {
     use mod_api::{HostTransaction, Identifier, testing::FakeHost};
 
     #[test]
+    fn smithing_upgrades_can_select_the_original_recipe_but_cannot_replace_ingredients() {
+        use crate::smelters_pickaxe::SMELTERS_PICKAXE;
+
+        let mut host = FakeHost::new();
+        let upgraded = Kind::Vanilla("minecraft:netherite_pickaxe");
+        let wrong = Kind::Vanilla("minecraft:netherite_axe");
+        host.registries
+            .resolve_items(
+                [SMELTERS_PICKAXE, upgraded, wrong]
+                    .map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let original = SMELTERS_PICKAXE.stack(&host, 1).unwrap();
+        let smith = |kind: Kind| {
+            let mut stack = kind.stack(&host, 1).unwrap();
+            stack
+                .set_components(original.components().unwrap().as_nbt().clone())
+                .unwrap();
+            stack
+        };
+        let pick = smith(upgraded);
+        let sample = |item: &ItemStack| candidates(&host, Variant::Enhanced, item);
+        for stack in [&original, &pick] {
+            let pages = sample(stack).expect("select the Smelter's Pickaxe");
+            assert_eq!(pages.active(), "SMELTERS_PICKAXE");
+            let recipe = recipe(pages.active()).unwrap();
+            assert_eq!(recipe.output.kind.material(), "minecraft:diamond_pickaxe");
+        }
+        assert!(!SMELTERS_PICKAXE.matches_ingredient(&host, &pick));
+        assert!(sample(&smith(wrong)).is_none());
+        assert!(sample(&upgraded.stack(&host, 1).unwrap()).is_none());
+        assert!(candidates(&host, Variant::Armor, &pick).is_none());
+    }
+
+    #[test]
+    fn candidate_denials_use_the_players_language_and_paper_research_rules() {
+        use crate::item_permissions::tests::World;
+        use mod_api::{
+            __private::game::BackendMutRefOf, BackendMut, BackendMutRef, BackendRef, TextFormError,
+            prelude::{PlayersBackendMut, PlayersHost},
+        };
+
+        struct Inbox {
+            world: World,
+            messages: Vec<Text>,
+        }
+        impl Host for Inbox {
+            fn backend(&self) -> Option<BackendRef<'_>> {
+                self.world.backend()
+            }
+        }
+        impl ServerHost for Inbox {
+            fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
+                Some(BackendMutRef::of(self))
+            }
+        }
+        impl BackendMut for Inbox {}
+        impl PlayersBackendMut for Inbox {
+            fn player_tell(&mut self, _: PlayerRef, line: Text) -> Result<bool, TextFormError> {
+                self.messages.push(line);
+                Ok(true)
+            }
+        }
+        mod_api::impl_host_areas!(Inbox);
+        mod_api::impl_server_host_areas!(Inbox);
+        mod_api::impl_backend_mut_areas!(Inbox, except(players));
+
+        let guide = Guide::default();
+        let rules = &guide.item_permissions;
+        let mut inbox = Inbox {
+            world: World::carrying(rules, &[], vec!["auto_crafting"]),
+            messages: Vec::new(),
+        };
+        let player = inbox.world.player(11).unwrap();
+        let meter = RecipeView::Slimefun(recipe("MULTIMETER").unwrap());
+        let chain = RecipeView::Slimefun(Variant::Armor.static_recipe("CHAIN_HELMET").unwrap());
+        let mut rejected = |selection: &RecipeView<'_>| {
+            let error = check_candidate(&guide, &mut inbox.world, player, selection).unwrap_err();
+            error.report(&guide, &mut inbox, player);
+            std::mem::take(&mut inbox.messages)
+        };
+        rules.configure(
+            &r#"[item-permissions.MULTIMETER]
+            permission = "slimefun.test.meter""#
+                .parse()
+                .unwrap(),
+        );
+        let language = Language::CHINESE;
+        assert_eq!(
+            rejected(&meter),
+            [guide.prefixed_message(language.command_message("no-permission"))]
+        );
+        rules.configure(&toml::Table::new());
+        let missing = language
+            .command_message("not-researched")
+            .replace("%item%", language.item_name("MULTIMETER").unwrap());
+        assert_eq!(rejected(&meter), [guide.prefixed_message(&missing)]);
+        assert!(rejected(&chain).is_empty());
+
+        struct Loading;
+        impl Host for Loading {}
+        impl ServerHost for Loading {}
+        impl mod_api::prelude::ConfigHost for Loading {
+            fn dimension(&self) -> &'static str {
+                "minecraft:overworld"
+            }
+        }
+        mod_api::impl_host_areas!(Loading, except(config));
+        mod_api::impl_server_host_areas!(Loading);
+        assert!(matches!(
+            check_candidate(&guide, &mut Loading, player, &meter),
+            Err(MenuError::Silent)
+        ));
+    }
+
+    #[test]
     fn a_recipe_permission_revoked_while_previewing_stops_confirmation() {
         use crate::item_permissions::tests::World;
         use mod_api::prelude::PlayersHost;
@@ -1384,14 +1516,14 @@ mod tests {
         guide.item_permissions.configure(&config);
         assert!(matches!(
             check_candidate(&guide, &mut host, player, &selected),
-            Err(MenuError::Problem(message)) if message.contains("permission")
+            Err(MenuError::Notice("no-permission"))
         ));
         guide.item_permissions.configure(&toml::Table::new());
         assert!(check_candidate(&guide, &mut host, player, &selected).is_ok());
         let mut locked = World::carrying(&guide.item_permissions, &[], vec!["auto_crafting"]);
         assert!(matches!(
             check_candidate(&guide, &mut locked, player, &selected),
-            Err(MenuError::Problem(message)) if message.contains("research")
+            Err(MenuError::MissingResearch("MULTIMETER"))
         ));
     }
 

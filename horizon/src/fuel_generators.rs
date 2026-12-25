@@ -429,7 +429,7 @@ impl Generator {
         stack: &ItemStack,
         matches_item: impl Fn(Kind) -> bool,
     ) -> Option<Fuel> {
-        let vanilla = (stack.components().is_none() && stack.damage_component().is_none())
+        let vanilla = crate::auto_crafter::plain_ingredient(host, stack)
             .then(|| stack.item().id(host));
         // The guide keeps each registration. A burn uses the first match.
         let tagged = self
@@ -467,6 +467,55 @@ impl Generator {
 mod tests {
     use super::*;
     use mod_api::testing::FakeHost;
+
+    #[test]
+    fn restored_plain_fuels_match_in_generators_miners_and_androids() {
+        use crate::{android_machine, android_program::Tier, industrial_miner};
+        use mod_api::{Compound, Tag};
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        let cases = [
+            ("minecraft:coal", 64, "COAL_GENERATOR", Tier::Solid, 16, 8, 16),
+            ("minecraft:lava_bucket", 1, "LAVA_GENERATOR", Tier::Liquid, 80, 96, 200),
+        ];
+        host.registries
+            .resolve_items(cases.iter().map(|case| Identifier::parse(case.0).unwrap()))
+            .unwrap();
+        let tags = TagFuels::default();
+        let limit = "minecraft:max_stack_size";
+        for (id, max, machine, tier, generator_ticks, miner_ticks, robot_ticks) in cases {
+            host.registries.item_component(id, limit, Tag::Int(max));
+            let spec = generator(machine).unwrap();
+            let liquid = tier == Tier::Liquid;
+            let fuel = Kind::Vanilla(id);
+            let plain = fuel.stack(&host, 1).unwrap();
+            let check = |stack: &ItemStack, expected: bool| {
+                for value in [spec.preview_fuel(&host, &tags, stack), spec.fuel(&host, &tags, stack)] {
+                    assert_eq!(
+                        value.map(|f| (f.ticks, f.returns_bucket)),
+                        expected.then_some((generator_ticks, liquid)), "{id}"
+                    );
+                }
+                assert_eq!(industrial_miner::fuel_value(&host, stack, liquid), expected.then_some(miner_ticks));
+                assert_eq!(android_machine::fuel_ticks(&host, tier, stack), expected.then_some(robot_ticks));
+                assert_eq!(android_machine::matches_fuel(&host, fuel, stack), expected);
+            };
+            check(&plain, true);
+            let mut saved = plain.clone();
+            saved.set_components(Compound::from([(limit.into(), Tag::Int(max))])).unwrap();
+            check(&saved, true);
+            for (key, value) in [
+                (limit, Tag::Int(16)),
+                ("minecraft:custom_name", Tag::String("Keepsake".into())),
+                ("minecraft:custom_data", crate::items::paper_item_data("BATTERY")),
+            ] {
+                saved.set_components(Compound::from([(key.into(), value)])).unwrap();
+                check(&saved, false);
+            }
+        }
+    }
 
     #[test]
     fn old_paper_fuels_burn_once_for_their_registered_duration_and_return_only_liquid_buckets() {

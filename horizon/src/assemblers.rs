@@ -6,6 +6,7 @@ use mod_api::{
 };
 
 use crate::{
+    advanced_processing::matches_input,
     enchantment_machines::WITHER_PROOF_OBSIDIAN,
     hologram_projector::colored_lore,
     items::{ADVANCED_CIRCUIT_BOARD, ELECTRIC_MOTOR, Kind, REINFORCED_ALLOY_INGOT, item},
@@ -476,7 +477,7 @@ fn consume_resources(
             let place = super::place(level, pos, index);
             let Some(stack) = place
                 .stack(host)
-                .filter(|stack| required.kind.matches(host, stack))
+                .filter(|stack| matches_input(host, required.kind, stack))
             else {
                 continue;
             };
@@ -592,6 +593,56 @@ mod tests {
                     .unwrap();
                 assert_eq!(after.slots, slots);
             }
+        }
+    }
+
+    #[test]
+    fn assemblers_preserve_edits_and_consume_restored_plain_materials() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items(
+                ASSEMBLERS
+                    .iter()
+                    .flat_map(|spec| [spec.head.kind, spec.body.kind])
+                    .map(|kind| Identifier::parse(kind.material()).unwrap()),
+            )
+            .unwrap();
+        let pos = [2, 62, 5];
+        let level = host.level.level();
+        let limit = "minecraft:max_stack_size";
+        for spec in ASSEMBLERS {
+            for required in [spec.head, spec.body] {
+                host.registries
+                    .item_component(required.kind.material(), limit, Tag::Int(64));
+            }
+            let stack = |kind: Kind, count, max| {
+                let mut stack = kind.stack(&host, count).unwrap();
+                stack
+                    .set_components(Compound::from([(limit.into(), Tag::Int(max))]))
+                    .unwrap();
+                Some(stack)
+            };
+            let reserved = stack(spec.head.kind, spec.head.count, 16);
+            let head = stack(spec.head.kind, spec.head.count, 64);
+            let body = stack(spec.body.kind, spec.body.count + 1, 64);
+            let remainder = stack(spec.body.kind, 1, 64);
+            host.level
+                .block_entity(pos)
+                .with_items(4)
+                .items
+                .as_mut()
+                .unwrap()
+                .slots = vec![reserved.clone(), head, body, None];
+            host.transaction(|host, tx| consume_resources(host, tx, level, pos, spec).ok_or(()))
+                .unwrap();
+            let after = host
+                .level
+                .block_entity_at(pos)
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap();
+            assert_eq!(after.slots, [reserved, None, remainder, None]);
         }
     }
 

@@ -116,6 +116,14 @@ pub(crate) fn blocked(host: &dyn ServerHost, owner: u128) -> bool {
     strict() && active_generation(host, owner).is_err()
 }
 
+pub(crate) fn inventory_access(host: &dyn ServerHost, owner: u128) -> mod_api::Flow {
+    if blocked(host, owner) {
+        mod_api::Flow::Cancel
+    } else {
+        mod_api::Flow::Continue
+    }
+}
+
 pub(crate) fn acting_blocked(host: &dyn ServerHost) -> bool {
     strict()
         && host
@@ -165,6 +173,101 @@ mod tests {
         RightClickItemEvent, RunModCommandEvent, Text, TriState, prelude::PlayersHost,
         testing::FakeHost,
     };
+
+    #[test]
+    fn strict_sync_checks_the_live_profile_before_vanilla_inventory_changes() {
+        if !isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = crate::Slimefun::default();
+        let mut host = FakeHost::new();
+        let owner = 27;
+        host.join(owner, 1);
+        host.join(28, 2);
+        let player = host.player(owner).unwrap();
+        let section = (*pm_profile::SECTION).clone();
+        let key = (owner, section.clone());
+        let data = pm_profile::Profile::default().encode(owner).unwrap();
+        let check = |host: &mut FakeHost, player, expected| {
+            assert_eq!(
+                plugin.container_opened(
+                    host,
+                    &mut mod_api::ContainerOpenedEvent {
+                        player,
+                        name: "Builder",
+                        kind: "minecraft:generic_9x3",
+                        pos: Some([0, 64, 0]),
+                        cancelled: false,
+                    },
+                ),
+                expected,
+                "open a chest"
+            );
+            for (window, slot, button, mode) in [
+                (0, 9, 0, 0),
+                (1, 0, 0, 1),
+                (1, 0, 40, 2),
+                (0, 36, 1, 4),
+                (1, 0, 0, 6),
+            ] {
+                assert_eq!(
+                    plugin.container_click(
+                        host,
+                        &mut mod_api::ContainerClickEvent {
+                            player,
+                            window,
+                            slot,
+                            button,
+                            mode,
+                            carried: None,
+                            clicked: None,
+                            cancelled: false,
+                        },
+                    ),
+                    expected,
+                    "window {window}, mode {mode}"
+                );
+            }
+            for slot in [36, -1] {
+                assert_eq!(
+                    plugin.creative_slot(
+                        host,
+                        &mut mod_api::CreativeSlotEvent {
+                            player,
+                            name: "Builder",
+                            slot,
+                            item: "minecraft:stick",
+                            count: 1,
+                            cancelled: false,
+                        },
+                    ),
+                    expected,
+                    "creative slot {slot}"
+                );
+            }
+        };
+
+        check(&mut host, owner, Flow::Continue);
+        let config = toml::Value::Table("enabled = true".parse::<toml::Table>().unwrap());
+        configure(Some(&config));
+        check(&mut host, owner, Flow::Cancel);
+        host.expected_transfer_profiles.insert(key.clone(), 1);
+        host.transfer_profiles.insert(key.clone(), (5, data));
+        check(&mut host, owner, Flow::Cancel);
+        ready(player, 5);
+        check(&mut host, owner, Flow::Continue);
+        check(&mut host, 28, Flow::Cancel);
+        host.transfer_profiles.get_mut(&key).unwrap().0 = 6;
+        check(&mut host, owner, Flow::Cancel);
+        ready(player, 6);
+        check(&mut host, owner, Flow::Continue);
+        forget(owner);
+        check(&mut host, owner, Flow::Cancel);
+        configure(None);
+        check(&mut host, owner, Flow::Continue);
+    }
 
     #[test]
     fn strict_mode_blocks_direct_dispatch_and_clicks_before_the_load_callback() {

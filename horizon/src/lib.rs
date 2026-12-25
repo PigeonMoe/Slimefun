@@ -1173,7 +1173,8 @@ impl Hooks for Slimefun {
             [event.source, event.destination]
                 .into_iter()
                 .any(|pos| ancient_altar::is_pedestal(host, level, pos))
-                || factory::blocks_hopper_input(host, level, event.source, event.destination)
+                || (!network_runtime::cargo_item_move(level, event.source, event.destination, event.item)
+                    && factory::blocks_hopper_input(host, level, event.source, event.destination))
         }) {
             Flow::Cancel
         } else {
@@ -1186,13 +1187,13 @@ impl Hooks for Slimefun {
         host: &dyn mod_api::Host,
         event: &mut mod_api::InventoryStackMoveEvent<'_>,
     ) -> Flow {
-        if guide::blocks_vanilla_station(event.stack)
-            && host.level(event.dimension).is_some_and(|level| {
-                level
+        if host.level(event.dimension).is_some_and(|level| {
+            !network_runtime::cargo_stack_move(level, event.source, event.destination, event.stack)
+                && guide::blocks_vanilla_station(event.stack)
+                && level
                     .block(host, event.destination)
                     .is_some_and(|block| block.id(host) == "minecraft:brewing_stand")
-            })
-        {
+        }) {
             Flow::Cancel
         } else {
             Flow::Continue
@@ -2543,6 +2544,35 @@ impl Hooks for Slimefun {
         }
     }
 
+    // Paper's SyncInteractionGuard runs before opening a menu or moving
+    // items. The inventory screen (window 0) never sends an open event.
+    #[listener(priority = -100)]
+    fn container_opened(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::ContainerOpenedEvent<'_>,
+    ) -> Flow {
+        player_sync::inventory_access(host, event.player)
+    }
+
+    #[listener(priority = -100)]
+    fn container_click(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::ContainerClickEvent<'_>,
+    ) -> Flow {
+        player_sync::inventory_access(host, event.player)
+    }
+
+    #[listener(priority = -100)]
+    fn creative_slot(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut mod_api::CreativeSlotEvent<'_>,
+    ) -> Flow {
+        player_sync::inventory_access(host, event.player)
+    }
+
     fn player_container_open(
         &self,
         host: &mut dyn ServerHost,
@@ -3457,6 +3487,7 @@ mod tests {
             "minecraft:chest", "minecraft:piston", "minecraft:diamond_block",
             "minecraft:player_head", "minecraft:player_wall_head",
             "minecraft:hopper", "minecraft:furnace", "minecraft:smoker", "minecraft:dropper",
+            "minecraft:brewing_stand",
             "minecraft:cauldron", "minecraft:water_cauldron", "minecraft:lava_cauldron",
             "minecraft:enchanting_table", "minecraft:quartz_slab",
         ];
@@ -4171,6 +4202,49 @@ mod tests {
             host.mode = Some(mode);
             assert_eq!(host.block_click(&plugin, hand, TriState::Default, TriState::False, false, Some(&held)).0.0, Flow::Continue);
             assert_eq!(host.handler_messages.len(), 2);
+        }
+    }
+
+    #[test]
+    fn cargo_and_hoppers_use_separate_rules_at_the_same_inventory_endpoints() {
+        use click_fixture::POS;
+        const SOURCE: [i32; 3] = [0, 65, 0];
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let slimefun = Slimefun::default();
+        let mut host = click_world();
+        host.game.level.block_entity(POS);
+        let flask = factory::experience_collector::FLASK_OF_KNOWLEDGE.stack(&host, 1).unwrap();
+        let item = flask.item().id(&host);
+        let transfer = |host: &click_fixture::Fixture| {
+            let first = slimefun.inventory_move_item(host, &mut mod_api::InventoryMoveItemEvent {
+                source: SOURCE, destination: POS, item: &item, cancelled: false,
+            });
+            if first == Flow::Cancel {
+                return first;
+            }
+            slimefun.inventory_stack_move(host, &mut mod_api::InventoryStackMoveEvent {
+                dimension: "minecraft:overworld", source: SOURCE, destination: POS,
+                stack: &flask, cancelled: false,
+            })
+        };
+        for machine in [false, true] {
+            if machine {
+                host.blocks = &[(SOURCE, "minecraft:hopper"), (POS, "minecraft:furnace")];
+                host.saved_network = Some(mod_api::Compound::from([
+                    ("id".into(), mod_api::Tag::String("ELECTRIC_FURNACE".into())),
+                ]));
+            } else {
+                host.blocks = &[(SOURCE, "minecraft:hopper"), (POS, "minecraft:brewing_stand")];
+            }
+            assert_eq!(transfer(&host), Flow::Cancel);
+            network_runtime::with_cargo_check(
+                host.game.level.level(), SOURCE, POS, item.clone(), &flask, || {
+                    assert_eq!(transfer(&host), Flow::Continue);
+                    assert_eq!(transfer(&host), Flow::Cancel);
+                },
+            );
+            assert_eq!(transfer(&host), Flow::Cancel);
         }
     }
 
