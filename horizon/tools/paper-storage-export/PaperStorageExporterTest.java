@@ -113,7 +113,7 @@ public final class PaperStorageExporterTest {
                     throw new AssertionError("An invalid snapshot left partial staging output.");
                 }
             }
-            verifyLegacyNormalization();
+            verifyLegacyNormalization(root);
         } finally {
             try (var paths = Files.walk(root)) {
                 for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
@@ -123,7 +123,7 @@ public final class PaperStorageExporterTest {
         }
     }
 
-    private static void verifyLegacyNormalization() throws Exception {
+    private static void verifyLegacyNormalization(Path root) throws Exception {
         String alias = "org.bukkit.inventory.ItemStack";
         ConfigurationSerialization.registerClass(LegacyStack.class, alias);
         try {
@@ -161,9 +161,53 @@ public final class PaperStorageExporterTest {
                     || !exportedProfile.equals(PaperStorageExporter.normalizePlayer(exportedProfile))) {
                 throw new AssertionError("The backpack slot and sibling profile data changed.");
             }
+
+            String numeric = profile.replace("'3'", "3").replace("'17'", "17");
+            Map<?, ?> converted = new Yaml().load(PaperStorageExporter.normalizePlayer(numeric));
+            Map<?, ?> machine = new Yaml().load(PaperStorageExporter.normalize(legacy.replace("'19'", "19"), false));
+            Map<?, ?> bag = (Map<?, ?>) ((Map<?, ?>) converted.get("backpacks")).get(3);
+            if (!((Map<?, ?>) bag.get("contents")).containsKey(17)
+                    || !Map.of("6", true).equals(converted.get("researches"))
+                    || !machine.containsKey(19)) {
+                throw new AssertionError("Canonical decimal keys changed during legacy conversion.");
+            }
+            String notes = "other-plugin: {contents: {foo: bar}, size: unknown}\n";
+            if (!notes.equals(PaperStorageExporter.normalizePlayer(notes))) {
+                throw new AssertionError("An unrelated player section changed.");
+            }
+
+            // These keys would parse as 19, 3 and 17 before re-serializing the old stack.
+            Path source = Files.createDirectory(root.resolve("ambiguous-source"));
+            Path menu = Files.createDirectory(source.resolve("stored-inventories")).resolve("world;1;2;3.sfi");
+            Path shared = Files.createDirectory(source.resolve("universal-inventories")).resolve("SHARED.sfi");
+            Path player = Files.createDirectory(source.resolve("Players")).resolve("341da016f6464030af466e652265fa34.yml");
+            Path rejected = root.resolve("ambiguous-output");
+            rejectNumber(source, rejected, menu, legacy.replace("'19'", "023"));
+            rejectNumber(source, rejected, shared, legacy.replace("'19'", "0x13"));
+            rejectNumber(source, rejected, player, profile.replace("'3'", "03"));
+            rejectNumber(source, rejected, player, profile.replace("'17'", "021"));
+            rejectNumber(source, rejected, player, profile.replace("'17'", "+17"));
+            rejectNumber(source, rejected, player, profile.replace("'17'", "'021'"));
+            rejectNumber(source, rejected, menu, legacy + "19: null\n");
+            rejectNumber(source, rejected, menu, legacy + "<<: {024: null}\n");
+            rejectNumber(source, rejected, player, profile.replace("contents:", "contents:\n      <<: {011: null}"));
         } finally {
             ConfigurationSerialization.registerClass(ItemStack.class, alias);
         }
+    }
+
+    private static void rejectNumber(Path source, Path output, Path file, String text) throws IOException {
+        Files.writeString(file, text);
+        assertRefused(source, output);
+        if (Files.exists(output) || !text.equals(Files.readString(file))) {
+            throw new AssertionError("An ambiguous number changed the source or published output.");
+        }
+        try (var children = Files.list(output.getParent())) {
+            if (children.anyMatch(path -> path.getFileName().toString().startsWith(".paper-storage-export-"))) {
+                throw new AssertionError("An ambiguous number left partial staging output.");
+            }
+        }
+        Files.delete(file);
     }
 
     // Fixture for Bukkit's old-item deserializer. The real server delegate is

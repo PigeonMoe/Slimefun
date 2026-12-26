@@ -224,6 +224,7 @@ pub(crate) fn next(
         }
         .to_stack(1)?;
         return Some(Plan {
+            registered: None,
             // AutoAnvil's MachineRecipe lists tape first regardless of the menu layout.
             consumed: vec![(1 - slot, tape.clone(), 1), (slot, item.clone(), 1)],
             outputs: vec![repaired],

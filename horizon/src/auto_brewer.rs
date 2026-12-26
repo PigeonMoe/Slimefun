@@ -155,6 +155,7 @@ pub(crate) fn next(host: &dyn Host, inputs: &[Option<ItemStack>]) -> Option<Plan
         )]))
         .ok()?;
     Some(Plan {
+        registered: None,
         consumed: vec![(0, first.clone(), 1), (1, second.clone(), 1)],
         outputs: vec![output],
         work_ticks: 60,

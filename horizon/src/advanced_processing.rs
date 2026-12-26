@@ -432,12 +432,15 @@ pub(crate) fn can_melt_leaves(host: &dyn Host, item: &ItemStack) -> bool {
 
 pub(crate) struct Plan {
     pub consumed: Vec<(usize, ItemStack, u32)>,
+    // AContainer reports the registered recipe, even when a renamed stack
+    // matched it by Slimefun ID. Dynamic recipes supply their own inputs.
+    pub registered: Option<Vec<ItemStack>>,
     pub outputs: Vec<ItemStack>,
     pub work_ticks: u32,
 }
 
 // AContainer checks isItemSimilar before consuming the actual input. Keep
-// that stack intact for the operation, including any restored component patch.
+// that stack intact for the debit, including any restored component patch.
 pub(crate) fn matches_input(host: &dyn ServerHost, kind: Kind, input: &ItemStack) -> bool {
     match kind {
         Kind::Vanilla(id) => {
@@ -474,6 +477,12 @@ pub(crate) fn plan(
     }
     Some(Plan {
         consumed,
+        registered: Some(
+            ingredients
+                .iter()
+                .map(|ingredient| ingredient.kind.stack(host, ingredient.count))
+                .collect::<Option<_>>()?,
+        ),
         outputs: outputs
             .iter()
             .map(|output| output.kind.stack(host, output.count))
@@ -508,6 +517,10 @@ fn crucible(host: &dyn ServerHost, inputs: &[Option<ItemStack>], speed: u32) -> 
                     (bucket_slot, bucket.clone(), 1),
                     (leaf_slot, leaves.clone(), 16),
                 ],
+                registered: Some(vec![
+                    EMPTY_BUCKET.stack(host, 1)?,
+                    ItemStack::new(leaves.item(), 16)?,
+                ]),
                 outputs: vec![WATER_BUCKET.stack(host, 1)?],
                 work_ticks: 20 / speed,
             })

@@ -2075,14 +2075,16 @@ struct RecipeRun {
     // Keep recipe order for CraftingOperation.getIngredients(). The virtual
     // slot indices of the six-input smeltery do not even follow menu order.
     inputs: Vec<(usize, ItemStack, u32)>,
+    registered: Option<Vec<ItemStack>>,
     outputs: Vec<ItemStack>,
     work_override: Option<u32>,
 }
 
 impl RecipeRun {
-    fn single(index: usize, input: ItemStack, amount: u32, output: ItemStack) -> Self {
+    fn single(index: usize, input: ItemStack, ingredient: ItemStack, output: ItemStack) -> Self {
         Self {
-            inputs: vec![(index, input, amount)],
+            inputs: vec![(index, input, ingredient.count())],
+            registered: Some(vec![ingredient]),
             outputs: vec![output],
             work_override: None,
         }
@@ -2093,6 +2095,9 @@ impl RecipeRun {
     }
 
     fn ingredients(&self, host: &dyn Host) -> Option<Tag> {
+        if let Some(registered) = &self.registered {
+            return encode_pending(host, registered);
+        }
         let ingredients = self
             .inputs
             .iter()
@@ -2160,7 +2165,12 @@ impl FurnaceRecipes {
                         && input.item() == key
                         && crate::auto_crafter::plain_ingredient(host, input)
                     {
-                        return Some(RecipeRun::single(index, input.clone(), 1, output.clone()));
+                        return Some(RecipeRun::single(
+                            index,
+                            input.clone(),
+                            ItemStack::of(key),
+                            output.clone(),
+                        ));
                     }
                 }
             }
@@ -2263,7 +2273,7 @@ fn single_recipe(
         Some(RecipeRun::single(
             index,
             input.clone(),
-            recipe.input.count,
+            recipe.input.kind.stack(host, recipe.input.count)?,
             recipe.output.kind.stack(host, recipe.output.count)?,
         ))
     });
@@ -2295,6 +2305,7 @@ fn heated_recipe(
         )?;
         Some(RecipeRun {
             inputs: plan.consumed,
+            registered: plan.registered,
             outputs: plan.outputs,
             work_override: Some(plan.work_ticks),
         })
@@ -2331,9 +2342,12 @@ fn processing_recipe(
                     .roll_stack(host, &settings.pan_weights, &mut roll)
                     .ok()??;
                 let seconds = if pan.item == GOLD_PAN { 3 } else { 4 };
-                fits(host, data, &output).then(|| {
-                    RecipeRun::single(slot, input.clone(), 1, output)
-                        .with_work_ticks((seconds / spec.speed) * 2)
+                // ElectricGoldPan builds the recipe from the live input.
+                fits(host, data, &output).then(|| RecipeRun {
+                    inputs: vec![(slot, input.clone(), 1)],
+                    registered: None,
+                    outputs: vec![output],
+                    work_override: Some((seconds / spec.speed) * 2),
                 })
             })
         }
@@ -2342,28 +2356,32 @@ fn processing_recipe(
                 let Some(input) = input.as_ref() else {
                     continue;
                 };
-                let kind = if advanced_processing::matches_input(host, SIFTED_ORE, input) {
-                    if !settings.legacy_dust_washer && !free_output(data) {
-                        return None;
-                    }
-                    *WASHER_DUSTS.get(roll(WASHER_DUSTS.len() as u32)? as usize)?
-                } else if advanced_processing::matches_input(host, PULVERIZED_ORE, input) {
-                    PURE_ORE_CLUSTER
-                } else if advanced_processing::matches_input(
-                    host,
-                    Kind::Vanilla("minecraft:sand"),
-                    input,
-                ) {
-                    SALT
-                } else {
-                    continue;
-                };
+                let (ingredient, kind) =
+                    if advanced_processing::matches_input(host, SIFTED_ORE, input) {
+                        if !settings.legacy_dust_washer && !free_output(data) {
+                            return None;
+                        }
+                        (
+                            SIFTED_ORE,
+                            *WASHER_DUSTS.get(roll(WASHER_DUSTS.len() as u32)? as usize)?,
+                        )
+                    } else if advanced_processing::matches_input(host, PULVERIZED_ORE, input) {
+                        (PULVERIZED_ORE, PURE_ORE_CLUSTER)
+                    } else if advanced_processing::matches_input(
+                        host,
+                        Kind::Vanilla("minecraft:sand"),
+                        input,
+                    ) {
+                        (Kind::Vanilla("minecraft:sand"), SALT)
+                    } else {
+                        continue;
+                    };
                 let Some(output) = kind.stack(host, 1) else {
                     continue;
                 };
                 if fits(host, data, &output) {
                     return Some(
-                        RecipeRun::single(slot, input.clone(), 1, output)
+                        RecipeRun::single(slot, input.clone(), ingredient.stack(host, 1)?, output)
                             .with_work_ticks((4 / spec.speed) * 2),
                     );
                 }
@@ -2394,6 +2412,7 @@ fn advanced_run(
     }
     Some(RecipeRun {
         inputs,
+        registered: plan.registered,
         outputs: plan.outputs,
         work_override: Some(plan.work_ticks),
     })
@@ -2803,7 +2822,12 @@ fn find_produce(
                 && fits(host, data, &output)
                 && has_animal(recipe)
             {
-                return Some(RecipeRun::single(index, input, 1, output));
+                return Some(RecipeRun::single(
+                    index,
+                    input,
+                    recipe.input.stack(host, 1)?,
+                    output,
+                ));
             }
         }
     }
@@ -5252,6 +5276,88 @@ mod tests {
     }
 
     #[test]
+    fn fixed_machine_recipes_report_registered_items_but_debit_the_renamed_stack() {
+        use mod_api::__private::{ModPhase, PhaseOwner};
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        for (id, kind, required, product) in [
+            (
+                "ELECTRIC_PRESS",
+                crate::items::STEEL_INGOT,
+                8,
+                crate::items::STEEL_PLATE,
+            ),
+            ("ELECTRIC_DUST_WASHER", PULVERIZED_ORE, 1, PURE_ORE_CLUSTER),
+        ] {
+            let mut host = recipe_host([
+                "minecraft:iron_ingot",
+                "minecraft:paper",
+                "minecraft:gunpowder",
+            ]);
+            let machine = ElectricMachine::for_item(id).unwrap();
+            let level = host.level.level();
+            let pos = [2, 65, 3];
+            let mut actual = kind.stack(&host, required + 2).unwrap();
+            actual
+                .apply_components(&Compound::from([
+                    (
+                        "minecraft:custom_name".into(),
+                        Tag::String("Warehouse batch".into()),
+                    ),
+                    ("minecraft:custom_model_data".into(), Tag::Int(77)),
+                ]))
+                .unwrap();
+            let mut data = Compound::new();
+            assert!(write_stack(
+                &host,
+                &mut data,
+                INPUT[1],
+                Some(actual.clone())
+            ));
+            let storage = machine.storage(level, pos);
+            assert!(save(&mut host, storage, data));
+            host.level
+                .block_entity(pos)
+                .with_items(4)
+                .items
+                .as_mut()
+                .unwrap()
+                .slots[INPUT[1]] = Some(actual.clone());
+
+            let step = |host: &mut FakeHost| {
+                tick(
+                    host,
+                    level,
+                    Settings::default(),
+                    &Rolls::default(),
+                    pos,
+                    id,
+                    machine.cost,
+                    &FurnaceRecipes::default(),
+                )
+                .unwrap()
+            };
+            assert!(step(&mut host).completed.is_none());
+            actual.set_count(2).unwrap();
+            let slot = &host.level.block_entity(pos).items.as_ref().unwrap().slots[INPUT[1]];
+            assert_eq!(slot.as_ref(), Some(&actual), "{id}");
+            let snapshot = data_at(&mut host, storage).unwrap();
+            let left = remaining(&snapshot).unwrap();
+            for _ in 0..left {
+                assert!(step(&mut host).completed.is_none());
+            }
+            let completion = step(&mut host).completed.unwrap();
+            assert_eq!(completion.results, [product.stack(&host, 1).unwrap()]);
+            assert_eq!(
+                completion.ingredients,
+                [kind.stack(&host, required).unwrap()],
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
     fn electric_press_preserves_registration_priority_quantities_and_speed() {
         let host = recipe_host([
             "minecraft:flint",
@@ -5769,7 +5875,15 @@ mod tests {
             .into_iter()
             .zip(reinforced.inputs.iter().rev())
         {
-            let input = ingredient.kind.stack(&host, 3).unwrap();
+            let mut input = ingredient.kind.stack(&host, 3).unwrap();
+            if matches!(ingredient.kind, Kind::Slimefun(_)) {
+                input
+                    .apply_components(&Compound::from([(
+                        "minecraft:custom_name".into(),
+                        Tag::String("Stored alloy batch".into()),
+                    )]))
+                    .unwrap();
+            }
             assert!(write_stack(&host, &mut data, index, Some(input)));
         }
         let recipe = find_recipe(
@@ -5806,8 +5920,7 @@ mod tests {
         let finished = removed_completion(&host, machine, &operation).unwrap();
         assert_eq!(finished.ingredients.len(), 6);
         for (actual, required) in finished.ingredients.iter().zip(reinforced.inputs) {
-            assert!(required.kind.matches(&host, actual));
-            assert_eq!(actual.count(), required.count);
+            assert_eq!(actual, &required.kind.stack(&host, required.count).unwrap());
         }
         assert_eq!(finished.results, recipe.outputs);
 

@@ -3,6 +3,7 @@ package moe.pigeon.horizon.migration;
 
 import io.github.thebusybiscuit.slimefun4.core.services.sync.PaperSyncedProfiles;
 import java.io.IOException;
+import java.io.StringReader;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -12,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import org.bukkit.World;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
@@ -21,10 +23,16 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
 import org.yaml.snakeyaml.constructor.SafeConstructor;
+import org.yaml.snakeyaml.nodes.MappingNode;
+import org.yaml.snakeyaml.nodes.Node;
+import org.yaml.snakeyaml.nodes.ScalarNode;
+import org.yaml.snakeyaml.nodes.Tag;
 
 public final class PaperStorageExporter extends JavaPlugin {
     private static final String ITEM_CLASS = "org.bukkit.inventory.ItemStack";
     private static final String WORLD_ENVIRONMENTS = "world-environments.yml";
+    private static final Pattern BACKPACK_ID = Pattern.compile("0|[1-9][0-9]{0,9}");
+    private static final Pattern SLOT = Pattern.compile("0|[1-9]|[1-4][0-9]|5[0-3]");
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
@@ -159,7 +167,7 @@ public final class PaperStorageExporter extends JavaPlugin {
     }
 
     static String normalize(String input, boolean requirePreset) throws Exception {
-        Map<?, ?> document = readDocument(input);
+        Map<?, ?> document = readDocument(input, Section.MENU);
         // Paper positional menus can get their preset from the registered block.
         // Preserve an absent key so Horizon can perform the same identity check.
         if ((requirePreset || document.containsKey("preset"))
@@ -171,7 +179,7 @@ public final class PaperStorageExporter extends JavaPlugin {
     }
 
     static String normalizePlayer(String input) throws Exception {
-        Map<?, ?> document = readDocument(input);
+        Map<?, ?> document = readDocument(input, Section.PLAYER);
         Object raw = document.get("backpacks");
         if (raw == null) {
             return input;
@@ -185,7 +193,7 @@ public final class PaperStorageExporter extends JavaPlugin {
         for (var entry : backpacks.entrySet()) {
             String id = String.valueOf(entry.getKey());
             // Both PlayerProfile and SFP1 use a non-negative Java int.
-            if (!id.matches("0|[1-9][0-9]{0,9}") || Long.parseLong(id) > Integer.MAX_VALUE || !seen.add(id)
+            if (!BACKPACK_ID.matcher(id).matches() || Long.parseLong(id) > Integer.MAX_VALUE || !seen.add(id)
                     || !(entry.getValue() instanceof Map<?, ?> data)
                     || !(data.get("size") instanceof Integer size)
                     || size < 9 || size > 54 || size % 9 != 0) {
@@ -214,12 +222,67 @@ public final class PaperStorageExporter extends JavaPlugin {
         return new Yaml().dump(profile);
     }
 
-    private static Map<?, ?> readDocument(String input) throws IOException {
+    private enum Section { MENU, PLAYER, BACKPACKS, BACKPACK, CONTENTS }
+
+    // A legacy item causes the whole file to be reserialized. Check the original
+    // keys before YAML 1.1 can rewrite e.g. slot 023 as 19 in the exported copy.
+    private static void checkSourceKeys(Node node, Section section) throws IOException {
+        if (!(node instanceof MappingNode mapping)) {
+            return; // The decoded document is still checked for types and bounds.
+        }
+        for (var pair : mapping.getValue()) {
+            // A YAML merge can inject numbered fields after this check.
+            if (!(pair.getKeyNode() instanceof ScalarNode key) || Tag.MERGE.equals(key.getTag())) {
+                throw new IOException("Expected a direct storage key in " + section);
+            }
+            String name = key.getValue();
+            switch (section) {
+                case PLAYER -> {
+                    if (name.equals("backpacks")) {
+                        checkSourceKeys(pair.getValueNode(), Section.BACKPACKS);
+                    }
+                }
+                case BACKPACKS -> {
+                    if (!BACKPACK_ID.matcher(name).matches()) {
+                        throw new IOException("Invalid backpack ID " + name);
+                    }
+                    checkSourceKeys(pair.getValueNode(), Section.BACKPACK);
+                }
+                case BACKPACK -> {
+                    if (name.equals("contents")) {
+                        checkSourceKeys(pair.getValueNode(), Section.CONTENTS);
+                    }
+                }
+                case MENU, CONTENTS -> {
+                    if (!(section == Section.MENU && name.equals("preset")) && !SLOT.matcher(name).matches()) {
+                        throw new IOException("Invalid Paper item slot " + name);
+                    }
+                }
+            }
+        }
+    }
+
+    private static final class StorageConstructor extends SafeConstructor {
+        StorageConstructor(LoaderOptions options) {
+            super(options);
+        }
+
+        Object read(String input, Section section) throws IOException {
+            Node root = new Yaml(this).compose(new StringReader(input));
+            if (root == null) {
+                return null;
+            }
+            checkSourceKeys(root, section);
+            return constructDocument(root);
+        }
+    }
+
+    private static Map<?, ?> readDocument(String input, Section section) throws IOException {
         LoaderOptions options = new LoaderOptions();
         options.setAllowDuplicateKeys(false);
         options.setCodePointLimit(64 << 20);
         options.setNestingDepthLimit(100);
-        Object parsed = new Yaml(new SafeConstructor(options)).load(input);
+        Object parsed = new StorageConstructor(options).read(input, section);
         if (parsed == null) {
             return Map.of();
         }
@@ -239,7 +302,7 @@ public final class PaperStorageExporter extends JavaPlugin {
             if (isMenu && key.equals("preset")) {
                 continue;
             }
-            if (!key.matches("0|[1-9]|[1-4][0-9]|5[0-3]")
+            if (!SLOT.matcher(key).matches()
                     || Integer.parseInt(key) >= size || !seen.add(key)) {
                 throw new IOException("Invalid or repeated Paper item slot " + key);
             }

@@ -562,6 +562,7 @@ pub(crate) fn dry_plant(host: &dyn Host, inputs: &[Option<ItemStack>]) -> Option
         {
             return Some(Plan {
                 consumed: vec![(slot, input.clone(), 1)],
+                registered: Some(vec![ItemStack::of(input.item())]),
                 outputs: vec![Kind::Vanilla("minecraft:stick").stack(host, output)?],
                 work_ticks: 12,
             });

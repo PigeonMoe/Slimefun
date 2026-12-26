@@ -202,6 +202,7 @@ pub(crate) fn next(host: &dyn Host, inputs: &[Option<ItemStack>], rules: Rules) 
         )]))
         .ok()?;
     Some(Plan {
+        registered: None,
         // BookBinder combines item then target but publishes target then item.
         consumed: vec![(1, second.clone(), 1), (0, first.clone(), 1)],
         outputs: vec![output],

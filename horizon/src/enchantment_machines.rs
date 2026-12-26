@@ -581,6 +581,7 @@ fn plan(
     let work_ticks = (seconds.checked_mul(transfers)? / machine.speed).checked_mul(2)?;
     i32::try_from(work_ticks).ok()?;
     Some(Ok(Plan {
+        registered: None,
         consumed: recipe_order(machine.family, target_slot, 1 - target_slot)
             .into_iter()
             .map(|slot| (slot, slots[slot].clone(), 1))

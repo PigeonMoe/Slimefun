@@ -741,7 +741,17 @@ fn output_matches(host: &dyn ServerHost, incoming: &ItemStack, held: &ItemStack)
     if incoming.is_stackable_with(held) {
         return true;
     }
-    if incoming.item() != held.item() || incoming.damage_component() != held.damage_component() {
+    if incoming.item() != held.item() {
+        return false;
+    }
+    // Restored slots can spell out vanilla defaults that a fresh drop omits.
+    // Only treat the two patches as plain if both match the item prototype.
+    if crate::auto_crafter::plain_ingredient(host, incoming)
+        && crate::auto_crafter::plain_ingredient(host, held)
+    {
+        return true;
+    }
+    if incoming.damage_component() != held.damage_component() {
         return false;
     }
     let (Some(a), Some(b)) = (incoming.components(), held.components()) else {
@@ -2492,6 +2502,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn liquid_android_returns_a_bucket_to_the_only_compatible_restored_stack() {
+        let mut host = FakeHost::new();
+        let bucket = Kind::Vanilla("minecraft:bucket");
+        let lava = Kind::Vanilla("minecraft:lava_bucket");
+        host.registries
+            .resolve_items([bucket, lava].map(|kind| Identifier::parse(kind.material()).unwrap()))
+            .unwrap();
+        let limit = "minecraft:max_stack_size";
+        host.registries
+            .item_component(bucket.material(), limit, Tag::Int(16));
+        let saved = |count, key: &str, value| {
+            let mut stack = bucket.stack(&host, count).unwrap();
+            stack
+                .set_components(Compound::from([(key.into(), value)]))
+                .unwrap();
+            stack
+        };
+        let mut items = BTreeMap::from([
+            (20, saved(10, limit, Tag::Int(12))),
+            (
+                21,
+                saved(15, "minecraft:custom_name", Tag::String("Mine".into())),
+            ),
+            (
+                22,
+                saved(
+                    15,
+                    "minecraft:custom_data",
+                    crate::items::paper_item_data("ADDON_BUCKET"),
+                ),
+            ),
+            (29, saved(16, limit, Tag::Int(16))),
+            (30, lava.stack(&host, 1).unwrap()),
+            (31, saved(15, limit, Tag::Int(16))),
+            (43, lava.stack(&host, 1).unwrap()),
+        ]);
+        let mut state = Machine::new(1, Facing::South);
+        state.slots = paper_slots(&host, items.clone()).unwrap();
+        let mut reloaded = Machine::decode(&state.encode().unwrap()).unwrap();
+        refill(&host, Tier::Liquid, &mut reloaded).unwrap();
+        assert_eq!(reloaded.fuel, 200.0);
+        items.remove(&43);
+        items.insert(31, saved(16, limit, Tag::Int(16)));
+        assert_eq!(reloaded.slots, paper_slots(&host, items).unwrap());
+    }
+
+    #[test]
+    fn android_harvest_fills_the_restored_stack_before_using_an_empty_slot() {
+        let mut host = FakeHost::new();
+        let stone = Kind::Vanilla("minecraft:cobblestone");
+        host.registries
+            .resolve_items([Identifier::parse(stone.material()).unwrap()])
+            .unwrap();
+        let mut stored = stone.stack(&host, 63).unwrap();
+        stored
+            .set_components(Compound::from([(
+                "minecraft:max_stack_size".into(),
+                Tag::Int(64),
+            )]))
+            .unwrap();
+        let mut state = Machine::new(1, Facing::South);
+        replace_slot(&host, &mut state, 0, Some(stored.clone())).unwrap();
+        assert_eq!(push(&host, &mut state, stone.stack(&host, 2).unwrap()), 2);
+        stored.grow(1).unwrap();
+        assert_eq!(slot(&host, &state, 0), Some(stored));
+        assert_eq!(slot(&host, &state, 1), stone.stack(&host, 1));
     }
 
     #[test]
