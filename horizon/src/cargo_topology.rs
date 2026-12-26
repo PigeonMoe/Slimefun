@@ -3846,6 +3846,61 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_merge_refilters_the_original_remainder_before_advancing_the_cursor() {
+        let networks = Mutex::new(Networks::default());
+        let (mut host, _, _, [plain, _, _]) = cargo_fixture(&[crate::items::TIN_DUST.material()]);
+        let [(input, [filtered]), _] = overlapping_cargo_routes(&mut host, &networks, false);
+        let level = host.level.level();
+        let sugar = item_key(&host, crate::items::TIN_DUST.material()).unwrap();
+        let first = plain.as_ref().unwrap().inventory;
+        let mut outputs = [plain, filtered];
+        let node = outputs[1].as_mut().unwrap();
+        let second = node.inventory;
+        node.options.blacklist = false;
+        node.options.filters.insert(
+            FILTER_SLOTS[0],
+            warehouse_stack(sugar, "TIN_DUST", 1).to_nbt(&host).unwrap(),
+        );
+        stock_cargo_slot(
+            &mut host,
+            input.inventory,
+            warehouse_stack(sugar, "OLD_DUST", 8),
+        );
+        stock_cargo_slot(&mut host, first, warehouse_stack(sugar, "TIN_DUST", 61));
+
+        // CargoNetworkTask passes the unmerged stack to the next filter. Only
+        // the three units that fit in the first slot acquire its registered ID.
+        let mut attempts = Vec::new();
+        let next = route(&mut host, level, &input, &outputs, 0, |_, _, to, _| {
+            attempts.push(to);
+            true
+        });
+        assert_eq!(next, None);
+        assert_eq!(attempts, [first]);
+        let full = warehouse_stack(sugar, "TIN_DUST", 64);
+        let remainder = warehouse_stack(sugar, "OLD_DUST", 5);
+        assert_eq!(cargo_test_slot(&host, first), Some(&full));
+        assert_eq!(cargo_test_slot(&host, second), None);
+        assert_eq!(cargo_test_slot(&host, input.inventory), Some(&remainder));
+
+        let node = outputs[1].as_mut().unwrap();
+        node.options.blacklist = true;
+        let filter = node.filter.as_ref().unwrap();
+        networks.lock().unwrap().invalidate_cargo_configuration(
+            filter.network.0,
+            node.pos,
+            filter.block,
+        );
+        assert_eq!(
+            route(&mut host, level, &input, &outputs, 0, |_, _, _, _| true),
+            Some(0)
+        );
+        assert_eq!(cargo_test_slot(&host, first), Some(&full));
+        assert_eq!(cargo_test_slot(&host, second), Some(&remainder));
+        assert_eq!(cargo_test_slot(&host, input.inventory), None);
+    }
+
+    #[test]
     fn restored_backpack_filters_keep_papers_registered_tier_shortcut() {
         use crate::backpacks::{MEDIUM_BACKPACK, SMALL_BACKPACK};
 
