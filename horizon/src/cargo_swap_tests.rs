@@ -667,6 +667,81 @@ fn cargo_channel_buttons_wrap_on_hotkeys_drop_clone_and_double_click() {
     }
 }
 
+fn paper_filter_sequence(id: &str, slot: usize) -> [(bool, bool); 3] {
+    use crate::network_runtime::cargo_topology::tests::ships_with_filter;
+
+    let (mut host, networks) = fixture(id, false, 0);
+    let level = host.game.level.level();
+    let mut marker = block_data(&mut host, level, POS).unwrap();
+    let mut cargo = CargoSettings::from_paper(&toml::Table::new(), true).unwrap();
+    let mut shipment = Kind::Vanilla("minecraft:stone").stack(&host, 3).unwrap();
+    let mut filters = BTreeMap::new();
+    if slot == 25 {
+        // A whitelist sample matching the material but not the shipment's lore.
+        cargo =
+            CargoSettings::from_paper(&"filter-type = 'whitelist'".parse().unwrap(), true).unwrap();
+        let lore = |line: &str| {
+            Compound::from([(
+                "minecraft:lore".into(),
+                Tag::List(vec![Tag::String(line.into())]),
+            )])
+        };
+        let mut sample = shipment.clone();
+        sample.set_components(lore("sample")).unwrap();
+        filters.insert(19, sample.to_nbt(&host).unwrap());
+        shipment.set_components(lore("shipment")).unwrap();
+    }
+    cargo.import_filters(filters).unwrap();
+    marker.cargo = Some(cargo);
+    NETWORK_STATE
+        .set(&mut host.game.attachments, Holder::BlockEntity(POS), marker)
+        .unwrap();
+    assert!(activate(&mut host, &networks, false));
+    [0, 1, 2].map(|clicks| {
+        if clicks > 0 {
+            press(&mut host, &networks, WINDOW, slot, 0, 0);
+        }
+        let icon = host.shown[slot].as_ref().unwrap();
+        let name = &icon.components().unwrap().as_nbt()[&"minecraft:custom_name".into()];
+        let label = crate::network_runtime::paper_text(name).unwrap();
+        let initial_label = label.contains(if slot == 15 { "Whitelist" } else { "✔" });
+        let settings = saved(&mut host);
+        let moved = ships_with_filter(
+            &mut host.game,
+            id == "CARGO_NODE_INPUT",
+            settings,
+            &shipment,
+        );
+        (initial_label, moved)
+    })
+}
+
+#[test]
+fn paper_missing_filter_type_first_click_selects_blacklist_and_keeps_shipping() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for id in ["CARGO_NODE_INPUT", "CARGO_NODE_OUTPUT_ADVANCED"] {
+        assert_eq!(
+            paper_filter_sequence(id, 15),
+            [(true, true), (false, true), (true, false)],
+            "{id}: (shows whitelist, ships with empty sample list)"
+        );
+    }
+}
+
+#[test]
+fn paper_missing_filter_lore_first_click_disables_lore_and_keeps_shipping() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for id in ["CARGO_NODE_INPUT", "CARGO_NODE_OUTPUT_ADVANCED"] {
+        assert_eq!(
+            paper_filter_sequence(id, 25),
+            [(true, true), (false, true), (true, false)],
+            "{id}: (shows lore enabled, ships with mismatching lore)"
+        );
+    }
+}
+
 #[test]
 fn cargo_filter_buttons_dispatch_once_and_preserve_live_and_unavailable_samples() {
     mod_api::__private::initialize().unwrap();

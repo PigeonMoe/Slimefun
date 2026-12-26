@@ -516,8 +516,8 @@ impl ItemPart for NetworkPlacement {
         }
         if let Some(cargo) = &mut data.cargo {
             cargo.owner = Some(player.uuid());
-            cargo.blacklist = !node.filters_items();
-            cargo.lore = node.filters_items();
+            cargo.set_blacklist(!node.filters_items());
+            cargo.set_lore(node.filters_items());
         }
         let android = node.component == Component::Android;
         let placed_status = match node.component {

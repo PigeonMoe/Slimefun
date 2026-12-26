@@ -27,6 +27,10 @@ pub(super) struct CargoSettings {
     pub channel: u8,
     pub blacklist: bool,
     pub lore: bool,
+    // AbstractFilterNode displays different defaults from ItemFilter until
+    // each missing Paper field is written by its own button.
+    missing_filter_type: bool,
+    missing_filter_lore: bool,
     pub round_robin: bool,
     pub smart_fill: bool,
     pub imported_paper: bool,
@@ -40,6 +44,8 @@ impl CargoSettings {
             channel,
             blacklist: passes_unfiltered,
             lore: false,
+            missing_filter_type: false,
+            missing_filter_lore: false,
             round_robin: false,
             smart_fill: false,
             imported_paper: false,
@@ -67,6 +73,8 @@ impl CargoSettings {
             !filter || field("filter-type") != Some("whitelist"),
         );
         result.lore = filter && field("filter-lore") == Some("true");
+        result.missing_filter_type = filter && !metadata.contains_key("filter-type");
+        result.missing_filter_lore = filter && !metadata.contains_key("filter-lore");
         result.round_robin = field("round-robin") == Some("true");
         result.smart_fill = field("smart-fill") == Some("true");
         result.owner = match metadata.get("owner") {
@@ -79,6 +87,24 @@ impl CargoSettings {
             ),
         };
         Ok(result)
+    }
+
+    pub(super) fn shows_blacklist(&self) -> bool {
+        self.blacklist && !self.missing_filter_type
+    }
+
+    pub(super) fn shows_lore(&self) -> bool {
+        self.lore || self.missing_filter_lore
+    }
+
+    pub(super) fn set_blacklist(&mut self, enabled: bool) {
+        self.blacklist = enabled;
+        self.missing_filter_type = false;
+    }
+
+    pub(super) fn set_lore(&mut self, enabled: bool) {
+        self.lore = enabled;
+        self.missing_filter_lore = false;
     }
 
     pub(super) fn merge_paper(&mut self, paper: Self) -> Result<bool, &'static str> {
@@ -131,6 +157,14 @@ impl CargoSettings {
             ("paper", self.imported_paper),
         ] {
             data.insert(name.into(), Tag::Byte(i8::from(value)));
+        }
+        // Earlier Horizon saves already store resolved settings. Do not
+        // reinterpret an explicit blacklist or disabled lore on upgrade.
+        if self.missing_filter_type {
+            data.insert("missing_filter_type".into(), Tag::Byte(1));
+        }
+        if self.missing_filter_lore {
+            data.insert("missing_filter_lore".into(), Tag::Byte(1));
         }
         if let Some(owner) = self.owner {
             data.insert(
@@ -185,6 +219,8 @@ impl CargoSettings {
             channel: *channel as u8,
             blacklist: flag("blacklist")?,
             lore: flag("lore")?,
+            missing_filter_type: flag("missing_filter_type")?,
+            missing_filter_lore: flag("missing_filter_lore")?,
             round_robin: flag("round_robin")?,
             smart_fill: flag("smart_fill")?,
             imported_paper: flag("paper")?,
@@ -1855,7 +1891,7 @@ fn insert_direct_slot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::network_runtime::{
         CargoDispatch, Discovery, NETWORK_STATE, Nodes, Order, SavedNetworkNodes, imported,
@@ -2462,6 +2498,30 @@ mod tests {
                 [Some(attach(Order::CargoOutput))],
             )
         })
+    }
+
+    // Exercise both halves of a real shipment with settings saved by a menu click.
+    pub(in crate::network_runtime) fn ships_with_filter(
+        host: &mut FakeHost,
+        input_filter: bool,
+        settings: CargoSettings,
+        stack: &ItemStack,
+    ) -> bool {
+        let level = host.level.level();
+        let networks = Mutex::new(Networks::default());
+        let [(mut input, mut outputs), _] = overlapping_cargo_routes(host, &networks, input_filter);
+        let output = outputs[0].as_mut().unwrap();
+        let destination = output.inventory;
+        let configured = if input_filter { &mut input } else { output };
+        configured.options = CargoSettings::load(&settings.save()).unwrap();
+        stock_cargo_slot(host, input.inventory, stack.clone());
+        let moved = route(host, level, &input, &outputs, 0, |_, _, _, _| true).is_some();
+        assert_eq!(
+            cargo_test_slot(host, input.inventory),
+            (!moved).then_some(stack)
+        );
+        assert_eq!(cargo_test_slot(host, destination), moved.then_some(stack));
+        moved
     }
 
     #[test]

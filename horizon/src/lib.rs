@@ -135,6 +135,7 @@ mod villager_rune;
 mod zombie_pills;
 
 use compressor::DelayedCrafts;
+use inventory_destruction::{Drops, Protected, protected_at};
 use machine::{Machine, Settings};
 use random::Rolls;
 use recipes::{
@@ -826,31 +827,33 @@ impl Hooks for Slimefun {
     ) -> Flow {
         if !event.cancelled
             && let Some(level) = host.level(host.dimension())
+            && let Some(contents) = protected_at(host, level, event.pos, Drops::BlockLoot)
         {
-            let cargo = host.block_key("minecraft:player_wall_head") == Some(event.state.block())
-                && network_runtime::unreadable_cargo_at(host, level, event.pos);
-            if cargo || factory::unreadable_inventory_at(host, level, event.pos) {
-                if let Some(player) = host.players().acting_player() {
-                    let chinese =
-                        self.guide.player_language(host, player) == guide::Language::CHINESE;
-                    let message = match (cargo, chinese) {
-                        (true, true) => {
-                            "货运节点有无法读取的过滤物品。请先恢复对应的物品或备份数据，再拆除节点。"
-                        }
-                        (true, false) => {
-                            "Unreadable cargo filter. Restore the missing item or saved data before breaking this node."
-                        }
-                        (false, true) => {
-                            "机器库存有无法读取的物品。请先恢复对应的物品或备份数据，再拆除机器。"
-                        }
-                        (false, false) => {
-                            "Unreadable machine inventory. Restore the missing item or saved data before breaking this machine."
-                        }
-                    };
-                    let _ = player.tell(host, Text::literal(message));
-                }
-                return Flow::Cancel;
+            if let Some(player) = host.players().acting_player() {
+                let chinese = self.guide.player_language(host, player) == guide::Language::CHINESE;
+                let message = match (contents, chinese) {
+                    (Protected::Pedestal, true) => {
+                        "基座上的祭品无法读取。请先恢复对应的物品或备份数据，再拆除基座。"
+                    }
+                    (Protected::Pedestal, false) => {
+                        "Unreadable offering. Restore the missing item or saved data before breaking this pedestal."
+                    }
+                    (Protected::Cargo, true) => {
+                        "货运节点有无法读取的过滤物品。请先恢复对应的物品或备份数据，再拆除节点。"
+                    }
+                    (Protected::Cargo, false) => {
+                        "Unreadable cargo filter. Restore the missing item or saved data before breaking this node."
+                    }
+                    (Protected::Machine, true) => {
+                        "机器库存有无法读取的物品。请先恢复对应的物品或备份数据，再拆除机器。"
+                    }
+                    (Protected::Machine, false) => {
+                        "Unreadable machine inventory. Restore the missing item or saved data before breaking this machine."
+                    }
+                };
+                let _ = player.tell(host, Text::literal(message));
             }
+            return Flow::Cancel;
         }
         let Some(player) = host.players().acting_player() else {
             return Flow::Continue;
@@ -1393,10 +1396,8 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::LivingDestroyBlockEvent<'_>,
     ) -> Flow {
-        let wall_head = host.block_key("minecraft:player_wall_head") == Some(event.state.block());
         if let Some(level) = host.level(host.dimension())
-            && (factory::unreadable_inventory_at(host, level, event.pos)
-                || (wall_head && network_runtime::unreadable_cargo_at(host, level, event.pos))
+            && (protected_at(host, level, event.pos, Drops::ManualReturn).is_some()
                 || (event.kind == "minecraft:wither"
                     && network_runtime::blast_resistant_at(host, level, event.pos, true)))
         {
@@ -1427,10 +1428,7 @@ impl Hooks for Slimefun {
         event: &mut mod_api::ExplosionBlocksEvent<'_>,
     ) -> Flow {
         if let Some(level) = host.level(event.dimension) {
-            event.blocks.retain(|&pos| {
-                !network_runtime::unreadable_cargo_at(host, level, pos)
-                    && !factory::unreadable_inventory_at(host, level, pos)
-            });
+            event.blocks.retain(|&pos| protected_at(host, level, pos, Drops::ManualReturn).is_none());
         }
         Flow::Continue
     }
@@ -1444,8 +1442,7 @@ impl Hooks for Slimefun {
         // Paper's explosion listener removes marked inventory blocks from the trigger list.
         event.blocks.retain(|&pos| {
             !(network_runtime::blast_resistant_at(host, level, pos, false)
-                || network_runtime::unreadable_cargo_at(host, level, pos)
-                || factory::unreadable_inventory_at(host, level, pos)
+                || protected_at(host, level, pos, Drops::ManualReturn).is_some()
                 || inventory_destruction::break_without_shell(host, level, pos)
                 || ancient_altar::break_marked_device(host, level, pos)
                 || factory::break_marked_machine(host, level, pos))
@@ -3700,6 +3697,9 @@ mod tests {
                 if self.marked_pedestal && namespace == "slimefun" && name == "ancient_altar_device" {
                     return Some(mod_api::Compound::from([("id".into(), mod_api::Tag::String("ANCIENT_PEDESTAL".into()))]));
                 }
+                if namespace == "slimefun" && name == "ancient_altar_device" {
+                    return self.game.attachments.persisted_value(namespace, name).ok()?.cloned();
+                }
                 (self.marked_output && namespace == "slimefun" && name == "output_chest")
                     .then(|| mod_api::Compound::from([("placed".into(), mod_api::Tag::Byte(1))]))
             }
@@ -3957,6 +3957,10 @@ mod tests {
                 self.block_key(material)
             }
 
+            fn level_is_loaded(&self, level: LevelRef, pos: [i32; 3]) -> bool {
+                self.level == level && self.blocks.iter().any(|(at, _)| *at == pos)
+            }
+
             fn level_block_state(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockState> {
                 Some(BlockStateRecord::new(self.level_block(level, pos)?, 0).into())
             }
@@ -4195,6 +4199,7 @@ mod tests {
     }
 
     mod cargo_damage;
+    mod pedestal_damage;
     mod machine_dialogs;
     mod gps_journeys;
     mod menu_buttons;

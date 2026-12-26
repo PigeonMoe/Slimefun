@@ -9,6 +9,7 @@ use mod_api::{
 
 use crate::{
     android_machine::{Position, inside_border},
+    inventory_destruction::{Drops, protected_at},
     items::{FERROSILICON, Kind, SYNTHETIC_DIAMOND, item, text},
     ore_tools::{Mining, hand, paper_tool_wear, unlocked},
     random::Rolls,
@@ -232,7 +233,8 @@ impl ExplosiveTools {
                 .filter_block_explosion(host, event.pos, &positions)
                 .unwrap_or_default();
             filter_targets(host, positions, allowed, |host, pos| {
-                !crate::inventory_destruction::break_without_shell(host, level, pos)
+                protected_at(host, level, pos, Drops::ManualReturn).is_none()
+                    && !crate::inventory_destruction::break_without_shell(host, level, pos)
                     && !crate::ancient_altar::break_marked_device(host, level, pos)
                     && !crate::factory::break_marked_machine(host, level, pos)
                     && included(host, pos)
@@ -269,6 +271,10 @@ impl ExplosiveTools {
                     || !inside_border(host, level, pos)
                     || !level.allow_device_breaking(host, player.uuid(), pos))
             {
+                continue;
+            }
+            // The explosion event is optional. An edit may also add new targets.
+            if protected_at(host, level, pos, Drops::BlockLoot).is_some() {
                 continue;
             }
             if player.break_block_naturally(host, pos, state, held.as_ref())

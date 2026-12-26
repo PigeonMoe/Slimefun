@@ -425,10 +425,17 @@ pub(crate) fn configure(delay: Option<i32>) {
     STEP_DELAY.store(delay.unwrap_or(DEFAULT_STEP_DELAY), Ordering::Relaxed);
 }
 
-fn pedestals([x, y, z]: Pos) -> Option<[Pos; 8]> {
+fn pedestal_positions([x, y, z]: Pos) -> impl Iterator<Item = Pos> {
+    PEDESTAL_OFFSETS
+        .into_iter()
+        .filter_map(move |[dx, dz]| Some([x.checked_add(dx)?, y, z.checked_add(dz)?]))
+}
+
+fn pedestals(altar: Pos) -> Option<[Pos; 8]> {
+    let mut positions = pedestal_positions(altar);
     let mut result = [[0; 3]; 8];
-    for (block, [dx, dz]) in result.iter_mut().zip(PEDESTAL_OFFSETS) {
-        *block = [x.checked_add(dx)?, y, z.checked_add(dz)?];
+    for block in &mut result {
+        *block = positions.next()?;
     }
     Some(result)
 }
@@ -562,11 +569,33 @@ fn device(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> Option<(Kind,
     (host.block_key(kind.material()) == Some(block)).then_some((kind, data))
 }
 
+// Decoding for pickup, crafting and destruction must agree. In particular,
+// falling back to a plain item on a damaged component patch loses its identity.
+fn saved_stack(
+    nbt: &Compound,
+    key: impl FnOnce(&str) -> Option<mod_api::ItemKey>,
+) -> Option<ItemStack> {
+    if !matches!(nbt.get(&"components".into()), None | Some(Tag::Compound(_))) {
+        return None;
+    }
+    crate::network_runtime::read_stack(nbt, |id| match id {
+        "air" | "minecraft:air" => None,
+        _ => key(id),
+    })
+}
+
+fn ritual_stack(host: &dyn Host, nbt: &Compound) -> Option<ItemStack> {
+    let stack = saved_stack(nbt, |id| {
+        host.item_key(&mod_api::Identifier::parse(id).ok()?)
+    })?;
+    (stack.count() <= crate::items::stack_limit(host, &stack)).then_some(stack)
+}
+
 fn ingredient(host: &dyn Host, pedestal: &Compound) -> Option<ItemStack> {
     let Tag::Compound(nbt) = pedestal.get(&"item".into())? else {
         return None;
     };
-    ItemStack::from_nbt(host, nbt)
+    ritual_stack(host, nbt)
 }
 
 pub(crate) fn marked(host: &dyn Host, entity: mod_api::BlockEntityRef) -> bool {
@@ -578,20 +607,37 @@ pub(crate) fn live_kind(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) ->
     device(host, level, pos).map(|(kind, _)| kind)
 }
 
-pub(crate) fn is_pedestal(host: &dyn Host, level: LevelRef, pos: Pos) -> bool {
+fn saved_pedestal(host: &dyn Host, level: LevelRef, pos: Pos) -> Option<Compound> {
     if !level
         .block_state(host, pos)
         .is_some_and(|state| host.block_key(ANCIENT_PEDESTAL.material()) == Some(state.block()))
     {
-        return false;
+        return None;
     }
     host.block_entity_identity(level, pos)
         .and_then(|entity| {
             host.block_entity_saved_attachment(entity, DEVICE.namespace, DEVICE.name)
         })
-        .as_ref()
-        .and_then(id)
-        == Some(ANCIENT_PEDESTAL)
+        .filter(|marker| id(marker) == Some(ANCIENT_PEDESTAL))
+}
+
+pub(crate) fn is_pedestal(host: &dyn Host, level: LevelRef, pos: Pos) -> bool {
+    saved_pedestal(host, level, pos).is_some()
+}
+
+pub(crate) fn protect_offering(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Pos,
+    drops: crate::inventory_destruction::Drops,
+) -> bool {
+    use crate::inventory_destruction::Drops;
+    saved_pedestal(host, level, pos).is_some_and(|marker| {
+        marker.contains_key(&"item".into())
+            && (ingredient(host, &marker).is_none()
+                || (matches!(drops, Drops::ManualReturn)
+                    && !crate::item_spawn::can_return_offering(host, level)))
+    })
 }
 
 pub(crate) fn denies_placement(host: &dyn Host, level: LevelRef, pos: mod_api::BlockPos) -> bool {
@@ -661,11 +707,17 @@ pub(crate) fn break_marked_device(host: &mut dyn ServerHost, level: LevelRef, po
     };
     // Paper removes the carrier from the blast and returns the projected
     // ingredient after replacing the pedestal. Read it while its marker exists.
-    let item = (kind == ANCIENT_PEDESTAL)
-        .then(|| ingredient(host, &marker))
-        .flatten();
     let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
-    if level.set_block(host, pos, air, flags) != Ok(true) {
+    let remove = |host: &mut dyn ServerHost| level.set_block(host, pos, air, flags) == Ok(true);
+    let removed = if kind == ANCIENT_PEDESTAL && marker.contains_key(&"item".into()) {
+        let Some(stack) = ingredient(host, &marker) else {
+            return false;
+        };
+        crate::item_spawn::return_offering(host, level, pos, stack, remove)
+    } else {
+        remove(host)
+    };
+    if !removed {
         return false;
     }
     if kind == ANCIENT_PEDESTAL
@@ -677,10 +729,6 @@ pub(crate) fn break_marked_device(host: &mut dyn ServerHost, level: LevelRef, po
         {
             let _ = entity.discard(host);
         }
-    }
-    if let Some(item) = item {
-        let [x, y, z] = pos.map(f64::from);
-        let _ = level.spawn_item(host, x, y, z, item, 10);
     }
     true
 }
@@ -735,8 +783,7 @@ pub(crate) fn restore_drops(
     // Paper drops that entire stack when the pedestal is broken.
     if kind == ANCIENT_PEDESTAL
         && let Some(Tag::Compound(item)) = marker.get(&"item".into())
-        && let Some(stack) =
-            crate::network_runtime::read_stack(item, |id| level.item_key_by_name(id))
+        && let Some(stack) = saved_stack(item, |id| level.item_key_by_name(id))
     {
         let pos = [event.pos.x, event.pos.y, event.pos.z].map(|axis| f64::from(axis) + 0.5);
         event
@@ -1029,18 +1076,49 @@ fn dimension_rituals(records: &Compound, dimension: &str) -> Result<Compound, &'
     }
 }
 
-fn locked(records: &Compound, pos: Pos) -> Result<bool, &'static str> {
-    for value in records.values() {
-        let Tag::Compound(record) = value else {
-            return Err("The Ancient Altar ritual is damaged.");
+fn ritual_key([x, y, z]: Pos) -> String {
+    format!("{x},{y},{z}")
+}
+
+fn key_position(key: &str) -> Option<Pos> {
+    let mut coords = key.split(',').map(|coord| coord.parse().ok());
+    let pos = [coords.next()??, coords.next()??, coords.next()??];
+    coords.next().is_none().then_some(pos)
+}
+
+fn overlaps_ritual(
+    records: &Compound,
+    pos: Pos,
+    ring: &[Pos],
+    owner: Option<&str>,
+) -> Result<bool, &'static str> {
+    let overlaps = |block| block == pos || ring.contains(&block);
+    for (key, value) in records {
+        let key = key.to_string().ok();
+        if owner.is_some() && key.as_deref() == owner {
+            continue;
+        }
+        // Either coordinate can survive a damaged save. Protect both if they
+        // disagree. Without either, no block in this dimension is provably free.
+        let keyed = key.as_deref().and_then(key_position);
+        let saved = match value.get("altar") {
+            Some(Tag::IntArray(coords)) => coords.as_slice().try_into().ok(),
+            _ => None,
         };
-        let ritual = Ritual::from_nbt(record).ok_or("The Ancient Altar ritual is damaged.")?;
-        let ring = pedestals(ritual.altar).ok_or("Invalid Ancient Altar position.")?;
-        if ritual.altar == pos || ring.contains(&pos) {
-            return Ok(true);
+        let first = keyed
+            .or(saved)
+            .ok_or("The Ancient Altar ritual is damaged.")?;
+        for center in std::iter::once(first).chain(saved.filter(|&p| p != first)) {
+            if overlaps(center) || pedestal_positions(center).any(overlaps) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
+}
+
+fn locked(records: &Compound, pos: Pos) -> Result<bool, &'static str> {
+    overlaps_ritual(records, pos, &[], None)
 }
 
 fn start_ritual(
@@ -1059,11 +1137,11 @@ fn start_ritual(
     // AncientAltarListener checks the structure before the catalyst and
     // counts real pedestal blocks even if no offering has been placed yet.
     let ring = pedestals(altar).ok_or("Invalid Ancient Altar position.")?;
+    if overlaps_ritual(&active, altar, &ring, None)? {
+        return Err("An Ancient Pedestal is in use.");
+    }
     let mut markers = Vec::with_capacity(8);
     for pos in ring {
-        if locked(&active, pos)? {
-            return Err("An Ancient Pedestal is in use.");
-        }
         if let Some((kind, marker)) = device(host, level, pos)
             && kind == ANCIENT_PEDESTAL
         {
@@ -1143,18 +1221,20 @@ fn start_ritual(
         ring: saved.try_into().map_err(|_| "Incomplete pedestal ring.")?,
         output,
     };
-    let [x, y, z] = altar;
     active.insert(
-        format!("{x},{y},{z}").as_str().into(),
+        ritual_key(altar).as_str().into(),
         Tag::Compound(ritual.into_nbt()),
     );
     let dimension = host.dimension().to_owned();
-    all.insert(dimension.as_str().into(), Tag::Compound(active));
     let creative = player.game_mode(host) == Some(GameMode::Creative);
     host.transaction(|host, tx| {
         if !creative && held.extract(host, tx, &ItemResource::of(&catalyst), 1) != 1 {
             return Err("The catalyst in the player's hand changed.");
         }
+        if rituals(host)? != all {
+            return Err("The Ancient Altar rituals changed.");
+        }
+        all.insert(dimension.as_str().into(), Tag::Compound(active));
         RITUALS
             .set(host, Holder::Server, all)
             .map_err(|_| "Could not save the Ancient Altar ritual.")
@@ -1454,31 +1534,42 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef) {
     let Ok(active) = dimension_rituals(&all, &dimension) else {
         return;
     };
-    for (key, value) in active {
-        let Tag::Compound(value) = value else {
+    for (key, value) in &active {
+        let Tag::Compound(record) = value else {
             continue;
         };
-        let Some(ritual) = Ritual::from_nbt(&value) else {
+        let Some(ritual) = Ritual::from_nbt(record) else {
             continue;
         };
-        if ritual.due > now || !level.is_loaded(host, ritual.altar) {
+        let altar = ritual.altar;
+        if ritual.due > now || !level.is_loaded(host, altar) {
+            continue;
+        }
+        let Some(ring) = pedestals(altar) else {
+            continue;
+        };
+        let owner = ritual_key(altar);
+        if key.to_string().ok().as_deref() != Some(&owner) {
             continue;
         }
         let dimension_key = dimension.as_str().into();
-        let expected = Tag::Compound(value);
-        // Craft and spawn listeners can synchronously change any ritual. Write
-        // only this entry, and only if it is still the one we advanced.
+        // Craft and spawn listeners can change a different entry sharing a
+        // pedestal. Recheck the row and its exclusive claim before committing.
+        let current = |rows: &Compound| {
+            rows.get(key) == Some(value)
+                && matches!(overlaps_ritual(rows, altar, &ring, Some(&owner)), Ok(false))
+        };
         let save = |host: &mut dyn ServerHost, next: Option<Ritual>| {
             let mut all = rituals(host).map_err(|_| ())?;
             let Some(Tag::Compound(active)) = all.get_mut(&dimension_key) else {
                 return Err(());
             };
-            if active.get(&key) != Some(&expected) {
+            if !current(active) {
                 return Err(());
             }
             match next {
                 Some(next) => active.insert(key.clone(), Tag::Compound(next.into_nbt())),
-                None => active.remove(&key),
+                None => active.remove(key),
             };
             if active.is_empty() {
                 all.remove(&dimension_key);
@@ -1489,8 +1580,7 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef) {
             // A transactional spawn is only a reservation until the root
             // commits. Obtain the join decision before releasing the locks.
             let Ok(latest) = rituals(host) else { return };
-            if !matches!(latest.get(&dimension_key), Some(Tag::Compound(rows)) if rows.get(&key) == Some(&expected))
-            {
+            if !matches!(latest.get(&dimension_key), Some(Tag::Compound(rows)) if current(rows)) {
                 continue;
             }
             let Ok((next, effect)) = advance(host, level, ritual, now) else {
@@ -1501,13 +1591,14 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef) {
             } else if let Effect::Finish(_, spawned) = effect {
                 let _ = spawned.discard(host);
             }
-        } else {
-            let _ = host.transaction(|host, _| {
-                let (next, effect) = advance(host, level, ritual, now)?;
-                save(host, next)?;
-                Ok::<_, ()>(effect)
-            })
-            .map(|effect| effect.play(host, level));
+        } else if current(&active) {
+            let _ = host
+                .transaction(|host, _| {
+                    let (next, effect) = advance(host, level, ritual, now)?;
+                    save(host, next)?;
+                    Ok::<_, ()>(effect)
+                })
+                .map(|effect| effect.play(host, level));
         }
     }
 }
@@ -1614,7 +1705,7 @@ fn advance(
 ) -> Result<(Option<Ritual>, Effect), ()> {
     let altar = ritual.altar;
     if ritual.stage == FINISH_STAGE {
-        let mut stack = ItemStack::from_nbt(host, &ritual.output).ok_or(())?;
+        let mut stack = ritual_stack(host, &ritual.output).ok_or(())?;
         if !ritual.finish_approved {
             let context = serde_json::json!({
                 "player": ritual.creator.map(crate::pm_profile::uuid_string),
@@ -1647,6 +1738,16 @@ fn advance(
     let effect = if let Some(index) = checked_pedestal(ritual.stage) {
         let pedestal = pedestals(altar).ok_or(())?[index];
         if !level.is_loaded(host, pedestal) {
+            return Err(());
+        }
+        // A registry reload can invalidate a previously valid recipe. Matching
+        // the raw saved marker alone does not mean we can still deliver it.
+        // Already consumed ingredients no longer need their item definitions.
+        if ritual_stack(host, &ritual.output).is_none()
+            || ritual.ring[index..]
+                .iter()
+                .any(|item| ritual_stack(host, item).is_none())
+        {
             return Err(());
         }
         let Some((_, mut marker)) =
@@ -2617,6 +2718,63 @@ mod tests {
     }
 
     #[test]
+    fn altar_uses_only_readable_pending_stacks_before_spending_the_next_offering() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = crate::tests::click_world();
+        host.blocks = &[([3, 64, 0], "minecraft:dispenser")];
+        let level = host.game.level.level();
+        let pos = [3, 64, 0];
+        host.game.level.block_entity(pos);
+        let stock = Kind::Vanilla("minecraft:stick")
+            .stack(&host, 1)
+            .unwrap()
+            .to_nbt(&host)
+            .unwrap();
+        let missing = Compound::from([
+            ("id".into(), Tag::String("addon:missing".into())),
+            ("count".into(), Tag::Int(1)),
+        ]);
+        // Stage eight consumes the second offering. The first has already gone.
+        for broken in [Some(1), Some(7), Some(8), None] {
+            let mut ritual = Ritual {
+                altar: [0, 64, 0],
+                creator: Some(1),
+                finish_approved: false,
+                due: 100,
+                stage: 8,
+                step_delay: 8,
+                ring: std::array::from_fn(|_| stock.clone()),
+                output: stock.clone(),
+            };
+            ritual.ring[0] = missing.clone();
+            match broken {
+                Some(8) => ritual.output = missing.clone(),
+                Some(index) => ritual.ring[index] = missing.clone(),
+                None => {}
+            }
+            let marker = Compound::from([
+                ("id".into(), Tag::String(ANCIENT_PEDESTAL.id().into())),
+                ("item".into(), Tag::Compound(ritual.ring[1].clone())),
+            ]);
+            let holder = Holder::BlockEntity(pos);
+            DEVICE
+                .set(host.devices.entry(pos).or_default(), holder, marker.clone())
+                .unwrap();
+            let saved = Ritual::from_nbt(&ritual.into_nbt()).unwrap();
+            let result = advance(&mut host, level, saved, 100);
+            let after = DEVICE.get_existing(&mut host, holder).unwrap().unwrap();
+            if broken.is_some() {
+                assert_eq!(after, marker, "must preserve pedestal, broken = {broken:?}");
+                assert!(result.is_err(), "retain the ritual for a retry");
+            } else {
+                assert!(matches!(result, Ok((Some(_), Effect::Consume(..)))));
+                assert!(!after.contains_key(&"item".into()));
+            }
+        }
+    }
+
+    #[test]
     fn altar_tick_keeps_the_approved_result_until_the_item_passes_join() {
         use crate::hand_machine::craft_tests::CraftHost;
 
@@ -2740,5 +2898,128 @@ mod tests {
         assert_eq!(host.auxiliary_actions.len(), 2);
         assert_eq!(host.drops.len(), 1);
         assert_eq!(host.drops[0].1, host.stock("minecraft:diamond", 2));
+    }
+
+    fn altar_rows(saved: &mut Compound) -> &mut Compound {
+        let Tag::Compound(rows) = saved.get_mut(&"minecraft:overworld".into()).unwrap() else {
+            unreachable!()
+        };
+        rows
+    }
+
+    #[test]
+    fn altar_lock_contains_damaged_rows_without_blocking_distant_rituals() {
+        use crate::hand_machine::craft_tests::CraftHost;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for (key, damaged) in [
+            ("0,71,0", Tag::Byte(0)),
+            (
+                "broken",
+                Tag::compound([("altar", Tag::IntArray(vec![0, 71, 0].into()))]),
+            ),
+        ] {
+            let mut host = CraftHost::new("minecraft:oak_log", None);
+            let level = host.active_level;
+            let mut saved = finishing_ritual(&host, 601);
+            let rows = altar_rows(&mut saved);
+            rows.insert(key.into(), damaged.clone());
+            assert_eq!(locked(rows, [0, 71, 0]), Ok(true));
+            assert_eq!(locked(rows, [3, 71, 0]), Ok(true));
+            assert_eq!(locked(rows, [6, 71, 0]), Ok(false));
+            RITUALS
+                .set(&mut host.game.attachments, Holder::Server, saved)
+                .unwrap();
+            for now in [601, 602] {
+                host.tick_time = Some(now);
+                tick(&mut host, level);
+            }
+            assert_eq!(host.auxiliary_actions.len(), 1);
+            assert_eq!(host.drops.len(), 1);
+            let saved = rituals(&mut host).unwrap();
+            assert_eq!(
+                dimension_rituals(&saved, "minecraft:overworld").unwrap(),
+                Compound::from([(key.into(), damaged)])
+            );
+        }
+        let edge = Compound::from([("2147483647,71,0".into(), Tag::Byte(0))]);
+        assert_eq!(locked(&edge, [9, 71, 0]), Ok(false));
+        assert_eq!(locked(&edge, [i32::MAX - 3, 71, 0]), Ok(true));
+    }
+
+    #[test]
+    fn altar_lock_preserves_misplaced_and_overlapping_rituals_on_reload() {
+        use crate::hand_machine::craft_tests::CraftHost;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for key in ["022,71,-18", "0,71,0", "28,71,-18", "unknown"] {
+            let mut host = CraftHost::new("minecraft:oak_log", None);
+            let level = host.active_level;
+            let mut saved = finishing_ritual(&host, 601);
+            let rows = altar_rows(&mut saved);
+            let Tag::Compound(mut other) = rows[&"22,71,-18".into()].clone() else {
+                unreachable!()
+            };
+            match key {
+                "0,71,0" => {
+                    rows.clear();
+                    rows.insert(key.into(), Tag::Compound(other));
+                    assert_eq!(locked(rows, [3, 71, 0]), Ok(true));
+                    assert_eq!(locked(rows, [25, 71, -18]), Ok(true));
+                    assert_eq!(locked(rows, [9, 71, 0]), Ok(false));
+                }
+                "28,71,-18" => {
+                    // Two otherwise valid rituals would consume the same pedestal at x=25.
+                    other.insert("altar".into(), Tag::IntArray(vec![28, 71, -18].into()));
+                    rows.insert(key.into(), Tag::Compound(other));
+                }
+                "unknown" => {
+                    rows.insert(key.into(), Tag::Byte(0));
+                    assert!(locked(rows, [9, 71, 0]).is_err());
+                }
+                _ => {
+                    rows.insert(key.into(), Tag::Compound(other));
+                }
+            }
+            RITUALS
+                .set(&mut host.game.attachments, Holder::Server, saved.clone())
+                .unwrap();
+            host.tick_time = Some(601);
+            tick(&mut host, level);
+            assert_eq!(host.drops.len(), 0, "{key}");
+            assert!(host.auxiliary_actions.is_empty(), "{key}");
+            assert_eq!(rituals(&mut host).unwrap(), saved, "{key}");
+        }
+    }
+
+    #[test]
+    fn altar_lock_rechecks_shared_pedestals_after_the_spawn_listener() {
+        use crate::hand_machine::craft_tests::CraftHost;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let level = host.active_level;
+        let saved = finishing_ritual(&host, 601);
+        RITUALS
+            .set(&mut host.game.attachments, Holder::Server, saved)
+            .unwrap();
+        host.spawn_callback = Some(|host| {
+            let mut saved = rituals(host).unwrap();
+            let rows = altar_rows(&mut saved);
+            rows.insert("28,71,-18".into(), Tag::Byte(0));
+            RITUALS
+                .set(&mut host.game.attachments, Holder::Server, saved)
+                .unwrap();
+        });
+        for now in [601, 602] {
+            host.tick_time = Some(now);
+            tick(&mut host, level);
+        }
+        assert!(host.spawn_callback.is_none());
+        assert_eq!(host.auxiliary_actions.len(), 1);
+        assert!(host.drops.is_empty());
+        let mut expected = finishing_ritual(&host, 601);
+        altar_rows(&mut expected).insert("28,71,-18".into(), Tag::Byte(0));
+        assert_eq!(rituals(&mut host).unwrap(), expected);
     }
 }

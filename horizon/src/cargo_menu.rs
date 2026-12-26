@@ -529,9 +529,9 @@ fn settings_click(node: &Node, cargo: &mut CargoSettings, event: &MenuClickedEve
             cargo.channel + 1
         };
     } else if node.filters_items() && slot == 15 {
-        cargo.blacklist = !cargo.blacklist;
+        cargo.set_blacklist(!cargo.shows_blacklist());
     } else if node.filters_items() && slot == 25 {
-        cargo.lore = !cargo.lore;
+        cargo.set_lore(!cargo.shows_lore());
     } else if node.component == Component::CargoInput && slot == 16 {
         cargo.smart_fill = !cargo.smart_fill;
     } else if node.component == Component::CargoInput && slot == 24 {
@@ -831,7 +831,7 @@ fn view(host: &dyn ServerHost, node: &Node, cargo: &CargoSettings) -> Vec<Option
                 )
             });
         }
-        let (wool, name, toggle) = if cargo.blacklist {
+        let (wool, name, toggle) = if cargo.shows_blacklist() {
             (
                 "minecraft:black_wool",
                 "&7Type: &8Blacklist",
@@ -848,7 +848,7 @@ fn view(host: &dyn ServerHost, node: &Node, cargo: &CargoSettings) -> Vec<Option
         items[25] = icon(
             host,
             "minecraft:map",
-            if cargo.lore {
+            if cargo.shows_lore() {
                 "&7Include Lore: &2✔"
             } else {
                 "&7Include Lore: &4✘"

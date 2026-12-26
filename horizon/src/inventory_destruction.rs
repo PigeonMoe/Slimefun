@@ -6,7 +6,7 @@ use mod_api::{
 };
 
 use crate::{
-    block_placer, crucible, food_machines, hologram_projector,
+    ancient_altar, block_placer, crucible, factory, food_machines, hologram_projector,
     network_runtime::{self, NetworkBreak},
     output_chest, rainbow, spawner_repair,
 };
@@ -19,6 +19,40 @@ const HOPPER: &str = "minecraft:hopper";
 const HEAD: &str = "minecraft:player_head";
 const WALL_HEAD: &str = "minecraft:player_wall_head";
 const SOLAR: &str = "minecraft:daylight_detector";
+
+pub(crate) enum Drops {
+    BlockLoot,
+    ManualReturn,
+}
+
+pub(crate) enum Protected {
+    Pedestal,
+    Cargo,
+    Machine,
+}
+
+// Run before any carrier is replaced. Once the block entity is gone its
+// unreadable stack cannot be reconstructed by the drop hooks.
+pub(crate) fn protected_at(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    drops: Drops,
+) -> Option<Protected> {
+    let block = level.block(host, pos)?;
+    if host.block_key(DISPENSER) == Some(block)
+        && ancient_altar::protect_offering(host, level, pos, drops)
+    {
+        return Some(Protected::Pedestal);
+    }
+    if host.block_key(WALL_HEAD) == Some(block)
+        && network_runtime::unreadable_cargo_at(host, level, pos)
+    {
+        return Some(Protected::Cargo);
+    }
+    factory::unreadable_inventory_at(host, level, pos).then_some(Protected::Machine)
+}
+
 const CARRIERS: [&str; 9] = [
     CHEST,
     DISPENSER,

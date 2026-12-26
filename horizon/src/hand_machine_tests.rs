@@ -38,7 +38,7 @@ pub(crate) struct CraftHost {
     pub(crate) hidden_slot: Option<i32>,
     response: Option<Value>,
     calls: Vec<(Value, Value, u32)>,
-    spawn_calls: Vec<(Value, Value)>,
+    pub(crate) spawn_calls: Vec<(Value, Value)>,
     cancel_spawn: bool,
     spawn_response: Option<String>,
     pub(crate) auxiliary_response: Option<Option<String>>,
