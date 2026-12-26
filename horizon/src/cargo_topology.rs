@@ -310,6 +310,37 @@ pub(crate) fn paper_text(tag: &Tag) -> Option<String> {
     render_paper_text(tag, None)
 }
 
+// A control is discarded on import. Unlike ordinary item comparisons, never
+// flatten an event, custom font or other non-stock data to the visible label.
+// Only unwrap NbtOps entries inside lists, including the caller's lore list.
+pub(crate) fn paper_control_text(tag: &Tag) -> Option<String> {
+    fn literal(tag: &Tag, depth: usize) -> bool {
+        if depth >= 8 {
+            return false;
+        }
+        match tag {
+            Tag::String(_) => true,
+            Tag::List(children) => children
+                .iter()
+                .all(|child| literal(unwrap_list_item(child), depth + 1)),
+            Tag::Compound(parts) => {
+                parts
+                    .iter()
+                    .all(|(key, value)| match key.to_string().as_deref() {
+                        Ok("text" | "color") => matches!(value, Tag::String(_)),
+                        Ok("bold" | "italic" | "underlined" | "strikethrough" | "obfuscated") => {
+                            matches!(value, Tag::Byte(0))
+                        }
+                        Ok("extra") => matches!(value, Tag::List(_)) && literal(value, depth + 1),
+                        _ => false,
+                    })
+            }
+            _ => false,
+        }
+    }
+    literal(tag, 0).then(|| paper_text(tag)).flatten()
+}
+
 const MAX_LEGACY_TEXT: usize = 1 << 20;
 const MAX_TEXT_DEPTH: usize = 32;
 
@@ -2003,6 +2034,33 @@ pub(super) mod tests {
         prelude::{BlockEntitiesHost, ItemsHost},
         testing::FakeHost,
     };
+
+    #[test]
+    fn paper_control_text_limits_wrappers_to_list_entries_and_keeps_item_comparisons() {
+        let wrapped = Tag::compound([("", Tag::String("A".into()))]);
+        assert_eq!(paper_control_text(&wrapped), None);
+        let label = |extra| Tag::compound([("text", Tag::String("".into())), ("extra", extra)]);
+        let mixed = label(Tag::List(vec![
+            wrapped,
+            Tag::compound([("text", Tag::String("B".into()))]),
+        ]));
+        assert_eq!(paper_control_text(&mixed).as_deref(), Some("AB"));
+        assert_eq!(paper_control_text(&label(Tag::String("A".into()))), None);
+        for field in ["click_event", "hover_event", "insertion", "font", ""] {
+            let foreign = label(Tag::List(vec![Tag::compound([
+                ("text", Tag::String("AB".into())),
+                (field, Tag::String("unrelated".into())),
+            ])]));
+            assert_eq!(paper_text(&foreign).as_deref(), Some("AB"));
+            assert_eq!(paper_control_text(&foreign), None);
+        }
+        let mut deep = Tag::String("AB".into());
+        for _ in 0..8 {
+            deep = Tag::List(vec![deep]);
+        }
+        assert_eq!(paper_text(&deep).as_deref(), Some("AB"));
+        assert_eq!(paper_control_text(&deep), None);
+    }
 
     #[test]
     fn planned_cargo_reads_the_producers_result_after_the_next_running_tick_starts() {

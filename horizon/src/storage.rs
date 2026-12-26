@@ -16,8 +16,8 @@ use crate::{
     output_chest, universal_storage,
 };
 
-// One receipt per coordinate, in the same chunk as the restored inventory. The
-// receipt survives breaking and replacing the carrier with another copy of the item.
+// One receipt per coordinate, in the same chunk as the restored inventory or
+// unmarked Block Placer product. Replacing the carrier does not clear it.
 static MENU_RECEIPTS: AttachmentType<Compound> = AttachmentType {
     namespace: "slimefun",
     // Keep the persisted name and string receipts from inventory-only imports.
@@ -83,13 +83,30 @@ pub(crate) fn decode_inventory(
     if !row.contains_key("paper_inventory") {
         return Ok(None);
     }
-    decode_archived_slots(host, row, 54).map(Some)
+    decode_slots(host, row, 54, record_id(row)).map(Some)
 }
 
 pub(crate) fn decode_archived_slots(
     host: &dyn ServerHost,
     row: &toml::Table,
     size: u32,
+) -> Result<BTreeMap<u32, ItemStack>, String> {
+    decode_slots(host, row, size, None)
+}
+
+pub(crate) fn decode_menu_slots(
+    host: &dyn ServerHost,
+    row: &toml::Table,
+    id: &str,
+) -> Result<BTreeMap<u32, ItemStack>, String> {
+    decode_slots(host, row, 54, Some(id))
+}
+
+fn decode_slots(
+    host: &dyn ServerHost,
+    row: &toml::Table,
+    size: u32,
+    menu: Option<&str>,
 ) -> Result<BTreeMap<u32, ItemStack>, String> {
     if let Some(issues) = row.get("paper_item_issues") {
         let issues = issues.as_array().ok_or("Invalid Paper item diagnostics.")?;
@@ -126,7 +143,7 @@ pub(crate) fn decode_archived_slots(
         let count = integer("count")
             .and_then(|count| u32::try_from(count).ok())
             .ok_or_else(error)?;
-        let components = entry
+        let mut components = entry
             .get("components")
             .and_then(toml::Value::as_table)
             .ok_or_else(error)?
@@ -134,14 +151,98 @@ pub(crate) fn decode_archived_slots(
             .map(|(id, value)| Some((id.clone(), value.as_str()?.to_owned())))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(error)?;
+        // Some exporters serialize NbtOps' blank list element as {"":""}.
+        // The host SNBT reader rejects empty keys. Only accept this spelling
+        // for a verified, recreated button, never to change player inventory.
+        let mut unwrapped = false;
+        if menu.is_some() {
+            for (name, value) in &mut components {
+                if name == "minecraft:lore"
+                    && let Some(lore) = unwrap_blank_lines(value)
+                {
+                    *value = lore;
+                    unwrapped = true;
+                }
+            }
+        }
         let stack = host
             .item_from_saved_components(version, id, count, components)
             .ok_or_else(error)?;
+        if unwrapped {
+            let menu = menu.ok_or_else(error)?;
+            let component = Component::for_item(menu).ok_or_else(error)?;
+            if !crate::network_runtime::paper_menu_button(host, menu, component, slot, &stack) {
+                return Err(error());
+            }
+        }
         if stacks.insert(slot, stack).is_some() {
             return Err(format!("The Paper inventory repeats slot {slot}."));
         }
     }
     Ok(stacks)
+}
+
+// Only the outer lore list can contain these wrappers. Leave nested objects,
+// quoted SNBT and escapes intact, and let the host parse the complete result.
+fn unwrap_blank_lines(lore: &str) -> Option<String> {
+    fn empty_string(text: &str) -> Option<&str> {
+        let text = text.trim_ascii_start();
+        text.strip_prefix("\"\"")
+            .or_else(|| text.strip_prefix("''"))
+    }
+    fn after_blank(text: &str) -> Option<&str> {
+        let key = empty_string(text.strip_prefix('{')?)?;
+        let value = empty_string(key.trim_ascii_start().strip_prefix(':')?)?;
+        let tail = value.trim_ascii_start().strip_prefix('}')?;
+        tail.trim_ascii_start()
+            .starts_with([',', ']'])
+            .then_some(tail)
+    }
+
+    if !lore.contains("\"\"") && !lore.contains("''") {
+        return None;
+    }
+    let mut text = lore.trim_ascii_start().strip_prefix('[')?;
+    let mut remaining = lore;
+    let mut output = String::new();
+    let mut quote = None;
+    let mut depth = 0usize;
+    let mut start = true;
+    while !text.is_empty() {
+        if start {
+            text = text.trim_ascii_start();
+            if let Some(tail) = after_blank(text) {
+                output.push_str(&remaining[..remaining.len() - text.len()]);
+                output.push_str("\"\"");
+                remaining = tail;
+                text = tail;
+            }
+            start = false;
+        }
+        let ch = text.chars().next()?;
+        text = &text[ch.len_utf8()..];
+        if let Some(end) = quote {
+            if ch == '\\' {
+                text = &text[text.chars().next()?.len_utf8()..];
+            } else if ch == end {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '[' | '{' => depth += 1,
+            ']' if depth == 0 => break,
+            ']' | '}' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => start = true,
+            _ => {}
+        }
+    }
+    if output.is_empty() {
+        return None;
+    }
+    output.push_str(remaining);
+    Some(output)
 }
 
 pub(crate) fn validate_inventory_preset(row: &toml::Table, id: &str) -> Result<(), String> {
@@ -274,11 +375,21 @@ pub(crate) fn command(
             }
             Ok(lines)
         }),
-        Some(action @ ("inspect" | "restore-output" | "restore-network" | "restore-inventory")) => {
+        Some(
+            action @ ("inspect"
+            | "restore-output"
+            | "restore-network"
+            | "restore-inventory"
+            | "restore-placed-product"),
+        ) => {
             let Some((level, pos)) = dimension_and_position(event) else {
                 return vec!["Specify a loaded dimension and block position.".into()];
             };
-            at(host, level, pos, action, networks)
+            let product = match event.command.argument("product") {
+                Some(CommandArgumentValue::String(id)) => Some(id.as_str()),
+                _ => None,
+            };
+            at(host, level, pos, action, product, networks)
         }
         Some(action @ ("restore-geo" | "restore-oil")) => {
             let Some((level, pos)) = dimension_and_position(event) else {
@@ -368,6 +479,7 @@ fn at(
     level: LevelRef,
     pos: [i32; 3],
     action: &str,
+    product: Option<&str>,
     networks: &Mutex<Networks>,
 ) -> Result<Vec<String>, String> {
     let dimension_id = level
@@ -382,6 +494,34 @@ fn at(
         .copied()
         .ok_or("No Paper Slimefun block record exists at that position.")?;
     let id = record_id(row).unwrap_or("(inventory only)");
+    if action == "restore-placed-product" {
+        if product != Some(id) || !food_machines::is_placed_product(id) {
+            return Err(
+                "Specify the exact Organic Food or Fertilizer ID from the Paper record.".into(),
+            );
+        }
+        // --duplicate-blocks first keeps just one ID in the chunk file. Without
+        // a skull PDC we cannot tell which source owned this coordinate.
+        let report = ConfigPath::new("storage-import/duplicate-blocks.json")
+            .map_err(|_| "Invalid duplicate report path.")?;
+        if host
+            .world_data_files()
+            .stat(&report)
+            .map_err(|_| "Could not check for duplicate Paper records.")?
+            .is_some()
+        {
+            return Err("Resolve duplicate blocks in a snapshot copy and reimport before confirming an unmarked skull.".into());
+        }
+        if networks
+            .lock()
+            .unwrap()
+            .registered_at(host, dimension, pos)?
+        {
+            return Err("A Slimefun network device is registered at this position.".into());
+        }
+        return food_machines::restore_placed_product(host, level, pos, id, row)
+            .map(|message| vec![message]);
+    }
     if matches!(
         action,
         "restore-output" | "restore-network" | "restore-inventory"
@@ -574,16 +714,16 @@ fn restore_orphan_inventory(
     networks: &Mutex<Networks>,
 ) -> Result<String, String> {
     let preset = orphan_preset(row)?;
-    let items = decode_archived_slots(host, row, 54)?;
-    check_network_carrier(host, level, pos)?;
     let mut networks = networks.lock().unwrap();
     host.transaction(|host, _| {
         // Paper uses the registered block ID to select the menu when an older
         // .sfi has no preset. The block and its saved identity must agree.
         let (id, component) = networks.installed_menu(host, level, pos, preset)?;
+        check_network_carrier(host, level, pos, &id)?;
         if !has_restorable_menu(Some(component)) || crate::auto_crafter::is_machine(&id) {
             return Err("This inventory-only Paper menu preset is unsupported.".into());
         }
+        let items = decode_menu_slots(host, row, &id)?;
         let Some(receipt) = crate::network_runtime::prepare_network_receipt(
             host, pos, row, &id, component, &items,
         )?
@@ -668,20 +808,73 @@ fn restore_output(
 // Enchanting machines share a table with the altar. Neither of those devices
 // uses network_state, so checking the network ID alone misses the conflict.
 fn check_network_carrier(
-    host: &dyn ServerHost,
+    host: &mut dyn ServerHost,
     level: LevelRef,
     pos: [i32; 3],
+    id: &str,
 ) -> Result<(), &'static str> {
-    if level.in_place(host)
-        && let Some(entity) = host.block_entity(level, pos)
-        && (ancient_altar::marked(host, entity)
-            || host
-                .block_entity_saved_attachment(entity, "slimefun", "block_placer")
-                .is_some())
+    if !level.in_place(host) {
+        return Err("Load the Paper block in the active dimension first.");
+    }
+    let Some(entity) = host.block_entity(level, pos) else {
+        return Ok(());
+    };
+    if ancient_altar::marked(host, entity)
+        || host
+            .block_entity_saved_attachment(entity, "slimefun", "block_placer")
+            .is_some()
     {
         return Err("This carrier already belongs to another Slimefun device.");
     }
+    if level.block(host, pos).is_some_and(|block| {
+        matches!(
+            block.id(host).as_str(),
+            "minecraft:player_head" | "minecraft:player_wall_head"
+        )
+    }) {
+        if food_machines::checked_product_marker(host, pos, entity)?.is_some() {
+            return Err("This carrier already belongs to another Slimefun device.");
+        }
+        let skull = entity
+            .data(host)
+            .ok_or("Could not read the Paper skull identity.")?;
+        food_machines::matching_paper_skull(id, &skull)?;
+    }
     Ok(())
+}
+
+// A matching marker and receipt together prove a retry. Either half alone
+// could be a replacement block, so never repair the missing half from a guess.
+pub(crate) fn record_placed_product(
+    host: &mut dyn ServerHost,
+    pos: [i32; 3],
+    id: &str,
+    marked: bool,
+) -> Result<bool, String> {
+    let holder = Holder::Chunk(column(pos));
+    let mut entries = MENU_RECEIPTS
+        .get_existing(host, holder)
+        .map_err(|_| "Could not read the Paper restoration records.")?
+        .unwrap_or_default();
+    let key = menu_receipt_key(pos);
+    let receipt = Tag::compound([("placed_product", Tag::String(id.into()))]);
+    if let Some(old) = entries.get(&key.as_str().into()) {
+        if marked && old == &receipt {
+            return Ok(false);
+        }
+        return Err(
+            "A Paper archive was already restored here. A replacement skull cannot claim it again."
+                .into(),
+        );
+    }
+    if marked {
+        return Err(
+            "The product has no matching Block Placer receipt. Check the original world.".into(),
+        );
+    }
+    entries.insert(key.as_str().into(), receipt);
+    PreparedMenuReceipt { holder, entries }.save(host)?;
+    Ok(true)
 }
 
 fn restore_network(
@@ -699,7 +892,7 @@ fn restore_network(
         .get("id")
         .and_then(toml::Value::as_str)
         .ok_or("The Paper block has no Slimefun ID.")?;
-    check_network_carrier(host, level, pos)?;
+    check_network_carrier(host, level, pos, id)?;
     let mut networks = networks.lock().unwrap();
     if crate::auto_crafter::is_machine(id) {
         return networks.restore(host, level, pos, id, metadata, row);

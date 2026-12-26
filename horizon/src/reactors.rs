@@ -681,7 +681,7 @@ pub(super) fn paper_control(
     slot: u32,
     stack: &ItemStack,
 ) -> bool {
-    if stack.count() != 1 {
+    if stack.count() != 1 || stack.damage_component().is_some() {
         return false;
     }
     let reactor = matches!(machine.family, RecipeFamily::Reactor(_));
@@ -723,8 +723,7 @@ fn paper_focus_head(stack: &ItemStack, icon: Kind) -> bool {
     let Some(parts) = stack.components().map(|patch| patch.as_nbt()) else {
         return false;
     };
-    if stack.damage_component().is_some()
-        || parts.len() != 4
+    if parts.len() != 4
         || parts.get(&"minecraft:custom_data".into())
             != Some(&crate::items::paper_item_data(item.id))
     {
@@ -783,7 +782,7 @@ fn paper_button(stack: &ItemStack, button: Button) -> bool {
         return false;
     };
     let same_text = |tag: &Tag, expected: &str| {
-        crate::network_runtime::paper_text(tag)
+        crate::network_runtime::paper_control_text(tag)
             .is_some_and(|text| crate::guide::strip_colors(&text) == plain_label(expected))
     };
     parts
@@ -791,14 +790,6 @@ fn paper_button(stack: &ItemStack, button: Button) -> bool {
         .is_some_and(|name| same_text(name, button.title))
         && lore.len() == button.lore.len()
         && lore.iter().zip(button.lore).all(|(line, expected)| {
-            // NbtOps wraps blank strings alongside styled components.
-            // A wrapper with extra data must never be discarded as a button.
-            if let Tag::Compound(fields) = line
-                && fields.len() > 1
-                && fields.contains_key(&"".into())
-            {
-                return false;
-            }
             same_text(crate::network_runtime::unwrap_list_item(line), expected)
         })
 }
@@ -3098,6 +3089,30 @@ mod tests {
             ));
             assert_eq!(poll(&mut host, *spec, *pos, 169).energy, spec.generation);
         }
+    }
+
+    #[test]
+    fn reactor_link_button_with_extra_text_data_or_damage_is_not_discarded() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse(LINKED_WOOL).unwrap()])
+            .unwrap();
+        let machine = ElectricMachine::for_item("NUCLEAR_REACTOR").unwrap();
+        let mut link = link_button(true, true).stack(&host).unwrap();
+        assert!(paper_control(&host, machine, 49, &link));
+        let mut damaged = link.clone();
+        damaged.set_damage(1);
+        assert!(!paper_control(&host, machine, 49, &damaged));
+        let mut parts = link.components().unwrap().as_nbt().clone();
+        let Some(Tag::List(lore)) = parts.get_mut(&"minecraft:lore".into()) else {
+            panic!("reactor link lore")
+        };
+        lore[1] = Tag::compound([
+            ("text", Tag::String("Detected".into())),
+            ("insertion", Tag::String("extra".into())),
+        ]);
+        link.set_components(parts).unwrap();
+        assert!(!paper_control(&host, machine, 49, &link));
     }
 
     #[test]

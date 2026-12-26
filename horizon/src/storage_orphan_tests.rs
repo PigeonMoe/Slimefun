@@ -25,6 +25,7 @@ struct FixtureWorld {
     carrier: BlockKey,
     material: &'static str,
     files: Mutex<BTreeMap<String, Vec<u8>>>,
+    skull: Compound,
     other_marker: Option<&'static str>,
 }
 
@@ -45,7 +46,7 @@ impl Host for OrphanHost {
 impl ServerHost for OrphanHost {}
 mod_api::impl_host_areas!(OrphanHost, except(block_entities, items, levels, mod_state));
 mod_api::impl_server_host_areas!(OrphanHost, except(config, items, mod_state));
-mod_api::impl_backend_areas!(OrphanHost, except(levels, keys));
+mod_api::impl_backend_areas!(OrphanHost, except(levels, keys, block_entities));
 impl mod_api::Backend for OrphanHost {}
 
 impl mod_api::prelude::LevelsClientBackend for OrphanHost {}
@@ -57,7 +58,17 @@ impl mod_api::prelude::LevelsHost for OrphanHost {
     }
 }
 
+impl mod_api::prelude::BlockEntitiesBackend for OrphanHost {
+    fn block_entity_data(&self, _: BlockEntityRef) -> Option<Compound> {
+        Some(self.1.skull.clone())
+    }
+}
+
 impl LevelsBackend for OrphanHost {
+    fn level_is_loaded(&self, level: LevelRef, pos: [i32; 3]) -> bool {
+        self.level_block(level, pos).is_some()
+    }
+
     fn dimension_key_id(&self, key: DimensionKey) -> Option<String> {
         (key == self.0.level.level().dimension()).then(|| "minecraft:overworld".into())
     }
@@ -97,7 +108,14 @@ impl BlockEntitiesHost for OrphanHost {
         namespace: &str,
         name: &str,
     ) -> Option<Compound> {
-        (namespace == "slimefun" && self.1.other_marker == Some(name)).then(Compound::new)
+        if namespace == "slimefun" && self.1.other_marker == Some(name) {
+            return Some(Compound::new());
+        }
+        let data = self.0.attachments.to_nbt();
+        let Tag::Compound(entry) = data.get(&namespace.into())?.get(name)?.get("value")? else {
+            return None;
+        };
+        Some(entry.clone())
     }
 }
 
@@ -221,8 +239,19 @@ impl ConfigFiles for OrphanHost {
         panic!("the fixture opens only the exact network data file")
     }
 
-    fn stat(&self, _: &ConfigPath) -> Result<Option<ConfigStat>, ConfigFileError> {
-        panic!("the fixture reads the network data file directly")
+    fn stat(&self, file: &ConfigPath) -> Result<Option<ConfigStat>, ConfigFileError> {
+        assert_eq!(file.as_str(), "storage-import/duplicate-blocks.json");
+        if self.1.files.lock().unwrap().contains_key(file.as_str()) {
+            return Ok(Some(
+                mod_api::__private::built::ConfigStat {
+                    kind: mod_api::ConfigEntryKind::File,
+                    len: 2,
+                    modified_millis: 17,
+                }
+                .into(),
+            ));
+        }
+        Ok(None)
     }
 }
 
@@ -240,6 +269,7 @@ fn fixture_host(material: &'static str) -> OrphanHost {
             carrier: carrier.lock().unwrap().unwrap(),
             material,
             files: Mutex::new(BTreeMap::new()),
+            skull: Compound::new(),
             other_marker: None,
         },
     )
@@ -1058,7 +1088,14 @@ fn both_restore_commands_refuse_stray_inventories_before_registering_a_manager()
             .unwrap()
             .insert(path.clone(), archive.into_bytes());
         let files = host.1.files.lock().unwrap().clone();
-        let single = at(&mut host, level, POSITION, "restore-network", &networks);
+        let single = at(
+            &mut host,
+            level,
+            POSITION,
+            "restore-network",
+            None,
+            &networks,
+        );
         let batch = restore_chunk(&mut host, level, POSITION, 0, &networks).unwrap();
         if menu.is_empty() {
             assert!(single.is_ok(), "{single:?}");
@@ -1191,4 +1228,267 @@ fn an_old_cargo_receipt_upgrades_only_on_an_exact_replay_and_preserves_the_new_o
     assert!(retry(&mut host, &menu("orange", 2, 20)).is_err());
     assert!(retry(&mut host, &menu("orange", 1, 19)).is_err());
     assert_eq!(host.0.attachments.to_nbt(), upgraded);
+}
+
+fn product_skull(value: Tag) -> Compound {
+    Compound::from([(
+        "PublicBukkitValues".into(),
+        Tag::compound([("slimefun:slimefun_block", value)]),
+    )])
+}
+
+#[test]
+fn a_cargo_manager_cannot_take_over_a_product_or_a_different_paper_head() {
+    let mut host = fixture_host("minecraft:player_head");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    host.0.level.block_entity(POSITION);
+    let networks = Mutex::new(Networks::default());
+    let archive = format!(
+        "format=1\ndimension='minecraft:overworld'\n[[records]]\nposition={POSITION:?}\n[records.metadata]\nid='CARGO_MANAGER'"
+    );
+    host.1.files.lock().unwrap().insert(
+        chunk_file("minecraft:overworld", POSITION),
+        archive.into_bytes(),
+    );
+    let files = host.1.files.lock().unwrap().clone();
+    let before = host.0.attachments.to_nbt();
+    for (marker, skull) in [
+        (Some("placed_produce"), Compound::new()),
+        (None, product_skull(Tag::String("FERTILIZER_CARROT".into()))),
+        (None, product_skull(Tag::String("CHEESE".into()))),
+        (None, product_skull(Tag::Int(2))),
+        (
+            None,
+            Compound::from([("PublicBukkitValues".into(), Tag::Int(3))]),
+        ),
+    ] {
+        host.1.other_marker = marker;
+        host.1.skull = skull;
+        let single = at(
+            &mut host,
+            level,
+            POSITION,
+            "restore-network",
+            None,
+            &networks,
+        );
+        let batch = restore_chunk(&mut host, level, POSITION, 0, &networks).unwrap();
+        assert!(single.is_err(), "{single:?}");
+        assert!(batch[0].contains("0 restored | 1 refused"), "{batch:?}");
+        assert_eq!(host.0.attachments.to_nbt(), before);
+        assert_eq!(*host.1.files.lock().unwrap(), files);
+    }
+    host.1.skull = product_skull(Tag::String("CARGO_MANAGER".into()));
+    at(
+        &mut host,
+        level,
+        POSITION,
+        "restore-network",
+        None,
+        &networks,
+    )
+    .unwrap();
+    assert_ne!(host.0.attachments.to_nbt(), before);
+}
+
+const PRODUCT: &str = "FERTILIZER_CARROT";
+
+fn product_fixture(id: &str, material: &'static str) -> OrphanHost {
+    let mut host = fixture_host(material);
+    host.0.level.block_entity(POSITION);
+    host.1.files.get_mut().unwrap().insert(
+        chunk_file("minecraft:overworld", POSITION),
+        format!("format=1\ndimension='minecraft:overworld'\n[[records]]\nposition={POSITION:?}\n[records.metadata]\nid='{id}'\n").into_bytes(),
+    );
+    host
+}
+
+fn confirm_product(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    id: &str,
+) -> Result<Vec<String>, String> {
+    at(
+        host,
+        level,
+        POSITION,
+        "restore-placed-product",
+        Some(id),
+        &Mutex::new(Networks::default()),
+    )
+}
+
+#[test]
+fn each_block_placer_product_is_explicit_and_cannot_be_restored_onto_another_head() {
+    let mut host = product_fixture(PRODUCT, "minecraft:player_head");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    let networks = Mutex::new(Networks::default());
+    let path = chunk_file("minecraft:overworld", POSITION);
+    let fixture = String::from_utf8(host.1.files.get_mut().unwrap()[&path].clone()).unwrap();
+    for kind in food_machines::PRODUCE
+        .iter()
+        .flat_map(|row| [row.food, row.fertilizer])
+    {
+        let id = kind.id();
+        host.0.attachments = Default::default();
+        host.1
+            .files
+            .get_mut()
+            .unwrap()
+            .insert(path.clone(), fixture.replace(PRODUCT, id).into_bytes());
+        host.1.skull = Compound::from([("components".into(), Tag::Compound(Compound::new()))]);
+        let batch = restore_chunk(&mut host, level, POSITION, 0, &networks).unwrap();
+        assert!(batch[0].contains("0 restored | 1 refused"));
+        assert!(host.0.attachments.to_nbt().is_empty());
+        let rollback = (&mut host as &mut dyn ServerHost).transaction(|host, _| {
+            confirm_product(host, level, id).unwrap();
+            Err::<(), _>("rollback product and receipt")
+        });
+        assert!(rollback.is_err());
+        assert!(host.0.attachments.to_nbt().is_empty());
+        confirm_product(&mut host, level, id).unwrap();
+        let saved = host.0.attachments.to_nbt();
+        host.0.attachments = mod_api::Attachments::from_nbt(saved.clone());
+        assert!(confirm_product(&mut host, level, id).unwrap()[0].contains("already restored"));
+        assert_eq!(host.0.attachments.to_nbt(), saved);
+        let entity = host.0.block_entity(level, POSITION).unwrap();
+        assert_eq!(food_machines::live_kind(&host, entity), Some(kind));
+        for remove in ["placed_produce", MENU_RECEIPTS.name] {
+            let mut partial = saved.clone();
+            let Tag::Compound(entries) = partial.get_mut(&"slimefun".into()).unwrap() else {
+                panic!("missing attachments")
+            };
+            entries.remove(&remove.into()).unwrap();
+            host.0.attachments = mod_api::Attachments::from_nbt(partial.clone());
+            assert!(confirm_product(&mut host, level, id).is_err(), "{remove}");
+            assert_eq!(host.0.attachments.to_nbt(), partial);
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_product_refuses_damaged_saved_identities_without_replacing_them() {
+    let mut host = product_fixture(PRODUCT, "minecraft:player_head");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    for name in ["placed_produce", "network_state", MENU_RECEIPTS.name] {
+        let damaged = Compound::from([(
+            "slimefun".into(),
+            Tag::compound([(name, Tag::compound([("value", Tag::Int(1))]))]),
+        )]);
+        host.0.attachments = mod_api::Attachments::from_nbt(damaged.clone());
+        assert!(
+            confirm_product(&mut host, level, PRODUCT).is_err(),
+            "{name}"
+        );
+        assert_eq!(host.0.attachments.to_nbt(), damaged);
+        if name == "placed_produce" {
+            let row = "[metadata]\nid='CARGO_MANAGER'".parse().unwrap();
+            assert!(
+                restore_record(
+                    &mut host,
+                    level,
+                    POSITION,
+                    &row,
+                    &Mutex::new(Networks::default())
+                )
+                .is_err()
+            );
+            assert_eq!(host.0.attachments.to_nbt(), damaged);
+        }
+    }
+}
+
+#[test]
+fn ambiguous_product_archives_and_nonempty_skulls_require_review() {
+    let mut host = product_fixture(PRODUCT, "minecraft:player_head");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    for wrong in ["FERTILIZER_WHEAT", "fertilizer_carrot", "CAN"] {
+        assert!(confirm_product(&mut host, level, wrong).is_err());
+    }
+    let report = "storage-import/duplicate-blocks.json";
+    host.1
+        .files
+        .get_mut()
+        .unwrap()
+        .insert(report.into(), b"[]".to_vec());
+    assert!(
+        confirm_product(&mut host, level, PRODUCT)
+            .unwrap_err()
+            .contains("duplicate")
+    );
+    host.1.files.get_mut().unwrap().remove(report);
+    let path = chunk_file("minecraft:overworld", POSITION);
+    let fixture = String::from_utf8(host.1.files.get_mut().unwrap()[&path].clone()).unwrap();
+    for extra in [
+        "paper_inventory='empty'",
+        "null_metadata_keys=['extra']",
+        "paper_item_issues=[]",
+        "inventory_slots=0",
+        "inventory_preset='CARGO_MANAGER'",
+    ] {
+        let dirty = fixture.replace(
+            "[records.metadata]",
+            &format!("{extra}\n[records.metadata]"),
+        );
+        host.1
+            .files
+            .get_mut()
+            .unwrap()
+            .insert(path.clone(), dirty.into_bytes());
+        assert!(
+            confirm_product(&mut host, level, PRODUCT).is_err(),
+            "{extra}"
+        );
+    }
+    host.1
+        .files
+        .get_mut()
+        .unwrap()
+        .insert(path.clone(), format!("{fixture}owner='old'").into_bytes());
+    assert!(confirm_product(&mut host, level, PRODUCT).is_err());
+    host.1
+        .files
+        .get_mut()
+        .unwrap()
+        .insert(path, fixture.into_bytes());
+    for key in [
+        "profile",
+        "components",
+        "note_block_sound",
+        "CustomName",
+        "PublicBukkitValues",
+    ] {
+        host.1.skull = Compound::from([(key.into(), Tag::compound([("other", Tag::Int(1))]))]);
+        assert!(confirm_product(&mut host, level, PRODUCT).is_err(), "{key}");
+    }
+    assert!(host.0.attachments.to_nbt().is_empty());
+    host.1.skull = product_skull(Tag::String(PRODUCT.into()));
+    let networks = Mutex::new(Networks::default());
+    let batch = restore_chunk(&mut host, level, POSITION, 0, &networks).unwrap();
+    assert!(batch[0].contains("1 restored | 0 refused"), "{batch:?}");
+    assert!(confirm_product(&mut host, level, PRODUCT).is_err());
+}
+
+#[test]
+fn blank_lore_compatibility_is_limited_to_single_empty_list_wrappers() {
+    assert_eq!(
+        unwrap_blank_lines(r#"[ { "" : '' },{text:"中,{\"\":\"\"}",color:yellow},{'':''} ]"#)
+            .unwrap(),
+        r#"[ "",{text:"中,{\"\":\"\"}",color:yellow},"" ]"#
+    );
+    for unchanged in [
+        r#"[{"":"","data":1}]"#,
+        r#"[{"":{"":""}}]"#,
+        r#"[{"":"x"}]"#,
+        r#"[{text:'{"":""}',extra:[{"":""}]}]"#,
+        r#"[["",{"":""}]]"#,
+        r#"[{"text":""}]"#,
+        r#"["",{"text":"X"}]"#,
+    ] {
+        assert_eq!(unwrap_blank_lines(unchanged), None, "{unchanged}");
+    }
 }

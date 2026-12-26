@@ -1539,6 +1539,14 @@ impl Hooks for Slimefun {
                 2,
             ),
             Command::op(
+                "slimefun storage restore-placed-product <dimension:dimension> <pos:block_pos> <product:word>",
+                2,
+            ),
+            Command::op(
+                "sf storage restore-placed-product <dimension:dimension> <pos:block_pos> <product:word>",
+                2,
+            ),
+            Command::op(
                 "slimefun storage restore-inventory <dimension:dimension> <pos:block_pos>",
                 2,
             ),

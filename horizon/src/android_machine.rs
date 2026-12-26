@@ -19,6 +19,7 @@ use crate::{
     heated_pressure::{BOOSTED_URANIUM, BUCKET_OF_OIL, URANIUM},
     item_action::edit_output,
     items::Kind,
+    network_runtime::{paper_control_text, unwrap_list_item},
     random::Rolls,
 };
 
@@ -276,7 +277,7 @@ pub(crate) fn is_paper_control(host: &dyn Host, slot: u32, stack: &ItemStack) ->
     else {
         return false;
     };
-    if stack.count() != 1 || stack.item().id(host) != DEVICE {
+    if stack.count() != 1 || stack.damage_component().is_some() || stack.item().id(host) != DEVICE {
         return false;
     }
     let Some(parts) = stack.components().map(|components| components.as_nbt()) else {
@@ -295,9 +296,11 @@ pub(crate) fn is_paper_control(host: &dyn Host, slot: u32, stack: &ItemStack) ->
             .is_some_and(|name| name != &Tag::String("".into()))
         || !matches!(profile.get(&"id".into()), Some(Tag::IntArray(id)) if id.as_slice() == control.profile)
         || !matches!(profile.get(&"properties".into()), Some(Tag::List(properties)) if properties.as_slice() == [expected_property])
-        || !parts
+        || parts
             .get(&"minecraft:custom_name".into())
-            .is_some_and(|name| paper_control_text(name, control.title))
+            .and_then(paper_control_text)
+            .as_deref()
+            != Some(control.title)
     {
         return false;
     }
@@ -305,37 +308,12 @@ pub(crate) fn is_paper_control(host: &dyn Host, slot: u32, stack: &ItemStack) ->
         (None, None) => parts.len() == 2,
         (Some(expected), Some(Tag::List(lore))) => {
             parts.len() == 3
-                && matches!(lore.as_slice(), [blank, hint] if paper_control_text(blank, "") && paper_control_text(hint, expected))
+                && matches!(lore.as_slice(), [blank, hint]
+                    if paper_control_text(unwrap_list_item(blank)).as_deref() == Some("")
+                        && paper_control_text(unwrap_list_item(hint)).as_deref() == Some(expected))
         }
         _ => false,
     }
-}
-
-fn paper_control_text(tag: &Tag, expected: &str) -> bool {
-    fn is_literal(tag: &Tag, depth: usize) -> bool {
-        if depth >= 8 {
-            return false;
-        }
-        match tag {
-            Tag::String(_) => true,
-            Tag::List(children) => children.iter().all(|child| is_literal(child, depth + 1)),
-            Tag::Compound(parts) => {
-                parts
-                    .iter()
-                    .all(|(key, value)| match key.to_string().as_deref() {
-                        Ok("text" | "color") => matches!(value, Tag::String(_)),
-                        Ok("bold" | "italic" | "underlined" | "strikethrough" | "obfuscated") => {
-                            matches!(value, Tag::Byte(0))
-                        }
-                        Ok("extra") => is_literal(value, depth + 1),
-                        _ => false,
-                    })
-            }
-            _ => false,
-        }
-    }
-
-    is_literal(tag, 0) && crate::network_runtime::paper_text(tag).as_deref() == Some(expected)
 }
 
 pub(crate) fn restore_paper(
@@ -2883,6 +2861,31 @@ mod tests {
         items.insert(20, Kind::Vanilla("minecraft:cod").stack(host, 3).unwrap());
         items.insert(43, Kind::Vanilla("minecraft:coal").stack(host, 2).unwrap());
         items
+    }
+
+    #[test]
+    fn mixed_paper_memory_core_lore_preserves_android_inventory_and_rejects_extra_data() {
+        let mut host = mod_api::testing::FakeHost::new();
+        let mut items = paper_menu(&mut host);
+        let expected = paper_slots(&host, items.clone()).unwrap();
+        let core = items.get_mut(&16).unwrap();
+        let mut parts = core.components().unwrap().as_nbt().clone();
+        let Some(Tag::List(lore)) = parts.get_mut(&"minecraft:lore".into()) else {
+            panic!("memory core lore")
+        };
+        lore[0] = Tag::compound([("", Tag::String("".into()))]);
+        core.set_components(parts.clone()).unwrap();
+        assert_eq!(paper_slots(&host, items.clone()).unwrap(), expected);
+
+        let mut damaged = items.clone();
+        damaged.get_mut(&16).unwrap().set_damage(0);
+        assert!(paper_slots(&host, damaged).is_err());
+        let Some(Tag::List(lore)) = parts.get_mut(&"minecraft:lore".into()) else {
+            unreachable!()
+        };
+        lore[0] = Tag::compound([("", Tag::String("".into())), ("other", Tag::Int(1))]);
+        items.get_mut(&16).unwrap().set_components(parts).unwrap();
+        assert!(paper_slots(&host, items).is_err());
     }
 
     #[test]

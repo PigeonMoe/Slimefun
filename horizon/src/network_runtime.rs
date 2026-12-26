@@ -41,9 +41,8 @@ mod cargo_topology;
 #[cfg(test)]
 pub(crate) use cargo_topology::with_cargo_check;
 pub(crate) use cargo_topology::{
-    cargo_item_move, cargo_stack_move,
-    paper_model_data, paper_text, same_text as same_paper_text, similar as paper_item_similar,
-    unwrap_list_item,
+    cargo_item_move, cargo_stack_move, paper_control_text, paper_model_data, paper_text,
+    same_text as same_paper_text, similar as paper_item_similar, unwrap_list_item,
 };
 #[path = "network_discovery.rs"]
 mod network_discovery;
@@ -962,6 +961,15 @@ impl Networks {
         }
     }
 
+    pub(crate) fn registered_at(
+        &mut self,
+        host: &dyn ServerHost,
+        dimension: &str,
+        pos: Position,
+    ) -> Result<bool, String> {
+        Ok(self.nodes(host, dimension)?.contains_key(&pos))
+    }
+
     pub(crate) fn installed_menu(
         &mut self,
         host: &mut dyn ServerHost,
@@ -1054,7 +1062,7 @@ impl Networks {
                 || matches!(node.component, Component::Android | Component::TrashCan))
         {
             crate::storage::validate_block_inventory_preset(row, id)?;
-            let items = crate::storage::decode_archived_slots(host, row, 54)?;
+            let items = crate::storage::decode_menu_slots(host, row, id)?;
             if !level.in_place(host) {
                 return Err(
                     "Load the matching Paper network block in the active dimension.".into(),
@@ -1238,21 +1246,30 @@ pub(crate) fn prepare_network_receipt(
     component: Component,
     items: &BTreeMap<u32, ItemStack>,
 ) -> Result<Option<crate::storage::PreparedMenuReceipt>, String> {
-    let machine = crate::factory::ElectricMachine::for_item(id);
-    let mut controls = Vec::new();
-    for (&slot, stack) in items {
-        let button = match component {
-            Component::Android => crate::android_machine::is_paper_control(host, slot, stack),
-            Component::CargoInput | Component::CargoOutput { .. } => {
-                cargo_menu::paper_control(host, component, slot, stack)
-            }
-            _ => machine.is_some_and(|machine| machine.paper_control(host, slot, stack)),
-        };
-        if button {
-            controls.push(slot);
-        }
-    }
+    let controls: Vec<_> = items
+        .iter()
+        .filter_map(|(&slot, stack)| {
+            paper_menu_button(host, id, component, slot, stack).then_some(slot)
+        })
+        .collect();
     crate::storage::prepare_receipt(host, pos, row, id, &controls)
+}
+
+pub(crate) fn paper_menu_button(
+    host: &dyn ServerHost,
+    id: &str,
+    component: Component,
+    slot: u32,
+    stack: &ItemStack,
+) -> bool {
+    match component {
+        Component::Android => crate::android_machine::is_paper_control(host, slot, stack),
+        Component::CargoInput | Component::CargoOutput { .. } => {
+            cargo_menu::paper_control(host, component, slot, stack)
+        }
+        _ => crate::factory::ElectricMachine::for_item(id)
+            .is_some_and(|machine| machine.paper_control(host, slot, stack)),
+    }
 }
 
 fn paper_cargo_filters(
@@ -2071,6 +2088,15 @@ pub(crate) fn ignition_chamber_at(
         .block(host, pos)
         .is_some_and(|block| block.id(host) == chamber.material())
         && block_data(host, level, pos).is_some_and(|data| data.id == chamber.id())
+}
+
+pub(crate) fn has_network_attachment(
+    host: &mut dyn ServerHost,
+    pos: Position,
+) -> Result<bool, &'static str> {
+    NETWORK_STATE
+        .has(host, Holder::BlockEntity(pos))
+        .map_err(|_| "Could not check the saved network marker.")
 }
 
 pub(crate) fn has_block_marker(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {

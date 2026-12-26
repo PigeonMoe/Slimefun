@@ -2,8 +2,8 @@
 
 use mod_api::{
     AttachmentCodec, AttachmentError, AttachmentType, BlockDropsEvent, BlockEntityRef, Compound,
-    Holder, Host, HostSide, InteractionResult, ItemPart, ItemStack, LevelHost, LevelRef,
-    OnBlockPlacedByEvent, ServerHost, Tag, Text, UseOnEvent,
+    Holder, Host, HostSide, HostTransaction, InteractionResult, ItemPart, ItemStack, LevelHost,
+    LevelRef, OnBlockPlacedByEvent, ServerHost, Tag, Text, UseOnEvent,
 };
 
 use crate::{
@@ -263,11 +263,9 @@ pub(crate) fn place_product(
             .is_ok()
 }
 
-fn paper_marker_needed(
-    id: &str,
-    skull: &Compound,
-    native: Option<&Compound>,
-) -> Result<bool, &'static str> {
+// Inventory-bearing network devices and organic products can share the same
+// vanilla skull. Only an absent Paper identity may fall back to BlockStorage.
+pub(crate) fn matching_paper_skull(id: &str, skull: &Compound) -> Result<bool, &'static str> {
     let paper = match skull.get(&"PublicBukkitValues".into()) {
         Some(Tag::Compound(data)) => data.get(&"slimefun:slimefun_block".into()),
         None => None,
@@ -281,14 +279,25 @@ fn paper_marker_needed(
             return Err("The Paper skull's Slimefun block ID does not match the archived record.");
         }
     }
+    Ok(paper.is_some())
+}
+
+fn paper_marker_needed(
+    id: &str,
+    skull: &Compound,
+    native: Option<&Compound>,
+) -> Result<bool, &'static str> {
+    let identified = matching_paper_skull(id, skull)?;
     if let Some(native) = native {
         if saved_product(native).is_some_and(|kind| kind.id() == id) {
             return Ok(false);
         }
         return Err("The skull already has a different saved Slimefun product identity.");
     }
-    if paper.is_none() {
-        return Err("The existing skull is missing its Paper Slimefun block ID.");
+    if !identified {
+        return Err(
+            "The skull lacks a Paper block ID. For a confirmed blank Block Placer product only, use /sf storage restore-placed-product <dimension> <x> <y> <z> <product>.",
+        );
     }
     Ok(true)
 }
@@ -304,6 +313,91 @@ fn validate_paper_product_archive(row: &toml::Table) -> Result<(), &'static str>
         return Err(
             "Organic Food and Fertilizer have no menu. The Paper inventory remains archived.",
         );
+    }
+    Ok(())
+}
+
+// The snapshot API also returns None when the saved envelope is damaged.
+// Do not overwrite an attachment that still exists but cannot be inspected.
+pub(crate) fn checked_product_marker(
+    host: &mut dyn ServerHost,
+    pos: [i32; 3],
+    entity: BlockEntityRef,
+) -> Result<Option<Compound>, &'static str> {
+    let marker =
+        host.block_entity_saved_attachment(entity, PLACED_PRODUCE.namespace, PLACED_PRODUCE.name);
+    if marker.is_none()
+        && PLACED_PRODUCE
+            .has(host, Holder::BlockEntity(pos))
+            .map_err(|_| "Could not check the saved product marker.")?
+    {
+        return Err("The saved product marker could not be read.");
+    }
+    Ok(marker)
+}
+
+// BlockPlacer.placeSlimefunBlock only sets the material and writes the ID
+// to BlockStorage. There is no PDC in this specific Paper placement path.
+// Never infer this origin from an arbitrary blank head in a batch import.
+pub(crate) fn restore_placed_product(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    id: &str,
+    row: &toml::Table,
+) -> Result<String, String> {
+    if !is_placed_product(id)
+        || row.len() != 2
+        || crate::storage::coordinates(row) != Some(pos)
+        || !row
+            .get("metadata")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|metadata| {
+                metadata.len() == 1 && metadata.get("id").and_then(toml::Value::as_str) == Some(id)
+            })
+    {
+        return Err(
+            "A Block Placer product requires a single Paper ID with no extra data or menu.".into(),
+        );
+    }
+    host.transaction(|host, _| {
+        if !level.in_place(host)
+            || !level.is_loaded(host, pos)
+            || !level.block(host, pos).is_some_and(|block| block.id(host) == "minecraft:player_head")
+        {
+            return Err("Load the original standing player head in the active dimension first.".into());
+        }
+        let entity = host.block_entity(level, pos).ok_or("The original skull is unavailable.")?;
+        let data = entity.data(host).ok_or("Could not read the original skull.")?;
+        if !(data.is_empty()
+            || (data.len() == 1
+                && matches!(data.get(&"components".into()), Some(Tag::Compound(parts)) if parts.is_empty())))
+        {
+            return Err("Only a blank Block Placer head can be confirmed. The existing skull has saved data.".into());
+        }
+        check_other_devices(host, level, pos)?;
+        let native = checked_product_marker(host, pos, entity)?;
+        if let Some(marker) = &native
+            && (marker.len() != 1 || saved_product(marker).is_none_or(|kind| kind.id() != id))
+        {
+            return Err("The skull already carries a different Slimefun product identity.".into());
+        }
+        if !crate::storage::record_placed_product(host, pos, id, native.is_some())? {
+            return Ok(format!("{id} was already restored."));
+        }
+        save_product(host, pos, id)
+    })
+}
+
+fn check_other_devices(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+) -> Result<(), &'static str> {
+    if crate::network_runtime::has_network_attachment(host, pos)?
+        || crate::network_runtime::has_block_marker(host, level, pos)
+    {
+        return Err("The skull already carries another Slimefun block identity.");
     }
     Ok(())
 }
@@ -334,17 +428,18 @@ pub(crate) fn restore_paper(
     let data = entity
         .data(host)
         .ok_or("The existing skull data could not be read.")?;
-    let native =
-        host.block_entity_saved_attachment(entity, PLACED_PRODUCE.namespace, PLACED_PRODUCE.name);
+    let native = checked_product_marker(host, pos, entity)?;
     let needs_marker = paper_marker_needed(kind.id(), &data, native.as_ref())?;
-    if crate::network_runtime::has_block_marker(host, level, pos) {
-        return Err("The skull already carries another Slimefun block identity.".into());
-    }
+    check_other_devices(host, level, pos)?;
     if !needs_marker {
         return Ok(format!("{id} was already restored."));
     }
+    save_product(host, pos, id)
+}
+
+fn save_product(host: &mut dyn ServerHost, pos: [i32; 3], id: &str) -> Result<String, String> {
     PLACED_PRODUCE
-        .set(host, Holder::BlockEntity(pos), kind.id().to_owned())
+        .set(host, Holder::BlockEntity(pos), id.to_owned())
         .map_err(|error| format!("Could not save the Paper organic product identity: {error:?}"))?;
     Ok(format!(
         "Restored {id} without replacing the existing skull."

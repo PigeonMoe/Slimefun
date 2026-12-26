@@ -1,6 +1,13 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.87` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.88` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.88 更新
+
+- 继续使用 [Horizon `4b42c2e0e`](https://github.com/PigeonMoe/horizon/commit/4b42c2e0e55fa70662ed3ee2d51b741925c97535) 的 26.4.1 服务端和配套 WASM 标准库，可选用 PurtmarsArea `.37`。升级前请停服备份世界、玩家和插件数据。
+- Paper 方块放置器留下的空白地面头颅可按坐标恢复为有机食品或肥料，覆盖 11 种作物的 22 种制品。空白头颅本身无法证明来源，只有核对过原世界副本和 `.sfb` 后，才可用二级权限执行 `/sf storage restore-placed-product <维度> <x> <y> <z> <准确物品ID>`。普通恢复仍跳过无标记的头颅。
+- 机器库存恢复兼容旧菜单说明中的混合文本和空白行。机器人、装配机、反应堆和货运设备会检查按钮的槽位、物品和文本。带额外事件、异常样式、耐久数据或损坏包装的按钮会阻止整份库存恢复。单点与区块恢复都保留冲突位置的原档。
+- **旧基座升级注意事项。** dev.86 及更早版本没有保存基座库存恢复记录。已经拆除的旧基座无法追溯是否取过祭品。请从快照副本中排除已使用过的基座库存，避免再次导入。
 
 ## dev.87 更新
 
@@ -740,6 +747,17 @@ python3 horizon/tools/import-block-storage.py \
 二级及以上 OP 可用 `/sf storage` 查看统计，再使用 `/sf storage inspect minecraft:overworld -1 64 -17` 查看具体位置。对于已迁移且仍是普通箱子的输出箱，使用 `/sf storage restore-output minecraft:overworld -1 64 -17` 恢复路由标记，原有箱内物品保持原样。目标需位于当前维度的已加载区块。
 
 导入对应 `.sfb` 后，`restore-network` 和 `restore-chunk` 可恢复原位置头颅上的能量水晶、石块、人造蓝宝石、黑金刚石和黑金刚石原矿标记。保留已有头颅的皮肤和朝向，生存破坏时掉落对应的 Slimefun 物品。
+
+Paper 中由玩家放置的有机食品或肥料，可以根据头颅保存的插件标记和 `.sfb` 正常恢复。方块放置器生成的头颅有时只留下 `.sfb`。先在停服备份的副本中核实坐标、原始方块和 ID。下面以胡萝卜肥料为例。
+
+```text
+/sf storage inspect minecraft:overworld 770 112 132
+/sf storage restore-placed-product minecraft:overworld 770 112 132 FERTILIZER_CARROT
+```
+
+第二条命令仅限二级以上权限，物品 ID 区分大小写。只接受单一 ID、无菜单的档案和已加载的空白地面玩家头。墙上头颅、带皮肤或其他数据的头颅、已注册的网络设备都不能确认。若导入目录存在 `duplicate-blocks.json`，请在原快照副本中核对并解决重复坐标，按默认严格模式重新导入。不要直接删除重复报告。
+
+恢复时一并记录方块身份和区块内的恢复位置。两者一致时重试不会改动物品。原头颅已被替换，或只剩其中一条记录时，请回到备份核查。无法确认头颅来源时保留原档，勿在空位新放头颅后执行命令。
 
 普通位置菜单的 `.sfi` 顶层接受 `preset` 和十进制槽号 `0` 至 `53`。非法槽号和重复槽号会记入 `paper_item_issues`，保留菜单原文与无歧义的槽位，但阻止恢复整份异常菜单。比如 `023` 不会被当作第 19 格。请在副本中逐项核对并修复原始文件，再重新导出。重复的 `preset` 会直接中止导入。
 

@@ -11,6 +11,7 @@ use crate::{
     hologram_projector::colored_lore,
     items::{ADVANCED_CIRCUIT_BOARD, ELECTRIC_MOTOR, Kind, REINFORCED_ALLOY_INGOT, item},
     network_recipes::{ANDROID_MEMORY_CORE, BLISTERING_INGOT_3, CARBONADO_EDGED_CAPACITOR},
+    network_runtime::{paper_control_text, unwrap_list_item},
     recipes::{CraftingRecipe, Research, Stack},
 };
 
@@ -286,7 +287,7 @@ impl Controls {
 /// BlockMenu saves these two instance-specific buttons because neither is a
 /// preset slot. Recreate them from BlockStorage metadata, not from the archive.
 pub(super) fn paper_control(host: &dyn Host, slot: u32, item: &ItemStack) -> bool {
-    if item.count() != 1 || !matches!(slot, 22 | 31) {
+    if item.count() != 1 || item.damage_component().is_some() || !matches!(slot, 22 | 31) {
         return false;
     }
     let Some(parts) = item.components().map(|components| components.as_nbt()) else {
@@ -297,7 +298,7 @@ pub(super) fn paper_control(host: &dyn Host, slot: u32, item: &ItemStack) -> boo
     };
     let Some(title) = parts
         .get(&"minecraft:custom_name".into())
-        .and_then(paper_text)
+        .and_then(paper_control_text)
     else {
         return false;
     };
@@ -309,39 +310,9 @@ pub(super) fn paper_control(host: &dyn Host, slot: u32, item: &ItemStack) -> boo
     };
     parts.len() == 2
         && lore.len() == expected.len()
-        && lore
-            .iter()
-            .zip(expected)
-            .all(|(line, &text)| paper_text(line).as_deref() == Some(text))
-}
-
-fn paper_text(tag: &Tag) -> Option<String> {
-    fn literal(tag: &Tag, depth: usize) -> bool {
-        if depth >= 8 {
-            return false;
-        }
-        match tag {
-            Tag::String(_) => true,
-            Tag::List(children) => children.iter().all(|child| literal(child, depth + 1)),
-            Tag::Compound(parts) => {
-                parts
-                    .iter()
-                    .all(|(name, value)| match name.to_string().as_deref() {
-                        Ok("text" | "color") => matches!(value, Tag::String(_)),
-                        Ok("bold" | "italic" | "underlined" | "strikethrough" | "obfuscated") => {
-                            matches!(value, Tag::Byte(0))
-                        }
-                        Ok("extra") => literal(value, depth + 1),
-                        _ => false,
-                    })
-            }
-            _ => false,
-        }
-    }
-
-    literal(tag, 0)
-        .then(|| crate::network_runtime::paper_text(tag))
-        .flatten()
+        && lore.iter().zip(expected).all(|(line, &text)| {
+            paper_control_text(unwrap_list_item(line)).as_deref() == Some(text)
+        })
 }
 
 fn paper_offset(title: &str) -> bool {
@@ -647,6 +618,38 @@ mod tests {
     }
 
     #[test]
+    fn mixed_paper_assembler_button_accepts_wrapped_list_entries_only() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:redstone").unwrap()])
+            .unwrap();
+        let mut item = paper_icon(
+            &host,
+            Kind::Vanilla("minecraft:redstone"),
+            1,
+            ENABLED_TITLE,
+            ENABLED_LORE,
+        )
+        .unwrap();
+        let mut parts = item.components().unwrap().as_nbt().clone();
+        let Some(Tag::List(lore)) = parts.get_mut(&"minecraft:lore".into()) else {
+            panic!("toggle lore")
+        };
+        lore[0] = Tag::compound([("", Tag::String("".into()))]);
+        item.set_components(parts.clone()).unwrap();
+        assert!(paper_control(&host, 22, &item));
+        let mut damaged = item.clone();
+        damaged.set_damage(1);
+        assert!(!paper_control(&host, 22, &damaged));
+        parts.insert(
+            "minecraft:custom_name".into(),
+            Tag::compound([("", Tag::String(ENABLED_TITLE.into()))]),
+        );
+        item.set_components(parts).unwrap();
+        assert!(!paper_control(&host, 22, &item));
+    }
+
+    #[test]
     fn assembler_windows_show_paper_previews_controls_and_coloured_panes() {
         let mut host = FakeHost::new();
         host.registries
@@ -793,7 +796,7 @@ mod tests {
         assert_eq!(
             parts
                 .get(&"minecraft:custom_name".into())
-                .and_then(paper_text)
+                .and_then(paper_control_text)
                 .as_deref(),
             Some(name)
         );
@@ -801,7 +804,7 @@ mod tests {
             Some(Tag::List(lines)) => assert_eq!(
                 lines
                     .iter()
-                    .map(|line| paper_text(line).unwrap())
+                    .map(|line| paper_control_text(line).unwrap())
                     .collect::<Vec<_>>(),
                 lore,
             ),

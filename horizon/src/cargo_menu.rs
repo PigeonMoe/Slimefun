@@ -643,14 +643,14 @@ pub(super) fn paper_control(
     slot: u32,
     stack: &ItemStack,
 ) -> bool {
-    if stack.count() != 1 {
+    if stack.count() != 1 || stack.damage_component().is_some() {
         return false;
     }
     let Some(parts) = stack.components().map(|components| components.as_nbt()) else {
         return false;
     };
     let plain_text =
-        |part: &Tag| super::paper_text(part).map(|text| crate::guide::strip_colors(&text));
+        |part: &Tag| super::paper_control_text(part).map(|text| crate::guide::strip_colors(&text));
     let Some(name) = parts
         .get(&"minecraft:custom_name".into())
         .and_then(plain_text)
@@ -1328,6 +1328,43 @@ mod paper_archive_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cargo_button_with_unrelated_text_data_or_damage_stays_in_the_archive() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:white_wool").unwrap()])
+            .unwrap();
+        let mode = button(
+            &host,
+            "minecraft:white_wool",
+            "Type: Whitelist",
+            &["", "> Click to change it to Blacklist"],
+            None,
+        );
+        let valid = |stack| paper_control(&host, Component::CargoInput, 15, stack);
+        assert!(valid(&mode));
+        let mut event = mode.clone();
+        event
+            .apply_components(&Compound::from([(
+                "minecraft:custom_name".into(),
+                Tag::compound([
+                    ("text", Tag::String("Type: Whitelist".into())),
+                    (
+                        "hover_event",
+                        Tag::compound([
+                            ("action", Tag::String("show_text".into())),
+                            ("value", Tag::String("extra".into())),
+                        ]),
+                    ),
+                ]),
+            )]))
+            .unwrap();
+        assert!(!valid(&event));
+        let mut damaged = mode.clone();
+        damaged.set_damage(0);
+        assert!(!valid(&damaged));
     }
 
     #[test]
