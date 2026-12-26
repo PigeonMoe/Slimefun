@@ -290,10 +290,11 @@ pub(crate) fn remove_network_status(host: &mut dyn ServerHost, level: LevelRef, 
 // Drops cannot represent an unknown registry key or an invalid component patch.
 // Check the raw attachment before destruction, even when the typed codec failed.
 // Replaying the import receipt afterwards would duplicate already removed items.
-pub(crate) fn unreadable_cargo_at(
-    host: &dyn ServerHost,
+pub(crate) fn protect_cargo_at(
+    host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
+    drops: crate::inventory_destruction::Drops,
 ) -> bool {
     let Some(entity) = host.block_entity(level, pos) else {
         return false;
@@ -312,30 +313,27 @@ pub(crate) fn unreadable_cargo_at(
     {
         return false;
     }
-    let Some(Tag::Compound(saved)) = data.get(&"cargo".into()) else {
-        return true;
-    };
-    let Ok(cargo) = CargoSettings::load(saved) else {
-        return true;
-    };
-    cargo.filters.values().any(|sample| {
-        cargo_topology::read_filter(sample, |id| cargo_topology::item_key(host, id)).is_none()
-    })
+    cargo_filter_items(&data, |id| cargo_topology::item_key(host, id))
+        .is_none_or(|items| !items.is_empty() && !drops.can_return(host, level))
 }
 
+// Never return just the readable portion of a damaged menu. Recheck the
+// current marker at removal time, even after a successful explosion preflight.
 pub(crate) fn cargo_filter_items(
     data: &Compound,
     key: impl Fn(&str) -> Option<ItemKey>,
-) -> Vec<ItemStack> {
-    let Some(Tag::Compound(cargo)) = data.get(&"cargo".into()) else {
-        return Vec::new();
+) -> Option<Vec<ItemStack>> {
+    let Some(saved) = data.get(&"cargo".into()) else {
+        return Some(Vec::new());
     };
-    let Ok(cargo) = CargoSettings::load(cargo) else {
-        return Vec::new();
+    let Tag::Compound(saved) = saved else {
+        return None;
     };
+    let cargo = CargoSettings::load(saved).ok()?;
     FILTER_SLOTS
         .iter()
-        .filter_map(|slot| cargo_topology::read_filter(cargo.filters.get(slot)?, &key))
+        .filter_map(|slot| cargo.filters.get(slot))
+        .map(|sample| cargo_topology::read_filter(sample, &key))
         .collect()
 }
 
@@ -598,6 +596,7 @@ pub(crate) fn restore_drop(
         ];
         event.drops.extend(
             cargo_filter_items(&data, |name| level.item_key_by_name(name))
+                .unwrap_or_default()
                 .into_iter()
                 .map(|stack| mod_api::ItemDrop::new(stack, pos, [0.0, 0.2, 0.0], 10)),
         );
@@ -2210,6 +2209,11 @@ pub(crate) fn inspect_fuel_inventory(
     id: &str,
 ) -> Result<Option<Compound>, AttachmentError> {
     let Some(marker) = raw_block_data(host, level, pos) else {
+        // A known generator with a damaged marker is not an unbound
+        // location. Reading an old local menu could duplicate its contents.
+        if saved_machine_id(host, level, pos).is_some() {
+            return Err(AttachmentError::Decode);
+        }
         return Ok(None);
     };
     if marker.id != id {
@@ -2252,6 +2256,11 @@ pub(crate) fn fuel_inventory_for_drops(
 ) -> Option<Option<Compound>> {
     let id = saved_id(marker)?;
     if !energy_store::has_authoritative_menu(&id) {
+        return None;
+    }
+    // The network marker codec omits a zero generation. Before the first
+    // migration tick, the block or chunk still owns its original menu.
+    if !marker.contains_key(&"energy_generation".into()) {
         return None;
     }
     let Ok(generation) = energy_store::counter(marker, "energy_generation") else {
@@ -3525,14 +3534,16 @@ mod tests {
         let encode = |filters: &CargoSettings| {
             Compound::from([("cargo".into(), Tag::Compound(filters.save()))])
         };
-        let resolve = |name: &str| {
-            (&host as &dyn ServerHost).item_key(&Identifier::parse(name).ok()?)
-        };
-        assert_eq!(cargo_filter_items(&encode(&filters), resolve), expected);
+        let resolve =
+            |name: &str| (&host as &dyn ServerHost).item_key(&Identifier::parse(name).ok()?);
+        assert_eq!(
+            cargo_filter_items(&encode(&filters), resolve).unwrap(),
+            expected
+        );
 
         // A menu decoration is outside the persisted whitelist and is never refunded.
         filters.filters.insert(15, expected[0].to_nbt(&host).unwrap());
-        assert!(cargo_filter_items(&encode(&filters), resolve).is_empty());
+        assert!(cargo_filter_items(&encode(&filters), resolve).is_none());
     }
 
     #[test]

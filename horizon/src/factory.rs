@@ -1333,7 +1333,7 @@ impl BlockPart for MachineDestruction {
     }
 
     fn on_mob_block_break(&self, host: &mut dyn ServerHost, event: &mut OnMobBlockBreakEvent<'_>) {
-        if event.kind == "minecraft:wither"
+        if matches!(event.kind, "minecraft:wither" | "minecraft:wither_skull")
             && let Some(level) = host.level(host.dimension())
         {
             break_marked_machine(host, level, [event.pos.x, event.pos.y, event.pos.z]);
@@ -1385,7 +1385,15 @@ fn installed_machine(
     pos: Position,
 ) -> Option<ElectricMachine> {
     let material = level.block(host, pos)?.id(host);
-    let id = network_runtime::factory_identity(host, level, pos)?;
+    // Both admission and removal must see the persisted installation. An
+    // unavailable energy account must not hide a machine's local inventory.
+    let id = if network_runtime::is_plain_carrier(&material) {
+        network_runtime::plain_machine_id(host, level, pos)
+    } else if ENTITY_CARRIERS.contains(&material.as_str()) {
+        network_runtime::saved_machine_id(host, level, pos)
+    } else {
+        None
+    }?;
     placed_machine(&id, &material)
 }
 
@@ -1409,44 +1417,42 @@ fn readable_slots(host: &dyn Host, machine: ElectricMachine, data: &Compound) ->
         })
 }
 
-pub(crate) fn unreadable_inventory_at(
+pub(crate) fn protect_inventory_at(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
+    drops: crate::inventory_destruction::Drops,
 ) -> bool {
-    let Some(block) = level.block(host, pos) else {
+    let Some(machine) = installed_machine(host, level, pos) else {
         return false;
     };
-    let material = block.id(host);
-    let plain = network_runtime::is_plain_carrier(&material);
-    let id = if plain {
-        network_runtime::plain_machine_id(host, level, pos)
-    } else if ENTITY_CARRIERS.contains(&material.as_str()) {
-        network_runtime::saved_machine_id(host, level, pos)
-    } else {
-        return false;
+    let Some(data) = inventory_for_removal(host, machine.storage(level, pos)) else {
+        return true;
     };
-    let Some(machine) = id.as_deref().and_then(|id| placed_machine(id, &material)) else {
-        return false;
-    };
-    let storage = machine.storage(level, pos);
-    // Read generation-bound fuel menus without migrating inventories or
-    // reconciling energy balances during a cancelled break.
-    if let Some(id) = storage.fuel_generator {
-        match network_runtime::inspect_fuel_inventory(host, level, pos, id) {
-            Ok(Some(data)) => return !readable_slots(host, machine, &data),
-            Err(_) => return true,
-            Ok(None) => {}
-        }
+    !readable_slots(host, machine, &data)
+        || (machine.slot_keys()[..machine.slot_count()]
+            .iter()
+            .any(|&key| data.contains_key(&key.into()))
+            && !drops.can_return(host, level))
+}
+
+// Both the preflight and removal read the same real slots. Neither should
+// migrate fuel menus or need to decode an in-flight operation to return them.
+fn inventory_for_removal(host: &mut dyn ServerHost, storage: Storage) -> Option<Compound> {
+    let Storage { level, pos, .. } = storage;
+    if let Some(id) = storage.fuel_generator
+        && let Some(data) = network_runtime::inspect_fuel_inventory(host, level, pos, id).ok()?
+    {
+        return Some(data);
     }
-    if !plain
+    if !storage.plain
         && let Some(block) = host.block_entity(level, pos)
         && let Some(data) =
             host.block_entity_saved_attachment(block, INVENTORY.namespace, INVENTORY.name)
     {
-        return !readable_slots(host, machine, &data);
+        return Some(data);
     }
-    legacy_inventory(host, storage).is_none_or(|data| !readable_slots(host, machine, &data))
+    legacy_inventory(host, storage)
 }
 
 /// Paper removes the machine block from the explosion's loot list, sets it to air,
@@ -1462,24 +1468,22 @@ pub(crate) fn break_marked_machine(
     else {
         return false;
     };
+    // A recognized machine must never fall back to an ordinary tool break
+    // if the carrier or its virtual inventory cannot be safely removed.
     let Some(air) = host.block_state_id("minecraft:air") else {
-        return false;
+        return true;
     };
-    let Some(data) = data_at(host, machine.storage(level, pos)) else {
-        return false;
+    let Some(data) = inventory_for_removal(host, machine.storage(level, pos)) else {
+        return true;
     };
     if !readable_slots(host, machine, &data) {
-        return false;
+        return true;
     }
     let items = machine_break_items(host, machine, &data);
     let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
-    if level.set_block(host, pos, air, flags) != Ok(true) {
-        return false;
-    }
-    for stack in items {
-        let [x, y, z] = crate::random::natural_drop_position(host, level, pos);
-        let _ = level.spawn_item(host, x, y, z, stack, 10);
-    }
+    crate::item_spawn::return_inventory(host, level, pos, items, true, |host| {
+        level.set_block(host, pos, air, flags) == Ok(true)
+    });
     true
 }
 

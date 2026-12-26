@@ -136,7 +136,7 @@ mod tests {
         bucket: ItemKey,
         pos: [i32; 3],
         plain: bool,
-        generation: i64,
+        generation: Option<Tag>,
     }
 
     impl Generator {
@@ -149,10 +149,14 @@ mod tests {
         }
 
         fn marker(&self) -> Compound {
-            Compound::from([
+            let mut marker = Compound::from([
                 ("id".into(), Tag::String(self.id().into())),
-                ("energy_generation".into(), Tag::Long(self.generation)),
-            ])
+                ("charge".into(), Tag::Int(0)),
+            ]);
+            if let Some(generation) = &self.generation {
+                marker.insert("energy_generation".into(), generation.clone());
+            }
+            marker
         }
 
         fn inventory(count: i32) -> Compound {
@@ -218,7 +222,9 @@ mod tests {
 
         fn server_saved_attachment(&self, namespace: &str, name: &str) -> Option<Compound> {
             let [x, y, z] = self.pos;
-            if namespace != "slimefun" || name != format!("energy/minecraft/overworld/{x}/{y}/{z}")
+            if self.generation.is_none()
+                || namespace != "slimefun"
+                || name != format!("energy/minecraft/overworld/{x}/{y}/{z}")
             {
                 return None;
             }
@@ -242,15 +248,20 @@ mod tests {
             .unwrap();
         let state =
             BlockStateRecord::new(mod_api::__private::parts_installation::block_key(0), 0).into();
+        // The legacy encoder omits zero. Only a legacy installation may
+        // return the two local buckets instead of the account's one bucket.
         for (index, (plain, generation, expected)) in [
-            (false, 9, 1),
-            (true, 9, 1),
-            (false, 8, 0),
-            (true, 8, 0),
-            (false, 0, 2),
-            (true, 0, 2),
+            (Some(Tag::Long(9)), 1),
+            (Some(Tag::Long(8)), 0),
+            (Some(Tag::Long(-1)), 0),
+            (Some(Tag::Int(0)), 0),
+            (Some(Tag::Long(0)), 2),
+            (None, 2),
         ]
         .into_iter()
+        .flat_map(|(generation, expected)| {
+            [false, true].map(|plain| (plain, generation.clone(), expected))
+        })
         .enumerate()
         {
             let position = [42 + index as i32, 64, -73];
@@ -281,7 +292,8 @@ mod tests {
             assert_eq!(
                 drops.iter().map(|drop| drop.stack.count()).sum::<u32>(),
                 expected,
-                "plain={plain}, generation={generation}"
+                "plain={plain}, generation={:?}",
+                level.generation
             );
             assert!(drops.iter().all(|drop| drop.stack.item() == bucket));
         }

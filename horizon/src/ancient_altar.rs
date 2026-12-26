@@ -631,12 +631,9 @@ pub(crate) fn protect_offering(
     pos: Pos,
     drops: crate::inventory_destruction::Drops,
 ) -> bool {
-    use crate::inventory_destruction::Drops;
     saved_pedestal(host, level, pos).is_some_and(|marker| {
         marker.contains_key(&"item".into())
-            && (ingredient(host, &marker).is_none()
-                || (matches!(drops, Drops::ManualReturn)
-                    && !crate::item_spawn::can_return_offering(host, level)))
+            && (ingredient(host, &marker).is_none() || !drops.can_return(host, level))
     })
 }
 
@@ -702,8 +699,9 @@ pub(crate) fn break_marked_device(host: &mut dyn ServerHost, level: LevelRef, po
     let Some((kind, marker)) = device(host, level, pos) else {
         return false;
     };
+    // Once recognized, even a failed return must suppress the tool's fallback break.
     let Some(air) = host.block_state_id("minecraft:air") else {
-        return false;
+        return true;
     };
     // Paper removes the carrier from the blast and returns the projected
     // ingredient after replacing the pedestal. Read it while its marker exists.
@@ -711,14 +709,14 @@ pub(crate) fn break_marked_device(host: &mut dyn ServerHost, level: LevelRef, po
     let remove = |host: &mut dyn ServerHost| level.set_block(host, pos, air, flags) == Ok(true);
     let removed = if kind == ANCIENT_PEDESTAL && marker.contains_key(&"item".into()) {
         let Some(stack) = ingredient(host, &marker) else {
-            return false;
+            return true;
         };
         crate::item_spawn::return_offering(host, level, pos, stack, remove)
     } else {
         remove(host)
     };
     if !removed {
-        return false;
+        return true;
     }
     if kind == ANCIENT_PEDESTAL
         && let Some(dimension) = level.dimension().id(host)

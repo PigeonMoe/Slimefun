@@ -232,7 +232,7 @@ fn failed_assembler_import_leaves_no_network_node_and_can_be_retried() {
 
 #[test]
 fn plain_machine_break_guard_reads_only_the_live_menu_without_changing_saved_data() {
-    use crate::factory::{PLAIN_INVENTORIES, unreadable_inventory_at};
+    use crate::factory::{PLAIN_INVENTORIES, protect_inventory_at};
 
     let mut host = fixture_host(CARRIER);
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
@@ -287,7 +287,12 @@ fn plain_machine_break_guard_reads_only_the_live_menu_without_changing_saved_dat
         let before = host.0.attachments.to_nbt();
         let files = host.1.files.lock().unwrap().clone();
         assert_eq!(
-            unreadable_inventory_at(&mut host, level, pos),
+            protect_inventory_at(
+                &mut host,
+                level,
+                pos,
+                crate::inventory_destruction::Drops::BlockLoot
+            ),
             protect,
             "{entry:?}"
         );
@@ -337,8 +342,11 @@ fn legacy_access_port_migrates_the_plain_menu_without_refilling_it() {
         .unwrap();
 
     let before = host.0.attachments.to_nbt();
-    assert!(!crate::factory::unreadable_inventory_at(
-        &mut host, level, pos
+    assert!(!crate::factory::protect_inventory_at(
+        &mut host,
+        level,
+        pos,
+        crate::inventory_destruction::Drops::BlockLoot
     ));
     assert_eq!(host.0.attachments.to_nbt(), before);
     let aborted = (&mut host as &mut dyn ServerHost).transaction(|host, _| {
@@ -370,8 +378,11 @@ fn legacy_access_port_migrates_the_plain_menu_without_refilling_it() {
     ));
     let files = host.1.files.lock().unwrap().clone();
     let saved = host.0.attachments.to_nbt();
-    assert!(crate::factory::unreadable_inventory_at(
-        &mut host, level, pos
+    assert!(crate::factory::protect_inventory_at(
+        &mut host,
+        level,
+        pos,
+        crate::inventory_destruction::Drops::BlockLoot
     ));
     assert_eq!(*host.1.files.lock().unwrap(), files);
     assert_eq!(host.0.attachments.to_nbt(), saved);

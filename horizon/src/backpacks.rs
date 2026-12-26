@@ -1400,6 +1400,13 @@ pub(crate) fn prepare_automated_craft<'a>(
         return Ok(None);
     };
     let upgrade = if let Some((id, old_size)) = upgrade_source(host, source)? {
+        // An Auto-Crafter cannot establish ownership, even when the engine
+        // can write the online owner's committed profile.
+        if crate::player_sync::strict()
+            || crate::pm_profile::committed_generation(host, id.owner)?.is_some()
+        {
+            return Err("网络模式下请由背包所有者在工作台手动升级。".into());
+        }
         let upgrade = upgrade_bound(host, tx, id, old_size, size)?;
         assign_item_id(output, id)?;
         Some(upgrade)

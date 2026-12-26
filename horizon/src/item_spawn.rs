@@ -5,6 +5,7 @@ use mod_api::{
     PlayerRef, ServerHost, Tag,
 };
 use serde_json::{Value, json};
+use std::ops::Range;
 
 use crate::{
     item_action::{stack_value, validated_stack},
@@ -71,7 +72,7 @@ pub(crate) fn drop_item(
     if level.in_place(host) {
         return spawn(host, level, position, item, reason.natural());
     }
-    enqueue(host, level, position, item, reason.natural()).map(|_| ())
+    enqueue(host, level, position, [item], reason.natural()).map(|_| ())
 }
 
 fn spawn(
@@ -113,9 +114,9 @@ fn enqueue(
     host: &mut dyn ServerHost,
     level: LevelRef,
     position: [f64; 3],
-    item: ItemStack,
+    items: impl IntoIterator<Item = ItemStack>,
     natural: bool,
-) -> Result<usize, ()> {
+) -> Result<Range<usize>, ()> {
     let (dimension, mut all) = pending(host, level)?;
     let entry = all
         .entry(dimension.as_str().into())
@@ -123,14 +124,17 @@ fn enqueue(
     let Tag::List(drops) = entry else {
         return Err(());
     };
-    let index = drops.len();
-    drops.push(Tag::compound([
-        ("position", position_tag(position)),
-        ("item", Tag::Compound(item.to_nbt(host).ok_or(())?)),
-        ("natural", Tag::Byte(i8::from(natural))),
-    ]));
+    let first = drops.len();
+    for item in items {
+        drops.push(Tag::compound([
+            ("position", position_tag(position)),
+            ("item", Tag::Compound(item.to_nbt(host).ok_or(())?)),
+            ("natural", Tag::Byte(i8::from(natural))),
+        ]));
+    }
+    let batch = first..drops.len();
     PENDING.set(host, Holder::Server, all).map_err(|_| ())?;
-    Ok(index)
+    Ok(batch)
 }
 
 fn outside_transaction(host: &dyn ServerHost) -> bool {
@@ -140,13 +144,12 @@ fn outside_transaction(host: &dyn ServerHost) -> bool {
     )
 }
 
-pub(crate) fn can_return_offering(host: &mut dyn ServerHost, level: LevelRef) -> bool {
+pub(crate) fn can_return_inventory(host: &mut dyn ServerHost, level: LevelRef) -> bool {
     outside_transaction(host) && pending(host, level).is_ok()
 }
 
-/// The placement event already approved this stack. Reserve its return in the
-/// server journal before removing the pedestal, and abort the reservation if
-/// removal fails. Ordinary block writes cannot be undone by an outer rollback.
+// The placement event already approved the offering. Keep its exact position,
+// unlike machine inventories and cargo filters which drop naturally.
 pub(crate) fn return_offering(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -154,17 +157,36 @@ pub(crate) fn return_offering(
     item: ItemStack,
     remove: impl FnOnce(&mut dyn ServerHost) -> bool,
 ) -> bool {
+    return_inventory(host, level, pos, [item], false, remove)
+}
+
+/// Reserve all real slots in one write before replacing the carrier. The
+/// attachment rolls back if removal fails. Ordinary block writes cannot be
+/// rolled back, so do not run this under an outer transaction.
+pub(crate) fn return_inventory(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    items: impl IntoIterator<Item = ItemStack>,
+    natural: bool,
+    remove: impl FnOnce(&mut dyn ServerHost) -> bool,
+) -> bool {
+    let mut items = items.into_iter().peekable();
+    if items.peek().is_none() {
+        return remove(host);
+    }
     if !outside_transaction(host) {
         return false;
     }
-    let Ok(index) = host.transaction(|host, _| {
-        let index = enqueue(host, level, pos.map(f64::from), item, false)?;
-        remove(host).then_some(index).ok_or(())
+    let Ok(batch) = host.transaction(|host, _| {
+        let batch = enqueue(host, level, pos.map(f64::from), items, natural)?;
+        remove(host).then_some(batch).ok_or(())
     }) else {
         return false;
     };
-    // Do not drain unrelated drops or identify an offering by stack equality.
-    deliver(host, level, Some(index));
+    // Each slot owns its row, including identical stacks. Do not drain older
+    // drops, or ones that removal and entity-join callbacks appended.
+    deliver(host, level, Some(batch));
     true
 }
 
@@ -213,7 +235,7 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef) {
     deliver(host, level, None);
 }
 
-fn deliver(host: &mut dyn ServerHost, level: LevelRef, only: Option<usize>) {
+fn deliver(host: &mut dyn ServerHost, level: LevelRef, only: Option<Range<usize>>) {
     let Some(dimension) = level.dimension().id(host).filter(|_| level.in_place(host)) else {
         return;
     };
@@ -228,7 +250,7 @@ fn deliver(host: &mut dyn ServerHost, level: LevelRef, only: Option<usize>) {
         return;
     }
     let selected = match only {
-        Some(index) if index < rows.len() => index..index + 1,
+        Some(batch) if batch.end <= rows.len() => batch,
         Some(_) => return,
         None => 0..rows.len(),
     };
@@ -372,7 +394,7 @@ mod tests {
         let stack = crate::items::STEEL_PLATE.stack(&host, 2).unwrap();
         host.tick_time = Some(11);
         host.reject_entity = true;
-        assert!(can_return_offering(&mut host, level));
+        assert!(can_return_inventory(&mut host, level));
         assert!(return_offering(
             &mut host,
             level,
@@ -403,12 +425,12 @@ mod tests {
         let stack = host.stock("minecraft:diamond", 1);
         let previous = host.stock("minecraft:iron_ingot", 3);
         let pos = POS.map(f64::from);
-        enqueue(&mut host, level, pos, previous.clone(), false).unwrap();
-        enqueue(&mut host, level, pos, stack.clone(), false).unwrap();
+        enqueue(&mut host, level, pos, [previous.clone()], false).unwrap();
+        enqueue(&mut host, level, pos, [stack.clone()], false).unwrap();
         host.spawn_callback = Some(|host| {
             let item = host.stock("minecraft:diamond", 1);
             let level = host.active_level;
-            enqueue(host, level, POS.map(f64::from), item, false).unwrap();
+            enqueue(host, level, POS.map(f64::from), [item], false).unwrap();
         });
         assert!(return_offering(
             &mut host,
@@ -434,6 +456,103 @@ mod tests {
     }
 
     #[test]
+    fn inventory_retries_only_refused_slots_after_reload_and_preserves_join_appends() {
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let level = host.active_level;
+        let pos = POS.map(f64::from);
+        let previous = host.stock("minecraft:iron_ingot", 3);
+        let same = host.stock("minecraft:diamond", 2);
+        let plate = crate::items::STEEL_PLATE.stack(&host, 5).unwrap();
+        host.tick_time = Some(11);
+        enqueue(
+            &mut host,
+            level,
+            pos,
+            [previous.clone(), same.clone()],
+            false,
+        )
+        .unwrap();
+        host.spawn_callback = Some(|host| {
+            let extra = host.stock("minecraft:diamond", 2);
+            let level = host.active_level;
+            enqueue(host, level, POS.map(f64::from), [extra], false).unwrap();
+            host.reject_entity = true;
+        });
+        assert!(return_inventory(
+            &mut host,
+            level,
+            POS,
+            [same.clone(), plate.clone(), same.clone()],
+            true,
+            |_| true,
+        ));
+        assert_eq!(host.drops.len(), 1);
+        assert_eq!(host.drops[0].1, same);
+        host.game.attachments = mod_api::Attachments::from_nbt(host.game.attachments.to_nbt());
+        host.reject_entity = false;
+        host.tick_time = Some(12);
+        tick(&mut host, level);
+        assert_eq!(
+            &host.drops[1..],
+            &[
+                (pos, previous, 10),
+                (pos, same.clone(), 10),
+                (pos, same.clone(), 10)
+            ]
+        );
+        for time in [20, 40] {
+            host.tick_time = Some(time);
+            tick(&mut host, level);
+        }
+        assert_eq!(host.drops.len(), 6);
+        assert_eq!(host.drops[4].1, plate);
+        assert_eq!(host.drops[5].1, same);
+        for index in [0, 4, 5] {
+            let ([x, y, z], _, delay) = &host.drops[index];
+            assert!((x - pos[0]).abs() <= 0.25);
+            assert!((y + 0.125 - pos[1]).abs() <= 0.25);
+            assert!((z - pos[2]).abs() <= 0.25);
+            assert_eq!(*delay, 10);
+        }
+        assert!(host.spawn_calls.is_empty());
+    }
+
+    #[test]
+    fn refused_inventory_removal_preserves_previous_returns_and_empty_blocks_need_no_queue() {
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let level = host.active_level;
+        let item = host.stock("minecraft:iron_ingot", 3);
+        enqueue(&mut host, level, POS.map(f64::from), [item.clone()], false).unwrap();
+        let before = host.game.attachments.to_nbt();
+        assert!(!return_inventory(
+            &mut host,
+            level,
+            POS,
+            [item.clone(), item.clone()],
+            true,
+            |_| false
+        ));
+        assert_eq!(host.game.attachments.to_nbt(), before);
+        host.transaction(|host, _| {
+            assert!(!return_inventory(
+                host,
+                level,
+                POS,
+                [item.clone(), item.clone()],
+                true,
+                |_| panic!()
+            ));
+            assert!(return_inventory(host, level, POS, [], true, |_| true));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        tick(&mut host, level);
+        assert_eq!(host.drops, [(POS.map(f64::from), item, 10)]);
+    }
+
+    #[test]
     fn offering_aborts_on_failed_removal_open_transaction_or_corrupt_queue() {
         let _phase = PhaseOwner::scope(ModPhase::World);
         let mut host = CraftHost::new("minecraft:oak_log", None);
@@ -448,7 +567,7 @@ mod tests {
             |_| false
         ));
         host.transaction(|host, _| {
-            assert!(!can_return_offering(host, level));
+            assert!(!can_return_inventory(host, level));
             assert!(!return_offering(
                 host,
                 level,
@@ -466,7 +585,7 @@ mod tests {
             PENDING
                 .set(&mut host.game.attachments, Holder::Server, queue.clone())
                 .unwrap();
-            assert!(!can_return_offering(&mut host, level));
+            assert!(!can_return_inventory(&mut host, level));
             assert!(!return_offering(
                 &mut host,
                 level,

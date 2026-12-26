@@ -37,6 +37,12 @@ fn unreadable_cargo_survives_player_mob_explosion_and_wind_damage() {
     for node in ["CARGO_NODE_INPUT", "CARGO_NODE_OUTPUT_ADVANCED"] {
         let original = marker(node, "addon:missing");
         host.saved_network = Some(original.clone());
+        assert!(
+            crate::network_runtime::cargo_filter_items(&original, |name| {
+                host.item_key(&mod_api::Identifier::parse(name).ok()?)
+            })
+            .is_none()
+        );
         let mut experience = None;
         let mut event = mod_api::BreakBlockEvent {
             pos: POS,
@@ -93,32 +99,38 @@ fn ordinary_heads_and_readable_filters_remain_breakable() {
     let mut host = click_world();
     host.game.level.block_entity(POS);
     let level = host.level;
-    let check = |host: &super::click_fixture::Fixture| {
-        crate::network_runtime::unreadable_cargo_at(host, level, POS)
+    let check = |host: &mut super::click_fixture::Fixture| {
+        crate::network_runtime::protect_cargo_at(
+            host,
+            level,
+            POS,
+            crate::inventory_destruction::Drops::BlockLoot,
+        )
     };
     host.blocks = &[(POS, "minecraft:player_wall_head")];
-    assert!(!check(&host));
+    assert!(!check(&mut host));
     for node in ["CARGO_NODE_OUTPUT", "OTHER_NODE"] {
         host.saved_network = Some(marker(node, "addon:missing"));
-        assert!(!check(&host));
+        assert!(!check(&mut host));
     }
     let id = "CARGO_NODE_INPUT";
     host.saved_network = Some(Compound::from([("id".into(), Tag::String(id.into()))]));
-    assert!(!check(&host));
+    assert!(!check(&mut host));
     host.saved_network
         .as_mut()
         .unwrap()
         .insert("cargo".into(), Tag::Int(2));
-    assert!(check(&host));
+    assert!(check(&mut host));
     host.blocks = &[(POS, "minecraft:player_head")];
-    assert!(!check(&host));
+    assert!(!check(&mut host));
     host.blocks = &[(POS, "minecraft:player_wall_head")];
     host.saved_network = Some(marker(id, "minecraft:stick"));
-    assert!(!check(&host));
+    assert!(!check(&mut host));
     let drops =
         crate::network_runtime::cargo_filter_items(host.saved_network.as_ref().unwrap(), |name| {
             host.item_key(&mod_api::Identifier::parse(name).ok()?)
         });
+    let drops = drops.unwrap();
     assert_eq!(drops.len(), 2);
     assert_eq!(drops.iter().map(|item| item.count()).sum::<u32>(), 4);
 }

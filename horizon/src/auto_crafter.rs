@@ -2027,6 +2027,126 @@ mod tests {
     }
 
     #[test]
+    fn enhanced_crafter_only_upgrades_numbered_backpacks_outside_player_sync() {
+        use crate::backpacks::{
+            Backpack, BackpackId, BackpackStore, GlobalBackpacks, assign_item_id,
+            stage_snapshot_bag,
+        };
+        use crate::{player_sync, pm_profile};
+
+        if !player_sync::isolated_test() {
+            return;
+        }
+        let selected = recipe("MEDIUM_BACKPACK").unwrap();
+        let sync = toml::from_str("enabled = true").unwrap();
+        let materials = selected
+            .inputs
+            .into_iter()
+            .flatten()
+            .map(Kind::material)
+            .collect::<std::collections::BTreeSet<_>>();
+        let id = BackpackId {
+            owner: 42,
+            number: 3,
+        };
+        let chest = [1, 65, 1];
+        for (strict, committed, numbered, allowed) in [
+            (false, true, true, false),
+            (true, false, true, false),
+            (true, true, true, false),
+            (false, false, true, true),
+            (true, true, false, true),
+        ] {
+            let mut host = FakeHost::new();
+            host.registries
+                .resolve_items(
+                    materials
+                        .iter()
+                        .map(|name| Identifier::parse(name).unwrap()),
+                )
+                .unwrap();
+            host.join(id.owner, 1);
+            player_sync::configure(strict.then_some(&sync));
+            let owner = (&host as &dyn Host).player(id.owner).unwrap();
+            if committed {
+                let snapshot = pm_profile::Profile::default().encode(id.owner).unwrap();
+                host.transfer_profiles
+                    .insert((id.owner, pm_profile::SECTION.clone()), (7, snapshot));
+                player_sync::ready(owner, 7);
+            }
+            let mut contents = [&[][..]; 9];
+            contents[8] = &[1];
+            let saved = stage_snapshot_bag(&host, id.number, contents.into_iter(), |_| {
+                Kind::Vanilla("minecraft:leather").stack(&host, 3)
+            })
+            .unwrap();
+            host.transaction(|host, tx| GlobalBackpacks.save(host, tx, id, saved.clone()))
+                .unwrap();
+            let mut inputs = selected
+                .inputs
+                .map(|kind| kind.and_then(|k| k.stack(&host, 1)));
+            if numbered {
+                assign_item_id(inputs[4].as_mut().unwrap(), id).unwrap();
+            }
+            let level = host.level.level();
+            host.level
+                .block_entity(chest)
+                .with_items(9)
+                .items
+                .as_mut()
+                .unwrap()
+                .slots = inputs.to_vec();
+            let result = host.transaction(|host, tx| {
+                let storage = level.capability(host, &ITEMS, chest, None).unwrap();
+                run(
+                    host,
+                    tx,
+                    level,
+                    &storage,
+                    RecipeView::Slimefun(selected),
+                    |_, _, _| true,
+                )
+            });
+            let actual = GlobalBackpacks.load(&mut host, id).unwrap().unwrap();
+            let slots = &host
+                .level
+                .block_entity_at(chest)
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap()
+                .slots;
+            let mut expected = selected.output.kind.stack(&host, 1).unwrap();
+            if !allowed {
+                assert_eq!(actual, saved, "strict={strict}, committed={committed}");
+                assert_eq!(result, Err(()));
+                assert_eq!(slots, &inputs);
+                if committed {
+                    // The owner can still upgrade the same backpack at a workbench.
+                    crate::backpacks::check_workbench(&host, owner, &inputs).unwrap();
+                    host.transaction(|host, tx| {
+                        crate::backpacks::prepare_craft(host, tx, owner, &inputs, &mut expected)
+                    })
+                    .unwrap()
+                    .unwrap();
+                    let upgraded = GlobalBackpacks.load(&mut host, id).unwrap().unwrap();
+                    assert_eq!(Backpack::from_nbt(&host, &upgraded).unwrap().size, 18);
+                }
+            } else {
+                assert_eq!(result.unwrap().is_some(), numbered);
+                if numbered {
+                    assign_item_id(&mut expected, id).unwrap();
+                    assert_eq!(Backpack::from_nbt(&host, &actual).unwrap().size, 18);
+                } else {
+                    assert_eq!(actual, saved);
+                }
+                assert_eq!(slots[0], Some(expected));
+                assert!(slots[1..].iter().all(Option::is_none));
+            }
+        }
+    }
+
+    #[test]
     fn enhanced_crafter_restores_paper_apple_key_and_spends_only_24k_gold_blocks() {
         let mut host = FakeHost::new();
         let gold = crate::items::GOLD_24K_BLOCK;

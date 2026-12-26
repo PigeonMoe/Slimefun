@@ -47,6 +47,8 @@ mod compressor;
 mod creative_pick;
 mod crucible;
 mod debug_fish;
+#[cfg(test)]
+mod destruction_tests;
 mod developer_commands;
 mod electric_processing;
 mod elevator;
@@ -1396,8 +1398,12 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::LivingDestroyBlockEvent<'_>,
     ) -> Flow {
+        let drops = match event.kind {
+            "minecraft:wither" | "minecraft:wither_skull" => Drops::ManualReturn,
+            _ => Drops::NoReturn,
+        };
         if let Some(level) = host.level(host.dimension())
-            && (protected_at(host, level, event.pos, Drops::ManualReturn).is_some()
+            && (protected_at(host, level, event.pos, drops).is_some()
                 || (event.kind == "minecraft:wither"
                     && network_runtime::blast_resistant_at(host, level, event.pos, true)))
         {
@@ -1428,7 +1434,16 @@ impl Hooks for Slimefun {
         event: &mut mod_api::ExplosionBlocksEvent<'_>,
     ) -> Flow {
         if let Some(level) = host.level(event.dimension) {
-            event.blocks.retain(|&pos| protected_at(host, level, pos, Drops::ManualReturn).is_none());
+            // Dragon wall collisions set blocks to air directly after this
+            // event. Recheck the final list in case a listener added a block.
+            let drops = if event.entity_source && event.source_id == "minecraft:ender_dragon" {
+                Drops::NoReturn
+            } else {
+                Drops::ManualReturn
+            };
+            event
+                .blocks
+                .retain(|&pos| protected_at(host, level, pos, drops).is_none());
         }
         Flow::Continue
     }

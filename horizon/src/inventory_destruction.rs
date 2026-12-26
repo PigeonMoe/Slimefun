@@ -20,9 +20,25 @@ const HEAD: &str = "minecraft:player_head";
 const WALL_HEAD: &str = "minecraft:player_wall_head";
 const SOLAR: &str = "minecraft:daylight_detector";
 
+#[derive(Clone, Copy)]
 pub(crate) enum Drops {
     BlockLoot,
     ManualReturn,
+    // Some mob actions clear the carrier directly, without invoking a loot
+    // or block-exploded callback. Leave occupied virtual inventories in place.
+    NoReturn,
+}
+
+impl Drops {
+    // Normal mining returns real slots through the loot list. Only manual
+    // removal needs the saved return queue, and only for occupied slots.
+    pub(crate) fn can_return(self, host: &mut dyn ServerHost, level: LevelRef) -> bool {
+        match self {
+            Self::BlockLoot => true,
+            Self::ManualReturn => crate::item_spawn::can_return_inventory(host, level),
+            Self::NoReturn => false,
+        }
+    }
 }
 
 pub(crate) enum Protected {
@@ -46,11 +62,11 @@ pub(crate) fn protected_at(
         return Some(Protected::Pedestal);
     }
     if host.block_key(WALL_HEAD) == Some(block)
-        && network_runtime::unreadable_cargo_at(host, level, pos)
+        && network_runtime::protect_cargo_at(host, level, pos, drops)
     {
         return Some(Protected::Cargo);
     }
-    factory::unreadable_inventory_at(host, level, pos).then_some(Protected::Machine)
+    factory::protect_inventory_at(host, level, pos, drops).then_some(Protected::Machine)
 }
 
 const CARRIERS: [&str; 9] = [
@@ -169,7 +185,8 @@ impl BlockPart for MarkedBreakEffects {
 }
 
 /// Processes a marked block in an already admitted blast or Wither break.
-/// Paper's setType(AIR) keeps the ordinary block entity removal side effects.
+/// True means this handler owns the block, including a refused removal. A
+/// tool or wind burst must not fall through and destroy the carrier again.
 pub(crate) fn break_without_shell(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -207,12 +224,14 @@ pub(crate) fn break_without_shell(
             HEAD | WALL_HEAD if food_machines::has_saved_marker(&read) => (Vec::new(), false),
             HEAD | WALL_HEAD | SOLAR => match network_runtime::network_break_marker(&carrier, read)
             {
-                Some(NetworkBreak::CargoFilters(data)) => (
-                    network_runtime::cargo_filter_items(&data, |name| {
+                Some(NetworkBreak::CargoFilters(data)) => {
+                    let Some(filters) = network_runtime::cargo_filter_items(&data, |name| {
                         host.item_key(&Identifier::parse(name).ok()?)
-                    }),
-                    false,
-                ),
+                    }) else {
+                        return true;
+                    };
+                    (filters, false)
+                }
                 Some(NetworkBreak::RemoveStatus) => (Vec::new(), true),
                 Some(NetworkBreak::NoItems) => (Vec::new(), false),
                 None => return false,
@@ -222,21 +241,19 @@ pub(crate) fn break_without_shell(
         }
     };
     let Some(air) = host.block_state_id("minecraft:air") else {
-        return false;
+        return true;
     };
     let flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
-    if level.set_block(host, pos, air, flags) != Ok(true) {
-        return false;
+    if !crate::item_spawn::return_inventory(host, level, pos, filters, true, |host| {
+        level.set_block(host, pos, air, flags) == Ok(true)
+    }) {
+        return true;
     }
     if remove_status {
         network_runtime::remove_network_status(host, level, pos);
     }
     if projector {
         hologram_projector::remove_projection(host, level, pos);
-    }
-    for stack in filters {
-        let [x, y, z] = crate::random::natural_drop_position(host, level, pos);
-        let _ = level.spawn_item(host, x, y, z, stack, 10);
     }
     true
 }
