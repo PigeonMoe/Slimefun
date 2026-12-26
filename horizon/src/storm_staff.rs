@@ -163,7 +163,7 @@ struct Wear {
 
 // LimitedUseItem wears out even in creative. A single worn staff replaces
 // the clicked stack, whereas a split staff needs a separate destination.
-fn wear(host: &dyn Host, player: PlayerRef, stack: &ItemStack) -> Option<Wear> {
+fn wear(host: &dyn ServerHost, player: PlayerRef, stack: &ItemStack) -> Option<Wear> {
     let uses = remaining(stack);
     let one = stack.clone().split(1);
     let mut wear = Wear {
@@ -186,7 +186,11 @@ enum SplitReturn {
     Overflow(ItemStack, Vec<(u32, ItemStack)>),
 }
 
-fn split_return(host: &dyn Host, player: PlayerRef, mut worn: ItemStack) -> Option<SplitReturn> {
+fn split_return(
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    mut worn: ItemStack,
+) -> Option<SplitReturn> {
     let before = player.inventory_slots(host)?;
     let maximum = match worn
         .components()
@@ -207,8 +211,12 @@ fn split_return(host: &dyn Host, player: PlayerRef, mut worn: ItemStack) -> Opti
         worn.set_count(existing.count() + 1).ok()?;
         return Some(SplitReturn::Storage(*slot, worn));
     }
-    if let Some(slot) = (0..36).find(|cell| before.iter().all(|(used, _)| used != cell)) {
-        return Some(SplitReturn::Storage(slot, worn));
+    for slot in 0..36 {
+        if before.iter().all(|(used, _)| *used != slot)
+            && host.player_inventory_slot_empty(player, slot)?
+        {
+            return Some(SplitReturn::Storage(slot, worn));
+        }
     }
     Some(SplitReturn::Overflow(worn, before))
 }
@@ -353,8 +361,13 @@ fn strike(
         {
             return Err(());
         }
-        if let Some(SplitReturn::Overflow(_, before)) = split
-            && player.inventory_slots(host).as_ref() != Some(before)
+        // An unlisted item may have been removed by a join listener without
+        // changing the visible snapshot. The drop must still be necessary.
+        if let Some(SplitReturn::Overflow(worn, before)) = split
+            && !matches!(
+                split_return(host, player, worn.clone()),
+                Some(SplitReturn::Overflow(_, after)) if &after == before
+            )
         {
             return Err(());
         }

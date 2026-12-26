@@ -1577,7 +1577,11 @@ fn issue_recovered(
                         return Ok(());
                     }
                 }
-                None if first_empty.is_none() => first_empty = Some(place),
+                None if first_empty.is_none()
+                    && host.player_inventory_slot_empty(player, slot as u32) == Some(true) =>
+                {
+                    first_empty = Some(place);
+                }
                 _ => {}
             }
         }

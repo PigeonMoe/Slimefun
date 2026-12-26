@@ -280,14 +280,7 @@ fn insert_guide(
     player: PlayerRef,
     resource: &ItemResource,
 ) -> bool {
-    (0..36).any(|slot| {
-        ItemPlace::PlayerSlot {
-            player: player.uuid(),
-            slot,
-        }
-        .insert(host, tx, resource, 1)
-            == 1
-    })
+    crate::item_clicks::insert_storage(host, tx, player, resource.as_stack(), 1) == 1
 }
 
 fn give_cheat_item(host: &mut dyn ServerHost, player: PlayerRef, stack: &ItemStack, full_stack: bool) -> bool {

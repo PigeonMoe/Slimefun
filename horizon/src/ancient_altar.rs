@@ -772,7 +772,7 @@ fn pedestal_overflow(host: &mut dyn ServerHost, player: PlayerRef, item: &ItemSt
             slot,
         };
         let space = match place.stack(host) {
-            None => limit,
+            None if host.player_inventory_slot_empty(player, slot as u32) == Some(true) => limit,
             Some(other) if resource.matches(&other) => limit.saturating_sub(other.count()),
             _ => 0,
         };
@@ -1928,6 +1928,47 @@ mod tests {
         );
         assert!(host.drops.is_empty());
         assert!(take(&mut host).is_err());
+    }
+
+    #[test]
+    fn pedestal_treats_unlisted_storage_as_full_and_confirms_the_world_drop() {
+        use crate::hand_machine::craft_tests::CraftHost;
+        use mod_api::prelude::PlayersHost;
+
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = CraftHost::new("minecraft:oak_log", None);
+        let player = host.player(1).unwrap();
+        let level = host.active_level;
+        let pos = [-13, 71, 8];
+        host.game.level.block_entity(pos);
+        let item = host.stock("minecraft:diamond", 2);
+        let filler = host.stock("minecraft:oak_log", 64);
+        let marker = Compound::from([
+            ("id".into(), Tag::String(ANCIENT_PEDESTAL.id().into())),
+            ("item".into(), Tag::Compound(item.to_nbt(&host).unwrap())),
+        ]);
+        DEVICE
+            .set(
+                &mut host.game.attachments,
+                Holder::BlockEntity(pos),
+                marker.clone(),
+            )
+            .unwrap();
+        host.hidden_slot = Some(0);
+        let p = host.game.players.get_mut(1).unwrap();
+        p.slots.extend((0..36).map(|slot| (slot, filler.clone())));
+        let full = p.slots.clone();
+        let guide = crate::guide::Guide::default();
+        host.reject_at_commit = true;
+        assert!(
+            use_pedestal(&guide, &mut host, player, level, pos, marker.clone(), false).is_err()
+        );
+        assert!(host.drops.is_empty());
+        host.reject_at_commit = false;
+        use_pedestal(&guide, &mut host, player, level, pos, marker, false).unwrap();
+        assert_eq!(host.drops, [([-13.0, 72.0, 8.0], item, 10)]);
+        assert_eq!(host.game.players.get(1).unwrap().slots, full);
     }
 
     #[test]

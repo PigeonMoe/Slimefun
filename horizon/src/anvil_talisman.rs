@@ -182,11 +182,17 @@ fn deliver(host: &mut dyn ServerHost, repair: &Repair) -> Result<(), ()> {
     // belongs to the player, even a second tool identical to the restored one.
     if let Some((_, displaced)) = inventory.iter().find(|(at, _)| *at == slot) {
         let free = (0..36)
-            .find(|at| !inventory.iter().any(|(taken, _)| taken == at))
+            .find(|at| {
+                !inventory.iter().any(|(taken, _)| taken == at)
+                    && host.player_inventory_slot_empty(player, *at) == Some(true)
+            })
             .ok_or(())?;
         player
             .set_inventory_slot(host, free, Some(displaced.clone()))
             .map_err(|_| ())?;
+    } else if host.player_inventory_slot_empty(player, slot) != Some(true) {
+        // An omitted item cannot be displaced. Keep the paid job for retry.
+        return Err(());
     }
     player
         .set_inventory_slot(host, slot, Some(stack))
@@ -335,6 +341,7 @@ mod tests {
         journal: FakeJournal<(Inventory, Inventory, Compound)>,
         saved: Compound,
         unreadable_inventory: bool,
+        hidden_slot: Option<u32>,
         refuse_save: bool,
         learned: bool,
         refuse_task: bool,
@@ -362,6 +369,10 @@ mod tests {
     mod_api::impl_host_areas!(AnvilHost, except(config, items, players));
     mod_api::impl_server_host_areas!(AnvilHost, except(mod_state, players));
     impl mod_api::prelude::PlayersServerHost for AnvilHost {
+        fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+            assert_eq!(player.uuid(), PLAYER);
+            (self.online && !self.unreadable_inventory).then(|| !self.slots.contains_key(&slot))
+        }
         fn permission_query_read(
             &self,
             node: &mod_api::PermissionNode,
@@ -432,7 +443,13 @@ mod tests {
         }
 
         fn player_inventory_slots(&self, _: PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
-            (!self.unreadable_inventory).then(|| self.slots.clone().into_iter().collect())
+            (!self.unreadable_inventory).then(|| {
+                self.slots
+                    .clone()
+                    .into_iter()
+                    .filter(|(slot, _)| self.hidden_slot != Some(*slot))
+                    .collect()
+            })
         }
 
         fn player_ender_chest(&self, _: PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
@@ -686,6 +703,56 @@ mod tests {
         repairs.due(&mut host, "slimefun", TaskId(TASK.0 + 1));
         assert!(!host.slots.contains_key(&38));
         assert_eq!(host.ender[&3].count(), 1);
+    }
+
+    #[test]
+    fn anvil_waits_for_an_unlisted_offhand_item_before_delivering_once() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let (mut host, mut snapshot) = fixture();
+        let repairs = Repairs::default();
+        host.slots
+            .insert(0, ANVIL_TALISMAN.stack(&host, 2).unwrap());
+        repairs.broke(&mut host, &Talismans::default(), PLAYER, 40, &snapshot);
+        let pending = host.saved.clone();
+        let hidden = ENDER_ANVIL_TALISMAN.stack(&host, 7).unwrap();
+        host.slots.insert(40, hidden.clone());
+        host.hidden_slot = Some(40);
+        repairs.due(&mut host, "slimefun", TASK);
+        assert_eq!(host.slots[&40], hidden);
+        assert_eq!(host.saved, pending);
+        assert_eq!(host.scheduled, [1, 20]);
+        host.slots.remove(&40);
+        repairs.due(&mut host, "slimefun", TaskId(TASK.0 + 1));
+        snapshot.set_damage(0);
+        assert_eq!(host.slots[&40], snapshot);
+        assert_eq!(host.slots[&0].count(), 1);
+        assert_eq!(host.slots.len(), 2);
+        assert!(transfer_ready(&host.saved).is_ok());
+    }
+
+    #[test]
+    fn anvil_skips_unlisted_storage_when_relocating_an_equipped_replacement() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let (mut host, mut snapshot) = fixture();
+        let repairs = Repairs::default();
+        host.ender
+            .insert(1, ENDER_ANVIL_TALISMAN.stack(&host, 2).unwrap());
+        repairs.broke(&mut host, &Talismans::default(), PLAYER, 38, &snapshot);
+        let hidden = ENDER_ANVIL_TALISMAN.stack(&host, 7).unwrap();
+        let displaced = ANVIL_TALISMAN.stack(&host, 8).unwrap();
+        host.slots
+            .extend([(0, hidden.clone()), (38, displaced.clone())]);
+        host.hidden_slot = Some(0);
+        repairs.due(&mut host, "slimefun", TASK);
+        snapshot.set_damage(0);
+        assert_eq!(
+            host.slots,
+            Inventory::from([(0, hidden), (1, displaced), (38, snapshot)])
+        );
+        assert_eq!(host.ender[&1].count(), 1);
+        assert!(transfer_ready(&host.saved).is_ok());
     }
 
     #[test]

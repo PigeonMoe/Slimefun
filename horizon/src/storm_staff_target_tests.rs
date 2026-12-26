@@ -60,6 +60,7 @@ struct CastHost {
     journal: FakeJournal<BTreeMap<u32, ItemStack>>,
     mode: GameMode,
     refused_slot: Option<u32>,
+    hidden_slot: Option<u32>,
     veto_strike: bool,
     breaks: usize,
     drop_attempts: usize,
@@ -93,7 +94,12 @@ impl ServerHost for CastHost {
     }
 }
 mod_api::impl_host_areas!(CastHost, except(items));
-mod_api::impl_server_host_areas!(CastHost, except(mod_state, entities));
+mod_api::impl_server_host_areas!(CastHost, except(mod_state, entities, players));
+impl mod_api::prelude::PlayersServerHost for CastHost {
+    fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+        (player == self.player).then(|| !self.slots.contains_key(&slot))
+    }
+}
 mod_api::impl_backend_areas!(CastHost, except(entities, keys, levels, players));
 mod_api::impl_backend_mut_areas!(CastHost, except(entities, items, levels, players));
 impl mod_api::Backend for CastHost {}
@@ -218,7 +224,13 @@ impl PlayersBackend for CastHost {
         Some(0)
     }
     fn player_inventory_slots(&self, _: PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
-        Some(self.slots.clone().into_iter().collect())
+        Some(
+            self.slots
+                .clone()
+                .into_iter()
+                .filter(|(slot, _)| self.hidden_slot != Some(*slot))
+                .collect(),
+        )
     }
     fn player_persistent_data(&self, _: PlayerRef) -> Option<Compound> {
         Some(Compound::from([(
@@ -465,6 +477,7 @@ fn fixture() -> (CastHost, PlayerRef, ItemStack) {
         journal: FakeJournal::default(),
         mode: GameMode::Survival,
         refused_slot: None,
+        hidden_slot: None,
         veto_strike: false,
         breaks: 0,
         drop_attempts: 0,
@@ -989,6 +1002,36 @@ fn full_inventory(join: Join) -> (CastHost, PlayerRef, ItemStack) {
     host.slots.insert(0, pair.clone());
     host.join = join;
     (host, player, pair)
+}
+
+#[test]
+fn splitting_storm_staff_skips_unlisted_items_and_requires_a_real_overflow_drop() {
+    let (mut host, player, pair) = full_inventory(Join::Veto);
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    host.hidden_slot = Some(1);
+    let full = host.slots.clone();
+    assert_eq!(cast(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(host.slots, full);
+    assert_eq!((host.drop_attempts, host.food), (1, 20));
+    assert!(host.strikes.is_empty());
+    host.slots.remove(&2);
+    assert_eq!(cast(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(host.slots[&1], full[&1]);
+    assert_eq!(host.slots[&2], used_staff(full[&1].clone(), 7).unwrap());
+    assert_eq!((host.drop_attempts, host.food), (1, 16));
+}
+
+#[test]
+fn storm_drop_is_revoked_if_an_unlisted_slot_empties_during_admission() {
+    let (mut host, player, pair) = full_inventory(Join::ChangeStorage);
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    host.hidden_slot = Some(7);
+    let mut expected = host.slots.clone();
+    expected.remove(&7);
+    assert_eq!(cast(&mut host, player, Hand::Main, &pair), Some(true));
+    assert_eq!(host.slots, expected);
+    assert_eq!((host.drop_attempts, host.discarded, host.food), (1, 1, 20));
+    assert!(host.live.is_none() && host.strikes.is_empty());
 }
 
 #[test]

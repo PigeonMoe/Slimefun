@@ -94,6 +94,15 @@ pub(crate) fn quick_swap(
     let result = host.transaction(|host, tx| {
         let before = player.inventory_slots(host).ok_or(())?;
         let incoming = at(&before, hotkey);
+        // inventory_slots omits stacks belonging to a removed mod. Confirm
+        // just the apparently empty endpoints before changing either side.
+        for index in [Some(hotkey), other].into_iter().flatten() {
+            if at(&before, index).is_none()
+                && host.player_inventory_slot_empty(player, index) != Some(true)
+            {
+                return Err(());
+            }
+        }
         // BackpackListener also forbids sending an identical copy of the
         // open backpack to the offhand from another player inventory slot.
         if hotkey == 40

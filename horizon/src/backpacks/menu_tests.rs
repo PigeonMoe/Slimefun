@@ -29,6 +29,10 @@ struct MenuHost {
     denied_pickup: Option<usize>,
     slot_limit: Option<(usize, u32)>,
     ignored_write: Option<u32>,
+    // Only the original unknown item is omitted. Overwriting it with a
+    // vanilla item would make the slot appear in the next ordinary read.
+    hidden: Option<(u32, mod_api::ItemKey)>,
+    unavailable_slot: Option<u32>,
     cursor: Option<ItemStack>,
     cursor_frames: Vec<Option<ItemStack>>,
     refuse_cursor: bool,
@@ -179,7 +183,13 @@ impl ItemsBackendMut for MenuHost {
         if let ItemPlace::PlayerCursor { menu } = place {
             return menu.carried(self)?;
         }
-        self.game.game_stack(place)
+        let stack = self.game.game_stack(place)?;
+        if let ItemPlace::PlayerSlot { slot, .. } = place
+            && self.hidden == Some((*slot as u32, stack.item()))
+        {
+            return None;
+        }
+        Some(stack)
     }
     // Match the server's creative hand: it supplies an item without losing it
     // and a different inserted resource goes into inventory, never the hand.
@@ -247,7 +257,20 @@ impl ItemsBackendMut for MenuHost {
             self.cursor = resource.to_stack(have + moved);
             return Ok(moved);
         }
-        if matches!(place, ItemPlace::PlayerSlot { .. }) {
+        if let ItemPlace::PlayerSlot { player, slot } = place {
+            // A real PlayerSlot can report success when the item actually
+            // spilled into another slot or was dropped at the player's feet.
+            if self.game.game_stack(place).is_some_and(|stack| {
+                self.hidden == Some((*slot as u32, stack.item())) || !resource.matches(&stack)
+            }) {
+                self.game
+                    .players
+                    .get_mut(*player)
+                    .unwrap()
+                    .given
+                    .push(resource.to_stack(count).unwrap());
+                return Ok(count);
+            }
             return self.game.game_insert(place, resource, count, tx);
         }
         let ItemPlace::PlayerHand { player, .. } = place else {
@@ -280,6 +303,12 @@ impl PlayersHost for MenuHost {
     }
 }
 impl PlayersServerHost for MenuHost {
+    fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+        if self.unavailable_slot == Some(slot) {
+            return None;
+        }
+        self.game.player_inventory_slot_empty(player, slot)
+    }
     fn player_frozen_handover(&self, owner: u128) -> Option<u128> {
         self.game.player_frozen_handover(owner)
     }
@@ -381,6 +410,7 @@ impl mod_api::prelude::PlayersBackend for MenuHost {
                 .slots
                 .iter()
                 .map(|(&slot, value)| (if slot == -106 { 40 } else { slot as u32 }, value.clone()))
+                .filter(|(slot, value)| self.hidden != Some((*slot, value.item())))
                 .collect(),
         )
     }
@@ -521,6 +551,7 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
                 "minecraft:diamond",
                 "minecraft:potion",
                 "minecraft:shears",
+                "minecraft:enchanted_book",
             ]
             .map(|id| Identifier::parse(id).unwrap()),
         )
@@ -543,6 +574,8 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
         denied_pickup: None,
         slot_limit: None,
         ignored_write: None,
+        hidden: None,
+        unavailable_slot: None,
         cursor: None,
         cursor_frames: Vec::new(),
         refuse_cursor: false,
@@ -1298,6 +1331,199 @@ fn cooler_number_key_refreshes_replaced_then_consumed_drinks_before_retrying() {
         assert_eq!(host.shown[26].as_ref(), Some(&juice));
         assert_eq!(load_bag(&mut host, id).unwrap().unwrap().slots[&26], juice);
         BackpackMenus.logout(id.owner);
+    });
+}
+
+#[test]
+fn hotbar_and_offhand_swaps_preserve_unlisted_items_and_refuse_unreadable_slots() {
+    with_backpack_parts(|| {
+        for (button, slot) in [(8, 8), (40, -106)] {
+            let (mut host, id) = swap_view(SMALL_BACKPACK, Hand::Main, 9);
+            let stone = host.shown[8].clone().unwrap();
+            let hidden = Kind::Vanilla("minecraft:diamond").stack(&host, 2).unwrap();
+            let bag = load_bag(&mut host, id).unwrap().unwrap();
+            host.hidden = Some((button as u32, hidden.item()));
+            host.game
+                .players
+                .get_mut(id.owner)
+                .unwrap()
+                .slots
+                .insert(slot, hidden.clone());
+            menu_key(&mut host, id, 8, 2, button);
+            assert_eq!(
+                host.game.players.get(id.owner).unwrap().slots[&slot],
+                hidden
+            );
+            assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), bag);
+            assert_eq!(host.shown[8].as_ref(), Some(&stone));
+
+            host.game
+                .players
+                .get_mut(id.owner)
+                .unwrap()
+                .slots
+                .remove(&slot);
+            host.unavailable_slot = Some(button as u32);
+            menu_key(&mut host, id, 8, 2, button);
+            assert!(
+                !host
+                    .game
+                    .players
+                    .get(id.owner)
+                    .unwrap()
+                    .slots
+                    .contains_key(&slot)
+            );
+            assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), bag);
+
+            // A different unavailable cell does not prevent the same swap.
+            host.hidden = None;
+            host.unavailable_slot = Some(7);
+            menu_key(&mut host, id, 8, 2, button);
+            assert_eq!(host.game.players.get(id.owner).unwrap().slots[&slot], stone);
+            assert!(host.shown[8].is_none());
+            BackpackMenus.logout(id.owner);
+        }
+    });
+}
+
+#[test]
+fn player_row_swaps_check_both_numbered_slots_before_writing_either() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(SMALL_BACKPACK, Hand::Main, 9);
+        let stone = host.shown[8].clone().unwrap();
+        let diamond = Kind::Vanilla("minecraft:diamond").stack(&host, 2).unwrap();
+        let inventory = |host: &MenuHost| host.game.players.get(id.owner).unwrap().slots.clone();
+        host.game
+            .players
+            .get_mut(id.owner)
+            .unwrap()
+            .slots
+            .extend([(9, diamond.clone()), (-106, stone.clone())]);
+        let before = inventory(&host);
+        for omitted in [(9, diamond.item()), (40, stone.item())] {
+            host.hidden = Some(omitted);
+            menu_key(&mut host, id, 9, 2, 40);
+            assert_eq!(inventory(&host), before);
+        }
+        host.hidden = Some((3, before[&3].item()));
+        menu_key(&mut host, id, 9, 2, 40);
+        assert_eq!(inventory(&host)[&9], stone);
+        assert_eq!(inventory(&host)[&-106], diamond);
+        BackpackMenus.logout(id.owner);
+    });
+}
+
+#[test]
+fn give_preserves_an_unlisted_stack_and_uses_only_real_empty_slots() {
+    with_backpack_parts(|| {
+        // Exercise the grant path with the same filtered inventory as a menu.
+        let (mut host, player, _) = toss_fixture(807, SMALL_BACKPACK);
+        let stone = Kind::Vanilla("minecraft:stone").stack(&host, 1).unwrap();
+        let hidden = Kind::Vanilla("minecraft:diamond").stack(&host, 2).unwrap();
+        host.hidden = Some((0, hidden.item()));
+        let p = host.game.players.get_mut(player.uuid()).unwrap();
+        p.slots.extend((0..36).map(|i| (i, hidden.clone())));
+        p.slots.remove(&6);
+        assert_eq!(
+            crate::admin_commands::insert(&mut host, player, &stone, 65),
+            Ok(1)
+        );
+        let p = host.game.players.get(player.uuid()).unwrap();
+        assert_eq!(p.slots[&0], hidden);
+        assert_eq!(p.slots[&6].count(), 64);
+        assert!(p.slots[&6].is_stackable_with(&stone));
+        assert!(p.given.is_empty() && host.drops.is_empty());
+
+        // A full bar can still take items through a compatible stack even if
+        // a different physical slot cannot be queried.
+        host.unavailable_slot = Some(0);
+        let p = host.game.players.get_mut(player.uuid()).unwrap();
+        p.slots.get_mut(&6).unwrap().set_count(63).unwrap();
+        assert_eq!(
+            crate::admin_commands::insert(&mut host, player, &stone, 1),
+            Ok(0)
+        );
+        let p = host.game.players.get(player.uuid()).unwrap();
+        assert_eq!(p.slots[&0], hidden);
+        assert_eq!(p.slots[&6].count(), 64);
+    });
+}
+
+#[test]
+fn recovered_backpack_never_spills_when_only_an_unlisted_slot_looks_empty() {
+    with_backpack_parts(|| {
+        let (mut host, id) = swap_view(SMALL_BACKPACK, Hand::Main, 9);
+        let player = host.player(id.owner).unwrap();
+        let filler = Kind::Vanilla("minecraft:diamond").stack(&host, 2).unwrap();
+        host.hidden = Some((0, filler.item()));
+        let p = host.game.players.get_mut(id.owner).unwrap();
+        p.slots
+            .extend((0..36).filter(|&i| i != 3).map(|i| (i, filler.clone())));
+        let full = p.slots.clone();
+        let recover =
+            |host: &mut MenuHost| issue_recovered(host, player, id, |_, _, _| unreachable!());
+        assert!(recover(&mut host).is_err());
+        let p = host.game.players.get_mut(id.owner).unwrap();
+        assert!(p.given.is_empty());
+        assert_eq!(p.slots, full);
+        p.slots.remove(&6);
+        recover(&mut host).unwrap();
+        let p = host.game.players.get(id.owner).unwrap();
+        assert_eq!(binding(&p.slots[&6]), Ok(Binding::Named(id)));
+        assert_eq!(p.slots[&0], filler);
+        assert!(p.given.is_empty());
+        BackpackMenus.logout(id.owner);
+    });
+}
+
+#[test]
+fn guide_does_not_drop_a_new_book_when_all_storage_is_occupied() {
+    with_backpack_parts(|| {
+        let (mut host, player, _) = toss_fixture(808, SMALL_BACKPACK);
+        let stone = Kind::Vanilla("minecraft:stone").stack(&host, 64).unwrap();
+        host.game
+            .players
+            .get_mut(808)
+            .unwrap()
+            .slots
+            .extend((0..36).map(|slot| (slot, stone.clone())));
+        crate::guide::give(&mut host, player);
+        let p = host.game.players.get(808).unwrap();
+        assert!(p.given.is_empty());
+        assert!((0..36).all(|slot| p.slots[&slot] == stone));
+    });
+}
+
+#[test]
+fn guide_and_storage_grants_skip_unlisted_cells_instead_of_triggering_a_drop() {
+    with_backpack_parts(|| {
+        let (mut host, player, _) = toss_fixture(807, SMALL_BACKPACK);
+        let hidden = Kind::Vanilla("minecraft:diamond").stack(&host, 2).unwrap();
+        let stone = Kind::Vanilla("minecraft:stone").stack(&host, 1).unwrap();
+        host.hidden = Some((0, hidden.item()));
+        host.game
+            .players
+            .get_mut(807)
+            .unwrap()
+            .slots
+            .insert(0, hidden.clone());
+        crate::guide::give(&mut host, player);
+        let p = host.game.players.get(807).unwrap();
+        assert!(p.given.is_empty());
+        assert!(crate::guide::is_guide_book(&host, &p.slots[&1]));
+        host.transaction(|host, tx| {
+            assert_eq!(
+                crate::item_clicks::insert_storage(host, tx, player, &stone, 1),
+                1
+            );
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        let p = host.game.players.get(807).unwrap();
+        assert_eq!(p.slots[&0], hidden);
+        assert_eq!(p.slots[&2], stone);
+        assert!(p.given.is_empty());
     });
 }
 

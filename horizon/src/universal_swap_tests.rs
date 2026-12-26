@@ -82,6 +82,9 @@ impl PlayersHost for SharedHost {
     }
 }
 impl PlayersServerHost for SharedHost {
+    fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+        self.game.player_inventory_slot_empty(player, slot)
+    }
     fn player_frozen_handover(&self, _: u128) -> Option<u128> {
         None
     }

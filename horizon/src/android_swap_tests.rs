@@ -125,6 +125,9 @@ impl PlayersHost for RobotHost {
     }
 }
 impl PlayersServerHost for RobotHost {
+    fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+        self.game.player_inventory_slot_empty(player, slot)
+    }
     fn permission_query_read(
         &self,
         node: &mod_api::PermissionNode,

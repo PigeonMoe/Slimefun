@@ -3771,6 +3771,9 @@ mod tests {
             }
         }
         impl mod_api::prelude::PlayersServerHost for Fixture {
+            fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+                self.game.player_inventory_slot_empty(player, slot)
+            }
             fn permission_query_read(
                 &self, node: &mod_api::PermissionNode, _: u128, _: &[mod_api::PermissionContext],
             ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {

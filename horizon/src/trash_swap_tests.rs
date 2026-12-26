@@ -126,6 +126,9 @@ impl PlayersHost for TrashHost {
     }
 }
 impl PlayersServerHost for TrashHost {
+    fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+        self.game.player_inventory_slot_empty(player, slot)
+    }
     fn player_frozen_handover(&self, uuid: u128) -> Option<u128> {
         self.game.player_frozen_handover(uuid)
     }

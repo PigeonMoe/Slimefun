@@ -233,7 +233,13 @@ pub(crate) fn insert(
             *slot = Some(stack);
         }
     }
-    let (changes, remaining) = plan_slots(&slots, item, items::stack_limit(host, item), count)?;
+    let (changes, remaining) = plan_slots(
+        &slots,
+        item,
+        items::stack_limit(host, item),
+        count,
+        |slot| host.player_inventory_slot_empty(player, slot),
+    )?;
     host.transaction(|host, _| {
         for (slot, updated) in changes {
             player
@@ -249,6 +255,7 @@ fn plan_slots(
     item: &ItemStack,
     limit: u32,
     mut remaining: u32,
+    empty: impl Fn(u32) -> Option<bool>,
 ) -> Result<(Vec<(u32, ItemStack)>, u32), ()> {
     let mut changes = Vec::new();
     // Paper fills compatible partial stacks before it occupies empty slots.
@@ -263,6 +270,10 @@ fn plan_slots(
     {
         if remaining == 0 {
             break;
+        }
+        // A removed mod's item is not listed, but it still occupies its slot.
+        if slot.is_none() && !empty(index as u32).ok_or(())? {
+            continue;
         }
         let existing = slot.as_ref().map_or(0, ItemStack::count);
         let amount = limit.saturating_sub(existing).min(remaining);
@@ -687,7 +698,7 @@ mod tests {
         slots[0] = None;
         slots[2] = Some(kind.stack(&host, 63).unwrap());
 
-        let (changes, remaining) = plan_slots(&slots, &prototype, 64, 66).unwrap();
+        let (changes, remaining) = plan_slots(&slots, &prototype, 64, 66, |_| Some(true)).unwrap();
         assert_eq!(remaining, 1);
         assert_eq!(
             changes.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),

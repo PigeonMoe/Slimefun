@@ -35,6 +35,7 @@ const SAW_CHEST: [i32; 3] = [5, 64, 9];
 
 pub(crate) struct CraftHost {
     pub(crate) game: FakeHost,
+    pub(crate) hidden_slot: Option<i32>,
     response: Option<Value>,
     calls: Vec<(Value, Value, u32)>,
     spawn_calls: Vec<(Value, Value)>,
@@ -268,6 +269,9 @@ impl PlayersHost for CraftHost {
     }
 }
 impl PlayersServerHost for CraftHost {
+    fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
+        self.game.player_inventory_slot_empty(player, slot)
+    }
     fn permission_query_read(
         &self,
         key: &mod_api::PermissionNode,
@@ -484,6 +488,11 @@ impl ItemsBackendMut for CraftHost {
     }
 
     fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
+        if let ItemPlace::PlayerSlot { slot, .. } = place
+            && self.hidden_slot == Some(*slot)
+        {
+            return None;
+        }
         ItemsBackendMut::game_stack(&mut self.game, place)
     }
 
@@ -714,6 +723,7 @@ impl CraftHost {
         let active_level = game.level.level();
         Self {
             game,
+            hidden_slot: None,
             response,
             calls: Vec::new(),
             spawn_calls: Vec::new(),

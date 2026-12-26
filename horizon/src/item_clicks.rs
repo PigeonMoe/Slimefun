@@ -192,7 +192,7 @@ pub(crate) fn insert_storage(
             slot,
         };
         match place.stack(host) {
-            None => free.push(place),
+            None => free.push((slot, place)),
             Some(other) if resource.matches(&other) => {
                 let amount = remaining.min(limit.saturating_sub(other.count()));
                 if amount > 0 {
@@ -205,9 +205,14 @@ pub(crate) fn insert_storage(
             _ => {}
         }
     }
-    for place in free {
+    for (slot, place) in free {
         if remaining == 0 {
             break;
+        }
+        // A stack without a guest representation can look like an empty cell.
+        // PlayerSlot.insert may spill it into the world and still report success.
+        if host.player_inventory_slot_empty(player, slot as u32) != Some(true) {
+            continue;
         }
         remaining -= place.insert(host, tx, &resource, remaining.min(limit));
     }
