@@ -12,6 +12,58 @@ pub(crate) struct ReactorRound {
     origin: std::cell::OnceCell<Option<(LevelRef, u128, i64)>>,
     entries: BTreeMap<Position, Entry>,
     melt_order: Vec<Position>,
+    cold: std::cell::RefCell<ColdReads>,
+}
+
+// Keep the original regulator and generator order. On exhaustion, let
+// the unserved suffix try first next round. A skipped core cannot re-enter
+// through another regulator. A permanently foreign first column (also Busy)
+// must not keep resetting the cursor to itself.
+#[derive(Default)]
+struct ColdReads {
+    start: Option<Position>,
+    checked: bool,
+    foreign: Option<Position>,
+    skipped: std::collections::BTreeSet<Position>,
+    attempted: bool,
+    next: Option<Position>,
+}
+
+impl ColdReads {
+    fn admit(&mut self, host: &dyn Host, level: LevelRef, pos: Position) -> bool {
+        if !self.checked
+            && let Some(start) = self.start
+        {
+            self.checked = true;
+            // Busy also denotes a column owned by a different region. Only
+            // defer earlier cores if a fresh snapshot can actually be read.
+            // Never reuse it as a port marker or transfer authorization.
+            if !crate::network_runtime::can_read_reactor_port(host, level, start) {
+                self.foreign = self.start.take();
+            }
+        }
+        if self.start == Some(pos) {
+            self.start = None;
+        }
+        if self.start.is_some() {
+            self.skipped.insert(pos);
+            return false;
+        }
+        !self.skipped.contains(&pos)
+    }
+
+    fn observe(&mut self, pos: Position, busy: bool) {
+        self.attempted |= !busy;
+        if let Some(foreign) = self.foreign {
+            if foreign == pos {
+                self.foreign = None;
+            }
+            return;
+        }
+        if busy && self.attempted && self.next.is_none() {
+            self.next = Some(pos);
+        }
+    }
 }
 
 struct Entry {
@@ -100,6 +152,16 @@ impl Pass {
 }
 
 impl ReactorRound {
+    pub(crate) fn resume(start: Option<Position>) -> Self {
+        let mut round = Self::default();
+        round.cold.get_mut().start = start;
+        round
+    }
+
+    pub(crate) fn next_cold(&self) -> Option<Position> {
+        self.cold.borrow().next
+    }
+
     pub(crate) fn poll(
         &self,
         host: &mut dyn ServerHost,
@@ -139,7 +201,21 @@ impl ReactorRound {
                 host, tx, level, pos, spec, charge, focus, deferred, &mut pass,
             )?
         } else {
-            let Some(result) = poll_cold(host, level, pos, spec, charge, world, now, &mut pass)?
+            if !self.cold.borrow_mut().admit(host, level, pos) {
+                return Ok(None);
+            }
+            let Some(y) = pos[1].checked_add(3) else {
+                return Ok(None);
+            };
+            let port = crate::network_runtime::saved_reactor_port(host, level, [pos[0], y, pos[2]]);
+            self.cold
+                .borrow_mut()
+                .observe(pos, matches!(port, Err(SavedBlockReadError::Busy)));
+            let Ok(port) = port else {
+                return Ok(None);
+            };
+            let Some(result) =
+                poll_cold(host, level, pos, spec, charge, world, now, &mut pass, port)?
             else {
                 return Ok(None);
             };
@@ -157,13 +233,7 @@ impl ReactorRound {
         }))
     }
 
-    pub(crate) fn commit(
-        &mut self,
-        host: &mut dyn ServerHost,
-        level: LevelRef,
-        rolls: &Rolls,
-        step: Step,
-    ) {
+    pub(crate) fn commit(&mut self, host: &mut dyn ServerHost, level: LevelRef, step: Step) {
         let Step {
             pos,
             spec,
@@ -197,18 +267,18 @@ impl ReactorRound {
             entry.next = Pass::AfterMelt(None);
         } else {
             entry.next = pass;
-            apply_effects(host, level, pos, spec, rolls, outcome);
+            apply_effects(host, level, pos, spec, outcome);
         }
     }
 
-    pub(crate) fn finish(mut self, host: &mut dyn ServerHost, level: LevelRef, rolls: &Rolls) {
+    pub(crate) fn finish(mut self, host: &mut dyn ServerHost, level: LevelRef) {
         for pos in self.melt_order {
             if let Some(entry) = self.entries.remove(&pos)
                 && let Some(outcome) = entry.melt
                 && crate::network_runtime::reactor_authority(host, level, pos, entry.spec.item.id())
                     .is_some_and(|(generation, _)| generation == entry.generation)
             {
-                apply_effects(host, level, pos, entry.spec, rolls, outcome);
+                apply_effects(host, level, pos, entry.spec, outcome);
             }
         }
     }

@@ -746,12 +746,33 @@ pub(crate) fn matches_head(host: &dyn ServerHost, kind: Kind, stack: &ItemStack)
     let Some(template) = kind.guide_stack(host, 1, crate::guide::Language::ENGLISH) else {
         return false;
     };
-    template
+    let expected = template
         .components()
         .and_then(|patch| patch.as_nbt().get(&"minecraft:profile".into()))
-        .and_then(|profile| profile.get("properties"))
-        == Some(properties)
+        .and_then(|profile| profile.get("properties"));
+    (expected == Some(properties) || paper_coolant_properties(kind).as_ref() == Some(properties))
         && crate::network_runtime::paper_item_similar(host, stack, &template, true)
+}
+
+// SlimefunItemStack.getTexture encodes HeadTexture hashes with http. Derive
+// that exact alternate property from our trusted https texture, never by
+// normalizing arbitrary saved properties or changing the resident stack.
+fn paper_coolant_properties(kind: Kind) -> Option<Tag> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let Kind::Slimefun(item) = kind else {
+        return None;
+    };
+    if !matches!(item.id, "REACTOR_COLLANT_CELL" | "NETHER_ICE_COOLANT_CELL") {
+        return None;
+    }
+    let bytes = STANDARD.decode(item.texture.as_ref()?.value).ok()?;
+    let skin = std::str::from_utf8(&bytes).ok()?;
+    let value = STANDARD.encode(skin.replacen("https://", "http://", 1));
+    Some(Tag::List(vec![Tag::compound([
+        ("name", Tag::String("textures".into())),
+        ("value", Tag::String(value.as_str().into())),
+    ])]))
 }
 
 // DirtyChestMenu.pushItem compares displayed names and lore and grows the

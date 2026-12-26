@@ -721,6 +721,8 @@ pub(crate) struct Networks {
     cargo_tick: Option<u64>,
     cargo_dispatches: BTreeMap<String, Vec<CargoDispatch>>,
     cold_energy: BTreeMap<String, energy_store::ColdScan>,
+    // Different region ticks may share a dimension but not a saved-read budget.
+    cold_reactors: BTreeMap<String, BTreeMap<Position, Position>>,
     cargo_relays: BTreeMap<String, SavedNetworkNodes>,
     solar_sources: BTreeMap<String, SavedNetworkNodes>,
     gps_signals: BTreeMap<String, BTreeMap<Position, (u128, u32)>>,
@@ -859,6 +861,7 @@ impl Networks {
         self.cargo_tick = None;
         self.cargo_dispatches.clear();
         self.cold_energy.clear();
+        self.cold_reactors.clear();
         self.cargo_relays.clear();
         self.solar_sources.clear();
         self.gps_signals.clear();
@@ -873,6 +876,7 @@ impl Networks {
         self.discoveries.remove(dimension);
         self.cargo_dispatches.remove(dimension);
         self.cold_energy.remove(dimension);
+        self.cold_reactors.remove(dimension);
         self.cargo_relays.remove(dimension);
         self.solar_sources.remove(dimension);
         self.gps_signals.remove(dimension);
@@ -1643,6 +1647,9 @@ pub(crate) fn observe_saved_network_change(
     };
     let dimension = dimension_name(&event.dimension);
     let mut networks = networks.lock().unwrap();
+    if !detector && let Some(cursors) = networks.cold_reactors.get_mut(dimension) {
+        cursors.remove(&[event.pos.x, event.pos.y, event.pos.z]);
+    }
     let saved_nodes = if detector {
         networks.solar_sources.get_mut(dimension)
     } else {
@@ -1861,35 +1868,53 @@ fn reactor_port_in_bounds(
     in_bounds(port)
 }
 
-/// The outer `None` defers an unknown port, including an unmigrated saved menu.
-/// A known port is witnessed against its installation generation before use.
+fn read_saved_port(
+    host: &dyn mod_api::Host,
+    level: LevelRef,
+    pos: Position,
+) -> Result<Option<SavedBlock>, mod_api::SavedBlockReadError> {
+    level.saved_block_at(
+        host,
+        pos,
+        SavedBlockAttachment::ChunkEntry(plain_network::key(pos)),
+        plain_network::NODES.namespace,
+        plain_network::NODES.name,
+    )
+}
+
+pub(crate) fn can_read_reactor_port(
+    host: &dyn mod_api::Host,
+    level: LevelRef,
+    [x, y, z]: Position,
+) -> bool {
+    y.checked_add(3)
+        .is_some_and(|y| read_saved_port(host, level, [x, y, z]).is_ok())
+}
+
+/// Only a verified absence means no port. In particular, a busy column
+/// can be retried before the next round spends the saved-read budget.
 pub(crate) fn saved_reactor_port(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: Position,
-) -> Option<Option<InventoryTransferEndpoint>> {
-    if !reactor_port_in_bounds(pos, |at| level.in_world_bounds(host, at))? {
-        return Some(None);
+) -> Result<Option<InventoryTransferEndpoint>, mod_api::SavedBlockReadError> {
+    use mod_api::SavedBlockReadError::{InvalidPosition, ReadFailed};
+    if !reactor_port_in_bounds(pos, |at| level.in_world_bounds(host, at)).ok_or(InvalidPosition)? {
+        return Ok(None);
     }
-    let saved = level
-        .saved_block_at(
-            host,
-            pos,
-            SavedBlockAttachment::ChunkEntry(plain_network::key(pos)),
-            plain_network::NODES.namespace,
-            plain_network::NODES.name,
-        )
-        .ok()??;
-    let key = energy_store::level_key(host, level, pos).ok()?;
-    if !energy_store::witness_saved_port(host, &key, &saved).ok()? {
-        return Some(None);
+    let saved = read_saved_port(host, level, pos)?.ok_or(ReadFailed)?;
+    let key = energy_store::level_key(host, level, pos).map_err(|_| ReadFailed)?;
+    if !energy_store::witness_saved_port(host, &key, &saved).map_err(|_| ReadFailed)? {
+        return Ok(None);
     }
-    Some(Some(saved_inventory_endpoint(
+    saved_inventory_endpoint(
         pos,
         saved,
         InventoryMarkerHolder::ChunkEntry,
         plain_network::NODES.name,
-    )?))
+    )
+    .map(Some)
+    .ok_or(ReadFailed)
 }
 
 pub(crate) fn saved_reactor_endpoint(
@@ -2734,7 +2759,27 @@ pub(crate) fn tick(
         });
         (groups, world_uuid, cold_channels)
     };
-    let mut reactor_round = reactors::ReactorRound::default();
+    // Key the cursor by the first active regulator in this region. It
+    // schedules saved reads only, never a cached authorization or debit.
+    let anchor = groups.iter().find_map(|(root, family, _)| {
+        (*family == Network::Energy && active.contains_key(root)).then_some(*root)
+    });
+    let resume = anchor
+        .and_then(|root| {
+            networks
+                .lock()
+                .unwrap()
+                .cold_reactors
+                .get_mut(&dimension)?
+                .remove(&root)
+        })
+        .filter(|at| {
+            !active.contains_key(at)
+                && groups.iter().any(|(root, family, members)| {
+                    *family == Network::Energy && active.contains_key(root) && members.contains(at)
+                })
+        });
+    let mut reactor_round = reactors::ReactorRound::resume(resume);
     for (start, family, group) in groups {
         if !active.contains_key(&start) {
             let conflict = match family {
@@ -2769,7 +2814,6 @@ pub(crate) fn tick(
                         &mut connected,
                         &active,
                         &ordered,
-                        rolls,
                         settings.solar_night_in_other_dimensions,
                         &machine_recipes.fuels,
                         profile,
@@ -2859,7 +2903,16 @@ pub(crate) fn tick(
             labels.insert(pos, Some(conflict));
         }
     }
-    reactor_round.finish(host, level, rolls);
+    if let (Some(root), Some(next)) = (anchor, reactor_round.next_cold()) {
+        networks
+            .lock()
+            .unwrap()
+            .cold_reactors
+            .entry(dimension.clone())
+            .or_default()
+            .insert(root, next);
+    }
+    reactor_round.finish(host, level);
     for (&pos, &(node, _)) in &active {
         if let Some(spec) = reactors::reactor(&node.id)
             && let Some(cooling) = reactors::cooling_percent(host, level, pos, spec)
@@ -3124,7 +3177,6 @@ fn tick_energy(
     active: &mut BTreeMap<Position, (&Node, u32)>,
     loaded: &BTreeMap<Position, (&Node, u32)>,
     group: &[Position],
-    rolls: &Rolls,
     solar_night_in_other_dimensions: bool,
     tagged_fuels: &crate::fuel_generators::TagFuels,
     profile: &mut crate::timings::Cycle,
@@ -3240,7 +3292,7 @@ fn tick_energy(
         }
     }
     for step in reactors {
-        reactor_round.commit(host, level, rolls, step);
+        reactor_round.commit(host, level, step);
     }
     for (pos, machine, completion) in completions {
         completion.publish(host, level, pos, machine);

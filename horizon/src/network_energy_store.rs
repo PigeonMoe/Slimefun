@@ -1442,11 +1442,16 @@ pub(super) mod tests {
 
     std::thread_local! {
         static FOREIGN_COLUMN: std::cell::Cell<Option<[i32; 2]>> = const { std::cell::Cell::new(None) };
+        static SAVED_COLUMNS: std::cell::RefCell<Option<(i64, Vec<[i32; 2]>)>> = const { std::cell::RefCell::new(None) };
     }
 
     impl EnergyHost<'_> {
         pub(crate) fn set_foreign_column(pos: Option<Position>) {
             FOREIGN_COLUMN.set(pos.map(|[x, _, z]| [x >> 4, z >> 4]));
+        }
+
+        pub(crate) fn set_saved_column_tick(tick: Option<i64>) {
+            SAVED_COLUMNS.replace(tick.map(|now| (now, Vec::new())));
         }
     }
 
@@ -1529,7 +1534,7 @@ pub(super) mod tests {
             Some(OVERWORLD.into())
         }
         fn level_game_time(&self, _: LevelRef) -> Option<i64> {
-            Some(150)
+            Some(SAVED_COLUMNS.with_borrow(|state| state.as_ref().map_or(150, |(now, _)| *now)))
         }
         fn level_is_loaded(&self, level: LevelRef, pos: Position) -> bool {
             self.level_block_state(level, pos).is_some()
@@ -1546,10 +1551,27 @@ pub(super) mod tests {
             _: &str,
             _: &str,
         ) -> Result<Option<SavedBlock>, mod_api::SavedBlockReadError> {
-            if FOREIGN_COLUMN.get() == Some([x >> 4, z >> 4]) {
+            let column = [x >> 4, z >> 4];
+            if FOREIGN_COLUMN.get() == Some(column) {
                 return Err(mod_api::SavedBlockReadError::Busy);
             }
-            Ok(None)
+            // Horizon admits four distinct saved columns per tick. Foreign
+            // columns fail before that budget is touched.
+            SAVED_COLUMNS.with_borrow_mut(|state| {
+                let Some((_, columns)) = state else {
+                    return Ok(None);
+                };
+                if !columns.contains(&column) {
+                    if columns.len() == 4 {
+                        return Err(mod_api::SavedBlockReadError::Busy);
+                    }
+                    columns.push(column);
+                }
+                Ok(Some(SavedBlock {
+                    block: "minecraft:air".into(),
+                    attachment: None,
+                }))
+            })
         }
         fn level_random(&self, _: LevelRef) -> Option<mod_api::LegacyRandom> {
             Some(mod_api::LegacyRandom::new(17))
@@ -1663,7 +1685,6 @@ pub(super) mod tests {
             connected,
             loaded,
             group,
-            &crate::random::Rolls::default(),
             false,
             &crate::fuel_generators::TagFuels::default(),
             &mut crate::timings::Cycle::new(OVERWORLD.into(), round),
@@ -1840,19 +1861,11 @@ pub(super) mod tests {
             replacement.charge = 99;
             create(&mut host, &name, &mut replacement).unwrap();
             write_marker(&mut host, core, replacement).unwrap();
-            round.finish(
-                &mut EnergyHost(&mut host),
-                level,
-                &crate::random::Rolls::default(),
-            );
+            round.finish(&mut EnergyHost(&mut host), level);
             assert_eq!(read_data(&mut host, level, core, true).unwrap().charge, 99);
             return;
         }
-        round.finish(
-            &mut EnergyHost(&mut host),
-            level,
-            &crate::random::Rolls::default(),
-        );
+        round.finish(&mut EnergyHost(&mut host), level);
         if melted {
             // No receiver may draw from a melted buffer while the engine
             // is still retrying the lava write. Include a positive balance.

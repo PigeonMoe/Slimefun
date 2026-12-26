@@ -494,7 +494,7 @@ mod tests {
             assert!(write_stack(&host, &mut data, 0, URANIUM.stack(&host, 1)));
             assert!(save(&mut host, core, data));
             let burn = regulator(&mut host, 100, &mut Pass::First, Ok(true)).unwrap();
-            let mut queue = std::collections::BTreeMap::new();
+            let mut queue = super::super::DeferredQueue::default();
             let mut old = burn.deferred.unwrap();
             // Model either a busy read or a decision waiting for its write.
             old.water_result = prior;
@@ -510,7 +510,7 @@ mod tests {
             let next = regulator(&mut host, 110, &mut pass, Ok(true)).unwrap();
             assert_eq!(next.energy, NUCLEAR.generation);
             queue_effect(&mut host, level, CORE, &mut queue, next.deferred.unwrap());
-            let mut request = queue.remove(&CORE).unwrap();
+            let mut request = queue.effects.remove(&CORE).unwrap();
             assert_eq!(request.earlier_water.len(), usize::from(prior.is_none()));
             let mut reads = 0;
             assert!(!retry_deferred(
