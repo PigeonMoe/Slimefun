@@ -1067,6 +1067,7 @@ mod tests {
     #[test]
     fn capture_uses_only_the_committed_baseline_and_its_live_bag_overrides() {
         let mut host = FakeHost::new();
+        host.join(OWNER, 1);
         host.registries
             .resolve_items([Identifier::parse("minecraft:diamond").unwrap()])
             .unwrap();

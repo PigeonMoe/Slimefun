@@ -107,7 +107,7 @@ impl Snapshot {
             return None;
         }
         let mut last = before.last_key_value().map(|(&id, _)| id);
-        let mut records = Compound::new();
+        let mut records = BTreeMap::new();
         for (&number, slots) in after {
             let size = u32::try_from(slots.len())
                 .ok()
@@ -139,12 +139,7 @@ impl Snapshot {
                     bag.slots.insert(slot as u32, item);
                 }
             }
-            let id = BackpackId {
-                owner: self.owner,
-                number,
-            };
-            let key = id.storage_key_for(self.generation);
-            records.insert(key.as_str().into(), Tag::Compound(bag.to_nbt(host).ok()?));
+            records.insert(number, bag.to_nbt(host).ok()?);
         }
         Some(Changes {
             owner: self.owner,
@@ -157,7 +152,7 @@ impl Snapshot {
 pub(crate) struct Changes {
     owner: u128,
     generation: Option<u128>,
-    records: Compound,
+    records: BTreeMap<u32, Compound>,
 }
 
 impl Changes {
@@ -166,12 +161,7 @@ impl Changes {
         if pm_profile::committed_generation(host, self.owner).map_err(|_| ())? != self.generation {
             return Err(());
         }
-        let mut data = RECORDS
-            .get_existing(host, Holder::Server)
-            .map_err(|_| ())?
-            .unwrap_or_default();
-        data.extend(self.records);
-        RECORDS.set(host, Holder::Server, data).map_err(|_| ())
+        write_bag_records(host, self.owner, self.generation, self.records).map_err(|_| ())
     }
 }
 
@@ -291,13 +281,7 @@ mod tests {
         edited.get_mut(&3).unwrap()[7] = json!({"id":"minecraft:diamond","count":2});
         edited.insert(4, vec![Value::Null; 18]);
         let changes = snapshot.stage(&mut host, &original, &edited).unwrap();
-        let saved = |number| {
-            let key = BackpackId { owner: 1, number }.storage_key();
-            let Some(Tag::Compound(data)) = changes.records.get(&key.as_str().into()) else {
-                panic!()
-            };
-            Backpack::from_nbt(&host, data).unwrap()
-        };
+        let saved = |number| Backpack::from_nbt(&host, &changes.records[&number]).unwrap();
         assert_eq!(saved(3).slots[&7].count(), 2);
         assert_eq!(saved(3).slots[&8], ender);
         assert!(saved(3).paper);
@@ -315,6 +299,43 @@ mod tests {
         }
         edited.get_mut(&4).unwrap()[17] = json!({"id":"minecraft:diamond","count":65});
         assert!(snapshot.stage(&mut host, &original, &edited).is_none());
+    }
+
+    #[test]
+    fn addon_batch_is_rolled_back_and_saved_with_the_committed_player() {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = mod_api::testing::FakeHost::new();
+        let owner = 27;
+        host.join(owner, 7);
+        let section = pm_profile::SECTION.clone();
+        let baseline = pm_profile::Profile::default().encode(owner).unwrap();
+        host.transfer_profiles
+            .insert((owner, section.clone()), (813, baseline.clone()));
+        let (snapshot, before) = Snapshot::capture(&host, owner).unwrap();
+        assert!(before.is_empty());
+        let edited = Bags::from([(0, vec![Value::Null; 9]), (1, vec![Value::Null; 18])]);
+        let apply = |host: &mut mod_api::testing::FakeHost, commit: bool| {
+            let changes = snapshot.stage(host, &before, &edited).unwrap();
+            host.transaction(|host, tx| {
+                changes.apply(host, tx)?;
+                assert_eq!(Snapshot::capture(host, owner).unwrap().1, edited);
+                commit.then_some(()).ok_or(())
+            })
+        };
+        assert!(apply(&mut host, false).is_err());
+        assert!(Snapshot::capture(&host, owner).unwrap().1.is_empty());
+        apply(&mut host, true).unwrap();
+        host.attachments = mod_api::Attachments::default();
+        assert_eq!(Snapshot::capture(&host, owner).unwrap().1, edited);
+        assert_eq!(next_number(&mut host, owner, None), Ok(2));
+        let bytes = pm_profile::capture_prepared(&host, owner, &section, 1).unwrap();
+        let outgoing = pm_profile::Profile::decode(owner, &bytes).unwrap();
+        assert_eq!(outgoing.backpacks[&0].len(), 9);
+        assert_eq!(outgoing.backpacks[&1].len(), 18);
+        host.transfer_profiles
+            .insert((owner, section), (814, baseline));
+        assert!(Snapshot::capture(&host, owner).unwrap().1.is_empty());
+        assert!(apply(&mut host, true).is_err());
     }
 
     #[test]

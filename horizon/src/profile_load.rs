@@ -287,6 +287,26 @@ mod dispatch_tests {
         ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
             self.game.player_transfer_profile_generation(owner, id)
         }
+        fn player_transfer_profile_entries(
+            &self,
+            owner: u128,
+            id: &mod_api::Identifier,
+            generation: u128,
+            key: &str,
+        ) -> Result<Compound, mod_api::TransferProfileReadError> {
+            self.game
+                .player_transfer_profile_entries(owner, id, generation, key)
+        }
+        fn player_update_transfer_profile_entries(
+            &mut self,
+            owner: u128,
+            id: &mod_api::Identifier,
+            generation: u128,
+            entries: Compound,
+        ) -> Result<(), mod_api::TransferProfileReadError> {
+            self.game
+                .player_update_transfer_profile_entries(owner, id, generation, entries)
+        }
         fn player_transfer_profile_payload(
             &self,
             owner: u128,

@@ -935,9 +935,67 @@ fn require_unfrozen_owner(host: &dyn ServerHost, owner: u128) -> Result<(), Stri
     Ok(())
 }
 
+// Committed owners keep their edits in the same player checkpoint as their
+// inventory. An absent entry may still live in an older world save or SFP1.
+// A refused read, malformed entry, or empty bag must never revive those items.
+fn player_bag_entries(
+    host: &dyn ServerHost,
+    owner: u128,
+    generation: u128,
+    key: &str,
+) -> Result<Compound, String> {
+    host.player_transfer_profile_entries(owner, &crate::pm_profile::SECTION, generation, key)
+        .map_err(|_| "无法读取本次交接的玩家背包记录。".into())
+}
+
+fn write_bag_records(
+    host: &mut dyn ServerHost,
+    owner: u128,
+    generation: Option<u128>,
+    records: impl IntoIterator<Item = (u32, Compound)>,
+) -> Result<(), String> {
+    if let Some(generation) = generation {
+        let entries = records
+            .into_iter()
+            .map(|(number, bag)| (number.to_string().as_str().into(), Tag::Compound(bag)))
+            .collect();
+        return host
+            .player_update_transfer_profile_entries(
+                owner,
+                &crate::pm_profile::SECTION,
+                generation,
+                entries,
+            )
+            .map_err(|_| "无法保存本次交接的玩家背包记录。".into());
+    }
+
+    // Local owners can still lend a bag to someone else, including offline.
+    let mut data = RECORDS
+        .get_existing(host, Holder::Server)
+        .map_err(|_| "The global backpack store is unavailable.")?
+        .unwrap_or_default();
+    for (number, bag) in records {
+        let key = BackpackId { owner, number }.storage_key_for(None);
+        data.insert(key.as_str().into(), Tag::Compound(bag));
+    }
+    RECORDS
+        .set(host, Holder::Server, data)
+        .map_err(|_| "Could not write the global backpack record.".into())
+}
+
 impl BackpackStore for GlobalBackpacks {
     fn load(&self, host: &mut dyn ServerHost, id: BackpackId) -> Result<Option<Compound>, String> {
         let generation = crate::pm_profile::committed_generation(host, id.owner)?;
+        if let Some(generation) = generation {
+            let key = id.number.to_string();
+            let mut entries = player_bag_entries(host, id.owner, generation, &key)?;
+            if !entries.is_empty() {
+                return match entries.remove(&key.as_str().into()) {
+                    Some(Tag::Compound(record)) if entries.is_empty() => Ok(Some(record)),
+                    _ => Err("玩家背包记录损坏。".into()),
+                };
+            }
+        }
         let key = id.storage_key_for(generation);
         let lookup = |data: &Compound| data.get(&key.as_str().into()).cloned();
         let decoded = RECORDS
@@ -986,17 +1044,7 @@ impl BackpackStore for GlobalBackpacks {
         // A recovered head may be held by another player while its owner transfers.
         require_unfrozen_owner(host, id.owner)?;
         let generation = crate::pm_profile::committed_generation(host, id.owner)?;
-        let mut data = RECORDS
-            .get_existing(host, Holder::Server)
-            .map_err(|_| "The global backpack store is unavailable.")?
-            .unwrap_or_default();
-        data.insert(
-            id.storage_key_for(generation).as_str().into(),
-            Tag::Compound(record),
-        );
-        RECORDS
-            .set(host, Holder::Server, data)
-            .map_err(|_| "Could not write the global backpack record.".into())
+        write_bag_records(host, id.owner, generation, [(id.number, record)])
     }
 }
 
@@ -1016,12 +1064,26 @@ fn live_bag_records(
     let records = host
         .server_attachment_entries(&RECORDS_ID, &prefix, limit as u32)
         .map_err(|_| "无法读取全局背包存档。")?;
+    let mut live = decode_bag_records(records, &prefix)?;
+    if let Some(generation) = generation {
+        let entries = player_bag_entries(host, owner, generation, "")?;
+        // Upgrade lazily. Old same-generation entries remain as a fallback
+        // only until a player checkpoint shadows them, including empty bags.
+        live.extend(decode_bag_records(entries, "")?);
+        if live.len() > limit {
+            return Err("Slimefun 同步档案的背包数量超出允许范围。".into());
+        }
+    }
+    Ok(live)
+}
+
+fn decode_bag_records(records: Compound, prefix: &str) -> Result<BTreeMap<u32, Compound>, String> {
     let mut live = BTreeMap::new();
     for (key, record) in records {
         let number = key
             .to_string()
             .ok()
-            .and_then(|key| key.strip_prefix(&prefix).and_then(number))
+            .and_then(|key| key.strip_prefix(prefix).and_then(number))
             .ok_or("存档中有无效的背包编号。")?;
         let Tag::Compound(record) = record else {
             return Err("无法读取存档中的背包。".into());
@@ -2428,6 +2490,148 @@ mod tests {
         save(&mut host);
         assert_eq!(restore(&mut host), conflict);
         assert_eq!(GlobalBackpacks.load(&mut host, ID).unwrap(), Some(local));
+    }
+
+    #[test]
+    fn player_only_checkpoint_never_duplicates_a_withdrawn_stack() {
+        check_checkpoint_after_move(true);
+    }
+
+    #[test]
+    fn player_only_checkpoint_never_loses_a_deposited_stack() {
+        check_checkpoint_after_move(false);
+    }
+
+    fn check_checkpoint_after_move(withdraw: bool) {
+        use crate::pm_profile::{Profile, SECTION};
+
+        let mut host = fixture();
+        let diamond = material(&host, "minecraft:diamond", 2);
+        let resource = ItemResource::of(&diamond);
+        let held = bag(&host, "SMALL_BACKPACK", tagged_lines());
+        let player = host.join(OWNER, 6);
+        player.slots.insert(0, held);
+        if !withdraw {
+            player.slots.insert(1, diamond.clone());
+        }
+        let generation = 811;
+        let snapshot = Profile::default().encode(OWNER).unwrap();
+        host.transfer_profiles
+            .insert((OWNER, SECTION.clone()), (generation, snapshot));
+
+        // Last world save from before the upgrade. On restart this record
+        // will still contain the pre-transfer count, even for an empty bag.
+        let old_bag = Backpack {
+            size: 9,
+            paper: false,
+            slots: if withdraw {
+                BTreeMap::from([(8, diamond.clone())])
+            } else {
+                BTreeMap::new()
+            },
+        };
+        let old_key = format!("{OWNER:032x}/{generation:032x}#3");
+        let old_record = Tag::Compound(old_bag.to_nbt(&host).unwrap());
+        RECORDS
+            .set(
+                &mut host.attachments,
+                Holder::Server,
+                Compound::from([(old_key.as_str().into(), old_record)]),
+            )
+            .unwrap();
+        let world = host.attachments.to_nbt();
+        let hand = ItemPlace::PlayerHand {
+            player: OWNER,
+            hand: Hand::Main,
+        };
+        let slot = ItemPlace::PlayerSlot {
+            player: OWNER,
+            slot: 1,
+        };
+        let bag = BackpackInventory::held(&mut host, &hand).unwrap();
+        let move_items = |host: &mut FakeHost, commit: bool| {
+            host.transaction(|host, tx| {
+                if withdraw {
+                    assert_eq!(slot.insert(host, tx, &resource, 2), 2);
+                    assert_eq!(bag.extract(host, tx, 8, &resource, 2), 2);
+                } else {
+                    assert_eq!(bag.insert(host, tx, 8, &resource, 2), 2);
+                    assert_eq!(slot.extract(host, tx, &resource, 2), 2);
+                }
+                commit.then_some(()).ok_or(())
+            })
+        };
+        assert!(move_items(&mut host, false).is_err());
+        assert_eq!(bag.amount(&mut host, 8), if withdraw { 2 } else { 0 });
+        assert_eq!(slot.stack(&mut host), (!withdraw).then(|| diamond.clone()));
+        move_items(&mut host, true).unwrap();
+
+        // Player data was saved on disconnect. No world autosave followed.
+        let mut restarted = fixture();
+        restarted.players = host.players;
+        restarted.transfer_profiles = host.transfer_profiles;
+        restarted.transfer_profile_entries = host.transfer_profile_entries;
+        restarted.attachments = mod_api::Attachments::from_nbt(world);
+        let bag = BackpackInventory::held(&mut restarted, &hand).unwrap();
+        assert_eq!(
+            slot.stack(&mut restarted),
+            withdraw.then(|| diamond.clone())
+        );
+        assert_eq!(bag.amount(&mut restarted, 8), if withdraw { 0 } else { 2 });
+        let live = live_bag_records(&restarted, OWNER, Some(generation), 1).unwrap();
+        let saved = Backpack::from_nbt(&restarted, &live[&3]).unwrap();
+        assert_eq!(saved.slots.get(&8), (!withdraw).then_some(&diamond));
+        assert_eq!(next_number(&mut restarted, OWNER, None), Ok(4));
+    }
+
+    #[test]
+    fn offline_recovery_can_read_a_player_checkpoint_but_cannot_edit_or_bypass_it() {
+        use crate::pm_profile::{Profile, SECTION};
+
+        let mut host = fixture();
+        let key = (OWNER, SECTION.clone(), 812);
+        let empty = Profile::default().encode(OWNER).unwrap();
+        host.transfer_profiles
+            .insert((OWNER, SECTION.clone()), (812, empty));
+        let record = Backpack {
+            size: 18,
+            paper: false,
+            slots: BTreeMap::new(),
+        }
+        .to_nbt(&host)
+        .unwrap();
+        host.transfer_profile_entries.insert(
+            key.clone(),
+            Compound::from([("3".into(), Tag::Compound(record.clone()))]),
+        );
+        host.join(RECIPIENT, 7);
+        let operator = (&host as &dyn Host).player(RECIPIENT).unwrap();
+        recover_lost(
+            &mut host,
+            operator,
+            true,
+            crate::guide::Language::ENGLISH,
+            OWNER_UUID,
+            "3",
+        )
+        .unwrap();
+        let held = host.players.get(RECIPIENT).unwrap().slots[&0].clone();
+        assert_eq!(restored_id(&host, &held), Ok(ID));
+        assert!(
+            host.transaction(|host, tx| upgrade_bound(host, tx, ID, 18, 27))
+                .is_err()
+        );
+        assert_eq!(GlobalBackpacks.load(&mut host, ID), Ok(Some(record)));
+        assert!(host.attachments.to_nbt().is_empty());
+
+        // A corrupt player entry is an error, not permission to return to the
+        // same generation's world record or the empty original SFP1.
+        host.transfer_profile_entries
+            .get_mut(&key)
+            .unwrap()
+            .insert("3".into(), Tag::Int(1));
+        assert!(GlobalBackpacks.load(&mut host, ID).is_err());
+        assert!(live_bag_records(&host, OWNER, Some(812), 10).is_err());
     }
 
     #[test]
