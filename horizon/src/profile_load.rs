@@ -223,6 +223,7 @@ mod dispatch_tests {
         game: FakeHost,
         waypoints: Mutex<Option<Vec<u8>>>,
         refuse: bool,
+        corrupt_profile: bool,
         snapshots: Vec<Profile>,
         closed: Vec<u128>,
     }
@@ -287,6 +288,11 @@ mod dispatch_tests {
             id: &mod_api::Identifier,
             generation: u128,
         ) -> Result<Vec<u8>, mod_api::TransferProfileReadError> {
+            // The engine checks file length when reading the generation, but
+            // verifies the sidecar digest only when reading the payload.
+            if self.corrupt_profile {
+                return Err(mod_api::TransferProfileReadError::Corrupt);
+            }
             self.game
                 .player_transfer_profile_payload(owner, id, generation)
         }
@@ -410,6 +416,7 @@ mod dispatch_tests {
             game,
             waypoints: Mutex::new(None),
             refuse: true,
+            corrupt_profile: false,
             snapshots: Vec::new(),
             closed: Vec::new(),
         };
@@ -460,6 +467,7 @@ mod dispatch_tests {
             snapshots: Vec::new(),
             closed: Vec::new(),
             refuse: false,
+            corrupt_profile: false,
         };
         let owner = 42;
         let id = (*pm_profile::SECTION).clone();
@@ -587,6 +595,14 @@ mod dispatch_tests {
             "slimefun:walking_sticks"
         ));
         assert_eq!(command(&mut host, "sf"), Flow::Continue);
+        host.corrupt_profile = true;
+        assert_eq!(pm_profile::committed_generation(&host, owner), Ok(Some(11)));
+        // Slot reads can share a validated decode, but a new admission cannot.
+        assert!(pm_profile::with_committed_profile(&host, owner, 11, |_| Ok(())).is_ok());
+        assert!(player_sync::placed(&host, player).is_err());
+        assert_eq!(command(&mut host, "sf"), Flow::Cancel);
+        assert!(pm_profile::with_committed_profile(&host, owner, 11, |_| Ok(())).is_err());
+        host.corrupt_profile = false;
         player_sync::configure(None);
         player_sync::configure(Some(&config));
         player_sync::recheck_online(&mut host);

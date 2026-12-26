@@ -49,7 +49,8 @@ pub(crate) fn placed(host: &dyn ServerHost, player: PlayerRef) -> Result<Option<
         return Err(NOT_READY.into());
     }
     let generation = pm_profile::committed_generation(host, owner)?.ok_or(NOT_READY)?;
-    pm_profile::with_committed_profile(host, owner, generation, |_| Ok(Some(generation)))
+    pm_profile::refresh_committed_profile(host, owner, generation)?;
+    Ok(Some(generation))
 }
 
 pub(crate) fn ready(player: PlayerRef, generation: u128) {

@@ -556,6 +556,7 @@ const NORMALIZED_PM: &str = "slimefun-research-import-v4";
 struct LegacyImport {
     guide_issued: Option<bool>,
     keys: Vec<String>,
+    unresolved: BTreeSet<i32>,
     opaque_keys: BTreeSet<String>,
     opaque_ids: BTreeSet<i32>,
 }
@@ -624,9 +625,15 @@ fn parse_legacy_import(uuid: &str, text: &str) -> Option<LegacyImport> {
         return None;
     }
     if !numbers.is_empty() {
-        import.keys.extend(crate::pm_profile::paper_researches()
-            .filter(|(id, legacy)| numbers.contains(legacy) && policy::registered(id))
-            .map(|(id, _)| format!("slimefun:{id}")));
+        // Paper consumes a number once any registered alias matches it.
+        // Keep the original set for matching all aliases, even after the first.
+        import.unresolved = numbers.intersection(&RESEARCH_NUMBERS).copied().collect();
+        for (id, legacy) in crate::pm_profile::paper_researches() {
+            if numbers.contains(&legacy) && policy::registered(id) {
+                import.keys.push(format!("slimefun:{id}"));
+                import.unresolved.remove(&legacy);
+            }
+        }
     }
     Some(import)
 }
@@ -644,22 +651,31 @@ pub(crate) fn include_archived_unknowns(
     }
     let uuid = format!("{owner:032x}");
     if let Some(text) = read_legacy(host, &uuid)?
-        && text.lines().next() == Some(NORMALIZED_PM)
+        && matches!(
+            text.lines().next(),
+            Some("slimefun-research-import-v2" | "slimefun-research-import-v3" | NORMALIZED_PM)
+        )
     {
-        include_normalized_unknowns(&uuid, &text, profile)?;
+        include_import_unknowns(&uuid, &text, data, profile)?;
     }
     Ok(())
 }
 
-fn include_normalized_unknowns(
+fn include_import_unknowns(
     uuid: &str,
     text: &str,
+    data: &Compound,
     profile: &mut crate::pm_profile::Profile<'_>,
 ) -> Result<(), &'static str> {
     let import = parse_legacy_import(uuid, text)
         .ok_or("The saved Paper research archive is invalid.")?;
     profile.researches.extend(import.opaque_keys);
     profile.legacy_researches.extend(import.opaque_ids);
+    // A reset must not resurrect a formerly registered topic if this
+    // backend disabled it after the reset. Foreign PM numbers are opaque.
+    if !learned_key(data, SKIP_LEGACY_IMPORT) {
+        profile.legacy_researches.extend(import.unresolved);
+    }
     Ok(())
 }
 
@@ -945,7 +961,7 @@ mod tests {
         apply_bulk_change(&mut data, BulkChange::Clear, |_| true).unwrap();
         assert!(merge_import(data.clone(), ID, &archive).is_none());
         let mut profile = Profile::default();
-        include_normalized_unknowns(ID, &archive, &mut profile).unwrap();
+        include_import_unknowns(ID, &archive, &data, &mut profile).unwrap();
         update_capture(&data, &mut profile).unwrap();
         let bytes = profile.encode(1).unwrap();
         let received = Profile::decode(1, &bytes).unwrap();
@@ -969,6 +985,67 @@ mod tests {
     }
 
     #[test]
+    fn first_transfer_keeps_unresolved_numbers_until_a_backend_can_register_them() {
+        use crate::pm_profile::Profile;
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let disabled = toml::Value::Table(
+            "slimefun.lumps.enabled = false\nslimefun.coal_generator.enabled = false"
+                .parse()
+                .unwrap(),
+        );
+        for (version, metadata) in [
+            (2, ""),
+            (3, "pm-guide-issued=true\n"),
+            (4, "pm-guide-issued=false\npm-id=99999\n"),
+        ] {
+            policy::configure(Some(&disabled));
+            let archive = format!(
+                "slimefun-research-import-v{version}\n{ID}\n{metadata}legacy:8\nlegacy:173\n"
+            );
+            let data = merge_import(Compound::new(), ID, &archive).unwrap();
+            assert!(!learned_key(&data, "slimefun:lumps"));
+            assert!(!learned_key(&data, "slimefun:coal_generator"));
+            assert!(learned_key(&data, "slimefun:bio_reactor"));
+            let mut outgoing = Profile::default();
+            include_import_unknowns(ID, &archive, &data, &mut outgoing).unwrap();
+            update_capture(&data, &mut outgoing).unwrap();
+            let bytes = outgoing.encode(1).unwrap();
+            let transferred = Profile::decode(1, &bytes).unwrap();
+            assert!(transferred.legacy_researches.contains(&8), "v{version}");
+            assert!(!transferred.legacy_researches.contains(&173));
+            assert_eq!(transferred.legacy_researches.contains(&99999), version == 4);
+            assert_eq!(
+                transferred.slimefun_researches(),
+                BTreeSet::from(["slimefun:bio_reactor".into()])
+            );
+            policy::configure(None);
+            let restored = transferred.slimefun_researches();
+            assert_eq!(
+                restored,
+                BTreeSet::from(["slimefun:bio_reactor".into(), "slimefun:lumps".into()])
+            );
+            let received = stage_replacement(&Compound::new(), &restored, true).unwrap();
+            let mut next = transferred.clone();
+            update_capture(&received, &mut next).unwrap();
+            assert!(!next.legacy_researches.contains(&8));
+            assert!(next.researches.contains("slimefun:lumps"));
+            assert!(!next.researches.contains("slimefun:coal_generator"));
+
+            let mut cleared = merge_import(Compound::new(), ID, &archive).unwrap();
+            apply_bulk_change(&mut cleared, BulkChange::Clear, |_| true).unwrap();
+            policy::configure(Some(&disabled));
+            let mut outgoing = Profile::default();
+            include_import_unknowns(ID, &archive, &cleared, &mut outgoing).unwrap();
+            update_capture(&cleared, &mut outgoing).unwrap();
+            policy::configure(None);
+            assert!(outgoing.slimefun_researches().is_empty());
+            assert_eq!(outgoing.legacy_researches.contains(&99999), version == 4);
+        }
+    }
+
+    #[test]
     fn normalized_pm_import_rejects_invalid_or_ambiguous_opaque_data() {
         let header = format!("{NORMALIZED_PM}\n{ID}\npm-guide-issued=false\nslimefun:lumps\n");
         for row in [
@@ -980,7 +1057,7 @@ mod tests {
             let bad = format!("{header}{row}\n");
             assert!(merge_import(Compound::new(), ID, &bad).is_none(), "{row}");
             let mut profile = crate::pm_profile::Profile::default();
-            assert!(include_normalized_unknowns(ID, &bad, &mut profile).is_err());
+            assert!(include_import_unknowns(ID, &bad, &Compound::new(), &mut profile).is_err());
             assert!(profile.researches.is_empty() && profile.legacy_researches.is_empty());
         }
         let valid = format!("{header}pm-key=addon:research\n");

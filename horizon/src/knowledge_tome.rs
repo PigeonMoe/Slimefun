@@ -153,6 +153,11 @@ static FLAGS: LazyLock<Vec<Identifier>> = LazyLock::new(|| {
 });
 
 fn owner_flags(host: &dyn ServerHost, uuid: u128) -> Result<BTreeSet<String>, &'static str> {
+    // In sync mode Paper only runs the copy callback for a READY donor.
+    // Consumption happens outside that callback, even when it never runs.
+    if crate::player_sync::blocked(host, uuid) {
+        return Ok(BTreeSet::new());
+    }
     let online = host.player(uuid).is_some();
     let stored = host
         .player_saved_true_flags(uuid, &FLAGS)

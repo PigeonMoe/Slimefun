@@ -77,6 +77,14 @@ impl PlayersHost for TomeHost {
     }
 }
 impl PlayersServerHost for TomeHost {
+    fn player_transfer_profile_generation(
+        &self,
+        owner: u128,
+        id: &Identifier,
+    ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
+        self.identity.player_transfer_profile_generation(owner, id)
+    }
+
     fn player_saved_true_flags(
         &self,
         uuid: u128,
@@ -345,6 +353,112 @@ fn tool_profile() -> Compound {
             ("slimefun:research_fireworks", Tag::Byte(0)),
         ]),
     )])
+}
+
+fn enable_sync(host: &mut TomeHost, reader: PlayerRef) {
+    let config = toml::Value::Table("enabled = true".parse().unwrap());
+    crate::player_sync::configure(Some(&config));
+    for owner in [DONOR, RECIPIENT] {
+        host.identity.transfer_profiles.insert(
+            (owner, (*crate::pm_profile::SECTION).clone()),
+            (
+                7,
+                crate::pm_profile::Profile::default().encode(owner).unwrap(),
+            ),
+        );
+    }
+    crate::player_sync::ready(reader, 7);
+}
+
+#[test]
+fn strict_tomes_only_copy_the_current_ready_donor_session() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    let (mut host, giver, reader, blank) = fixture();
+    let guide = Guide::default();
+    let bound = bind(&blank, DONOR, "Donor").unwrap();
+    let initial = host.state.1.clone();
+    enable_sync(&mut host, reader);
+    let read = |host: &mut TomeHost, ready: bool| {
+        host.messages.clear();
+        host.state = (Some(bound.clone()), initial.clone());
+        assert!(use_held(host, reader, Hand::Main, &bound, &guide));
+        assert_eq!(
+            host.state.0.as_ref(),
+            (host.mode == GameMode::Creative).then_some(&bound)
+        );
+        assert_eq!(research::learned_key(&host.state.1, GRIND_STONE), ready);
+        assert!(!research::learned_key(&host.state.1, TABLE_SAW));
+        assert_eq!(
+            host.messages.len(),
+            usize::from(ready),
+            "{:?}",
+            host.messages
+        );
+    };
+
+    host.mode = GameMode::Survival;
+    read(&mut host, false); // Committed but not ready.
+    crate::player_sync::ready(giver, 7);
+    read(&mut host, true);
+    host.identity.frozen_player_handovers.insert(DONOR, 52);
+    read(&mut host, false);
+    host.identity.frozen_player_handovers.clear();
+    read(&mut host, true);
+    let key = (DONOR, (*crate::pm_profile::SECTION).clone());
+    host.identity.transfer_profiles.get_mut(&key).unwrap().0 = 8;
+    read(&mut host, false);
+    crate::player_sync::ready(giver, 8);
+    read(&mut host, true);
+
+    host.identity.players = Default::default();
+    host.identity.join(RECIPIENT, 102);
+    host.mode = GameMode::Creative;
+    read(&mut host, false); // Neither the offline save nor the local import is authoritative.
+    host.identity.join(DONOR, 203);
+    read(&mut host, false); // Same UUID, new player handle.
+    crate::player_sync::ready(host.player(DONOR).unwrap(), 8);
+    read(&mut host, true);
+}
+
+#[test]
+fn strict_multi_tool_tome_charges_but_cannot_read_an_unready_donor() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, _, reader, _) = fixture();
+    let plugin = crate::Slimefun::default();
+    plugin.multi_tools.configure(Some(
+        &toml::from_str("[STEEL_MULTI_TOOL.mode.0]\nitem = 'TOME_OF_KNOWLEDGE_SHARING'").unwrap(),
+    ));
+    enable_sync(&mut host, reader);
+    host.hand = Hand::Off;
+    let mut tool = STEEL_MULTI_TOOL.stack(&host.identity, 1).unwrap();
+    let mut lines = tome_lore(&tool).unwrap().to_vec();
+    lines[1] = colored_lore(&format!("&0{}", crate::pm_profile::uuid_string(DONOR)));
+    tool.apply_components(&Compound::from([(
+        "minecraft:lore".into(),
+        Tag::List(lines),
+    )]))
+    .unwrap();
+    let charged = charging_bench::recharge(&host, &tool, 1.0).unwrap();
+    let paid = charging_bench::discharge(&host, &charged, 0.3).unwrap();
+    assert_eq!(owner(&paid), Ok(Some(DONOR)));
+    host.donor = Err(PlayerFlagReadError::Unavailable);
+    for mode in [GameMode::Creative, GameMode::Survival] {
+        host.mode = mode;
+        host.state = (Some(charged.clone()), tool_profile());
+        assert!(plugin.use_multi_tool(&mut host, reader, Hand::Off, &charged, None));
+        assert_eq!(
+            host.state.0.as_ref(),
+            (mode == GameMode::Creative).then_some(&paid)
+        );
+        assert_eq!(host.state.1, tool_profile());
+        assert!(host.messages.is_empty(), "{:?}", host.messages);
+    }
 }
 
 #[test]

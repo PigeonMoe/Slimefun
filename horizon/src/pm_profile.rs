@@ -73,26 +73,32 @@ pub(crate) fn with_committed_profile<T>(
     generation: u128,
     read: impl FnOnce(&Profile<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let profile = committed_profile(host, owner, generation)?;
-    read(&profile)
-}
-
-fn committed_profile(
-    host: &dyn ServerHost,
-    owner: u128,
-    generation: u128,
-) -> Result<Arc<Profile<'static>>, String> {
-    // Callers selected the active generation through the host. The engine owns
-    // the immutable payload, so many slot reads can share one validated decode.
+    // Many slot reads within the same generation can share one validated decode.
     let cached = COMMITTED_CACHE
         .lock()
         .unwrap()
         .as_ref()
         .filter(|cached| cached.owner == owner && cached.generation == generation)
         .map(|cached| Arc::clone(&cached.profile));
-    if let Some(profile) = cached {
-        return Ok(profile);
-    }
+    let profile = match cached {
+        Some(profile) => profile,
+        None => refresh_committed_profile(host, owner, generation)?,
+    };
+    read(&profile)
+}
+
+/// Admission and export need a fresh payload check. The generation alone
+/// cannot detect a damaged file of the same length. On failure, no slot read
+/// may fall back to the previous decode for this owner.
+pub(crate) fn refresh_committed_profile(
+    host: &dyn ServerHost,
+    owner: u128,
+    generation: u128,
+) -> Result<Arc<Profile<'static>>, String> {
+    COMMITTED_CACHE
+        .lock()
+        .unwrap()
+        .take_if(|cached| cached.owner == owner);
     let bytes = host
         .player_transfer_profile_payload(owner, &SECTION, generation)
         .map_err(committed_profile_error)?;
@@ -518,7 +524,7 @@ pub(crate) fn capture_prepared(
     crate::talismans::anvil::transfer_ready(&data)?;
     let generation = committed_generation(host, owner)?;
     if let Some(generation) = generation {
-        let profile = committed_profile(host, owner, generation)?;
+        let profile = refresh_committed_profile(host, owner, generation)?;
         return capture_state(
             host,
             owner,
@@ -699,6 +705,34 @@ mod tests {
         assert!(captured.legacy_researches.is_empty());
         assert!(captured.guide_issued);
         assert_eq!(captured.backpacks, paper.backpacks);
+    }
+
+    #[test]
+    fn source_capture_revalidates_a_cached_generation_and_can_retry_after_repair() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let mut host = FakeHost::new();
+        host.join(OWNER, 1);
+        let key = (OWNER, (*SECTION).clone());
+        let profile = Profile {
+            guide_issued: true,
+            researches: BTreeSet::from(["addon:research".into()]),
+            ..Default::default()
+        };
+        let bytes = profile.encode(OWNER).unwrap();
+        host.transfer_profiles
+            .insert(key.clone(), (41, bytes.clone()));
+        with_committed_profile(&host, OWNER, 41, |_| Ok(())).unwrap();
+        // FakeHost returns raw bytes. Keep both the generation and length
+        // unchanged, but invalidate the SFP1 checksum of this exact payload.
+        let (_, payload) = host.transfer_profiles.get_mut(&key).unwrap();
+        *payload.last_mut().unwrap() ^= 1;
+        assert_eq!(committed_generation(&host, OWNER), Ok(Some(41)));
+        assert!(capture_prepared(&host, OWNER, &SECTION, 1).is_err());
+        assert!(with_committed_profile(&host, OWNER, 41, |_| Ok(())).is_err());
+        host.transfer_profiles.insert(key, (41, bytes.clone()));
+        assert_eq!(capture_prepared(&host, OWNER, &SECTION, 1).unwrap(), bytes);
     }
 
     #[test]
