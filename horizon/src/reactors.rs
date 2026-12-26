@@ -688,7 +688,11 @@ pub(super) fn paper_control(
     if slot == 4 && reactor {
         return [ELECTRICITY_FOCUS, PRODUCTION_FOCUS]
             .into_iter()
-            .any(|button| button.icon.matches(host, stack) && paper_button(stack, button));
+            .any(|button| {
+                button.icon.matches(host, stack)
+                    && paper_focus_head(stack, button.icon)
+                    && paper_button(stack, button)
+            });
     }
     if slot != 49
         || !stack
@@ -703,6 +707,72 @@ pub(super) fn paper_control(
         _ => return false,
     };
     paper_button(stack, link_button(reactor, linked))
+}
+
+// Unlike the wool link, the focus button is a Slimefun item. A matching ID
+// alone does not make an item with other plugin data safe to discard.
+fn paper_focus_head(stack: &ItemStack, icon: Kind) -> bool {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let Kind::Slimefun(item) = icon else {
+        return false;
+    };
+    let Some(texture) = &item.texture else {
+        return false;
+    };
+    let Some(parts) = stack.components().map(|patch| patch.as_nbt()) else {
+        return false;
+    };
+    if stack.damage_component().is_some()
+        || parts.len() != 4
+        || parts.get(&"minecraft:custom_data".into())
+            != Some(&crate::items::paper_item_data(item.id))
+    {
+        return false;
+    }
+    let Some(Tag::Compound(profile)) = parts.get(&"minecraft:profile".into()) else {
+        return false;
+    };
+    let mut profile = profile.clone();
+    if profile
+        .remove(&"name".into())
+        .is_some_and(|name| name != Tag::String("".into()))
+    {
+        return false;
+    }
+    let Tag::Compound(mut expected) = texture.component() else {
+        return false;
+    };
+    if profile == expected {
+        return true;
+    }
+    // SlimefunItemStack.getTexture uses http. CustomHeads.getProfile derives
+    // the UUID from that URL before Bukkit serializes the texture property.
+    let paper_id = match item.id {
+        "NUCLEAR_REACTOR" => [70629444, -1604831595, -1830835139, -1366304078],
+        "PLUTONIUM" => [-1670581992, -10995982, -1902406724, -1288286764],
+        _ => return false,
+    };
+    expected.insert("id".into(), Tag::IntArray(paper_id.into()));
+    if profile == expected {
+        return true;
+    }
+    let Some(json) = STANDARD
+        .decode(texture.value)
+        .ok()
+        .and_then(|v| String::from_utf8(v).ok())
+    else {
+        return false;
+    };
+    let value = STANDARD.encode(json.replace("https://", "http://"));
+    expected.insert(
+        "properties".into(),
+        Tag::List(vec![Tag::compound([
+            ("name", Tag::String("textures".into())),
+            ("value", Tag::String(value.as_str().into())),
+        ])]),
+    );
+    profile == expected
 }
 
 fn paper_button(stack: &ItemStack, button: Button) -> bool {
@@ -3027,6 +3097,75 @@ mod tests {
                 |_, _, _| panic!("the completed sample is retired"),
             ));
             assert_eq!(poll(&mut host, *spec, *pos, 169).energy, spec.generation);
+        }
+    }
+
+    #[test]
+    fn the_paper_focus_profile_keeps_its_url_derived_id_and_exact_texture() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([mod_api::Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let machine = ElectricMachine::for_item("NUCLEAR_REACTOR").unwrap();
+        // HeadTexture.PLUTONIUM, encoded by SlimefunItemStack and CustomHeads.
+        let skin = r#"{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/25cf91b7388665a6d7c1b6026bdb2322c6d278997a44478677cbcc15f76124f"}}}"#;
+        let profile = |json: &str| {
+            Tag::compound([
+                (
+                    "id",
+                    Tag::IntArray(vec![-1670581992, -10995982, -1902406724, -1288286764]),
+                ),
+                (
+                    "properties",
+                    Tag::List(vec![Tag::compound([
+                        ("name", Tag::String("textures".into())),
+                        ("value", Tag::String(STANDARD.encode(json).as_str().into())),
+                    ])]),
+                ),
+            ])
+        };
+        let mut icon = PRODUCTION_FOCUS.stack(&host).unwrap();
+        for (skin, accepted) in [(skin, true), (&skin.replace("25cf", "25ce"), false)] {
+            icon.apply_components(&Compound::from([(
+                "minecraft:profile".into(),
+                profile(skin),
+            )]))
+            .unwrap();
+            assert_eq!(paper_control(&host, machine, 4, &icon), accepted);
+        }
+    }
+
+    #[test]
+    fn a_reactor_focus_head_with_extra_data_is_not_a_disposable_button() {
+        let mut host = mod_api::testing::FakeHost::new();
+        host.registries
+            .resolve_items([mod_api::Identifier::parse("minecraft:player_head").unwrap()])
+            .unwrap();
+        let machine = ElectricMachine::for_item("NUCLEAR_REACTOR").unwrap();
+        for button in [ELECTRICITY_FOCUS, PRODUCTION_FOCUS] {
+            let mut icon = button.stack(&host).unwrap();
+            let mut parts = icon.components().unwrap().as_nbt().clone();
+            let Some(Tag::Compound(profile)) = parts.get_mut(&"minecraft:profile".into()) else {
+                panic!("missing stock profile")
+            };
+            profile.insert("name".into(), Tag::String("".into()));
+            icon.set_components(parts.clone()).unwrap();
+            assert!(paper_control(&host, machine, 4, &icon));
+
+            let mut foreign = parts.clone();
+            let Some(Tag::Compound(data)) = foreign.get_mut(&"minecraft:custom_data".into()) else {
+                panic!("missing stock custom data")
+            };
+            let Some(Tag::Compound(pdc)) = data.get_mut(&"PublicBukkitValues".into()) else {
+                panic!("missing stock PDC")
+            };
+            pdc.insert("example:owner".into(), Tag::Int(3));
+            icon.set_components(foreign).unwrap();
+            assert!(!paper_control(&host, machine, 4, &icon));
+            parts.insert("minecraft:enchantment_glint_override".into(), Tag::Byte(1));
+            icon.set_components(parts).unwrap();
+            assert!(!paper_control(&host, machine, 4, &icon));
         }
     }
 

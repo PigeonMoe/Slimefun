@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 from time import monotonic_ns
@@ -30,6 +31,7 @@ PERMISSION_NODE = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
 MAX_NODE_NAME_LEN = 256
 COMPONENT = re.compile(r"!?[a-z0-9_.-]+:[a-z0-9_./-]+\Z")
 PAPER_ITEM_CLASS = "org.bukkit.inventory.ItemStack"
+PLAYER_FILE = re.compile(r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\.yml")
 PM_FIELDS = {"pm-snapshot-revision", "pm-research-keys", "pm-guide-issued"}
 WORLD_ENVIRONMENTS = "world-environments.yml"
 GEO_ENVIRONMENTS = {"NORMAL", "NETHER", "THE_END", "CUSTOM"}
@@ -227,9 +229,54 @@ def paper_menu(text):
         return ({}, []) if node is None else decode_slots(loader, node)
 
 
+def appledouble(file):
+    # A real Paper file may also start with ._. Recognize only a paired
+    # AppleDouble v2 container with a bounded resource fork or Finder Info.
+    if not file.name.startswith("._"):
+        return False
+    if not stat.S_ISREG(file.lstat().st_mode):
+        raise ValueError(f"Expected a regular file at {file}.")
+    with file.open("rb") as stream:
+        header = stream.read(26)
+        if header[:4] != b"\x00\x05\x16\x07":
+            return False
+        invalid = f"Invalid AppleDouble metadata in {file}. Check the original snapshot."
+        if len(header) != 26 or header[4:8] != b"\x00\x02\x00\x00":
+            raise ValueError(invalid)
+        count = int.from_bytes(header[24:], "big")
+        table = stream.read(12 * count)
+        if len(table) != 12 * count:
+            raise ValueError(invalid)
+        end = stream.tell()
+        size = stream.seek(0, 2)
+    entries = sorted(struct.iter_unpack(">III", table), key=lambda entry: entry[1])
+    seen = set()
+    for kind, offset, length in entries:
+        if (kind in (0, 1) or kind in seen or offset < end or offset + length > size
+                or (kind == 9 and length < 32)):
+            raise ValueError(invalid)
+        seen.add(kind)
+        end = offset + length
+    if not seen.intersection({2, 9}):
+        raise ValueError(invalid)
+    original = file.with_name(file.name[2:])
+    if original.is_symlink() or not original.is_file():
+        raise ValueError(f"AppleDouble metadata {file} needs the original Paper file {original.name}.")
+    return True
+
+
+def paper_files(directory, pattern):
+    files = sorted(directory.glob(pattern))
+    records = [file for file in files if not appledouble(file)]
+    if len(records) != len(files):
+        print(f"Skipped {len(files) - len(records)} AppleDouble metadata file(s) in {directory.name}. "
+              "Keep the original Paper files without the ._ prefix when copying the snapshot.", file=sys.stderr)
+    return records
+
+
 def block_files(source, info_delay):
     for folder in sorted((source / "stored-blocks").glob("*")):
-        files = sorted(folder.glob("*.sfb"))
+        files = paper_files(folder, "*.sfb")
         if not files:
             continue
         previous = monotonic_ns() // 1_000_000
@@ -284,7 +331,7 @@ def collect(source, mappings, *, duplicate_blocks="error", log_duplicates=True, 
                 records[address] = {"metadata": data}
         except (ValueError, TypeError, yaml.YAMLError) as error:
             raise ValueError(f"{file.relative_to(source)}: {error}") from error
-    for file in sorted((source / "stored-inventories").glob("*.sfi")):
+    for file in paper_files(source / "stored-inventories", "*.sfi"):
         try:
             address = location(file.stem, mappings)
             if address in origins and file.stem.partition(";")[0] != origins[address].parent.name:
@@ -317,7 +364,7 @@ def collect(source, mappings, *, duplicate_blocks="error", log_duplicates=True, 
 
 def collect_universal(source):
     records = {}
-    for file in sorted((source / "universal-inventories").glob("*.sfi")):
+    for file in paper_files(source / "universal-inventories", "*.sfi"):
         try:
             raw = file.read_bytes().decode("utf-8")
             data, slot_issues = paper_menu(raw)
@@ -778,7 +825,7 @@ def availability_fragment(item_config, world_settings, mappings, environments=No
     if world_settings is not None:
         if not world_settings.is_dir():
             raise ValueError(f"{world_settings} must be the Paper world-settings directory.")
-        files = {file.stem: file for file in world_settings.glob("*.yml")}
+        files = {file.stem: file for file in paper_files(world_settings, "*.yml")}
     dimensions = set()
     for name in sorted(files.keys() | environments.keys()):
         file = files.get(name)
@@ -869,7 +916,9 @@ def profile_fields(node):
 def collect_backpacks(source, profiles=None):
     records = {}
     directory = profiles if profiles is not None else source / "Players"
-    for file in sorted(directory.glob("*.yml")):
+    for file in paper_files(directory, "*.yml"):
+        if file.name.startswith("._") and PLAYER_FILE.fullmatch(file.name[2:]):
+            raise ValueError(f"{file} is not AppleDouble metadata. Check the player snapshot before importing.")
         try:
             owner = UUID(file.stem).hex
         except ValueError:
@@ -1092,8 +1141,7 @@ def paper_backup_file(parts):
     # A zipped PaperStorageExporter snapshot can also contain Players.
     # Use the same UUID file names the exporter normalizes.
     if len(parts) == 2 and parts[0] == "Players":
-        return re.fullmatch(r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\.yml",
-                            parts[1]) is not None
+        return PLAYER_FILE.fullmatch(parts[1].removeprefix("._")) is not None
     if len(parts) == 3 and parts[0] == "stored-blocks":
         return parts[2].endswith(".sfb")
     if len(parts) == 2 and parts[0] in {"stored-inventories", "universal-inventories"}:

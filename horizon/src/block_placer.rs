@@ -997,6 +997,13 @@ pub(crate) fn restore_paper(
     let carrier = host
         .block_entity(level, pos)
         .ok_or("The imported Block Placer has no live dispenser inventory.")?;
+    if crate::ancient_altar::marked(host, carrier)
+        || host
+            .block_entity_saved_attachment(carrier, "slimefun", "network_state")
+            .is_some()
+    {
+        return Err("This dispenser already belongs to another Slimefun device.".into());
+    }
     match marker(host, carrier) {
         Marker::Invalid => return Err("The live Block Placer owner is unreadable.".into()),
         Marker::Placer(existing) if existing != owner => {

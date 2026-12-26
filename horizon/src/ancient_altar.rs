@@ -3,6 +3,10 @@
 #[path = "ancient_altar/paper_projection.rs"]
 mod paper_projection;
 
+#[cfg(test)]
+#[path = "ancient_altar/restore_tests.rs"]
+mod restore_tests;
+
 pub(crate) use paper_projection::{PickupGuard, keep_until_restore as is_paper_probe};
 
 pub(crate) fn item_expire(event: &mut mod_api::ItemExpireEvent<'_>) {
@@ -499,24 +503,25 @@ pub(crate) fn restore_paper(
         .block_entity(level, pos)
         .ok_or("The Paper altar carrier has no loaded block entity.")?;
     let holder = Holder::BlockEntity(pos);
-    if let Some(saved) = DEVICE
+    let archived = paper_ingredient(host, kind, row)?;
+    let has_menu = row.contains_key("paper_inventory");
+    let existing = DEVICE
         .get_existing(host, holder)
-        .map_err(|_| "Could not read the loaded altar marker.")?
-    {
-        return match id(&saved) {
-            Some(saved_kind) if saved_kind == kind => {
-                Ok(format!("{} is already restored.", kind.id()))
-            }
-            _ => Err("This carrier already has a different or damaged altar marker.".into()),
-        };
+        .map_err(|_| "Could not read the loaded altar marker.")?;
+    if let Some(saved) = &existing {
+        if id(saved) != Some(kind) {
+            return Err("This carrier already has a different or damaged altar marker.".into());
+        }
+        if !has_menu {
+            return Ok(format!("{} is already restored.", kind.id()));
+        }
     }
-    if host
-        .block_entity_saved_attachment(entity, "slimefun", "network_state")
-        .is_some()
-    {
+    if ["network_state", "block_placer"].into_iter().any(|name| {
+        host.block_entity_saved_attachment(entity, "slimefun", name)
+            .is_some()
+    }) {
         return Err("This carrier already belongs to a different Slimefun device.".into());
     }
-    let archived = paper_ingredient(host, kind, row)?;
     let projection = if kind == ANCIENT_PEDESTAL {
         let storage = level
             .capability(host, &ITEMS, pos, None)
@@ -525,10 +530,29 @@ pub(crate) fn restore_paper(
             return Err("The pedestal carrier's vanilla dispenser still contains items.".into());
         }
         let projection = paper_projection::find(host, level, pos)?;
-        if projection.is_some() && row.contains_key("paper_inventory") {
+        if projection.is_some() && has_menu {
             return Err("Both a pedestal inventory archive and a live Paper projection exist. The archive and entities remain in place.".into());
         }
         projection
+    } else {
+        None
+    };
+    // Only the chunk receipt survives picking up the offering and replacing
+    // the dispenser. A pre-existing marker by itself cannot identify a menu.
+    let receipt = if has_menu {
+        let Some(receipt) = crate::storage::prepare_menu_receipt(host, pos, row, kind.id())? else {
+            return Ok(format!(
+                "The Paper inventory for {} was already restored.",
+                kind.id()
+            ));
+        };
+        if existing.is_some() {
+            return Err(format!(
+                "The installed {} has no matching Paper inventory receipt. Its contents were left unchanged.",
+                kind.id()
+            ));
+        }
+        Some(receipt)
     } else {
         None
     };
@@ -545,6 +569,9 @@ pub(crate) fn restore_paper(
         marker.insert("item".into(), Tag::Compound(saved));
     }
     host.transaction(|host, _| {
+        if let Some(receipt) = receipt {
+            receipt.save(host)?;
+        }
         DEVICE
             .set(host, holder, marker)
             .map_err(|_| "Could not save the Paper altar marker.")?;
@@ -554,9 +581,11 @@ pub(crate) fn restore_paper(
         if let Some(projection) = projection
             && (!projection.item.discard(host) || !projection.stand.discard(host))
         {
-            return Err("The original Paper projection changed during restore. Nothing was moved.");
+            return Err(
+                "The original Paper projection changed during restore. Nothing was moved.".into(),
+            );
         }
-        Ok::<_, &'static str>(())
+        Ok::<_, String>(())
     })?;
     Ok(format!("Restored the Paper {}.", kind.id()))
 }

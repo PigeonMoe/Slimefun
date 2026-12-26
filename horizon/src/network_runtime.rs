@@ -1060,7 +1060,8 @@ impl Networks {
                     "Load the matching Paper network block in the active dimension.".into(),
                 );
             }
-            let Some(receipt) = crate::storage::prepare_menu_receipt(host, pos, row, id)?
+            let Some(receipt) =
+                prepare_network_receipt(host, pos, row, id, node.component, &items)?
             else {
                 return Ok(format!(
                     "The Paper inventory for {id} was already restored."
@@ -1225,6 +1226,33 @@ impl Networks {
         }
         Ok(())
     }
+}
+
+/// Paper saves some buttons in the same list as real items. Only the exact
+/// controls recognized by the corresponding importer can be left out.
+pub(crate) fn prepare_network_receipt(
+    host: &mut dyn ServerHost,
+    pos: Position,
+    row: &toml::Table,
+    id: &str,
+    component: Component,
+    items: &BTreeMap<u32, ItemStack>,
+) -> Result<Option<crate::storage::PreparedMenuReceipt>, String> {
+    let machine = crate::factory::ElectricMachine::for_item(id);
+    let mut controls = Vec::new();
+    for (&slot, stack) in items {
+        let button = match component {
+            Component::Android => crate::android_machine::is_paper_control(host, slot, stack),
+            Component::CargoInput | Component::CargoOutput { .. } => {
+                cargo_menu::paper_control(host, component, slot, stack)
+            }
+            _ => machine.is_some_and(|machine| machine.paper_control(host, slot, stack)),
+        };
+        if button {
+            controls.push(slot);
+        }
+    }
+    crate::storage::prepare_receipt(host, pos, row, id, &controls)
 }
 
 fn paper_cargo_filters(

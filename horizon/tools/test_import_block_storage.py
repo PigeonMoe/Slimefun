@@ -4,12 +4,13 @@
 import importlib.util
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import yaml
 
@@ -22,6 +23,11 @@ RESEARCH_SPEC = importlib.util.spec_from_file_location(
     "slimefun_research_import", MODULE_PATH.with_name("import-research.py"))
 RESEARCH = importlib.util.module_from_spec(RESEARCH_SPEC)
 RESEARCH_SPEC.loader.exec_module(RESEARCH)
+
+
+def finder_metadata():
+    return (struct.pack(">II16sH", 0x00051607, 0x00020000, b"Mac OS X        ", 2)
+            + struct.pack(">III", 9, 50, 32) + struct.pack(">III", 2, 82, 0) + bytes(32))
 
 
 class BlockStorageTest(unittest.TestCase):
@@ -991,6 +997,106 @@ addon:
                     {"slot": 19, "id": "minecraft:gravel", "data_version": 4903,
                      "count": 1, "components": {}},
                 ])
+
+    def test_appledouble_metadata_preserves_real_paper_files_in_directory_and_zip(self):
+        fixture = (MODULE_PATH.parent / "paper-storage-export/fixtures/paper-26.2-electric-gold-pan.sfi").read_bytes()
+        owner = "341da016-f646-4030-af46-6e652265fa34"
+        originals = {
+            "stored-blocks/world/ELECTRIC_GOLD_PAN_2.sfb":
+                b"""world;770;112;132: '{"id":"ELECTRIC_GOLD_PAN_2"}'\n""",
+            "stored-inventories/world;770;112;132.sfi": fixture,
+            "universal-inventories/SHARED.sfi": fixture.replace(b"ELECTRIC_GOLD_PAN_2", b"SHARED"),
+            f"Players/{owner}.yml": b"backpacks: {0: {size: 9}}\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, backup = root / "paper", root / "paper.zip"
+            files = {**originals, **{
+                str(Path(name).with_name("._" + Path(name).name)): finder_metadata()
+                for name in originals
+            }}
+            with ZipFile(backup, "w", compression=ZIP_DEFLATED) as archive:
+                archive.writestr("__MACOSX/stored-inventories/._world;770;112;132.sfi", finder_metadata())
+                for name, raw in reversed(files.items()):
+                    file = source / name
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_bytes(raw)
+                    archive.writestr(name, raw)
+            before = backup.read_bytes()
+            output = root / "out"
+            for path in (source, backup):
+                result = subprocess.run([sys.executable, MODULE_PATH, path, output],
+                                        check=True, text=True, capture_output=True)
+                self.assertIn("AppleDouble", result.stderr)
+                self.assertEqual(tomllib.loads((output / "index.toml").read_text()), {
+                    "format": 1, "blocks": 1, "inventories": 1, "chunks": 1,
+                    "universal_inventories": 1, "backpacks": 1,
+                })
+                bucket = output / "minecraft:overworld".encode().hex() / "48_8.toml"
+                row, = tomllib.loads(bucket.read_text())["records"]
+                self.assertEqual(row["metadata"]["id"], "ELECTRIC_GOLD_PAN_2")
+                self.assertEqual(row["paper_inventory"], fixture.decode())
+                self.assertEqual(row["paper_items"], [
+                    {"slot": 19, "id": "minecraft:gravel", "count": 1, "data_version": 4903, "components": {}},
+                ])
+            self.assertEqual(backup.read_bytes(), before)
+            self.assertEqual({str(f.relative_to(source)): f.read_bytes() for f in source.rglob("*") if f.is_file()}, files)
+
+    def test_a_dot_underscore_world_menu_still_needs_its_own_mapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            menus = source / "stored-inventories"
+            menus.mkdir()
+            (menus / "world;1;2;3.sfi").write_text("preset: ELECTRIC_FURNACE\n")
+            (menus / "._world;1;2;3.sfi").write_text("preset: ELECTRIC_GOLD_PAN_2\n")
+            with self.assertRaisesRegex(ValueError, "Add --map-world"):
+                IMPORT.collect(source, IMPORT.WORLDS)
+            records = IMPORT.collect(source, {**IMPORT.WORLDS, "._world": "other:world"})
+            self.assertEqual(records["other:world", (1, 2, 3)]["inventory_preset"], "ELECTRIC_GOLD_PAN_2")
+            self.assertEqual(records["minecraft:overworld", (1, 2, 3)]["inventory_preset"], "ELECTRIC_FURNACE")
+
+    def test_missing_or_corrupt_appledouble_pairs_do_not_publish_a_partial_import(self):
+        marker = finder_metadata()
+        good = b"preset: ELECTRIC_FURNACE\n"
+        for name, main, sidecar in [
+                ("missing", None, marker), ("short", good, marker[:8]),
+                ("version", good, marker[:4] + bytes(4) + marker[8:]),
+                ("overlap", good, marker[:30] + bytes(4) + marker[34:]),
+                ("truncated", good, marker[:-1]), ("damaged-main", b"19: [", marker)]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                backup, output = root / "paper.zip", root / "out"
+                with ZipFile(backup, "w") as archive:
+                    archive.writestr("stored-inventories/world;0;0;0.sfi", good)
+                    if main is not None:
+                        archive.writestr("stored-inventories/world;1;2;3.sfi", main)
+                    archive.writestr("stored-inventories/._world;1;2;3.sfi", sidecar)
+                result = subprocess.run([sys.executable, MODULE_PATH, backup, output], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("world;1;2;3.sfi", result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_player_metadata_needs_an_original_and_still_obeys_backup_checks(self):
+        owner = "341da016-f646-4030-af46-6e652265fa34.yml"
+        metadata = "Players/._" + owner
+        for path, raw, original, link, error in [
+                (metadata, finder_metadata(), False, False, "needs the original"),
+                (metadata, b"backpacks: {}", True, False, "not AppleDouble"),
+                (metadata, finder_metadata(), True, True, "Nonregular file"),
+                ("__MACOSX/../" + metadata, finder_metadata(), True, False, "Invalid path")]:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                backup = root / "paper.zip"
+                with ZipFile(backup, "w") as archive:
+                    if original:
+                        archive.writestr("Players/" + owner, "backpacks: {}\n")
+                    entry = ZipInfo(path)
+                    if link:
+                        entry.external_attr = 0o120777 << 16
+                    archive.writestr(entry, raw)
+                with self.assertRaisesRegex(ValueError, error):
+                    with IMPORT.paper_snapshot(backup) as snapshot:
+                        IMPORT.collect_backpacks(snapshot)
 
     def test_imports_the_paper_backup_zip_with_authoritative_profiles_twice(self):
         owner = "341da016-f646-4030-af46-6e652265fa34"

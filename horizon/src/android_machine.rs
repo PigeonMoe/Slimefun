@@ -269,7 +269,7 @@ fn paper_slots(
     Ok(saved)
 }
 
-fn is_paper_control(host: &dyn Host, slot: u32, stack: &ItemStack) -> bool {
+pub(crate) fn is_paper_control(host: &dyn Host, slot: u32, stack: &ItemStack) -> bool {
     let Some(control) = slot
         .checked_sub(15)
         .and_then(|index| PAPER_CONTROLS.get(index as usize))

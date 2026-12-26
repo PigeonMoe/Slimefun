@@ -382,52 +382,20 @@ fn at(
         .copied()
         .ok_or("No Paper Slimefun block record exists at that position.")?;
     let id = record_id(row).unwrap_or("(inventory only)");
-    if action == "restore-output" {
-        if id != "OUTPUT_CHEST" {
+    if matches!(
+        action,
+        "restore-output" | "restore-network" | "restore-inventory"
+    ) {
+        if action == "restore-output" && id != "OUTPUT_CHEST" {
             return Err("That imported record does not identify a Slimefun Output Chest.".into());
         }
-        return restore_output(host, level, pos).map(|output| vec![output]);
-    }
-    if matches!(action, "restore-network" | "restore-inventory") {
-        if action == "restore-inventory" && is_orphan_inventory(row) {
-            return restore_orphan_inventory(host, level, pos, row, networks)
-                .map(|message| vec![message]);
-        }
-        let id = record_id(row).ok_or("The imported network block needs Paper metadata.")?;
-        let component = Component::for_item(id);
         if action == "restore-inventory" && !row.contains_key("paper_inventory") {
             return Err("There is no archived Paper inventory at that position.".into());
         }
-        if action == "restore-network" && id == crate::spawner_repair::REINFORCED_SPAWNER.id() {
-            return crate::spawner_repair::restore_paper(host, level, pos)
-                .map(|restored| vec![restored]);
+        if action == "restore-network" && is_orphan_inventory(row) {
+            return Err("The imported network block needs Paper metadata.".into());
         }
-        if let Some(kind) = ancient_altar::paper_device(id) {
-            return ancient_altar::restore_paper(host, level, pos, kind, row)
-                .map(|restored| vec![restored]);
-        }
-        if id == block_placer::BLOCK_PLACER.id() {
-            return block_placer::restore_paper(host, level, pos, row)
-                .map(|restored| vec![restored]);
-        }
-        if id == crate::network_recipes::HOLOGRAM_PROJECTOR.id() {
-            return crate::hologram_projector::restore_paper(host, level, pos, row)
-                .map(|restored| vec![restored]);
-        }
-        if food_machines::is_placed_product(id) {
-            return food_machines::restore_paper(host, level, pos, id, row)
-                .map(|restored| vec![restored]);
-        }
-        if action == "restore-network" && crate::rainbow::block(id).is_some() {
-            return crate::rainbow::placed::restore_paper(host, level, pos, id)
-                .map(|restored| vec![restored]);
-        }
-        if action == "restore-inventory" && !has_restorable_menu(component) {
-            return Err(format!(
-                "Restoring the Paper menu for {id} is not supported yet."
-            ));
-        }
-        return restore_network(host, level, pos, row, networks).map(|restored| vec![restored]);
+        return restore_record(host, level, pos, row, networks).map(|restored| vec![restored]);
     }
     let mut lines = vec![format!(
         "Paper Slimefun {} at {dimension} {} {} {}",
@@ -496,7 +464,7 @@ fn menu_receipt_key([x, y, z]: [i32; 3]) -> String {
     format!("{x},{y},{z}")
 }
 
-fn menu_signature(row: &toml::Table, id: &str) -> Result<Tag, String> {
+fn menu_signature(row: &toml::Table, id: &str, controls: &[u32]) -> Result<Tag, String> {
     // Hash the validated archived slots, independently of world state or a
     // later DataFixer version. The exporter already normalizes component keys.
     let mut items: Vec<_> = row
@@ -504,6 +472,13 @@ fn menu_signature(row: &toml::Table, id: &str) -> Result<Tag, String> {
         .and_then(toml::Value::as_array)
         .ok_or("The Paper archive has no converted inventory slots.")?
         .iter()
+        .filter(|item| {
+            !item
+                .get("slot")
+                .and_then(toml::Value::as_integer)
+                .and_then(|slot| u32::try_from(slot).ok())
+                .is_some_and(|slot| controls.contains(&slot))
+        })
         .collect();
     items.sort_unstable_by_key(|item| item.get("slot").and_then(toml::Value::as_integer));
     let encoded =
@@ -536,20 +511,36 @@ pub(crate) fn prepare_menu_receipt(
     row: &toml::Table,
     id: &str,
 ) -> Result<Option<PreparedMenuReceipt>, String> {
+    prepare_receipt(host, pos, row, id, &[])
+}
+
+pub(crate) fn prepare_receipt(
+    host: &mut dyn ServerHost,
+    pos: [i32; 3],
+    row: &toml::Table,
+    id: &str,
+    controls: &[u32],
+) -> Result<Option<PreparedMenuReceipt>, String> {
     let holder = Holder::Chunk(column(pos));
     let mut entries = MENU_RECEIPTS
         .get_existing(host, holder)
         .map_err(|_| "Could not read the Paper inventory receipts.")?
         .unwrap_or_default();
     let key = menu_receipt_key(pos);
-    let receipt = menu_signature(row, id)?;
+    let receipt = menu_signature(row, id, controls)?;
     let legacy = Tag::String(id.into());
     if let Some(previous) = entries.get(&key.as_str().into()) {
-        return if previous == &receipt || previous == &legacy {
-            Ok(None)
-        } else {
-            Err("This position already has a receipt for a different Paper inventory.".into())
-        };
+        if previous == &receipt || previous == &legacy {
+            return Ok(None);
+        }
+        // Older releases hashed the buttons too. Only the original, exact
+        // archive proves the old digest. Upgrade it without touching live items.
+        if !controls.is_empty() && previous == &menu_signature(row, id, &[])? {
+            entries.insert(key.as_str().into(), receipt);
+            PreparedMenuReceipt { holder, entries }.save(host)?;
+            return Ok(None);
+        }
+        return Err("This position already has a receipt for a different Paper inventory.".into());
     }
     entries.insert(key.as_str().into(), receipt);
     Ok(Some(PreparedMenuReceipt { holder, entries }))
@@ -584,6 +575,7 @@ fn restore_orphan_inventory(
 ) -> Result<String, String> {
     let preset = orphan_preset(row)?;
     let items = decode_archived_slots(host, row, 54)?;
+    check_network_carrier(host, level, pos)?;
     let mut networks = networks.lock().unwrap();
     host.transaction(|host, _| {
         // Paper uses the registered block ID to select the menu when an older
@@ -592,7 +584,10 @@ fn restore_orphan_inventory(
         if !has_restorable_menu(Some(component)) || crate::auto_crafter::is_machine(&id) {
             return Err("This inventory-only Paper menu preset is unsupported.".into());
         }
-        let Some(receipt) = prepare_menu_receipt(host, pos, row, &id)? else {
+        let Some(receipt) = crate::network_runtime::prepare_network_receipt(
+            host, pos, row, &id, component, &items,
+        )?
+        else {
             return Ok(format!(
                 "The inventory-only Paper archive for {id} was already restored."
             ));
@@ -605,6 +600,58 @@ fn restore_orphan_inventory(
     })
 }
 
+// Keep single-position and batch imports on the same validation path. A stale
+// .sfi may belong to an entirely different device that used to occupy this spot.
+fn restore_record(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    row: &toml::Table,
+    networks: &Mutex<Networks>,
+) -> Result<String, String> {
+    if is_orphan_inventory(row) {
+        return restore_orphan_inventory(host, level, pos, row, networks);
+    }
+    let id = record_id(row).ok_or("The imported network block needs Paper metadata.")?;
+    if let Some(kind) = ancient_altar::paper_device(id) {
+        return ancient_altar::restore_paper(host, level, pos, kind, row);
+    }
+    if id == block_placer::BLOCK_PLACER.id() {
+        return block_placer::restore_paper(host, level, pos, row);
+    }
+    if !has_restorable_menu(Component::for_item(id))
+        && ([
+            "paper_inventory",
+            "inventory_preset",
+            "paper_items",
+            "paper_item_issues",
+        ]
+        .iter()
+        .any(|key| row.contains_key(*key))
+            || !matches!(
+                row.get("inventory_slots"),
+                None | Some(toml::Value::Integer(0))
+            ))
+    {
+        return Err(format!(
+            "{id} has no restorable Paper menu. Check the archived .sfi at this position."
+        ));
+    }
+    if id == crate::network_recipes::HOLOGRAM_PROJECTOR.id() {
+        crate::hologram_projector::restore_paper(host, level, pos, row)
+    } else if food_machines::is_placed_product(id) {
+        food_machines::restore_paper(host, level, pos, id, row)
+    } else if id == crate::spawner_repair::REINFORCED_SPAWNER.id() {
+        crate::spawner_repair::restore_paper(host, level, pos)
+    } else if crate::rainbow::block(id).is_some() {
+        crate::rainbow::placed::restore_paper(host, level, pos, id)
+    } else if id == "OUTPUT_CHEST" {
+        restore_output(host, level, pos)
+    } else {
+        restore_network(host, level, pos, row, networks)
+    }
+}
+
 fn restore_output(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -615,6 +662,26 @@ fn restore_output(
         .ok_or_else(|| {
             "Load the imported world chest in the active dimension before restoring it.".into()
         })
+}
+
+// An Android interface shares a dispenser with the pedestal and Block Placer.
+// Enchanting machines share a table with the altar. Neither of those devices
+// uses network_state, so checking the network ID alone misses the conflict.
+fn check_network_carrier(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+) -> Result<(), &'static str> {
+    if level.in_place(host)
+        && let Some(entity) = host.block_entity(level, pos)
+        && (ancient_altar::marked(host, entity)
+            || host
+                .block_entity_saved_attachment(entity, "slimefun", "block_placer")
+                .is_some())
+    {
+        return Err("This carrier already belongs to another Slimefun device.");
+    }
+    Ok(())
 }
 
 fn restore_network(
@@ -632,27 +699,28 @@ fn restore_network(
         .get("id")
         .and_then(toml::Value::as_str)
         .ok_or("The Paper block has no Slimefun ID.")?;
+    check_network_carrier(host, level, pos)?;
     let mut networks = networks.lock().unwrap();
     if crate::auto_crafter::is_machine(id) {
         return networks.restore(host, level, pos, id, metadata, row);
     }
-    if !matches!(
-        Component::for_item(id),
-        Some(
-            Component::ElectricMachine { .. }
-                | Component::FuelGenerator { .. }
-                | Component::ReactorPort
-        )
-    ) {
+    let Some(
+        component @ (Component::ElectricMachine { .. }
+        | Component::FuelGenerator { .. }
+        | Component::ReactorPort),
+    ) = Component::for_item(id)
+    else {
         return networks.restore(host, level, pos, id, metadata, row);
-    }
+    };
     let inventory = decode_inventory(host, row)?;
-    let pending_receipts = if inventory.is_some() {
+    let pending_receipts = if let Some(items) = &inventory {
         validate_block_inventory_preset(row, id)?;
         if !level.in_place(host) {
             return Err("The electric machine is not supported in this level.".into());
         }
-        let Some(receipt) = prepare_menu_receipt(host, pos, row, id)? else {
+        let Some(receipt) =
+            crate::network_runtime::prepare_network_receipt(host, pos, row, id, component, items)?
+        else {
             return Ok(format!(
                 "The Paper inventory for {id} was already restored."
             ));
@@ -749,32 +817,7 @@ fn restore_chunk(
         if end != offset && host.server_monotonic_millis().saturating_sub(started) >= BATCH_MILLIS {
             break;
         }
-        let unsupported_menu = !has_restorable_menu(Component::for_item(id))
-            && row
-                .get("inventory_slots")
-                .and_then(toml::Value::as_integer)
-                .is_some_and(|count| count != 0);
-        let result = if is_orphan_inventory(row) {
-            restore_orphan_inventory(host, level, pos, row, networks)
-        } else if let Some(kind) = ancient_altar::paper_device(id) {
-            ancient_altar::restore_paper(host, level, pos, kind, row)
-        } else if id == block_placer::BLOCK_PLACER.id() {
-            block_placer::restore_paper(host, level, pos, row)
-        } else if id == crate::network_recipes::HOLOGRAM_PROJECTOR.id() {
-            crate::hologram_projector::restore_paper(host, level, pos, row)
-        } else if food_machines::is_placed_product(id) {
-            food_machines::restore_paper(host, level, pos, id, row)
-        } else if unsupported_menu {
-            Err("This block has archived items without a supported menu.".into())
-        } else if id == crate::spawner_repair::REINFORCED_SPAWNER.id() {
-            crate::spawner_repair::restore_paper(host, level, pos)
-        } else if crate::rainbow::block(id).is_some() {
-            crate::rainbow::placed::restore_paper(host, level, pos, id)
-        } else if id == "OUTPUT_CHEST" {
-            restore_output(host, level, pos)
-        } else {
-            restore_network(host, level, pos, row, networks)
-        };
+        let result = restore_record(host, level, pos, row, networks);
         if let Err(error) = result {
             let [x, y, z] = pos;
             failures.push(format!("{x} {y} {z} ({id}) | {error}"));

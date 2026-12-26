@@ -802,6 +802,12 @@ impl ElectricMachine {
         )
     }
 
+    pub(crate) fn paper_control(self, host: &dyn Host, slot: u32, stack: &ItemStack) -> bool {
+        (self.reactor_menu() && reactors::paper_control(host, self, slot, stack))
+            || (matches!(self.family, RecipeFamily::Assembler(_))
+                && assemblers::paper_control(host, slot, stack))
+    }
+
     fn menu_title(self, guide: &Guide) -> Text {
         match self.family {
             RecipeFamily::Assembler(spec) => assemblers::menu_title(spec),
@@ -3205,10 +3211,7 @@ fn prepare_paper_slots(
 ) -> Result<Compound, String> {
     let mut restored = Compound::new();
     for (paper_slot, stack) in items {
-        if (machine.reactor_menu() && reactors::paper_control(host, machine, paper_slot, &stack))
-            || (matches!(machine.family, RecipeFamily::Assembler(_))
-                && assemblers::paper_control(host, paper_slot, &stack))
-        {
+        if machine.paper_control(host, paper_slot, &stack) {
             continue;
         }
         let Some(index) = machine

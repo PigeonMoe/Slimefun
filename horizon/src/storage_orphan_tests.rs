@@ -25,6 +25,7 @@ struct FixtureWorld {
     carrier: BlockKey,
     material: &'static str,
     files: Mutex<BTreeMap<String, Vec<u8>>>,
+    other_marker: Option<&'static str>,
 }
 
 struct CarrierFixture(&'static str, Arc<Mutex<Option<BlockKey>>>);
@@ -42,12 +43,19 @@ impl Host for OrphanHost {
     }
 }
 impl ServerHost for OrphanHost {}
-mod_api::impl_host_areas!(OrphanHost, except(block_entities, items, mod_state));
+mod_api::impl_host_areas!(OrphanHost, except(block_entities, items, levels, mod_state));
 mod_api::impl_server_host_areas!(OrphanHost, except(config, items, mod_state));
 mod_api::impl_backend_areas!(OrphanHost, except(levels, keys));
 impl mod_api::Backend for OrphanHost {}
 
 impl mod_api::prelude::LevelsClientBackend for OrphanHost {}
+
+impl mod_api::prelude::LevelsHost for OrphanHost {
+    fn chunk(&self, level: LevelRef, pos: [i32; 2]) -> Option<mod_api::ChunkRef> {
+        (self.level_in_place(level) && pos == column(POSITION))
+            .then(|| mod_api::ChunkRef::new(level, pos))
+    }
+}
 
 impl LevelsBackend for OrphanHost {
     fn dimension_key_id(&self, key: DimensionKey) -> Option<String> {
@@ -82,6 +90,15 @@ impl BlockEntitiesHost for OrphanHost {
     fn block_entity(&self, level: LevelRef, pos: [i32; 3]) -> Option<BlockEntityRef> {
         self.0.block_entity(level, pos)
     }
+
+    fn block_entity_saved_attachment(
+        &self,
+        _: BlockEntityRef,
+        namespace: &str,
+        name: &str,
+    ) -> Option<Compound> {
+        (namespace == "slimefun" && self.1.other_marker == Some(name)).then(Compound::new)
+    }
 }
 
 impl ItemsHost for OrphanHost {
@@ -106,11 +123,33 @@ impl ItemsServerHost for OrphanHost {
         count: u32,
         components: Vec<(String, String)>,
     ) -> Option<ItemStack> {
-        assert_eq!(
-            (version, item, count, components.len()),
-            (4903, "minecraft:gravel", 1, 0)
-        );
-        ItemStack::new(self.item_key(&Identifier::parse(item).ok()?)?, count)
+        assert_eq!(version, 4903);
+        let mut stack = ItemStack::new(self.item_key(&Identifier::parse(item).ok()?)?, count)?;
+        // The fixtures only use quoted SNBT strings and lists of strings.
+        let mut parts = Compound::new();
+        for (name, value) in components {
+            let tag = match name.as_str() {
+                "minecraft:custom_name" => {
+                    let title: String = serde_json::from_str(&value).ok()?;
+                    Tag::String(title.as_str().into())
+                }
+                "minecraft:lore" => {
+                    let lines: Vec<String> = serde_json::from_str(&value).ok()?;
+                    Tag::List(
+                        lines
+                            .iter()
+                            .map(|line| Tag::String(line.as_str().into()))
+                            .collect(),
+                    )
+                }
+                _ => return None,
+            };
+            parts.insert(name.as_str().into(), tag);
+        }
+        if !parts.is_empty() {
+            stack.apply_components(&parts).ok()?;
+        }
+        Some(stack)
     }
 }
 
@@ -131,6 +170,10 @@ impl ModStateServerHost for OrphanHost {
 }
 
 impl ConfigServerHost for OrphanHost {
+    fn server_monotonic_millis(&self) -> u64 {
+        0
+    }
+
     fn world_data_files(&self) -> &dyn ConfigFiles {
         self
     }
@@ -197,6 +240,7 @@ fn fixture_host(material: &'static str) -> OrphanHost {
             carrier: carrier.lock().unwrap().unwrap(),
             material,
             files: Mutex::new(BTreeMap::new()),
+            other_marker: None,
         },
     )
 }
@@ -947,4 +991,204 @@ fn paired_and_orphan_trash_menus_cannot_refill_a_replacement() {
     let answer = restore_orphan_inventory(&mut host, level, pos, &orphan, &restarted).unwrap();
     assert_eq!(host.0.attachments.to_nbt(), before);
     assert!(answer.contains("already restored"), "{answer}");
+}
+
+#[test]
+fn an_enchanting_machine_cannot_claim_an_ancient_altar() {
+    let mut host = fixture_host("minecraft:enchanting_table");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    host.0.level.block_entity(POSITION);
+    host.1.other_marker = Some("ancient_altar_device");
+    let networks = Mutex::new(Networks::default());
+    for id in ["AUTO_ENCHANTER", "AUTO_DISENCHANTER_2"] {
+        let row = format!("[metadata]\nid='{id}'").parse().unwrap();
+        assert!(restore_record(&mut host, level, POSITION, &row, &networks).is_err());
+        assert!(host.0.attachments.to_nbt().is_empty());
+        assert!(host.1.files.lock().unwrap().is_empty());
+    }
+    host.1.other_marker = None;
+    let machine = "[metadata]\nid='AUTO_ENCHANTER'".parse().unwrap();
+    restore_record(&mut host, level, POSITION, &machine, &networks).unwrap();
+    assert!(!host.0.attachments.to_nbt().is_empty());
+}
+
+#[test]
+fn neither_android_interface_can_claim_an_installed_dispenser_device() {
+    for id in ["ANDROID_INTERFACE_FUEL", "ANDROID_INTERFACE_ITEMS"] {
+        let mut host = fixture_host("minecraft:dispenser");
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let level = host.0.level.level();
+        host.0.level.block_entity(POSITION);
+        let networks = Mutex::new(Networks::default());
+        let row = format!("[metadata]\nid='{id}'").parse().unwrap();
+        for marker in ["ancient_altar_device", "block_placer"] {
+            host.1.other_marker = Some(marker);
+            assert!(restore_record(&mut host, level, POSITION, &row, &networks).is_err());
+            assert!(host.0.attachments.to_nbt().is_empty());
+            assert!(host.1.files.lock().unwrap().is_empty());
+        }
+        host.1.other_marker = None;
+        restore_record(&mut host, level, POSITION, &row, &networks).unwrap();
+        assert!(!host.0.attachments.to_nbt().is_empty());
+    }
+}
+
+#[test]
+fn both_restore_commands_refuse_stray_inventories_before_registering_a_manager() {
+    let mut host = fixture_host("minecraft:player_head");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    host.0.level.block_entity(POSITION);
+    let networks = Mutex::new(Networks::default());
+    let before = host.0.attachments.to_nbt();
+    let path = chunk_file("minecraft:overworld", POSITION);
+    for menu in [
+        "paper_inventory='original'\ninventory_preset='ELECTRIC_GOLD_PAN'\ninventory_slots=1\npaper_items=[{slot=19,id='minecraft:gravel',data_version=4903,count=1,components={}}]",
+        "paper_inventory='damaged'\ninventory_slots=0\npaper_items=[]\npaper_item_issues=['Slot 023: invalid']",
+        "paper_inventory='empty'\ninventory_preset='OTHER_MENU'\ninventory_slots=0\npaper_items=[]",
+        "",
+    ] {
+        let archive = format!(
+            "format=1\ndimension='minecraft:overworld'\n[[records]]\nposition={POSITION:?}\n{menu}\n[records.metadata]\nid='CARGO_MANAGER'"
+        );
+        host.1
+            .files
+            .lock()
+            .unwrap()
+            .insert(path.clone(), archive.into_bytes());
+        let files = host.1.files.lock().unwrap().clone();
+        let single = at(&mut host, level, POSITION, "restore-network", &networks);
+        let batch = restore_chunk(&mut host, level, POSITION, 0, &networks).unwrap();
+        if menu.is_empty() {
+            assert!(single.is_ok(), "{single:?}");
+            assert!(batch[0].contains("1 restored | 0 refused"), "{batch:?}");
+            assert_ne!(host.0.attachments.to_nbt(), before);
+        } else {
+            let error = single.unwrap_err();
+            assert!(batch[0].contains("0 restored | 1 refused"), "{batch:?}");
+            assert!(batch[1].ends_with(&error), "{batch:?}");
+            assert_eq!(host.0.attachments.to_nbt(), before);
+            assert_eq!(*host.1.files.lock().unwrap(), files);
+        }
+    }
+}
+
+#[test]
+fn assembler_retries_ignore_only_verified_buttons_and_never_refill_materials() {
+    let mut host = fixture_host("minecraft:iron_block");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    host.0
+        .registries
+        .resolve_items(
+            [
+                "minecraft:iron_block",
+                "minecraft:redstone",
+                "minecraft:gunpowder",
+            ]
+            .map(|id| Identifier::parse(id).unwrap()),
+        )
+        .unwrap();
+    let archive = |icon: &str, title: &str, verb: &str, count: u32| {
+        format!(r#"
+            paper_inventory = 'assembler'
+            inventory_preset = 'IRON_GOLEM_ASSEMBLER'
+            inventory_slots = 2
+            paper_items = [
+                {{slot=25, id='minecraft:iron_block', count={count}, data_version=4903, components={{}}}},
+                {{slot=22, id='minecraft:{icon}', count=1, data_version=4903, components={{'minecraft:custom_name'='"{title}"', 'minecraft:lore'='["","§e> Click to {verb} this Machine"]'}}}},
+            ]
+            [metadata]
+            id = 'IRON_GOLEM_ASSEMBLER'
+            enabled = 'true'
+        "#).parse::<toml::Table>().unwrap()
+    };
+    let on = archive("redstone", "§7Enabled: §2✔", "disable", 3);
+    let off = archive("gunpowder", "§7Enabled: §4✘", "enable", 3);
+    let networks = Mutex::new(Networks::default());
+    restore_network(&mut host, level, POSITION, &on, &networks).unwrap();
+    // The machine has been dismantled. Only the chunk receipt survives a restart.
+    let mut saved = host.0.attachments.to_nbt();
+    let Tag::Compound(entries) = saved.get_mut(&"slimefun".into()).unwrap() else {
+        panic!("Slimefun attachments")
+    };
+    entries.retain(|key, _| key == &MENU_RECEIPTS.name.into());
+    assert_eq!(entries.len(), 1);
+    host.0.attachments = mod_api::Attachments::from_nbt(saved.clone());
+    let restarted = Mutex::new(Networks::default());
+    let result = restore_network(&mut host, level, POSITION, &off, &restarted).unwrap();
+    assert!(result.contains("already restored"), "{result}");
+    for conflict in [
+        archive("gunpowder", "§7Enabled: §4✘", "enable", 4),
+        archive("redstone", "§7Enabled: §2✔", "replace", 3),
+        archive("iron_block", "§7Enabled: §2✔", "disable", 3),
+    ] {
+        assert!(restore_network(&mut host, level, POSITION, &conflict, &restarted).is_err());
+    }
+    assert_eq!(host.0.attachments.to_nbt(), saved);
+}
+
+#[test]
+fn an_old_cargo_receipt_upgrades_only_on_an_exact_replay_and_preserves_the_new_owner() {
+    let mut host = fixture_host("minecraft:player_wall_head");
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    host.0.level.block_entity(POSITION);
+    host.0
+        .registries
+        .resolve_items(
+            [
+                "minecraft:white_wool",
+                "minecraft:orange_wool",
+                "minecraft:gravel",
+            ]
+            .map(|id| Identifier::parse(id).unwrap()),
+        )
+        .unwrap();
+    let menu = |color: &str, channel: i32, slot: i32| {
+        format!(r#"
+            paper_inventory='old cargo node'
+            inventory_preset='CARGO_NODE_INPUT'
+            inventory_slots=2
+            paper_items=[
+                {{slot={slot}, id='minecraft:gravel', count=1, data_version=4903, components={{}}}},
+                {{slot=42, id='minecraft:{color}_wool', count=1, data_version=4903, components={{'minecraft:custom_name'='"Channel ID: {channel}"'}}}},
+            ]
+        "#).parse::<toml::Table>().unwrap()
+    };
+    let original = menu("white", 1, 19);
+    let changed_button = menu("orange", 2, 19);
+    // dev.86 included all entries, even the channel icon, in the digest.
+    prepare_menu_receipt(&mut host, POSITION, &original, "CARGO_NODE_INPUT")
+        .unwrap()
+        .unwrap()
+        .save(&mut host)
+        .unwrap();
+    let replacement = "[metadata]\nid='CARGO_NODE_INPUT'\nfrequency='5'\nowner='24176106-64f3-4bf2-a9a8-5843823f162a'"
+        .parse().unwrap();
+    let networks = Mutex::new(Networks::default());
+    restore_network(&mut host, level, POSITION, &replacement, &networks).unwrap();
+    let before = host.0.attachments.to_nbt();
+    let retry = |host: &mut OrphanHost, row: &toml::Table| {
+        restore_orphan_inventory(host, level, POSITION, row, &networks)
+    };
+    assert!(retry(&mut host, &changed_button).is_err());
+    assert_eq!(host.0.attachments.to_nbt(), before);
+    assert!(
+        retry(&mut host, &original)
+            .unwrap()
+            .contains("already restored")
+    );
+    let upgraded = host.0.attachments.to_nbt();
+    assert_eq!(saved_cargo(&upgraded), saved_cargo(&before));
+    host.0.attachments = mod_api::Attachments::from_nbt(upgraded.clone());
+    assert!(
+        retry(&mut host, &changed_button)
+            .unwrap()
+            .contains("already restored")
+    );
+    assert!(retry(&mut host, &menu("orange", 2, 20)).is_err());
+    assert!(retry(&mut host, &menu("orange", 1, 19)).is_err());
+    assert_eq!(host.0.attachments.to_nbt(), upgraded);
 }
