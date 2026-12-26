@@ -7,6 +7,9 @@ use super::*;
 /// this level's regulators have committed, even when several share a core.
 #[derive(Default)]
 pub(crate) struct ReactorRound {
+    // Every regulator in a level tick shares the same verified identity.
+    // world_uuid consults the filesystem, so resolve it once per round.
+    origin: std::cell::OnceCell<Option<(LevelRef, u128, i64)>>,
     entries: BTreeMap<Position, Entry>,
     melt_order: Vec<Position>,
 }
@@ -106,7 +109,6 @@ impl ReactorRound {
         spec: &'static Reactor,
         charge: u32,
         loaded: bool,
-        rolls: &Rolls,
     ) -> Result<Option<Step>, ()> {
         let id = spec.item.id();
         let Some((generation, focus)) =
@@ -114,18 +116,31 @@ impl ReactorRound {
         else {
             return Ok(None);
         };
+        let Some((owner, world, now)) = *self
+            .origin
+            .get_or_init(|| Some((level, level.world_uuid(host)?, level.game_time(host)?)))
+        else {
+            return Ok(None);
+        };
+        if owner != level {
+            return Ok(None);
+        }
         let mut pass = match self.entries.get(&pos) {
             Some(entry) if entry.generation == generation && entry.spec.item == spec.item => {
                 entry.next
             }
             Some(_) => return Ok(None),
-            None if owns_pending_melt(host, level, pos) => return Ok(None),
+            None if owns_pending_melt(host, level, pos, world, id, generation) => return Ok(None),
             None => Pass::First,
         };
         let outcome = if loaded {
-            poll_live(host, tx, level, pos, spec, charge, focus, rolls, &mut pass)?
+            let deferred = Deferred::new(world, generation, spec, now);
+            poll_live(
+                host, tx, level, pos, spec, charge, focus, deferred, &mut pass,
+            )?
         } else {
-            let Some(result) = poll_cold(host, level, pos, spec, charge, &mut pass)? else {
+            let Some(result) = poll_cold(host, level, pos, spec, charge, world, now, &mut pass)?
+            else {
                 return Ok(None);
             };
             result
@@ -165,12 +180,10 @@ impl ReactorRound {
         if let Some(melt) = entry.melt.as_mut() {
             // A newly lit fuel can still pulse, but it cannot schedule a
             // second replacement or water check for this dying installation.
-            if outcome.wither || outcome.deferred.is_some_and(|effect| effect.wither) {
-                if let Some(effect) = &mut melt.deferred {
-                    effect.extra_withers += 1;
-                } else {
-                    apply_wither(host, level, pos);
-                }
+            if outcome.deferred.is_some_and(|effect| effect.wither)
+                && let Some(effect) = &mut melt.deferred
+            {
+                effect.extra_withers += 1;
             }
             entry.next = pass;
         } else if outcome.melt {
@@ -184,7 +197,7 @@ impl ReactorRound {
             entry.next = Pass::AfterMelt(None);
         } else {
             entry.next = pass;
-            apply_effects(host, level, pos, spec, generation, rolls, outcome);
+            apply_effects(host, level, pos, spec, rolls, outcome);
         }
     }
 
@@ -195,15 +208,7 @@ impl ReactorRound {
                 && crate::network_runtime::reactor_authority(host, level, pos, entry.spec.item.id())
                     .is_some_and(|(generation, _)| generation == entry.generation)
             {
-                apply_effects(
-                    host,
-                    level,
-                    pos,
-                    entry.spec,
-                    entry.generation,
-                    rolls,
-                    outcome,
-                );
+                apply_effects(host, level, pos, entry.spec, rolls, outcome);
             }
         }
     }

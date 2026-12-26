@@ -408,6 +408,14 @@ fn allowed_contents(host: &dyn Host, stack: &ItemStack) -> bool {
     !storage_backpack(stack)
 }
 
+fn allowed_in_view(host: &dyn Host, cooler: bool, stack: &ItemStack) -> bool {
+    if cooler {
+        crate::juice::identify(host, stack).is_some()
+    } else {
+        allowed_contents(host, stack)
+    }
+}
+
 pub(crate) fn validate_imported_slot(
     host: &dyn Host,
     number: u32,
@@ -1690,11 +1698,7 @@ impl BackpackInventory {
         {
             return false;
         }
-        if self.cooler {
-            crate::juice::identify(host, stack).is_some()
-        } else {
-            allowed_contents(host, stack)
-        }
+        allowed_in_view(host, self.cooler, stack)
     }
 
     fn read(&self, host: &mut dyn ServerHost) -> Option<Backpack> {
@@ -1887,6 +1891,7 @@ impl ResourceHandler<ItemResource> for BackpackInventory {
 struct OpenBackpack {
     id: BackpackId,
     tool: Option<ToolView>,
+    cooler: bool,
     window: i32,
     generation: Option<u128>,
 }
@@ -1908,6 +1913,19 @@ impl BackpackMenus {
 
     pub(crate) fn logout(&self, player: u128) {
         VIEWERS.lock().unwrap().remove(&player);
+    }
+
+    // BackpackListener checks getCurrentItem() in both panes for normal
+    // clicks. Number/offhand swaps use the incoming stack instead.
+    pub(crate) fn refuses_pickup(
+        &self,
+        host: &dyn Host,
+        event: &mod_api::BackedMenuClickPreEvent<'_>,
+    ) -> bool {
+        let view = VIEWERS.lock().unwrap().get(&event.player).copied();
+        view.is_some_and(|view| {
+            view.window == event.window && !allowed_in_view(host, view.cooler, event.stack)
+        })
     }
 
     pub(crate) fn clicked(
@@ -2208,6 +2226,7 @@ impl BackpackMenus {
             let view = OpenBackpack {
                 id,
                 tool,
+                cooler: tool.map_or_else(|| COOLER.matches(host, &expected), |tool| tool.cooler),
                 window,
                 generation,
             };
@@ -3233,6 +3252,7 @@ mod tests {
         let base = OpenBackpack {
             id: ID,
             tool: None,
+            cooler: false,
             window: 42,
             generation: None,
         };

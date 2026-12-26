@@ -12,7 +12,7 @@ pub(super) struct ToolView {
     size: u32,
     slot: i32,
     binding: (&'static str, usize),
-    cooler: bool,
+    pub(super) cooler: bool,
 }
 
 impl ToolView {

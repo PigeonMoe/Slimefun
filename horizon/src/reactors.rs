@@ -4,14 +4,14 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use mod_api::{
     ActiveEffect, BlockUpdateFlags, Compound, ExistingFullBlock, ExplosionInteraction,
-    ExplosionSettings, Host, HostTransaction, ItemResource, ItemStack, LevelRef, SavedBlock,
-    SavedBlockAttachment, SavedBlockEntityMarker, SavedBlockReadError, SavedBlockReplacement,
+    ExplosionSettings, Host, HostTransaction, ItemResource, ItemStack, LevelRef,
+    SavedBlockEntityMarker, SavedBlockReadError, SavedBlockReplacement,
     SavedBlockReplacementEffect, SavedServerAttachmentGuard, ServerHost, Tag, Transaction,
 };
 
 use super::{
-    ElectricMachine, INVENTORY, Position, RecipeFamily, Storage, VIEWERS, data_at, display_item,
-    max_stack, paper_progress_item, place, save, stack_in, write_stack,
+    ElectricMachine, Position, RecipeFamily, Storage, VIEWERS, data_at, display_item, max_stack,
+    paper_progress_item, place, save, stack_in, write_stack,
 };
 use crate::{
     android_machine::matches_fuel,
@@ -396,6 +396,18 @@ impl Operation {
         data.insert(OPERATION.into(), Tag::Compound(value));
     }
 
+    // A peer regulator can extend this round's pending water checks. Never
+    // advance through an unanswered sample from a previous network round.
+    fn allow_peer(&mut self, pass: Pass, now: i64, spec: &Reactor, advancing: bool) {
+        if self.pending_water
+            && pass.shares_sample(*self, now)
+            && self.progress < spec.fuels[self.fuel_index].ticks
+            && advancing
+        {
+            self.pending_water = false;
+        }
+    }
+
     fn finish_water(&mut self, water: bool) {
         self.pending_water = false;
         self.missing_water = !water;
@@ -745,11 +757,9 @@ pub(crate) struct Poll {
     // An unreadable output must not let a known dry core supply this network.
     hold_charge: bool,
     pub(crate) energy: u32,
-    pub(crate) wither: bool,
     pub(crate) melt: bool,
     pub(crate) deferred: Option<Deferred>,
     pub(crate) finished: Option<FinishedOperation>,
-    melt_finished_fuel: Option<usize>,
 }
 
 fn apply_effects(
@@ -757,37 +767,13 @@ fn apply_effects(
     level: LevelRef,
     pos: Position,
     spec: &'static Reactor,
-    generation: i64,
     rolls: &Rolls,
     poll: Poll,
 ) {
-    if poll.wither {
-        apply_wither(host, level, pos);
-    }
     if let Some(finished) = poll.finished {
         finished.publish(host, level, pos, spec.item.id());
     }
-    let mut deferred = poll.deferred;
-    if poll.melt && deferred.is_none() {
-        // The Wither callback can replace the block after the round's
-        // generation check. Never apply an earlier melt to its replacement.
-        if !crate::network_runtime::reactor_authority(host, level, pos, spec.item.id())
-            .is_some_and(|(current, _)| current == generation)
-            || apply_melt(host, level, pos, spec, poll.melt_finished_fuel)
-        {
-            return;
-        }
-        // Retrying the block write must not reopen the shared inventory or
-        // play the Wither pulse a second time on the next network tick.
-        if let (Some(world), Some(now)) = (level.world_uuid(host), level.game_time(host)) {
-            let mut retry = Deferred::new(world, generation, spec, now);
-            retry.wither = false;
-            retry.action = DeferredAction::Melt;
-            retry.finished_fuel = poll.melt_finished_fuel;
-            deferred = Some(retry);
-        }
-    }
-    if let Some(mut effect) = deferred {
+    if let Some(mut effect) = poll.deferred {
         if let Some(dimension) = level.dimension().id(host) {
             prepare_water_sample(
                 host,
@@ -840,24 +826,31 @@ fn queue_effect(
     queue.insert(pos, effect);
 }
 
-fn owns_pending_melt(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {
+fn owns_pending_melt(
+    host: &dyn Host,
+    level: LevelRef,
+    pos: Position,
+    world: u128,
+    id: &str,
+    generation: i64,
+) -> bool {
     if DEFERRED.lock().unwrap().is_empty() {
         return false;
     }
-    let (Some(dimension), Some(world)) = (level.dimension().id(host), level.world_uuid(host)) else {
+    let Some(dimension) = level.dimension().id(host) else {
         return false;
     };
-    let pending = DEFERRED
+    DEFERRED
         .lock()
         .unwrap()
         .get(&dimension)
         .and_then(|queue| queue.get(&pos))
-        .filter(|effect| effect.world == world && matches!(effect.action, DeferredAction::Melt))
-        .map(|effect| (effect.reactor.item.id(), effect.generation));
-    pending.is_some_and(|(id, expected)| {
-        crate::network_runtime::reactor_authority(host, level, pos, id)
-            .is_some_and(|(generation, _)| generation == expected)
-    })
+        .is_some_and(|effect| {
+            effect.world == world
+                && effect.reactor.item.id() == id
+                && effect.generation == generation
+                && matches!(effect.action, DeferredAction::Melt)
+        })
 }
 
 fn apply_wither(host: &mut dyn ServerHost, level: LevelRef, pos: Position) {
@@ -922,37 +915,13 @@ fn apply_melt(
     false
 }
 
-fn water_sample(
-    resident: bool,
-    live_block: impl FnOnce() -> Option<String>,
-    saved_block: impl FnOnce() -> Result<Option<SavedBlock>, SavedBlockReadError>,
-) -> Option<bool> {
-    let block = if resident {
-        live_block()?
-    } else {
-        saved_block().ok()??.block
-    };
-    Some(block == "minecraft:water")
-}
-
-fn sample_at(host: &dyn Host, level: LevelRef, water: Position) -> Option<bool> {
-    water_sample(
-        level.is_loaded(host, water),
-        || {
-            level
-                .block_state(host, water)
-                .map(|state| state.block().id(host))
-        },
-        || {
-            level.saved_block_at(
-                host,
-                water,
-                SavedBlockAttachment::Chunk,
-                INVENTORY.namespace,
-                INVENTORY.name,
-            )
-        },
-    )
+// A loaded position and a briefly materialized saved column both use the
+// post-commit read. Neither a missing column nor a failed read means dry.
+fn water_sample(read: Result<ExistingFullBlock, SavedBlockReadError>) -> Option<bool> {
+    match read {
+        Ok(ExistingFullBlock::Present(block)) => Some(block == "minecraft:water"),
+        _ => None,
+    }
 }
 
 fn select_water(
@@ -1384,10 +1353,7 @@ fn retry_deferred(
                     if sample.is_none() {
                         *sample = select_water(host, level, pos, rolls);
                     }
-                    match read_water(host, level, (*sample)?) {
-                        Ok(ExistingFullBlock::Present(block)) => Some(block == "minecraft:water"),
-                        _ => None,
-                    }
+                    water_sample(read_water(host, level, (*sample)?))
                 },
             ) else {
                 return true;
@@ -1527,11 +1493,10 @@ fn poll_cold(
     pos: Position,
     spec: &'static Reactor,
     charge: u32,
+    world: u128,
+    now: i64,
     pass: &mut Pass,
 ) -> Result<Option<Poll>, ()> {
-    let (Some(world), Some(now)) = (level.world_uuid(host), level.game_time(host)) else {
-        return Ok(None);
-    };
     let Some(y) = pos[1].checked_add(3) else {
         return Ok(None);
     };
@@ -1629,16 +1594,9 @@ fn poll_saved(
         return Ok(Some(result));
     }
     let dry = residual.due(*pass, operation);
-    // A second network can advance fuel after ignition. Only this round's
-    // committed water requests may be extended, never a retry from a prior tick.
     let can_generate = spec.capacity.saturating_sub(charge) >= spec.generation;
-    if let Some(op) = &mut operation
-        && op.pending_water
-        && pass.shares_sample(*op, now)
-        && op.progress < spec.fuels[op.fuel_index].ticks
-        && (can_generate || production_mode)
-    {
-        op.pending_water = false;
+    if let Some(op) = &mut operation {
+        op.allow_peer(*pass, now, spec, can_generate || production_mode);
     }
     let (core_slots, port_slots) = required_slots(
         operation,
@@ -1696,7 +1654,7 @@ fn poll_saved(
             // still checks for spare fuel before calling willExplode.
             let mut effect = Deferred::new(world, generation, spec, now);
             effect.wither = false;
-            return Ok(Some(cold_melt(result, effect, None)));
+            return Ok(Some(queued_melt(result, effect, None)));
         }
         return Ok(Some(result));
     };
@@ -1724,7 +1682,7 @@ fn poll_saved(
         save_cold(host, storage, data, linked.as_deref())?;
         result.finished = Some(fuel_finished(host, spec, operation.fuel_index));
         if dry {
-            return Ok(Some(cold_melt(result, deferred, None)));
+            return Ok(Some(queued_melt(result, deferred, None)));
         }
         result.deferred = spec.withers.then_some(deferred);
         return Ok(Some(result));
@@ -1738,7 +1696,7 @@ fn poll_saved(
     }
     if !can_generate && !production_mode {
         if dry {
-            return Ok(Some(cold_melt(result, deferred, None)));
+            return Ok(Some(queued_melt(result, deferred, None)));
         }
         if spec.withers {
             operation.last_cold_round = Some(now);
@@ -1764,7 +1722,7 @@ fn poll_saved(
             operation.missing_water = true;
             pass.store(&mut data, operation);
             save_cold(host, storage, data, linked.as_deref())?;
-            return Ok(Some(cold_melt(
+            return Ok(Some(queued_melt(
                 result,
                 deferred,
                 finished_fuel(spec, operation),
@@ -1781,7 +1739,7 @@ fn poll_saved(
     pass.store(&mut data, operation);
     save_cold(host, storage, data, linked.as_deref())?;
     if dry {
-        return Ok(Some(cold_melt(
+        return Ok(Some(queued_melt(
             result,
             deferred,
             finished_fuel(spec, operation),
@@ -1799,7 +1757,7 @@ fn poll_saved(
     Ok(Some(result))
 }
 
-fn cold_melt(mut result: Poll, mut deferred: Deferred, finished: Option<usize>) -> Poll {
+fn queued_melt(mut result: Poll, mut deferred: Deferred, finished: Option<usize>) -> Poll {
     result.melt = true;
     deferred.action = DeferredAction::Melt;
     deferred.finished_fuel = finished;
@@ -1847,33 +1805,6 @@ fn fuel_finished(host: &dyn Host, spec: &Reactor, index: usize) -> FinishedOpera
     }
 }
 
-fn warm_melt(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    pos: Position,
-    spec: &'static Reactor,
-    mut outcome: Poll,
-    finished: Option<usize>,
-) -> Result<Poll, ()> {
-    outcome.melt = true;
-    outcome.melt_finished_fuel = finished;
-    if needs_saved_melt(pos, |at| level.is_loaded(host, at)) {
-        let (generation, _) =
-            crate::network_runtime::reactor_authority(host, level, pos, spec.item.id()).ok_or(())?;
-        let mut effect = Deferred::new(
-            level.world_uuid(host).ok_or(())?,
-            generation,
-            spec,
-            level.game_time(host).ok_or(())?,
-        );
-        effect.action = DeferredAction::Melt;
-        effect.wither = std::mem::take(&mut outcome.wither);
-        effect.finished_fuel = outcome.melt_finished_fuel;
-        outcome.deferred = Some(effect);
-    }
-    Ok(outcome)
-}
-
 #[cfg(test)]
 fn poll(
     host: &mut dyn ServerHost,
@@ -1883,8 +1814,9 @@ fn poll(
     spec: &'static Reactor,
     charge: u32,
     production_mode: bool,
-    rolls: &Rolls,
 ) -> Result<Poll, ()> {
+    let (generation, _) =
+        crate::network_runtime::reactor_authority(host, level, pos, spec.item.id()).ok_or(())?;
     poll_live(
         host,
         tx,
@@ -1893,7 +1825,7 @@ fn poll(
         spec,
         charge,
         production_mode,
-        rolls,
+        Deferred::new(1, generation, spec, 150),
         &mut Pass::First,
     )
 }
@@ -1906,7 +1838,7 @@ fn poll_live(
     spec: &'static Reactor,
     charge: u32,
     production_mode: bool,
-    rolls: &Rolls,
+    mut deferred: Deferred,
     pass: &mut Pass,
 ) -> Result<Poll, ()> {
     let storage = storage(level, pos, spec);
@@ -1915,13 +1847,21 @@ fn poll_live(
     let port = crate::network_runtime::factory_identity(host, level, port)
         .is_some_and(|id| id == REACTOR_ACCESS_PORT.id())
         .then_some(port);
-    let operation = pass.operation(&initial, spec)?;
+    let mut operation = pass.operation(&initial, spec)?;
     let residual = FinalWater::read(&initial);
     if matches!(residual, FinalWater::Pending(_)) && matches!(pass, Pass::First) {
         return Ok(Poll::default());
     }
     let dry = residual.due(*pass, operation);
     let can_generate = spec.capacity.saturating_sub(charge) >= spec.generation;
+    if let Some(op) = &mut operation {
+        op.allow_peer(
+            *pass,
+            deferred.scheduled_at,
+            spec,
+            can_generate || production_mode,
+        );
+    }
     let (core_slots, port_slots) = required_slots(
         operation,
         spec,
@@ -1965,16 +1905,14 @@ fn poll_live(
             save(host, storage, next).then_some(()).ok_or(())?;
         }
         return if dry {
-            warm_melt(host, level, pos, spec, Poll::default(), None)
+            deferred.wither = false;
+            Ok(queued_melt(Poll::default(), deferred, None))
         } else {
             Ok(Poll::default())
         };
     };
 
-    let mut outcome = Poll {
-        wither: spec.withers,
-        ..Poll::default()
-    };
+    let mut outcome = Poll::default();
     let fuel = spec.fuels[operation.fuel_index];
     if operation.progress == fuel.ticks {
         if let Some(product) = fuel.byproduct {
@@ -2000,31 +1938,29 @@ fn poll_live(
         save(host, storage, next).then_some(()).ok_or(())?;
         outcome.finished = Some(fuel_finished(host, spec, operation.fuel_index));
         if dry {
-            return warm_melt(host, level, pos, spec, outcome, None);
+            return Ok(queued_melt(outcome, deferred, None));
         }
+        outcome.deferred = spec.withers.then_some(deferred);
         return Ok(outcome);
     }
 
     if operation.pending_water {
-        return Ok(Poll::default());
-    }
-    if !can_generate && !production_mode {
-        if dry {
-            return warm_melt(host, level, pos, spec, outcome, None);
+        if pass.shares_sample(operation, deferred.scheduled_at) && spec.withers {
+            outcome.deferred = Some(deferred);
         }
         return Ok(outcome);
     }
-    if !dry {
-        let water = select_water(host, level, pos, rolls).ok_or(())?;
-        // For a nonresident column, only its authoritative saved block can
-        // supply a sample. Keep a dry result from any earlier regulator.
-        let Some(has_water) = sample_at(host, level, water) else {
-            return Ok(outcome);
-        };
-        operation.missing_water |= !has_water;
-    } else {
-        operation.missing_water = true;
+    if !can_generate && !production_mode {
+        if dry {
+            return Ok(queued_melt(outcome, deferred, None));
+        }
+        outcome.deferred = spec.withers.then_some(deferred);
+        return Ok(outcome);
     }
+    // Reactor.generateEnergy advances before the scheduled water check.
+    // The transaction pays the coolant even if a neighbouring column is
+    // busy. Only a committed step may draw or request its neighbour.
+    operation.last_cold_round = Some(deferred.scheduled_at);
     operation.progress += 1;
     if operation.progress % COOLANT_DURATION == 0 {
         if let Some(port) = port {
@@ -2048,29 +1984,30 @@ fn poll_live(
             let mut next = data_at(host, storage).ok_or(())?;
             pass.store(&mut next, operation);
             save(host, storage, next).then_some(()).ok_or(())?;
-            return warm_melt(
-                host,
-                level,
-                pos,
-                spec,
+            return Ok(queued_melt(
                 outcome,
+                deferred,
                 finished_fuel(spec, operation),
-            );
+            ));
         }
     }
+    operation.pending_water = !dry;
+    operation.missing_water = dry;
     let mut next = data_at(host, storage).ok_or(())?;
     pass.store(&mut next, operation);
     save(host, storage, next).then_some(()).ok_or(())?;
     if dry {
-        return warm_melt(
-            host,
-            level,
-            pos,
-            spec,
+        return Ok(queued_melt(
             outcome,
+            deferred,
             finished_fuel(spec, operation),
-        );
+        ));
     }
+    deferred.action = DeferredAction::Water {
+        progress: operation.progress,
+        selected: None,
+    };
+    outcome.deferred = Some(deferred);
     if can_generate {
         outcome.energy = spec.generation;
     }
@@ -2182,6 +2119,10 @@ fn move_stack(
         .then_some(())
         .ok_or(())
 }
+
+#[cfg(test)]
+#[path = "live_reactor_tests.rs"]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3228,7 +3169,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_neighbor_supplies_the_same_water_sample_as_a_live_neighbor() {
+    fn the_materialized_block_type_decides_whether_a_neighbor_is_water() {
         for (name, water) in [
             ("minecraft:water", true),
             ("minecraft:stone", false),
@@ -3236,13 +3177,7 @@ mod tests {
             ("minecraft:oak_fence", false),
         ] {
             assert_eq!(
-                water_sample(true, || Some(name.into()), || panic!("live blocks take priority")),
-                Some(water),
-            );
-            assert_eq!(
-                water_sample(false, || panic!("the neighbor is not in memory"), || {
-                    Ok(Some(SavedBlock { block: name.into(), attachment: None }))
-                }),
+                water_sample(Ok(ExistingFullBlock::Present(name.into()))),
                 Some(water),
             );
         }
@@ -3251,17 +3186,14 @@ mod tests {
     #[test]
     fn a_missing_or_unreadable_neighbor_defers_the_water_check() {
         for unavailable in [
-            Ok(None),
+            Ok(ExistingFullBlock::Waiting),
+            Ok(ExistingFullBlock::Absent),
             Err(SavedBlockReadError::Busy),
             Err(SavedBlockReadError::ReadFailed),
             Err(SavedBlockReadError::Resident),
         ] {
-            assert_eq!(
-                water_sample(false, || panic!("the neighbor is not in memory"), || unavailable),
-                None,
-            );
+            assert_eq!(water_sample(unavailable), None);
         }
-        assert_eq!(water_sample(true, || None, || panic!("live blocks take priority")), None);
     }
 
     #[test]
@@ -3412,8 +3344,6 @@ mod tests {
             true,
         );
         let storage = storage(level, pos, &NUCLEAR);
-        let rolls = Rolls::default();
-
         for (elapsed, still_burning) in [(1_500, true), (3_000, false)] {
             let operation = Operation {
                 fuel_index: 2,
@@ -3427,16 +3357,7 @@ mod tests {
             assert!(save(&mut host, storage, data));
             let result = host
                 .transaction(|host, tx| {
-                    poll(
-                        host,
-                        tx,
-                        level,
-                        pos,
-                        &NUCLEAR,
-                        NUCLEAR.capacity,
-                        false,
-                        &rolls,
-                    )
+                    poll(host, tx, level, pos, &NUCLEAR, NUCLEAR.capacity, false)
                 })
                 .unwrap();
             assert_eq!(result.energy, 0);
@@ -3480,6 +3401,9 @@ mod tests {
             );
             let core = storage(level, pos, &NUCLEAR);
             let ticks = NUCLEAR.fuels[0].ticks;
+            let (generation, _) =
+                crate::network_runtime::reactor_authority(&mut host, level, pos, NUCLEAR.item.id())
+                    .unwrap();
             let mut data = Compound::new();
             let op = Operation {
                 fuel_index: 0,
@@ -3509,7 +3433,7 @@ mod tests {
                         &NUCLEAR,
                         37,
                         false,
-                        &Rolls::default(),
+                        Deferred::new(1, generation, &NUCLEAR, 150),
                         pass,
                     )
                 })
@@ -3525,14 +3449,18 @@ mod tests {
             let done = step(&mut host, &mut pass);
             assert!(done.finished.is_some() && done.energy == 0);
             assert_eq!(done.melt, !same_round);
-            assert_eq!(done.melt_finished_fuel, None);
+            assert_eq!(done.deferred.and_then(|effect| effect.finished_fuel), None);
             let data = data_at(&mut host, core).unwrap();
             assert!(FinalWater::read(&data) == FinalWater::Dry);
             assert_eq!(stack_in(&host, &data, OUTPUT), Some(full));
             assert!(removed_completion(&host, &NUCLEAR, &data).is_none());
             if same_round {
                 let melt = step(&mut host, &mut Pass::First);
-                assert!(melt.melt && melt.finished.is_none() && melt.melt_finished_fuel.is_none());
+                assert!(
+                    melt.melt
+                        && melt.finished.is_none()
+                        && melt.deferred.unwrap().finished_fuel.is_none()
+                );
             }
         }
     }
@@ -3597,9 +3525,7 @@ mod tests {
             assert!(save(&mut host, core, data));
             let before = data_at(&mut host, core).unwrap();
             let result = host
-                .transaction(|host, tx| {
-                    poll(host, tx, level, pos, &NUCLEAR, 0, false, &Rolls::default())
-                })
+                .transaction(|host, tx| poll(host, tx, level, pos, &NUCLEAR, 0, false))
                 .unwrap();
             assert_eq!(result.energy, 0);
             assert!(!result.melt && result.deferred.is_none() && result.finished.is_none());

@@ -3111,7 +3111,6 @@ fn tick_energy(
                                     spec,
                                     charge,
                                     loaded.contains_key(&pos),
-                                    rolls,
                                 )?
                                 else {
                                     return Ok(None);

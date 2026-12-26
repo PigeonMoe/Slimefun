@@ -621,6 +621,7 @@ fn swap_view(kind: Kind, hand: Hand, size: u32) -> (MenuHost, BackpackId) {
         player,
         OpenBackpack {
             id,
+            cooler: kind == COOLER,
             window: 42,
             generation: None,
             tool: None,
@@ -853,6 +854,56 @@ fn backpack_middle_click_clones_only_real_allowed_stacks_onto_an_empty_creative_
 }
 
 #[test]
+fn pickups_and_shift_clicks_obey_the_open_bag_in_both_panes_only() {
+    use mod_api::{BackedMenuClickPreEvent, Flow, Hooks};
+
+    with_backpack_parts(|| {
+        let plugin = crate::Slimefun::default();
+        for (kind, hand, size) in [(SMALL_BACKPACK, Hand::Main, 9), (COOLER, Hand::Off, 27)] {
+            let (host, id) = swap_view(kind, hand, size);
+            let juice = crate::items::GOLDEN_APPLE_JUICE.stack(&host, 1).unwrap();
+            let potion = Kind::Vanilla("minecraft:potion").stack(&host, 1).unwrap();
+            let shulker = Kind::Vanilla("minecraft:shulker_box")
+                .stack(&host, 1)
+                .unwrap();
+            let bag = SMALL_BACKPACK.stack(&host, 1).unwrap();
+            let denied = |player, window, slot, button, mode, stack: &ItemStack| {
+                matches!(
+                    plugin.backed_menu_click_pre(
+                        &host,
+                        &mut BackedMenuClickPreEvent {
+                            player,
+                            window,
+                            slot,
+                            button,
+                            mode,
+                            stack,
+                            cancelled: false,
+                        },
+                    ),
+                    Flow::Cancel
+                )
+            };
+            for slot in [size as i32 - 1, size as i32, size as i32 + 35] {
+                for (button, mode) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    assert!(denied(id.owner, 42, slot, button, mode, &shulker));
+                    assert!(denied(id.owner, 42, slot, button, mode, &bag));
+                    assert!(!denied(id.owner, 42, slot, button, mode, &juice));
+                    assert_eq!(
+                        denied(id.owner, 42, slot, button, mode, &potion),
+                        kind == COOLER
+                    );
+                }
+            }
+            assert!(!denied(id.owner, 43, 0, 0, 0, &bag));
+            assert!(!denied(id.owner + 1, 42, 0, 0, 0, &bag));
+            BackpackMenus.logout(id.owner);
+            assert!(!denied(id.owner, 42, 0, 0, 0, &bag));
+        }
+    });
+}
+
+#[test]
 fn cooler_middle_click_rejects_non_juice_in_both_panes() {
     with_backpack_parts(|| {
         let (mut host, id) = swap_view(COOLER, Hand::Off, 27);
@@ -913,6 +964,7 @@ fn tool_research(host: &mut MenuHost, owner: u128, backpacks: bool) {
             "PlayerPersisted".into(),
             Tag::compound([
                 ("slimefun:multitools", Tag::Byte(1)),
+                ("slimefun:cooler", Tag::Byte(1)),
                 ("slimefun:backpacks", Tag::Byte(i8::from(backpacks))),
                 ("slimefun:radiant_backpack", Tag::Byte(1)),
             ]),
@@ -928,6 +980,51 @@ fn tool_with_placeholder(mut stack: ItemStack) -> ItemStack {
     stack.set_components(components).unwrap();
     assert_eq!(binding(&stack), Ok(Binding::Blank));
     stack
+}
+
+#[test]
+fn multi_tool_cooler_mode_checks_the_clicked_stack_like_a_real_cooler() {
+    use mod_api::{BackedMenuClickPreEvent, Flow, Hooks};
+
+    with_backpack_parts(|| {
+        let owner = 0x5a71_25ba_7211;
+        let (plugin, mut host, player, charged) =
+            backpack_tool_fixture(owner, COOLER, SMALL_BACKPACK);
+        tool_research(&mut host, owner, true);
+        let tool = tool_with_placeholder(charged);
+        host.game
+            .players
+            .get_mut(owner)
+            .unwrap()
+            .slots
+            .insert(3, tool.clone());
+        assert!(plugin.use_multi_tool(&mut host, player, Hand::Main, &tool, None));
+        assert_eq!(host.shown.len(), 27);
+        assert_eq!(host.hand, Some(Hand::Main));
+        let click = |item: Kind| {
+            plugin.backed_menu_click_pre(
+                &host,
+                &mut BackedMenuClickPreEvent {
+                    player: owner,
+                    window: 42,
+                    slot: 27,
+                    button: 0,
+                    mode: 1,
+                    stack: &item.stack(&host, 1).unwrap(),
+                    cancelled: false,
+                },
+            )
+        };
+        assert!(matches!(
+            click(Kind::Vanilla("minecraft:potion")),
+            Flow::Cancel
+        ));
+        assert!(matches!(
+            click(crate::items::GOLDEN_APPLE_JUICE),
+            Flow::Continue
+        ));
+        BackpackMenus.logout(owner);
+    });
 }
 
 #[test]
@@ -1785,6 +1882,7 @@ fn only_active_backpack_views_return_tosses_and_play_the_paper_sounds_once() {
             owner: uuid,
             number: 3,
         },
+        cooler: false,
         window: 42,
         generation: None,
         tool: None,

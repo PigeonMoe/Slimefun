@@ -1422,6 +1422,27 @@ fn route_with_overflow<'a, O>(
                     withdrawal.slot,
                     &withdrawal.resource,
                     remainder.count(),
+                    |host, slot, count| {
+                        let target = input
+                            .kind
+                            .slot_position(host, level, input.inventory, size, slot)
+                            .ok_or(())?;
+                        let other = host.block_entity(level, target).ok_or(())?;
+                        let stack = withdrawal.resource.to_stack(count).ok_or(())?;
+                        let allowed = permit(host, withdrawal.position, target, &stack);
+                        // Reject a stale pair if storage changed during the check.
+                        if source.size(host) != size
+                            || host.block_entity(level, withdrawal.position) != original_holder
+                            || host.block_entity(level, target) != Some(other)
+                            || input
+                                .kind
+                                .slot_position(host, level, input.inventory, size, slot)
+                                != Some(target)
+                        {
+                            return Err(());
+                        }
+                        Ok(allowed)
+                    },
                 )?
             };
             if let Some(rest) = rest.filter(|_| !delete_excess_items) {
@@ -1442,6 +1463,7 @@ fn restore_withdrawal(
     original: usize,
     resource: &ItemResource,
     mut count: u32,
+    mut permit_other_half: impl FnMut(&mut dyn ServerHost, usize, u32) -> Result<bool, ()>,
 ) -> Result<Option<ItemStack>, ()> {
     let size = source.size(host);
     if original >= size {
@@ -1462,19 +1484,39 @@ fn restore_withdrawal(
             | InventoryKind::Brewer
     ) {
         // Bukkit Inventory.addItem first merges identical stacks, then fills empty slots.
+        // A joined chest presents one inventory, but a fallback into its other block
+        // is a separate transfer. The original shipment did not authorize that edge.
+        let mut other_allowed = None;
         for merge in [true, false] {
             for slot in 0..size {
                 let suitable = match source.resource(host, slot) {
                     Some(held) => merge && resource.matches(held.as_stack()),
                     None => !merge,
                 };
-                if suitable {
-                    count -= source.insert(host, tx, slot, resource, count);
-                    if count == 0 {
-                        return Ok(None);
+                if !suitable {
+                    continue;
+                }
+                if matches!(kind, InventoryKind::Chest) && size == 54 && slot / 27 != original / 27
+                {
+                    if other_allowed.is_none()
+                        && source.amount(host, slot) < source.capacity(host, slot, resource)
+                    {
+                        other_allowed = Some(permit_other_half(host, slot, count)?);
+                    }
+                    if other_allowed != Some(true) {
+                        continue;
                     }
                 }
+                count -= source.insert(host, tx, slot, resource, count);
+                if count == 0 {
+                    return Ok(None);
+                }
             }
+        }
+        // A protection denial is not inventory overflow. Keep the original shipment
+        // intact if its own half cannot take the remainder, even with deletion enabled.
+        if other_allowed == Some(false) {
+            return Err(());
         }
     }
     // BlockMenu restoration only writes back to the original slot.
@@ -1589,10 +1631,18 @@ fn smeltery_slots(
     if matching_slots.is_empty() {
         return inputs.collect();
     }
+    // ElectricSmeltery rejects the whole group only if every match is full.
+    // Otherwise Smart-Filling must still see a full stack that sorts first.
+    if matching_slots
+        .iter()
+        .all(|&(_, count, capacity)| count >= capacity)
+    {
+        return Vec::new();
+    }
     matching_slots.sort_by_key(|&(_, count, _)| count);
     matching_slots
         .into_iter()
-        .filter_map(|(slot, count, capacity)| (count < capacity).then_some(slot))
+        .map(|(slot, _, _)| slot)
         .collect()
 }
 
@@ -1744,7 +1794,7 @@ fn move_to_first(
             }
         };
         let mut endpoint_allowed = BTreeMap::new();
-        let preferred = match output.kind {
+        let machine_slots = |host: &mut dyn ServerHost| match output.kind {
             InventoryKind::Factory { smeltery: true } => smeltery_slots(size, |slot| {
                 let resource = destination.resource(host, slot)?;
                 let held = destination.amount(host, slot);
@@ -1760,8 +1810,11 @@ fn move_to_first(
             }),
             _ => Vec::new(),
         };
+        let preferred = machine_slots(host);
+        let mut skipped = Vec::new();
         for slot in preferred
-            .into_iter()
+            .iter()
+            .copied()
             .chain(output.kind.insert(host, size, stack))
         {
             let direct_ingredient = matches!(output.kind, InventoryKind::Brewer)
@@ -1783,6 +1836,9 @@ fn move_to_first(
                 existing = destination.amount(host, slot);
                 let current = held.to_stack(existing).ok_or(())?;
                 if !cargo_similar(host, &current, stack, true) {
+                    if input.options.smart_fill {
+                        skipped.push(slot);
+                    }
                     continue;
                 }
                 // CargoUtils grows a matching stack up to the material's limit,
@@ -1794,17 +1850,14 @@ fn move_to_first(
                 insert_resource = held;
                 let limit = host.max_stack_size(held.item()).ok_or(())?;
                 offered = offered.min(limit.saturating_sub(existing));
-                if offered == 0 {
+                if offered == 0
+                    || (!direct_ingredient
+                        && existing >= destination.capacity(host, slot, insert_resource))
+                {
                     if input.options.smart_fill {
                         return Ok(0);
                     }
                     continue;
-                }
-                if input.options.smart_fill
-                    && !direct_ingredient
-                    && existing >= destination.capacity(host, slot, insert_resource)
-                {
-                    return Ok(0);
                 }
             }
             let to = output
@@ -1840,6 +1893,18 @@ fn move_to_first(
             if !vacated
                 && (destination.amount(host, slot) != existing
                     || (stored.is_some() && destination.resource(host, slot) != stored))
+            {
+                return Err(());
+            }
+            // Another slot can change which input the machine reserves, or
+            // become the first Smart-Filling match while permission is checked.
+            if (!preferred.is_empty() && machine_slots(host) != preferred)
+                || skipped.iter().any(|&prior| {
+                    destination
+                        .resource(host, prior)
+                        .and_then(|held| held.to_stack(destination.amount(host, prior)))
+                        .is_none_or(|current| cargo_similar(host, &current, stack, true))
+                })
             {
                 return Err(());
             }
@@ -1921,6 +1986,10 @@ fn insert_direct_slot(
     }
     Ok(0)
 }
+
+#[cfg(test)]
+#[path = "cargo_return_tests.rs"]
+mod return_tests;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -2968,6 +3037,135 @@ pub(super) mod tests {
                 smart_fill.then_some(&shipment)
             );
             assert_eq!(cargo_test_slot(&host, source.inventory), None);
+        }
+    }
+
+    #[test]
+    fn smeltery_smart_fill_respects_the_first_matching_stack_with_a_lower_limit() {
+        for smart_fill in [false, true] {
+            let (mut host, item, mut input, mut outputs) = round_robin_fixture();
+            let level = host.level.level();
+            input.options.smart_fill = smart_fill;
+            let machine = outputs[0].as_mut().unwrap();
+            machine.kind = InventoryKind::Factory { smeltery: true };
+            let target = machine.inventory;
+            let fallback = outputs[1].as_ref().unwrap().inventory;
+            let stack = |count, limit| {
+                let mut stack = ItemStack::new(item, count).unwrap();
+                stack
+                    .set_components(Compound::from([
+                        ("minecraft:max_stack_size".into(), Tag::Int(limit)),
+                        (
+                            "minecraft:custom_data".into(),
+                            Tag::compound([("batch", Tag::Int(9))]),
+                        ),
+                    ]))
+                    .unwrap();
+                stack
+            };
+            // Paper slots 10 and 11 both match the shipment. The smaller
+            // stack is already at its component limit, but the other has room.
+            host.level.block_entity(target).with_items(8);
+            let slots = &mut host
+                .level
+                .block_entity(target)
+                .items
+                .as_mut()
+                .unwrap()
+                .slots;
+            slots[4] = Some(stack(8, 8));
+            slots[5] = Some(stack(12, 16));
+            let shipment = stack(3, 16);
+            stock_cargo_slot(&mut host, input.inventory, shipment.clone());
+            let cursor = route(&mut host, level, &input, &outputs, 0, |_, _, _, _| true);
+            assert_eq!(cursor, Some(if smart_fill { 2 } else { 1 }));
+            let slots = &host
+                .level
+                .block_entity_at(target)
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap()
+                .slots;
+            assert_eq!(slots[4], Some(stack(8, 8)));
+            assert_eq!(slots[5], Some(stack(if smart_fill { 12 } else { 15 }, 16)));
+            assert_eq!(slots.iter().flatten().count(), 2);
+            assert_eq!(cargo_test_slot(&host, input.inventory), None);
+            assert_eq!(
+                cargo_test_slot(&host, fallback),
+                smart_fill.then_some(&shipment)
+            );
+        }
+    }
+
+    #[test]
+    fn smart_fill_rechecks_other_slots_that_can_change_the_delivery_order() {
+        for (kind, size, changed, count) in [
+            (InventoryKind::Ordinary, 2, 0, 64),
+            (InventoryKind::HeatedPressure, 4, 1, 3),
+            (InventoryKind::Factory { smeltery: true }, 8, 7, 1),
+        ] {
+            let (mut host, item, mut input, mut outputs) = round_robin_fixture();
+            let level = host.level.level();
+            input.options.smart_fill = true;
+            let first = outputs[0].as_mut().unwrap();
+            first.kind = kind;
+            let target = first.inventory;
+            host.level.block_entity(target).with_items(size);
+            let shipment = ItemStack::new(item, 3).unwrap();
+            let resource = ItemResource::of(&shipment);
+            stock_cargo_slot(&mut host, input.inventory, shipment.clone());
+            let dirt = ItemStack::of(item_key(&host, "minecraft:dirt").unwrap());
+            if matches!(kind, InventoryKind::Ordinary) {
+                stock_cargo_slot(&mut host, target, dirt.clone());
+            }
+            let mut checks = 0;
+            let cursor = route(
+                &mut host,
+                level,
+                &input,
+                &outputs[..1],
+                0,
+                |host, _, to, _| {
+                    checks += 1;
+                    let inventory = level.capability(host, &ITEMS, to, None).unwrap();
+                    assert_eq!(
+                        host.transaction(|host, tx| {
+                            if matches!(kind, InventoryKind::Ordinary) {
+                                assert_eq!(
+                                    inventory.extract(
+                                        host,
+                                        tx,
+                                        changed,
+                                        &ItemResource::of(&dirt),
+                                        1
+                                    ),
+                                    1
+                                );
+                            }
+                            Ok::<_, ()>(inventory.insert(host, tx, changed, &resource, count))
+                        }),
+                        Ok(count)
+                    );
+                    true
+                },
+            );
+            assert_eq!(checks, 1);
+            assert_eq!(cursor, None);
+            assert_eq!(cargo_test_slot(&host, input.inventory), Some(&shipment));
+            let slots = &host
+                .level
+                .block_entity_at(target)
+                .unwrap()
+                .items
+                .as_ref()
+                .unwrap()
+                .slots;
+            let mut expected = vec![None; size];
+            if matches!(kind, InventoryKind::Ordinary) {
+                expected[0] = Some(dirt);
+            }
+            assert_eq!(slots, &expected);
         }
     }
 
@@ -4753,7 +4951,7 @@ pub(super) mod tests {
                 6 => Some((64, 64)),
                 _ => None,
             }),
-            [0, 4]
+            [0, 4, 6]
         );
         assert!(smeltery_slots(8, |slot| (slot == 4).then_some((64, 64))).is_empty());
     }

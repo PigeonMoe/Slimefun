@@ -2680,6 +2680,18 @@ impl Hooks for Slimefun {
         }
     }
 
+    fn backed_menu_click_pre(
+        &self,
+        host: &dyn mod_api::Host,
+        event: &mut mod_api::BackedMenuClickPreEvent<'_>,
+    ) -> Flow {
+        if self.backpacks.refuses_pickup(host, event) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
     fn menu_clicked(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuClickedEvent) {
         if player_sync::blocked(host, event.uuid) {
             host.close_menu(event.uuid);
