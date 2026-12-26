@@ -588,6 +588,51 @@ fn multi_tool_changes_modes_for_free_and_keeps_the_saved_slot_through_reconfigur
 }
 
 #[test]
+fn linked_tool_switches_only_the_outer_slot_and_pays_before_the_leaf_runs() {
+    use crate::{
+        factory::charging_bench,
+        multi_tool::{STEEL_MULTI_TOOL, tool_binding},
+    };
+    let (mut host, player, _) = fixture();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let plugin = crate::Slimefun::default();
+    let settings = toml::from_str(
+        r#"[STEEL_MULTI_TOOL.mode.1]
+        enabled = false
+        [STEEL_MULTI_TOOL.mode.2]
+        item = "CARBONADO_MULTI_TOOL"
+        [CARBONADO_MULTI_TOOL.mode.2]
+        enabled = false
+        item = "STAFF_ELEMENTAL_WATER""#,
+    )
+    .unwrap();
+    plugin.multi_tools.configure(Some(&settings));
+    let empty = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+    let charged = charging_bench::recharge(&host, &empty, 0.6).unwrap();
+    host.multi_tool_researched = true;
+    host.sneaking = true;
+    host.slots.insert(40, charged.clone());
+    assert!(plugin.use_multi_tool(&mut host, player, Hand::Off, &charged, None));
+    let selected = host.slots[&40].clone();
+    assert!(host.messages[0].plain().contains("Multi Tool - VII"));
+    assert_eq!(
+        tool_binding(&host, &selected),
+        Some(("STEEL_MULTI_TOOL", 2))
+    );
+    host.sneaking = false;
+    host.refused_slot = Some(40);
+    assert!(plugin.use_multi_tool(&mut host, player, Hand::Off, &selected, None));
+    assert_eq!(host.slots[&40], selected);
+    assert_eq!(host.fire_ticks, Some(40));
+    host.refused_slot = None;
+    assert!(plugin.use_multi_tool(&mut host, player, Hand::Off, &selected, None));
+    assert_eq!(host.fire_ticks, Some(0));
+    let paid = &host.slots[&40];
+    assert_eq!(tool_binding(&host, paid), Some(("STEEL_MULTI_TOOL", 2)));
+    assert!(charging_bench::discharge(&host, paid, 0.01).is_none());
+}
+
+#[test]
 fn multi_tool_charges_known_targets_only_and_the_scanner_still_needs_a_gps_network() {
     use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
 

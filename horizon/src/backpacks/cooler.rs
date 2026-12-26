@@ -301,6 +301,7 @@ mod tests {
             generation: None,
             size: SIZE,
             cooler: true,
+            tool: None,
         };
         let potion = Kind::Vanilla("minecraft:potion").stack(&host, 1).unwrap();
         let diamond = Kind::Vanilla("minecraft:diamond").stack(&host, 1).unwrap();

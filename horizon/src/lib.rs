@@ -383,8 +383,8 @@ impl Slimefun {
             return true;
         };
         // Paper invokes the target's ItemUseHandler with the original tool.
-        // Only the tool's permission and research gate the click. The action
-        // still observes its own world constraints (e.g. GPS signal or PvP).
+        // Individual handlers still enforce their own checks, including
+        // BackpackListener's explicit canUse check on the target backpack.
         let clicked = |host: &dyn ServerHost| {
             let (pos, face) = block?;
             Some((player.level(host)?, pos, face))
@@ -406,6 +406,10 @@ impl Slimefun {
                 }
             }
             Mode::Teleposition => self.teleposition_scroll.turn_nearby(host, player),
+            Mode::Tome => knowledge_tome::use_multi_tool(host, player, hand, &charged, &self.guide),
+            Mode::Backpack { id, .. } => {
+                self.backpacks.use_multi_tool(host, player, hand, &charged, id, &self.guide);
+            }
             Mode::Rag | Mode::Bandage | Mode::Splint | Mode::Vitamins => {
                 medical::use_multi_tool(host, player, hand, &charged, mode.item_id());
             }

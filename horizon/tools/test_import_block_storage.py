@@ -527,6 +527,58 @@ another-addon:
                     self.assertIn(f"{tool}.mode.{slot}.item", warning)
                     self.assertEqual("even in creative" in warning, row["item"] == "FLASK_OF_KNOWLEDGE")
 
+    def test_multi_tool_import_checks_storage_tome_and_same_slot_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot"
+            (snapshot / "stored-blocks").mkdir(parents=True)
+            config = root / "Items.yml"
+            output = root / "import"
+            actions = {
+                "DURALUMIN_MULTI_TOOL": ["FLASK_OF_KNOWLEDGE", "SMALL_BACKPACK", "MEDIUM_BACKPACK",
+                                         "LARGE_BACKPACK"],
+                "SOLDER_MULTI_TOOL": ["DURALUMIN_MULTI_TOOL", "WOVEN_BACKPACK", "GILDED_BACKPACK",
+                                      "RADIANT_BACKPACK"],
+                "BILLON_MULTI_TOOL": ["SOLDER_MULTI_TOOL", "BOUND_BACKPACK", "COOLER", "RESTORED_BACKPACK"],
+                "STEEL_MULTI_TOOL": ["DAMASCUS_STEEL_MULTI_TOOL", "TOME_OF_KNOWLEDGE_SHARING"],
+                "DAMASCUS_STEEL_MULTI_TOOL": ["STEEL_MULTI_TOOL"],
+                "REINFORCED_ALLOY_MULTI_TOOL": ["BILLON_MULTI_TOOL", "STEEL_MULTI_TOOL"],
+                "CARBONADO_MULTI_TOOL": ["CARBONADO_MULTI_TOOL", "REINFORCED_ALLOY_MULTI_TOOL",
+                                         "BILLON_MULTI_TOOL", "PORTABLE_CRAFTER", "DURALUMIN_MULTI_TOOL"],
+            }
+            tools = {tool: {"mode": {str(i): {"item": action} for i, action in enumerate(rows)}}
+                     for tool, rows in actions.items()}
+            tools["STEEL_MULTI_TOOL"]["mode"]["1"]["enabled"] = False
+            config.write_text(yaml.safe_dump(tools))
+            run = subprocess.run([sys.executable, MODULE_PATH, snapshot, output, "--item-config", config],
+                                 check=True, capture_output=True, text=True)
+            fragment = tomllib.loads((output / "settings-item-availability.toml").read_text())
+            self.assertEqual(fragment["multi-tool"], tools)
+            self.assertNotIn("unsupported Horizon action", run.stderr)
+
+            def warning(tool, slot):
+                key = f"Items.yml.{tool}_MULTI_TOOL.mode.{slot}.item: "
+                line, = (line for line in run.stderr.splitlines() if key in line)
+                return line
+
+            for tool in ("DURALUMIN", "SOLDER", "BILLON"):
+                for slot in (1, 2, 3):
+                    line = warning(tool, slot)
+                    self.assertIn(actions[f"{tool}_MULTI_TOOL"][slot], line)
+                    self.assertIn("ID: <ID>", line)
+                    self.assertIn("UUID#number", line)
+            for tool in ("STEEL", "CARBONADO"):
+                self.assertIn("second lore line", warning(tool, 1))
+                self.assertIn("outside creative", warning(tool, 1))
+            for tool in ("STEEL", "DAMASCUS_STEEL", "CARBONADO"):
+                self.assertIn("cycle", warning(tool, 0))
+                self.assertIn("0.3 J", warning(tool, 0))
+            self.assertIn("FLASK_OF_KNOWLEDGE", warning("REINFORCED_ALLOY", 0))
+            self.assertIn("even in creative", warning("REINFORCED_ALLOY", 0))
+            self.assertIn("COOLER", warning("CARBONADO", 2))
+            self.assertIn("no slot 4", warning("CARBONADO", 4))
+            self.assertNotIn("FLASK_OF_KNOWLEDGE", warning("CARBONADO", 4))
+
     def test_armor_intervals_reach_the_runtime_once_without_shadowing_the_solar_helmet(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.yml"

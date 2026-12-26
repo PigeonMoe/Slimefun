@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
 use mod_api::Text;
 
 use mod_api::{
@@ -8,8 +9,9 @@ use mod_api::{
     BackendMutRef, BackendRef, ConfigEntry, ConfigFileError, ConfigFiles, ConfigPath, ConfigStat,
     Host, PlayerDataRefusal, StackWriteError, TextFormError, Transaction, TransactionSeal,
     prelude::{
-        ConfigServerHost, ItemsBackendMut, ModStateServerHost, PlayersBackend, PlayersBackendMut,
-        PlayersClientBackend, PlayersHost, PlayersServerHost,
+        ConfigServerHost, EntitiesBackend, ItemsBackendMut, ItemsHost, KeysBackend,
+        ModStateServerHost, PlayersBackend, PlayersBackendMut, PlayersClientBackend, PlayersHost,
+        PlayersServerHost,
     },
     testing::{FakeHost, FakeJournal},
 };
@@ -29,6 +31,8 @@ struct TomeHost {
     donor: Result<Option<Vec<Identifier>>, PlayerFlagReadError>,
     legacy: Option<String>,
     mode: GameMode,
+    hand: Hand,
+    sneaking: bool,
     deny_data_write: bool,
     veto: Option<&'static str>,
     messages: Vec<String>,
@@ -44,14 +48,29 @@ impl ServerHost for TomeHost {
         Some(BackendMutRef::of(self))
     }
 }
-mod_api::impl_host_areas!(TomeHost, except(players));
+mod_api::impl_host_areas!(TomeHost, except(items, players));
 mod_api::impl_server_host_areas!(TomeHost, except(mod_state, config, players));
-mod_api::impl_backend_areas!(TomeHost, except(players));
+mod_api::impl_backend_areas!(TomeHost, except(entities, keys, players));
 mod_api::impl_backend_mut_areas!(TomeHost, except(items, players));
 impl mod_api::Backend for TomeHost {}
 impl mod_api::BackendMut for TomeHost {}
 impl PlayersClientBackend for TomeHost {}
 
+impl ItemsHost for TomeHost {
+    fn item_key(&self, id: &Identifier) -> Option<mod_api::ItemKey> {
+        self.identity.item_key(id)
+    }
+}
+impl KeysBackend for TomeHost {
+    fn item_key_id(&self, key: mod_api::ItemKey) -> String {
+        self.identity.item_key_id(key)
+    }
+}
+impl EntitiesBackend for TomeHost {
+    fn entity_is_shift_key_down(&self, _: mod_api::EntityRef) -> Option<bool> {
+        Some(self.sneaking)
+    }
+}
 impl PlayersHost for TomeHost {
     fn player(&self, uuid: u128) -> Option<PlayerRef> {
         self.identity.player(uuid)
@@ -100,7 +119,7 @@ impl PlayersBackendMut for TomeHost {
         slot: u32,
         stack: Option<ItemStack>,
     ) -> Result<(), PlayerDataRefusal> {
-        assert_eq!(slot, 3);
+        assert_eq!(slot, if self.hand == Hand::Off { 40 } else { 3 });
         self.state.0 = stack;
         Ok(())
     }
@@ -127,17 +146,19 @@ impl PlayersBackendMut for TomeHost {
     }
 }
 impl ItemsBackendMut for TomeHost {
-    fn game_stack(&mut self, _: &ItemPlace) -> Option<ItemStack> {
+    fn game_stack(&mut self, place: &ItemPlace) -> Option<ItemStack> {
+        assert!(matches!(place, ItemPlace::PlayerHand { hand, .. } if *hand == self.hand));
         self.state.0.clone()
     }
 
     fn game_extract(
         &mut self,
-        _: &ItemPlace,
+        place: &ItemPlace,
         resource: &ItemResource,
         amount: u32,
         _: &Transaction,
     ) -> Result<u32, StackWriteError> {
+        assert!(matches!(place, ItemPlace::PlayerHand { hand, .. } if *hand == self.hand));
         let Some(held) = self.state.0.as_ref().filter(|held| resource.matches(held)) else {
             return Ok(0);
         };
@@ -211,12 +232,14 @@ impl ModStateServerHost for TomeHost {
     }
 }
 
-#[test]
-fn transfer_consumes_one_only_when_persisted_and_keeps_creative_copies() {
+fn fixture() -> (TomeHost, PlayerRef, PlayerRef, ItemStack) {
     let mut identity = FakeHost::new();
     identity
         .registries
-        .resolve_items([Identifier::parse("minecraft:enchanted_book").unwrap()])
+        .resolve_items(
+            ["minecraft:enchanted_book", "minecraft:shears"]
+                .map(|id| Identifier::parse(id).unwrap()),
+        )
         .unwrap();
     identity.join(DONOR, 101);
     identity.join(RECIPIENT, 102);
@@ -230,19 +253,28 @@ fn transfer_consumes_one_only_when_persisted_and_keeps_creative_copies() {
             ("slimefun:research_fireworks", Tag::Byte(0)),
         ]),
     )]);
-    let mut host = TomeHost {
+    let host = TomeHost {
         identity,
-        state: (Some(blank.clone()), recip_data.clone()),
+        state: (Some(blank.clone()), recip_data),
         journal: FakeJournal::default(),
         donor: Ok(Some(vec![Identifier::parse(GRIND_STONE).unwrap()])),
         legacy: Some(format!(
             "slimefun-research-import-v1\n{DONOR:032x}\n{TABLE_SAW}\n"
         )),
         mode: GameMode::Creative,
+        hand: Hand::Main,
+        sneaking: false,
         deny_data_write: false,
         veto: None,
         messages: Vec::new(),
     };
+    (host, giver, reader, blank)
+}
+
+#[test]
+fn transfer_consumes_one_only_when_persisted_and_keeps_creative_copies() {
+    let (mut host, giver, reader, blank) = fixture();
+    let recip_data = host.state.1.clone();
     let guide = Guide::default();
 
     use_tome(&mut host, giver, Hand::Main, &blank, &guide).unwrap();
@@ -303,4 +335,112 @@ fn transfer_consumes_one_only_when_persisted_and_keeps_creative_copies() {
     host.mode = GameMode::Survival;
     assert!(use_tome(&mut host, reader, Hand::Main, &bound, &guide).is_err());
     assert_eq!(host.state.0.as_ref(), Some(&bound));
+}
+
+fn tool_profile() -> Compound {
+    Compound::from([(
+        "PlayerPersisted".into(),
+        Tag::compound([
+            ("slimefun:multitools", Tag::Byte(1)),
+            ("slimefun:research_fireworks", Tag::Byte(0)),
+        ]),
+    )])
+}
+
+#[test]
+fn multi_tool_tome_keeps_stock_material_and_foreign_lore_after_payment() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, _, reader, _) = fixture();
+    host.mode = GameMode::Survival;
+    let plugin = crate::Slimefun::default();
+    plugin.multi_tools.configure(Some(
+        &toml::from_str("[STEEL_MULTI_TOOL.mode.0]\nitem = 'TOME_OF_KNOWLEDGE_SHARING'").unwrap(),
+    ));
+    let tool = STEEL_MULTI_TOOL.stack(&host.identity, 1).unwrap();
+    let charged = charging_bench::recharge(&host, &tool, 1.0).unwrap();
+    for foreign in [None, Some("§0".to_owned()), Some(format!("{DONOR:032x}"))] {
+        let mut held = charged.clone();
+        if let Some(text) = foreign {
+            let mut lines = tome_lore(&held).unwrap().to_vec();
+            lines[1] = Tag::String(text.as_str().into());
+            held.apply_components(&Compound::from([(
+                "minecraft:lore".into(),
+                Tag::List(lines),
+            )]))
+            .unwrap();
+        }
+        let paid = charging_bench::discharge(&host, &held, 0.3).unwrap();
+        host.state = (Some(held.clone()), tool_profile());
+        assert!(plugin.use_multi_tool(&mut host, reader, Hand::Main, &held, None));
+        assert_eq!(host.state, (Some(paid), tool_profile()));
+        assert!(host.messages.is_empty());
+    }
+}
+
+#[test]
+fn multi_tool_tome_binds_a_blank_line_and_transfers_from_the_original_hand() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, giver, reader, _) = fixture();
+    let plugin = crate::Slimefun::default();
+    plugin.multi_tools.configure(Some(
+        &toml::from_str("[STEEL_MULTI_TOOL.mode.1]\nitem = 'TOME_OF_KNOWLEDGE_SHARING'").unwrap(),
+    ));
+    let mut tool = STEEL_MULTI_TOOL.stack(&host.identity, 1).unwrap();
+    let mut lines = tome_lore(&tool).unwrap().to_vec();
+    lines[1] = Tag::compound([("", Tag::String("".into()))]);
+    tool.apply_components(&Compound::from([
+        ("minecraft:lore".into(), Tag::List(lines)),
+        ("minecraft:repair_cost".into(), Tag::Int(7)),
+    ]))
+    .unwrap();
+    let charged = charging_bench::recharge(&host, &tool, 1.0).unwrap();
+    host.hand = Hand::Off;
+    host.state = (Some(charged.clone()), tool_profile());
+    host.sneaking = true;
+    assert!(plugin.use_multi_tool(&mut host, giver, Hand::Off, &charged, None));
+    host.sneaking = false;
+    let selected = host.state.0.clone().unwrap();
+    assert_eq!(owner(&selected), Ok(None));
+    let paid = charging_bench::discharge(&host, &selected, 0.3).unwrap();
+    let block = Some(([3, 70, 4], [0, 1, 0]));
+    assert!(plugin.use_multi_tool(&mut host, giver, Hand::Off, &selected, block));
+    let bound = host.state.0.clone().unwrap();
+    assert_eq!(owner(&bound), Ok(Some(DONOR)));
+    assert_eq!(
+        &tome_lore(&bound).unwrap()[2..],
+        &tome_lore(&paid).unwrap()[2..]
+    );
+    assert!(STEEL_MULTI_TOOL.matches(&host, &bound));
+    assert_eq!(
+        bound.components().unwrap().as_nbt()[&"minecraft:repair_cost".into()],
+        Tag::Int(7)
+    );
+
+    let paid = charging_bench::discharge(&host, &bound, 0.3).unwrap();
+    host.messages.clear();
+    assert!(plugin.use_multi_tool(&mut host, giver, Hand::Off, &bound, None));
+    assert!(host.messages[0].contains("Vous ne pouvez pas utiliser"));
+    assert_eq!(host.state, (Some(paid.clone()), tool_profile()));
+
+    // The target research is not required. Refused writes roll back the
+    // transfer and tool extraction, but not the prior 0.3 J activation.
+    for (mode, denied) in [
+        (GameMode::Survival, true),
+        (GameMode::Creative, false),
+        (GameMode::Survival, false),
+    ] {
+        host.mode = mode;
+        host.deny_data_write = denied;
+        host.state = (Some(bound.clone()), tool_profile());
+        assert!(plugin.use_multi_tool(&mut host, reader, Hand::Off, &bound, None));
+        let flags = &host.state.1[&"PlayerPersisted".into()];
+        assert_eq!(flags.get(GRIND_STONE), (!denied).then_some(&Tag::Byte(1)));
+        assert_eq!(flags.get(INITIAL), None);
+        assert_eq!(
+            host.state.0.as_ref(),
+            (denied || mode == GameMode::Creative).then_some(&paid)
+        );
+    }
 }

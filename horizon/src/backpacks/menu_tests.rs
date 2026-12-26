@@ -19,6 +19,8 @@ struct MenuHost {
     can_return: bool,
     requests: Vec<ItemEntityRef>,
     sounds: Vec<Option<u128>>,
+    messages: Vec<String>,
+    sneaking: bool,
     refuse_edit: bool,
     swap_on_open: Option<ItemStack>,
     closed: bool,
@@ -48,13 +50,48 @@ impl ServerHost for MenuHost {
 
 impl Backend for MenuHost {}
 impl BackendMut for MenuHost {}
-mod_api::impl_host_areas!(MenuHost, except(items, mod_state, players));
-mod_api::impl_server_host_areas!(MenuHost, except(menus, mod_state, players));
+mod_api::impl_host_areas!(MenuHost, except(config, items, mod_state, players));
+mod_api::impl_server_host_areas!(MenuHost, except(config, menus, mod_state, players));
 mod_api::impl_backend_areas!(
     MenuHost,
     except(entities, item_entities, items, keys, menus, players)
 );
 mod_api::impl_backend_mut_areas!(MenuHost, except(item_entities, items, levels, players));
+
+impl mod_api::prelude::ConfigHost for MenuHost {
+    fn dimension(&self) -> &'static str {
+        "minecraft:overworld"
+    }
+}
+impl mod_api::prelude::ConfigServerHost for MenuHost {
+    fn world_data_files(&self) -> &dyn mod_api::ConfigFiles {
+        self
+    }
+}
+// Opening a blank backpack checks both Paper and PM-Sync archives before
+// allocating an ID. Neither archive exists in this world.
+impl mod_api::ConfigFiles for MenuHost {
+    fn read(&self, _: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
+        Err(ConfigFileError::NotFound)
+    }
+    fn write(&self, _: &ConfigPath, _: &[u8]) -> Result<(), ConfigFileError> {
+        unreachable!()
+    }
+    fn delete(&self, _: &ConfigPath) -> Result<(), ConfigFileError> {
+        unreachable!()
+    }
+    fn list(
+        &self,
+        _: &ConfigPath,
+        _: Option<&str>,
+        _: u32,
+    ) -> Result<Vec<mod_api::ConfigEntry>, ConfigFileError> {
+        unreachable!()
+    }
+    fn stat(&self, _: &ConfigPath) -> Result<Option<mod_api::ConfigStat>, ConfigFileError> {
+        unreachable!()
+    }
+}
 
 impl ModStateHost for MenuHost {
     fn attachments(&mut self) -> &mut dyn mod_api::AttachmentStore {
@@ -102,11 +139,14 @@ impl MenusServerHost for MenuHost {
     fn open_menu(
         &mut self,
         uuid: u128,
-        _: u8,
+        rows: u8,
         _: Text,
         _: Vec<Option<ItemStack>>,
         _: MenuReplace,
     ) -> Result<Option<i32>, StackWriteError> {
+        self.closed = false;
+        self.hand = None;
+        self.shown = vec![None; usize::from(rows) * 9];
         if let Some(other) = self.swap_on_open.take() {
             self.game
                 .players
@@ -308,6 +348,21 @@ impl mod_api::prelude::MenusBackend for MenuHost {
 }
 impl mod_api::prelude::PlayersClientBackend for MenuHost {}
 impl mod_api::prelude::PlayersBackend for MenuHost {
+    fn player_persistent_data(&self, player: PlayerRef) -> Option<Compound> {
+        Some(
+            self.game
+                .players
+                .get(player.uuid())?
+                .persistent_data
+                .clone(),
+        )
+    }
+    fn player_paper_persistent_value(&self, _: PlayerRef, _: &Identifier) -> Option<Tag> {
+        None
+    }
+    fn player_client_language(&self, _: PlayerRef) -> Option<String> {
+        Some("en_us".into())
+    }
     fn player_game_mode(&self, player: PlayerRef) -> Option<mod_api::GameMode> {
         Some(if self.game.players.get(player.uuid())?.creative {
             mod_api::GameMode::Creative
@@ -331,6 +386,9 @@ impl mod_api::prelude::PlayersBackend for MenuHost {
     }
 }
 impl EntitiesBackend for MenuHost {
+    fn entity_is_shift_key_down(&self, _: EntityRef) -> Option<bool> {
+        Some(self.sneaking)
+    }
     fn entity_level(&self, _: EntityRef) -> Option<LevelRef> {
         Some(self.game.level.level())
     }
@@ -403,13 +461,38 @@ impl PlayersBackendMut for MenuHost {
     }
     fn player_back_mod_menu_slots(
         &mut self,
-        _: PlayerRef,
-        _: i32,
-        _: Vec<MenuSlotPlace>,
+        player: PlayerRef,
+        window: i32,
+        places: Vec<MenuSlotPlace>,
     ) -> Result<(), mod_api::MenuSlotBackRefusal> {
+        assert_eq!(window, 42);
+        assert_eq!(places.len(), self.shown.len());
+        let MenuSlotPlace::HeldItem { hand, .. } = places[0] else {
+            panic!("backpack needs a held item");
+        };
+        let held = ItemPlace::PlayerHand {
+            player: player.uuid(),
+            hand,
+        };
+        if held
+            .stack(self)
+            .is_some_and(|stack| crate::multi_tool::is_tool(self, &stack))
+        {
+            // The real server resolves storage before the acting player's
+            // new menu becomes visible through menu().
+            assert!(self.menu(player.uuid(), window).is_none());
+            for (slot, place) in places.into_iter().enumerate() {
+                assert_eq!(place, MenuSlotPlace::HeldItem { hand, slot });
+                if !place.resolves(self, player) {
+                    return Err(mod_api::MenuSlotBackRefusal::PlaceUnresolved { index: slot });
+                }
+            }
+        }
+        self.hand = Some(hand);
         Ok(())
     }
-    fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, mod_api::TextFormError> {
+    fn player_tell(&mut self, _: PlayerRef, message: Text) -> Result<bool, mod_api::TextFormError> {
+        self.messages.push(message.plain());
         Ok(true)
     }
     fn player_play_sound(
@@ -437,6 +520,7 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
                 "minecraft:stone",
                 "minecraft:diamond",
                 "minecraft:potion",
+                "minecraft:shears",
             ]
             .map(|id| Identifier::parse(id).unwrap()),
         )
@@ -449,6 +533,8 @@ fn toss_fixture(uuid: u128, kind: Kind) -> (MenuHost, PlayerRef, ItemTossEvent) 
         can_return: true,
         requests: Vec::new(),
         sounds: Vec::new(),
+        messages: Vec::new(),
+        sneaking: false,
         refuse_edit: false,
         swap_on_open: None,
         closed: false,
@@ -504,6 +590,7 @@ fn swap_view(kind: Kind, hand: Hand, size: u32) -> (MenuHost, BackpackId) {
             id,
             window: 42,
             generation: None,
+            tool: None,
         },
     );
     (host, id)
@@ -758,6 +845,240 @@ fn cooler_middle_click_rejects_non_juice_in_both_panes() {
         assert_eq!(host.game.players.get(id.owner).unwrap().slots, before);
         assert_eq!(load_bag(&mut host, id).unwrap().unwrap(), bag);
         BackpackMenus.logout(id.owner);
+    });
+}
+
+fn backpack_tool_fixture(
+    owner: u128,
+    first: Kind,
+    second: Kind,
+) -> (crate::Slimefun, MenuHost, PlayerRef, ItemStack) {
+    use crate::{factory::charging_bench, multi_tool::STEEL_MULTI_TOOL};
+
+    let plugin = crate::Slimefun::default();
+    let settings = toml::from_str(&format!(
+        "[STEEL_MULTI_TOOL.mode.0]\nitem = '{}'\n[STEEL_MULTI_TOOL.mode.1]\nitem = '{}'",
+        first.id(),
+        second.id(),
+    ))
+    .unwrap();
+    plugin.multi_tools.configure(Some(&settings));
+    let (mut host, player, _) = toss_fixture(owner, STEEL_MULTI_TOOL);
+    let empty = STEEL_MULTI_TOOL.stack(&host, 1).unwrap();
+    let charged = charging_bench::recharge(&host, &empty, 3.0).unwrap();
+    host.game.players.get_mut(owner).unwrap().selected_slot = 3;
+    (plugin, host, player, charged)
+}
+
+fn tool_research(host: &mut MenuHost, owner: u128, backpacks: bool) {
+    host.game
+        .players
+        .get_mut(owner)
+        .unwrap()
+        .persistent_data
+        .insert(
+            "PlayerPersisted".into(),
+            Tag::compound([
+                ("slimefun:multitools", Tag::Byte(1)),
+                ("slimefun:backpacks", Tag::Byte(i8::from(backpacks))),
+                ("slimefun:radiant_backpack", Tag::Byte(1)),
+            ]),
+        );
+}
+
+fn tool_with_placeholder(mut stack: ItemStack) -> ItemStack {
+    let mut components = stack.components().unwrap().as_nbt().clone();
+    let Some(Tag::List(lines)) = components.get_mut(&"minecraft:lore".into()) else {
+        panic!("charged tool has no lore");
+    };
+    lines.push(text("ID: <ID>", "gray", false));
+    stack.set_components(components).unwrap();
+    assert_eq!(binding(&stack), Ok(Binding::Blank));
+    stack
+}
+
+#[test]
+fn multi_tool_checks_backpack_research_and_never_assigns_an_id_without_a_placeholder() {
+    with_backpack_parts(|| {
+        let owner = 0x5a71_25ba_7201;
+        let (plugin, mut host, player, charged) =
+            backpack_tool_fixture(owner, SMALL_BACKPACK, RADIANT_BACKPACK);
+        let id = BackpackId { owner, number: 0 };
+        for (unlocked, stack) in [
+            (false, charged.clone()),
+            (false, tool_with_placeholder(charged.clone())),
+            (true, charged),
+        ] {
+            tool_research(&mut host, owner, unlocked);
+            host.messages.clear();
+            host.game
+                .players
+                .get_mut(owner)
+                .unwrap()
+                .slots
+                .insert(3, stack.clone());
+            let paid = crate::factory::charging_bench::discharge(&host, &stack, 0.3).unwrap();
+            assert!(plugin.use_multi_tool(&mut host, player, Hand::Main, &stack, None));
+            assert_eq!(host.game.players.get(owner).unwrap().slots[&3], paid);
+            assert!(host.shown.is_empty());
+            assert!(host.hand.is_none());
+            assert_eq!(load_bag(&mut host, id).unwrap(), None);
+            if unlocked {
+                assert_eq!(host.sounds, [None]);
+                assert!(host.messages.is_empty());
+            } else {
+                assert!(host.sounds.is_empty());
+                assert_eq!(host.messages.len(), 1);
+            }
+        }
+    });
+}
+
+#[test]
+fn multi_tool_backpack_keeps_the_stored_capacity_and_only_backs_the_authorized_hand() {
+    with_backpack_parts(|| {
+        for (hand, slot, other, first, second, size) in [
+            (
+                Hand::Main,
+                3,
+                Hand::Off,
+                SMALL_BACKPACK,
+                RADIANT_BACKPACK,
+                9,
+            ),
+            (
+                Hand::Off,
+                -106,
+                Hand::Main,
+                RADIANT_BACKPACK,
+                SMALL_BACKPACK,
+                54,
+            ),
+        ] {
+            let owner = 0x5a71_25ba_7202;
+            let (plugin, mut host, player, charged) = backpack_tool_fixture(owner, first, second);
+            tool_research(&mut host, owner, true);
+            let id = BackpackId { owner, number: 0 };
+            let at = ItemPlace::PlayerSlot {
+                player: owner,
+                slot,
+            };
+            let click = |host: &mut MenuHost| {
+                let stack = at.stack(host).unwrap();
+                assert!(plugin.use_multi_tool(host, player, hand, &stack, None));
+            };
+            let last = size - 1;
+            let place = |hand| MenuSlotPlace::HeldItem { hand, slot: last };
+            let blank = tool_with_placeholder(charged);
+            let mut bound = crate::factory::charging_bench::discharge(&host, &blank, 0.3).unwrap();
+            assign_item_id(&mut bound, id).unwrap();
+            host.game
+                .players
+                .get_mut(owner)
+                .unwrap()
+                .slots
+                .insert(slot, blank);
+            assert!(!place(hand).resolves(&mut host, player));
+            click(&mut host);
+            assert_eq!(at.stack(&mut host), Some(bound.clone()));
+            assert_eq!(host.hand, Some(hand));
+            assert_eq!(host.shown.len(), size);
+            assert_eq!(host.sounds, [None]);
+            assert!(place(hand).resolves(&mut host, player));
+
+            // An identical copy in the other hand (or a different hotbar
+            // slot) does not acquire the open tool's storage capability.
+            let p = host.game.players.get_mut(owner).unwrap();
+            p.slots
+                .insert(if slot == 3 { -106 } else { 3 }, bound.clone());
+            p.slots.insert(5, bound.clone());
+            assert!(!place(other).resolves(&mut host, player));
+            let inventory = BackpackInventory::held(&mut host, &at).unwrap();
+            if hand == Hand::Main {
+                host.game.players.get_mut(owner).unwrap().selected_slot = 5;
+                assert!(!place(hand).resolves(&mut host, player));
+                assert!(inventory.read(&mut host).is_none());
+                host.game.players.get_mut(owner).unwrap().selected_slot = 3;
+            }
+            let stone = Kind::Vanilla("minecraft:stone").stack(&host, 11).unwrap();
+            host.transaction(|host, tx| {
+                assert_eq!(
+                    inventory.insert(host, tx, 0, &ItemResource::of(&bound), 1),
+                    0
+                );
+                assert_eq!(
+                    inventory.insert(host, tx, last, &ItemResource::of(&stone), 11),
+                    11
+                );
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            let saved = load_bag(&mut host, id).unwrap().unwrap();
+            assert_eq!(saved.size as usize, size);
+            assert_eq!(saved.slots[&(last as u32)], stone);
+            let close = |host: &mut MenuHost| {
+                host.close_menu(owner);
+                BackpackMenus.closed(
+                    host,
+                    &MenuClosedEvent {
+                        uuid: owner,
+                        window: 42,
+                    },
+                );
+            };
+            close(&mut host);
+            assert_eq!(host.sounds, [None, Some(owner)]);
+            assert!(!place(hand).resolves(&mut host, player));
+            assert!(inventory.read(&mut host).is_none());
+
+            // Reusing the same window number, item, mode and slot cannot
+            // make a capability from the closed menu usable again.
+            click(&mut host);
+            assert!(place(hand).resolves(&mut host, player));
+            assert!(inventory.read(&mut host).is_none());
+            close(&mut host);
+
+            // Cycle to a different tier through the real crouch-click path.
+            host.sneaking = true;
+            click(&mut host);
+            host.sneaking = false;
+            let selected = at.stack(&mut host).unwrap();
+            assert_eq!(
+                crate::multi_tool::tool_binding(&host, &selected),
+                Some(("STEEL_MULTI_TOOL", 1))
+            );
+            assert_eq!(binding(&selected), Ok(Binding::Named(id)));
+            if second == SMALL_BACKPACK {
+                tool_research(&mut host, owner, false);
+                host.messages.clear();
+                click(&mut host);
+                assert_eq!(host.messages.len(), 1);
+                assert!(host.closed);
+                assert!(!place(hand).resolves(&mut host, player));
+                tool_research(&mut host, owner, true);
+            }
+            click(&mut host);
+            assert_eq!(host.shown.len(), size);
+            assert!(place(hand).resolves(&mut host, player));
+            let reopened = BackpackInventory::held(&mut host, &at).unwrap();
+            assert_eq!(reopened.read(&mut host), Some(saved));
+            // A live upgrade must not give the original nine-slot window
+            // a fresh capability over the larger record.
+            if size == 9 {
+                let mut upgraded = load_bag(&mut host, id).unwrap().unwrap();
+                upgraded.size = 54;
+                let data = upgraded.to_nbt(&host).unwrap();
+                host.transaction(|host, tx| GlobalBackpacks.save(host, tx, id, data))
+                    .unwrap();
+                assert!(reopened.read(&mut host).is_none());
+                assert!(BackpackInventory::held(&mut host, &at).is_none());
+            }
+            assert_eq!(
+                load_bag(&mut host, BackpackId { owner, number: 1 }).unwrap(),
+                None
+            );
+            BackpackMenus.logout(owner);
+        }
     });
 }
 
@@ -1240,6 +1561,7 @@ fn only_active_backpack_views_return_tosses_and_play_the_paper_sounds_once() {
         },
         window: 42,
         generation: None,
+        tool: None,
     };
     let menus = BackpackMenus;
     assert!(!menus.cancel_toss(&mut host, &toss));

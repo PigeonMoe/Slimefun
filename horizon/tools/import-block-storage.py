@@ -562,16 +562,52 @@ CONSUMING_TOOL_ACTIONS = {
     "RAG", "BANDAGE", "SPLINT", "VITAMINS", "MAGIC_SUGAR", "INFERNAL_BONEMEAL",
     "FLASK_OF_KNOWLEDGE", "CHRISTMAS_PRESENT", "EASTER_EGG",
 }
-MULTI_TOOL_ACTIONS = CONSUMING_TOOL_ACTIONS | {
+TOOL_BACKPACK_ACTIONS = {
+    "SMALL_BACKPACK", "MEDIUM_BACKPACK", "LARGE_BACKPACK", "WOVEN_BACKPACK", "GILDED_BACKPACK",
+    "RADIANT_BACKPACK", "BOUND_BACKPACK", "COOLER", "RESTORED_BACKPACK",
+}
+MULTI_TOOL_ACTIONS = CONSUMING_TOOL_ACTIONS | TOOL_BACKPACK_ACTIONS | MULTI_TOOLS | {
     "PORTABLE_CRAFTER", "MAGIC_EYE_OF_ENDER", "STAFF_ELEMENTAL_WIND", "GRAPPLING_HOOK",
     "GOLD_PAN", "NETHER_GOLD_PAN", "STAFF_ELEMENTAL_WATER", "PORTABLE_GEO_SCANNER",
     "PORTABLE_DUSTBIN", "ENDER_BACKPACK", "MULTIMETER", "GPS_MARKER_TOOL", "SEISMIC_AXE",
     "STAFF_ELEMENTAL_STORM", "TAPE_MEASURE", "PORTABLE_TELEPORTER",
     "PICKAXE_OF_THE_SEEKER", "CLIMBING_PICK", "SCROLL_OF_DIMENSIONAL_TELEPOSITION", "LUMBER_AXE",
+    "TOME_OF_KNOWLEDGE_SHARING",
 }
 
 
-def nested_item_sections(item, data, path):
+def multi_tool_warning(tool, slot, actions):
+    # Check saved settings even for disabled slots. A link reuses the same
+    # slot on the original stack, and the destination may be defined later.
+    action = actions[tool, slot]
+    if action not in MULTI_TOOL_ACTIONS:
+        return (f"unsupported Horizon action {action!r}. "
+                "Keeping the configured ID to prevent fallback to the default action.")
+    prefix = ""
+    if action in MULTI_TOOLS:
+        prefix = f"{action} uses the same slot and charges the original tool 0.3 J per paid step. "
+        seen = {tool}
+        while action in MULTI_TOOLS:
+            if slot >= 4 and action != "CARBONADO_MULTI_TOOL":
+                return prefix + f"{action} has no slot {slot}. Previously paid charges are kept."
+            if action in seen:
+                return prefix + f"A cycle through {action} can drain the available charge."
+            seen.add(action)
+            action = actions.get((action, slot))
+    if action in CONSUMING_TOOL_ACTIONS:
+        when = "even in creative" if action == "FLASK_OF_KNOWLEDGE" else "outside creative"
+        return (prefix + f"{action} can consume the multi-tool itself {when}. "
+                "Review this slot before enabling the imported configuration.")
+    if action in TOOL_BACKPACK_ACTIONS:
+        return (prefix + f"{action} requires an ID line on the tool. "
+                "ID: <ID> can create storage, while ID: UUID#number refers to existing storage.")
+    if action == "TOME_OF_KNOWLEDGE_SHARING":
+        return (prefix + f"{action} reads the tool's second lore line. An empty line binds the tool. "
+                "Another player's UUID can transfer research and consume the multi-tool itself outside creative.")
+    return prefix.rstrip()
+
+
+def nested_item_sections(item, data, path, tool_actions):
     if item == "CLIMBING_PICK":
         surfaces = settings_table(data, "launch-amounts", path)
         fields = {}
@@ -594,20 +630,9 @@ def nested_item_sections(item, data, path):
             if not isinstance(settings, dict):
                 raise ValueError(f"{path}.mode.{key} must be a mapping.")
             fields = {"enabled": bool, "item": str}
-            if isinstance(action := settings.get("item"), str) and action not in MULTI_TOOL_ACTIONS:
-                print(
-                    f"{path}.mode.{key}.item: unsupported Horizon action {action!r}. "
-                    "Keeping the configured ID to prevent fallback to the default action.",
-                    file=sys.stderr,
-                )
-            elif isinstance(action, str) and action in CONSUMING_TOOL_ACTIONS:
-                when = "even in creative" if action == "FLASK_OF_KNOWLEDGE" else "outside creative"
-                print(
-                    f"{path}.mode.{key}.item: {action} can consume the multi-tool itself {when}. "
-                    "Review this slot before enabling the imported configuration.",
-                    file=sys.stderr,
-                )
             lines = list(setting_lines(settings, f"{path}.mode.{key}", fields))
+            if "item" in settings:
+                tool_actions[item, int(key)] = settings["item"]
             if lines:
                 yield "\n".join((f'[multi-tool.{item}.mode."{key}"]', *lines))
 
@@ -664,6 +689,7 @@ def availability_fragment(item_config, world_settings, mappings, environments=No
     if item_config is not None:
         items = mapping(item_config.read_text(encoding="utf-8"), item_config)
         sections.extend(tiered_machine_settings(items, item_config))
+        tool_actions = {}
         for item, data in sorted(items.items(), key=lambda row: str(row[0])):
             if not isinstance(item, str) or not PAPER_ITEM_ID.fullmatch(item) or not isinstance(data, dict):
                 continue
@@ -682,7 +708,10 @@ def availability_fragment(item_config, world_settings, mappings, environments=No
             machine = machine_section(item, data, item_config)
             if machine:
                 sections.append(machine)
-            sections.extend(nested_item_sections(item, data, f"{item_config}.{item}"))
+            sections.extend(nested_item_sections(item, data, f"{item_config}.{item}", tool_actions))
+        for tool, slot in tool_actions:
+            if warning := multi_tool_warning(tool, slot, tool_actions):
+                print(f"{item_config}.{tool}.mode.{slot}.item: {warning}", file=sys.stderr)
     environments = environments or {}
     files = {}
     if world_settings is not None:

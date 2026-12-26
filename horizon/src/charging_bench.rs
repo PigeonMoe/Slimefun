@@ -250,6 +250,19 @@ pub(crate) fn discharge(host: &dyn Host, stack: &ItemStack, amount: f32) -> Opti
     }
 }
 
+/// After each successful debit the current mode may invoke another tool on
+/// the same stack. Only the last successful charge and capacity reach lore.
+pub(crate) fn pay_tool_chain(
+    host: &dyn Host,
+    stack: &ItemStack,
+    mut next_capacity: impl FnMut() -> Option<f32>,
+) -> Option<ItemStack> {
+    match update_charge(host, stack, Change::Tool(&mut next_capacity))? {
+        Action::Charge(stack) => Some(stack),
+        _ => None,
+    }
+}
+
 pub(crate) fn action(host: &dyn Host, stack: &ItemStack) -> Option<Action> {
     // Only ChargingBench restricts its input to one item. Equipment and
     // portable devices use Rechargeable on the held stack in place.
@@ -276,14 +289,19 @@ pub(crate) fn fully_charge(host: &dyn Host, stack: &ItemStack) -> Option<ItemSta
     }
 }
 
-enum Change {
+enum Change<'a> {
     Add(f32),
     Remove(f32),
     Teleport(f32),
+    Tool(&'a mut dyn FnMut() -> Option<f32>),
     Fill,
 }
 
-fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change) -> Option<Action> {
+fn rounded_charge(charge: f32) -> f32 {
+    ((f64::from(charge) * 100.0).round() / 100.0) as f32
+}
+
+fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change<'_>) -> Option<Action> {
     let id = item_id(stack)?;
     let Some((carrier, maximum)) = rechargeable(&id) else {
         return crate::guide::has_stock_item_id(&id).then_some(Action::ReturnOther);
@@ -291,13 +309,14 @@ fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change) -> Option<A
     if stack.item().id(host) != carrier {
         return None;
     }
-    let maximum = match change {
+    let mut maximum = match change {
         Change::Teleport(_)
             if id == "PORTABLE_TELEPORTER" || crate::multi_tool::charge_spec(&id).is_some() =>
         {
             TELEPORTER_CAPACITY
         }
         Change::Teleport(_) => return None,
+        Change::Tool(_) if crate::multi_tool::charge_spec(&id).is_none() => return None,
         _ => maximum,
     };
     let mut patch = stack.components()?.as_nbt().clone();
@@ -337,6 +356,24 @@ fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change) -> Option<A
                 }
                 current - amount
             }
+            Change::Tool(next_capacity) => {
+                use crate::multi_tool::USE_COST;
+                if current < USE_COST || current - USE_COST > maximum {
+                    return None;
+                }
+                // Every successful step spends 0.30 J from at most 100 J
+                // after the first debit, even for self-referential settings.
+                // No recursive calls or inventory/NBT rewrites inside the loop.
+                let mut balance = rounded_charge(current - USE_COST);
+                while let Some(limit) = next_capacity() {
+                    if balance < USE_COST || balance - USE_COST > limit {
+                        break;
+                    }
+                    maximum = limit;
+                    balance = rounded_charge(balance - USE_COST);
+                }
+                balance
+            }
             Change::Add(_) if current >= maximum => return Some(Action::ReturnFull),
             Change::Add(amount) => (current + amount).min(maximum),
             Change::Fill => unreachable!(),
@@ -348,7 +385,7 @@ fn update_charge(host: &dyn Host, stack: &ItemStack, change: Change) -> Option<A
         return None;
     }
     // Paper rounds the f32 charge and writes the same value to PDC and lore.
-    let charge = ((f64::from(charge) * 100.0).round() / 100.0) as f32;
+    let charge = rounded_charge(charge);
     values.insert(CHARGE_KEY.into(), Tag::Float(charge.to_bits()));
     let display = charge_lore(charge, maximum);
     if let Some((index, _)) = first {

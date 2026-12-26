@@ -25,6 +25,8 @@ use crate::{
 };
 
 mod cooler;
+mod tool;
+use tool::ToolView;
 #[cfg(test)]
 mod menu_tests;
 pub(crate) mod profile_edit;
@@ -381,7 +383,7 @@ fn open_lore() -> Tag {
 
 // Paper's SlimefunBackpack class includes Coolers and restored packs, but
 // EnderBackpack only opens the player's Ender Chest.
-fn storage_backpack_id(id: &str) -> bool {
+pub(crate) fn storage_backpack_id(id: &str) -> bool {
     tier(id).is_some() || id == RESTORED_BACKPACK.id()
 }
 
@@ -463,9 +465,15 @@ enum Binding {
 }
 
 fn binding(stack: &ItemStack) -> Result<Binding, &'static str> {
-    let tags = stack.components().ok_or("The backpack has no ID lore.")?;
+    optional_binding(stack)?.ok_or("The backpack has no ID lore.")
+}
+
+fn optional_binding(stack: &ItemStack) -> Result<Option<Binding>, &'static str> {
+    let Some(tags) = stack.components() else {
+        return Ok(None);
+    };
     let Some(Tag::List(lines)) = tags.as_nbt().get(&"minecraft:lore".into()) else {
-        return Err("The backpack has no ID lore.");
+        return Ok(None);
     };
     let mut found = None;
     for line in lines {
@@ -490,7 +498,7 @@ fn binding(stack: &ItemStack) -> Result<Binding, &'static str> {
         };
         found = Some(parsed);
     }
-    found.ok_or("The backpack has no ID lore.")
+    Ok(found)
 }
 
 fn backpack_data(host: &dyn Host, stack: &ItemStack) -> Result<(Binding, u32), &'static str> {
@@ -1148,20 +1156,39 @@ fn initialize_held(
     owner: u128,
     reserved: Option<u32>,
 ) -> Result<(BackpackId, u32), String> {
+    let stack = place
+        .stack(host)
+        .ok_or("The backpack left the player's hand.")?;
+    let (binding, size) = backpack_item(host, &stack)?;
+    if binding != Binding::Blank {
+        return Err("The held backpack already has an ID.".into());
+    }
+    initialize_blank(host, place, owner, reserved, &stack, size).map(|id| (id, size))
+}
+
+fn initialize_blank(
+    host: &mut dyn ServerHost,
+    place: &ItemPlace,
+    owner: u128,
+    reserved: Option<u32>,
+    stack: &ItemStack,
+    size: u32,
+) -> Result<BackpackId, String> {
     host.transaction(|host, tx| {
-        let stack = place
-            .stack(host)
-            .ok_or("The backpack left the player's hand.")?;
-        let (binding, size) = backpack_item(host, &stack)?;
-        if binding != Binding::Blank {
-            return Err("The held backpack already has an ID.".into());
+        if stack.count() != 1 || place.stack(host).as_ref() != Some(stack) {
+            return Err("The held item changed before binding.".into());
         }
         let id = create_record(host, tx, owner, size, reserved)?;
+        let mut bound = stack.clone();
+        assign_item_id(&mut bound, id)?;
         // BackpackListener.setBackpackId changes only the held item's lore.
         // Exchanging it would leave the blank shell in a creative player's hand.
         let mut assigned = false;
         if !place.edit(host, tx, |live| {
-            assigned = *live == stack && assign_item_id(live, id).is_ok();
+            if live == stack {
+                *live = bound.clone();
+                assigned = true;
+            }
         }) || !assigned
         {
             return Err("Could not bind the backpack in the player's hand.".into());
@@ -1169,10 +1196,10 @@ fn initialize_held(
         let current = place
             .stack(host)
             .ok_or("The bound backpack is missing from the hand.")?;
-        if held_id(host, &current).ok() != Some((id, size)) {
+        if current != bound || binding(&current) != Ok(Binding::Named(id)) {
             return Err("The hand did not keep the bound backpack.".into());
         }
-        Ok((id, size))
+        Ok(id)
     })
 }
 
@@ -1385,6 +1412,11 @@ pub(crate) fn restore_held(
             .ok_or("Hold the Paper backpack to restore it.")?;
         let (id, size) = if RESTORED_BACKPACK.matches(host, &stack) {
             (restored_id(host, &stack)?, None)
+        } else if stack.count() == 1 && crate::multi_tool::is_tool(host, &stack) {
+            let Binding::Named(id) = binding(&stack)? else {
+                return Err("This tool has no existing Paper backpack ID.".into());
+            };
+            (id, None)
         } else {
             let (id, size) = held_id(host, &stack)?;
             (id, Some(size))
@@ -1503,13 +1535,16 @@ fn held_record(host: &mut dyn ServerHost, stack: &ItemStack) -> Option<(Backpack
 
 pub(crate) fn register(registrar: &mut dyn Registrar) {
     special::register(registrar);
-    registrar.item_capability(&ITEM_ITEMS, "minecraft:player_head", |host, at| {
-        Some(Box::new(BackpackInventory::held(host, at)?))
-    });
+    for item in ["minecraft:player_head", "minecraft:shears"] {
+        registrar.item_capability(&ITEM_ITEMS, item, |host, at| {
+            Some(Box::new(BackpackInventory::held(host, at)?))
+        });
+    }
 }
 
 struct BackpackInventory {
     at: ItemPlace,
+    tool: Option<ToolView>,
     id: BackpackId,
     generation: Option<u128>,
     size: u32,
@@ -1536,9 +1571,13 @@ impl BackpackInventory {
     fn held(host: &mut dyn ServerHost, at: &ItemPlace) -> Option<Self> {
         let player = Self::holder(host, at)?;
         let stack = at.stack(host)?;
+        if crate::multi_tool::is_tool(host, &stack) {
+            return ToolView::inventory(host, at, player, &stack);
+        }
         let (id, bag) = held_record(host, &stack)?;
         Some(Self {
             at: at.clone(),
+            tool: None,
             id,
             generation: accessible_generation(host, player, id.owner).ok()?,
             size: bag.size,
@@ -1547,6 +1586,13 @@ impl BackpackInventory {
     }
 
     fn accepts(&self, host: &dyn Host, stack: &ItemStack) -> bool {
+        // Don't insert a numbered tool into a bag (possibly its own).
+        // Existing Paper records remain readable so it can be removed.
+        if crate::multi_tool::is_tool(host, stack)
+            && matches!(binding(stack), Ok(Binding::Named(_)))
+        {
+            return false;
+        }
         if self.cooler {
             crate::juice::identify(host, stack).is_some()
         } else {
@@ -1559,6 +1605,11 @@ impl BackpackInventory {
             return None;
         }
         let held = self.at.stack(host)?;
+        if let Some(tool) = self.tool {
+            return tool
+                .matches(host, &self.at, &held, self.id)
+                .then(|| live_bag(host, self.id, self.size).ok().flatten())?;
+        }
         let (id, bag) = held_record(host, &held)?;
         (id == self.id && bag.size == self.size && self.cooler == COOLER.matches(host, &held))
             .then_some(bag)
@@ -1566,6 +1617,14 @@ impl BackpackInventory {
 
     fn write(&self, host: &mut dyn ServerHost, tx: &Transaction, bag: &Backpack) -> bool {
         if !self.current_generation(host) {
+            return false;
+        }
+        if let Some(tool) = self.tool
+            && !self
+                .at
+                .stack(host)
+                .is_some_and(|held| tool.matches(host, &self.at, &held, self.id))
+        {
             return false;
         }
         let Ok(data) = bag.to_nbt(host) else {
@@ -1610,6 +1669,11 @@ impl BackpackInventory {
             return false;
         }
         let open = VIEWERS.lock().unwrap().get(&player).copied();
+        if let Some(tool) = self.tool {
+            return open.is_some_and(|view| {
+                view.tool == Some(tool) && view.id == self.id && view.generation == self.generation
+            });
+        }
         !open.is_some_and(|open| {
             open.id == self.id
                 && open.generation != self.generation
@@ -1725,12 +1789,16 @@ impl ResourceHandler<ItemResource> for BackpackInventory {
 #[derive(Clone, Copy)]
 struct OpenBackpack {
     id: BackpackId,
+    tool: Option<ToolView>,
     window: i32,
     generation: Option<u128>,
 }
 
 static VIEWERS: Mutex<BTreeMap<u128, OpenBackpack>> = Mutex::new(BTreeMap::new());
 const BACKPACK_SOUND: &str = "minecraft:entity.horse.armor";
+const MISSING_BACKPACK: &str =
+    "Restore this Paper backpack with /sf restore-backpack while holding it in your main hand.";
+type MenuTarget = (BackpackId, u32, Option<ToolView>);
 
 #[derive(Default)]
 pub(crate) struct BackpackMenus;
@@ -1874,6 +1942,10 @@ impl BackpackMenus {
 
     fn opened(&self, host: &mut dyn ServerHost, player: PlayerRef, view: OpenBackpack) {
         VIEWERS.lock().unwrap().insert(player.uuid(), view);
+        Self::open_sound(host, player);
+    }
+
+    fn open_sound(host: &mut dyn ServerHost, player: PlayerRef) {
         let entity = player.entity();
         if let (Some(level), Some(pos)) = (entity.level(host), entity.position(host)) {
             let _ = level.play_sound(host, BACKPACK_SOUND, pos, SoundSource::Players, 1.0, 1.0);
@@ -1935,13 +2007,12 @@ impl BackpackMenus {
             guide.tell_use_message(host, player, "backpack.no-stack");
             return true;
         }
-        let missing = "Restore this Paper backpack with /sf restore-backpack while holding it in your main hand.";
         let target = if item == RESTORED_BACKPACK.id() {
             restored_id(host, stack)
                 .map_err(str::to_owned)
                 .and_then(|id| {
                     accessible_generation(host, player.uuid(), id.owner)?;
-                    let bag = load_bag(host, id)?.ok_or(missing)?;
+                    let bag = load_bag(host, id)?.ok_or(MISSING_BACKPACK)?;
                     Ok((id, bag.size))
                 })
         } else if let Some((_, required)) = tier(&item) {
@@ -1966,13 +2037,41 @@ impl BackpackMenus {
                             initialize_held(host, &place, player.uuid(), reserved)?.0
                         }
                     };
-                    live_bag(host, id, size)?.ok_or(missing)?;
+                    live_bag(host, id, size)?.ok_or(MISSING_BACKPACK)?;
                     Ok((id, size))
                 })
         } else {
             return false;
         };
-        let result = target.and_then(|(id, size)| {
+        self.present(
+            host,
+            player,
+            hand,
+            stack,
+            guide,
+            target.map(|(id, size)| (id, size, None)),
+        );
+        true
+    }
+
+    fn present(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        hand: Hand,
+        stack: &ItemStack,
+        guide: &crate::guide::Guide,
+        target: Result<MenuTarget, String>,
+    ) {
+        let result = target.and_then(|(id, size, tool)| {
+            let place = ItemPlace::PlayerHand {
+                player: player.uuid(),
+                hand,
+            };
+            let mut expected = stack.clone();
+            if binding(stack) == Ok(Binding::Blank) {
+                assign_item_id(&mut expected, id)?;
+            }
             let generation = accessible_generation(host, player.uuid(), id.owner)?;
             {
                 let mut viewers = VIEWERS.lock().unwrap();
@@ -2001,37 +2100,53 @@ impl BackpackMenus {
             let Some(window) = window else { return Ok(()) };
             // Closing the previous menu runs listeners before HeldItem captures
             // the hand. Never attach a replacement backpack to the old ID.
-            let still_held = place.stack(host).is_some_and(|current| {
-                current.item() == stack.item()
-                    && current.count() == 1
-                    && item_id(&current).as_ref() == Some(&item)
-                    && binding(&current) == Ok(Binding::Named(id))
-            });
-            let slots = (0..size as usize)
-                .map(|slot| MenuSlotPlace::HeldItem { hand, slot })
-                .collect();
-            if !still_held
+            if place.stack(host).as_ref() != Some(&expected)
+                || binding(&expected) != Ok(Binding::Named(id))
+                || tool.is_some_and(|t| !t.matches(host, &place, &expected, id))
                 || accessible_generation(host, player.uuid(), id.owner) != Ok(generation)
-                || player.back_mod_menu_slots(host, window, slots).is_err()
             {
                 host.close_menu(player.uuid());
                 return Err("The held backpack could not be bound to its menu.".into());
             }
-            self.opened(
-                host,
-                player,
-                OpenBackpack {
-                    id,
-                    window,
-                    generation,
-                },
-            );
+            let view = OpenBackpack {
+                id,
+                tool,
+                window,
+                generation,
+            };
+            // HeldItem resolves its inventory synchronously here. During
+            // the acting player's turn host.menu cannot see this window yet.
+            if tool.is_some() {
+                VIEWERS.lock().unwrap().insert(player.uuid(), view);
+            }
+            let slots = (0..size as usize)
+                .map(|slot| MenuSlotPlace::HeldItem { hand, slot })
+                .collect();
+            let backed = player.back_mod_menu_slots(host, window, slots);
+            if let Some(tool) = tool {
+                let mut viewers = VIEWERS.lock().unwrap();
+                // A close or replacement during binding invalidates this session.
+                // Leave the newer window and its provider alone.
+                if !viewers
+                    .get(&player.uuid())
+                    .is_some_and(|v| v.tool == Some(tool))
+                {
+                    return Ok(());
+                }
+                if backed.is_err() {
+                    viewers.remove(&player.uuid());
+                }
+            }
+            if backed.is_err() {
+                host.close_menu(player.uuid());
+                return Err("The held backpack could not be bound to its menu.".into());
+            }
+            self.opened(host, player, view);
             Ok(())
         });
         if let Err(message) = result {
             let _ = player.tell(host, Text::literal(message));
         }
-        true
     }
 }
 
@@ -2135,6 +2250,7 @@ mod tests {
             generation: None,
             size: 9,
             cooler: false,
+            tool: None,
         };
         let source = ItemPlace::PlayerSlot {
             player: RECIPIENT,
@@ -2333,6 +2449,7 @@ mod tests {
             generation: None,
             size: 9,
             cooler: false,
+            tool: None,
         };
         assert_eq!(old_handle.amount(&mut host, 8), 2);
         let section = Identifier::parse("slimefun:profile").unwrap();
@@ -2369,6 +2486,7 @@ mod tests {
             generation: Some(41),
             size: 9,
             cooler: false,
+            tool: None,
         };
         assert_eq!(denied.amount(&mut host, 8), 0);
         assert_eq!(
@@ -2393,6 +2511,7 @@ mod tests {
             generation: Some(41),
             size: 9,
             cooler: false,
+            tool: None,
         };
         assert_eq!(
             host.transaction(|host, tx| Ok::<_, ()>(active.insert(
@@ -2554,6 +2673,7 @@ mod tests {
             generation: None,
             size: 27,
             cooler: false,
+            tool: None,
         };
         assert_eq!(inventory.size(&mut host), 27);
         host.transaction(|host, tx| {
@@ -2808,6 +2928,7 @@ mod tests {
             .unwrap();
         let base = OpenBackpack {
             id: ID,
+            tool: None,
             window: 42,
             generation: None,
         };
@@ -3036,6 +3157,7 @@ mod tests {
             generation: None,
             size: 9,
             cooler: false,
+            tool: None,
         };
         let diamond = material(&host, "minecraft:diamond", 3);
         let resource = ItemResource::of(&diamond);
@@ -3359,6 +3481,7 @@ mod tests {
             generation: None,
             size: 9,
             cooler: false,
+            tool: None,
         };
         assert_eq!(original.amount(&mut host, 8), 2);
         host.players.get_mut(OWNER).unwrap().slots.remove(&0);
@@ -3378,6 +3501,7 @@ mod tests {
             generation: None,
             size: 9,
             cooler: false,
+            tool: None,
         };
         assert_eq!(transferred.amount(&mut host, 8), 2);
         let recipient = (&host as &dyn Host).player(RECIPIENT).unwrap();

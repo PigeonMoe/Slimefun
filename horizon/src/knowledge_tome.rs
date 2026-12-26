@@ -14,7 +14,7 @@ use crate::{
     elemental_staves::MAGICAL_BOOK_COVER,
     guide::{Guide, strip_colors},
     hologram_projector::colored_lore,
-    items::{Kind, item},
+    items::{Kind, item, item_id},
     network_runtime::{paper_text, parse_uuid, unwrap_list_item},
     recipes::{self, CraftingRecipe, Research, Stack},
     research,
@@ -91,7 +91,14 @@ fn owner(stack: &ItemStack) -> Result<Option<u128>, &'static str> {
     if line.is_empty() {
         Ok(None)
     } else {
-        parse_uuid(&strip_colors(&line))
+        let uuid = strip_colors(&line);
+        // A tool may carry arbitrary lore from another mode. Paper's
+        // UUID.fromString rejects compact IDs; only standalone tomes keep
+        // support for Horizon's older, undashed owner records.
+        if uuid.len() != 36 && item_id(stack).as_deref() != Some(TOME_OF_KNOWLEDGE_SHARING.id()) {
+            return Err("This Tome has an invalid Paper owner UUID.");
+        }
+        parse_uuid(&uuid)
             .map(Some)
             .ok_or("This Tome has an invalid Paper owner UUID.")
     }
@@ -182,12 +189,41 @@ fn use_tome(
     if !research::can_use(host, player, &RESEARCH) {
         return Err("Unlock Sharing with friends before using a Tome of Knowledge.");
     }
+    apply_tome(host, player, hand, stack, guide, owner(stack)?)
+}
+
+// MultiTool passes its own paid stack to the target handler. The stock
+// tool's second line is its material, not a blank binding slot or a UUID.
+pub(crate) fn use_multi_tool(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    paid: &ItemStack,
+    guide: &Guide,
+) {
+    if !crate::multi_tool::is_tool(host, paid) {
+        return;
+    }
+    let Ok(donor) = owner(paid) else { return };
+    if let Err(reason) = apply_tome(host, player, hand, paid, guide, donor) {
+        let _ = player.tell(host, guide.prefixed_message(reason));
+    }
+}
+
+fn apply_tome(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hand: Hand,
+    stack: &ItemStack,
+    guide: &Guide,
+    donor: Option<u128>,
+) -> Result<(), &'static str> {
     let held = ItemPlace::PlayerHand {
         player: player.uuid(),
         hand,
     };
     let resource = ItemResource::of(stack);
-    let Some(donor) = owner(stack)? else {
+    let Some(donor) = donor else {
         let name = player.name(host).ok_or("The Tome holder is unavailable.")?;
         let updated = bind(stack, player.uuid(), &name)?;
         host.transaction(|host, _| {

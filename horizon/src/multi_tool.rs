@@ -20,7 +20,7 @@ use crate::{
     research,
 };
 
-const USE_COST: f32 = 0.3;
+pub(crate) const USE_COST: f32 = 0.3;
 const CUSTOM_DATA: &str = "minecraft:custom_data";
 const PUBLIC_VALUES: &str = "PublicBukkitValues";
 const MODE_KEY: &str = "slimefun:multitool_mode";
@@ -208,6 +208,14 @@ pub(crate) fn is_tool(host: &dyn Host, item: &ItemStack) -> bool {
     held_tool(host, item).is_some()
 }
 
+/// A menu belongs to the physical tool and slot, even when that slot
+/// delegates to an action configured on a different tier.
+pub(crate) fn tool_binding(host: &dyn Host, stack: &ItemStack) -> Option<(&'static str, usize)> {
+    let tier = held_tool(host, stack)?;
+    let index = mode_index(stack);
+    (index < mode_count(tier)).then_some((tier.item.id(), index))
+}
+
 pub(crate) fn charge_spec(id: &str) -> Option<(&'static str, f32)> {
     let tier = tool(id)?;
     Some((tier.item.material(), tier.capacity))
@@ -274,7 +282,15 @@ pub(crate) enum Mode {
     ChristmasPresent,
     EasterEgg,
     LumberAxe,
-    Registered { id: &'static str, name: &'static str },
+    Tome,
+    Backpack {
+        id: &'static str,
+        name: &'static str,
+    },
+    Registered {
+        id: &'static str,
+        name: &'static str,
+    },
 }
 
 // Custom targets use the same saved slots. They never extend the default cycle.
@@ -315,11 +331,16 @@ impl Mode {
                 Self::ChristmasPresent,
                 Self::EasterEgg,
                 Self::LumberAxe,
+                Self::Tome,
             ])
             .find(|mode| mode.item_id() == id);
         mode.or_else(|| {
             let (id, name) = crate::guide::stock_identity(id)?;
-            Some(Self::Registered { id, name })
+            Some(if crate::backpacks::storage_backpack_id(id) {
+                Self::Backpack { id, name }
+            } else {
+                Self::Registered { id, name }
+            })
         })
     }
 
@@ -354,7 +375,8 @@ impl Mode {
             Self::ChristmasPresent => "CHRISTMAS_PRESENT",
             Self::EasterEgg => "EASTER_EGG",
             Self::LumberAxe => "LUMBER_AXE",
-            Self::Registered { id, .. } => id,
+            Self::Tome => "TOME_OF_KNOWLEDGE_SHARING",
+            Self::Backpack { id, .. } | Self::Registered { id, .. } => id,
         }
     }
 
@@ -389,7 +411,8 @@ impl Mode {
             Self::ChristmasPresent => "Christmas Present",
             Self::EasterEgg => "Easter Egg",
             Self::LumberAxe => "Lumber Axe",
-            Self::Registered { name, .. } => name,
+            Self::Tome => "Tome of Knowledge Sharing",
+            Self::Backpack { name, .. } | Self::Registered { name, .. } => name,
         }
     }
 }
@@ -406,7 +429,7 @@ fn mode_index(stack: &ItemStack) -> usize {
         return 0;
     };
     match mode {
-        Tag::Int(mode) => usize::try_from(mode).unwrap_or(0),
+        Tag::Int(mode) => usize::try_from(mode).unwrap_or(usize::MAX),
         _ => 0,
     }
 }
@@ -478,6 +501,39 @@ impl MultiTools {
             .copied()
             .unwrap_or_else(|| mode_settings(None))
     }
+
+    fn pay_for_action(
+        &self,
+        host: &dyn Host,
+        stack: &ItemStack,
+        index: usize,
+        mut target: Mode,
+        enabled: impl Fn(&str) -> bool,
+    ) -> Option<(ItemStack, Option<Mode>)> {
+        let mut resolved = None;
+        let replacement = charging_bench::pay_tool_chain(host, stack, || {
+            // Paper looks up the target before charging and its handler
+            // afterwards. Disabled items are registered but have no handlers.
+            if !enabled(target.item_id()) {
+                return None;
+            }
+            if let Mode::Registered { id, .. } = target
+                && let Some(linked) = tool(id)
+            {
+                // The event still carries the original stack and mode number.
+                // Never redirect slots 4/5 to slot 0 on a four-slot tool.
+                if index >= mode_count(linked) {
+                    return None;
+                }
+                target = self.modes_for(linked)[index].action?;
+                Some(linked.capacity)
+            } else {
+                resolved = Some(target);
+                None
+            }
+        })?;
+        Some((replacement, resolved))
+    }
 }
 
 fn with_mode(stack: &ItemStack, index: usize, name: &str) -> Option<ItemStack> {
@@ -535,7 +591,9 @@ impl MultiTools {
         };
         let stack = held.stack(host).filter(|stack| stack == clicked)?;
         let index = mode_index(&stack);
-        let index = if index < mode_count(tier) { index } else { 0 };
+        if index >= mode_count(tier) {
+            return None;
+        }
         let modes = self.modes_for(tier);
         let sneaking = player.entity().is_shift_key_down(host)?;
         let (replacement, result) = if sneaking {
@@ -546,11 +604,13 @@ impl MultiTools {
                 selected,
             )
         } else {
-            let action = modes[index].action?;
-            (
-                charging_bench::discharge(host, &stack, USE_COST)?,
-                Some(action),
-            )
+            self.pay_for_action(
+                host,
+                &stack,
+                index,
+                modes[index].action?,
+                crate::availability::globally_enabled,
+            )?
         };
         let slot = match hand {
             Hand::Main => u32::try_from(player.selected_slot(host)?).ok()?,
@@ -574,12 +634,7 @@ impl MultiTools {
             let _ = player.tell(host, guide.prefixed_message(&message));
             None
         } else {
-            // Paper resolves the registered target before payment, but looks
-            // for its ItemUseHandler afterwards. Disabled items still exist in
-            // the registry with their handlers cleared. Unknown IDs never pay.
-            result
-                .filter(|action| crate::availability::globally_enabled(action.item_id()))
-                .map(|action| (action, replacement))
+            result.map(|action| (action, replacement))
         }
     }
 }
@@ -716,6 +771,103 @@ mod tests {
             tools.modes_for(tool("STEEL_MULTI_TOOL").unwrap())[0].action,
             Some(Mode::Crafter)
         );
+    }
+
+    #[test]
+    fn storage_modes_identify_the_exact_paper_container_and_keep_ender_chests_separate() {
+        assert_eq!(
+            Mode::configured("TOME_OF_KNOWLEDGE_SHARING"),
+            Some(Mode::Tome)
+        );
+        assert_eq!(Mode::Tome.name(), "Tome of Knowledge Sharing");
+        assert_eq!(
+            Mode::configured("ENDER_BACKPACK"),
+            Some(Mode::EnderBackpack)
+        );
+        for (id, name) in [
+            ("SMALL_BACKPACK", "Small Backpack"),
+            ("MEDIUM_BACKPACK", "Backpack"),
+            ("LARGE_BACKPACK", "Large Backpack"),
+            ("WOVEN_BACKPACK", "Woven Backpack"),
+            ("GILDED_BACKPACK", "Gilded Backpack"),
+            ("RADIANT_BACKPACK", "Radiant Backpack"),
+            ("RESTORED_BACKPACK", "Restored Backpack"),
+            ("BOUND_BACKPACK", "Soulbound Backpack"),
+            ("COOLER", "Cooler"),
+        ] {
+            assert_eq!(Mode::configured(id), Some(Mode::Backpack { id, name }));
+        }
+    }
+
+    #[test]
+    fn linked_tools_preserve_paid_steps_on_capacity_limits_disabled_targets_and_cycles() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:shears").unwrap()])
+            .unwrap();
+        let tools = MultiTools::default();
+        let settings = toml::from_str(
+            r#"
+            [CARBONADO_MULTI_TOOL.mode.0]
+            item = "DURALUMIN_MULTI_TOOL"
+            [DURALUMIN_MULTI_TOOL.mode.0]
+            item = "TOME_OF_KNOWLEDGE_SHARING"
+            [CARBONADO_MULTI_TOOL.mode.1]
+            item = "CARBONADO_MULTI_TOOL"
+            [CARBONADO_MULTI_TOOL.mode.2]
+            item = "BILLON_MULTI_TOOL"
+            [BILLON_MULTI_TOOL.mode.2]
+            item = "CARBONADO_MULTI_TOOL"
+            [CARBONADO_MULTI_TOOL.mode.3]
+            item = "SOLDER_MULTI_TOOL"
+            [SOLDER_MULTI_TOOL.mode.3]
+            item = "MISSING_ADDON_ITEM"
+            [CARBONADO_MULTI_TOOL.mode.5]
+            item = "DURALUMIN_MULTI_TOOL"
+            "#,
+        )
+        .unwrap();
+        tools.configure(Some(&settings));
+        let outer = tool("CARBONADO_MULTI_TOOL").unwrap();
+        let modes = tools.modes_for(outer);
+        let empty = CARBONADO_MULTI_TOOL.stack(&host, 1).unwrap();
+        for (slot, charge, disabled, expected, balance, capacity) in [
+            (0_usize, 1.0, "", Some(Mode::Tome), 0.4_f32, 20.0),
+            (0, 0.6, "", Some(Mode::Tome), 0.0, 20.0),
+            (0, 0.59, "", None, 0.29, 100.0),
+            (0, 50.0, "", None, 49.7, 100.0),
+            (0, 1.0, "DURALUMIN_MULTI_TOOL", None, 0.7, 100.0),
+            (0, 1.0, "TOME_OF_KNOWLEDGE_SHARING", None, 0.4, 20.0),
+            (1, 100.0, "", None, 0.1, 100.0),
+            (2, 1.25, "", None, 0.05, 40.0),
+            (3, 1.0, "", None, 0.7, 100.0),
+            (5, 1.0, "", None, 0.7, 100.0),
+        ] {
+            let target = modes[slot].action.unwrap();
+            let selected = with_mode(&empty, slot, target.name()).unwrap();
+            let stack = charging_bench::recharge(&host, &selected, charge).unwrap();
+            let (paid, action) = tools
+                .pay_for_action(&host, &stack, slot, target, |id| id != disabled)
+                .unwrap();
+            assert_eq!(action, expected, "slot {slot}, {charge} J");
+            assert_eq!(
+                tool_binding(&host, &paid),
+                Some(("CARBONADO_MULTI_TOOL", slot))
+            );
+            let patch = paid.components().unwrap().as_nbt();
+            assert_eq!(
+                patch[&CUSTOM_DATA.into()]
+                    .get(PUBLIC_VALUES)
+                    .unwrap()
+                    .get("slimefun:item_charge"),
+                Some(&Tag::Float(balance.to_bits())),
+                "slot {slot}, {charge} J",
+            );
+            let Tag::List(lore) = &patch[&LORE.into()] else {
+                panic!("missing lore")
+            };
+            assert_eq!(lore[3], charging_bench::charge_lore(balance, capacity));
+        }
     }
 
     #[test]
