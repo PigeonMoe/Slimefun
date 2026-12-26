@@ -1495,6 +1495,21 @@ pub(super) mod tests {
             // A busy replacement must retry the block write only.
             Ok(false)
         }
+        fn level_replace_owned_saved_full_block_with_effect(
+            &mut self,
+            _: LevelRef,
+            [x, _, z]: Position,
+            _: &mod_api::SavedBlockEntityMarker,
+            _: mod_api::BlockState,
+            _: mod_api::SavedBlockReplacementEffect,
+        ) -> Result<mod_api::SavedBlockReplacement, mod_api::SavedBlockReadError> {
+            // The real saved_full_caller checks region ownership even
+            // before checking for a completed replacement receipt.
+            if FOREIGN_COLUMN.get() == Some([x >> 4, z >> 4]) {
+                return Err(mod_api::SavedBlockReadError::Unavailable);
+            }
+            Ok(mod_api::SavedBlockReplacement::Waiting)
+        }
         fn level_materialize_saved_full_block(
             &mut self,
             _: LevelRef,
@@ -1878,7 +1893,9 @@ pub(super) mod tests {
                 Some((0, 64))
             );
         }
-        reactors::assert_pending(core, melted, if melted { 0 } else { 2 });
+        // A failed coolant check still follows an advancement. After the
+        // failure only an actual spare fuel can add another draw.
+        reactors::assert_pending(core, melted, if melted && !spare { 1 } else { 2 });
         assert_eq!(
             offline_charge(&mut host, &name, id),
             Some(if !melted {

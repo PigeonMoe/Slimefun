@@ -70,7 +70,7 @@ struct Entry {
     spec: &'static Reactor,
     generation: i64,
     next: Pass,
-    melt: Option<Poll>,
+    melting: bool,
 }
 
 /// The world transaction owns the real tank, inventory and port writes.
@@ -245,40 +245,53 @@ impl ReactorRound {
             spec,
             generation,
             next: Pass::First,
-            melt: None,
+            melting: false,
         });
-        if let Some(melt) = entry.melt.as_mut() {
-            // A newly lit fuel can still pulse, but it cannot schedule a
-            // second replacement or water check for this dying installation.
-            if outcome.deferred.is_some_and(|effect| effect.wither)
-                && let Some(effect) = &mut melt.deferred
-            {
-                effect.extra_withers += 1;
-            }
+        // Reserve the poll's original place in the synchronous queue.
+        // Even the poll that runs out of coolant scheduled its water draw.
+        // Only the physical replacement waits for the remaining regulators.
+        if entry.melting {
             entry.next = pass;
+            outcome.finished = None;
         } else if outcome.melt {
-            // The completed output is committed now, independently of the
-            // later block replacement. A new core may take this position.
-            if let Some(finished) = outcome.finished.take() {
-                finished.publish(host, level, pos, spec.item.id());
-            }
             self.melt_order.push(pos);
-            entry.melt = Some(outcome);
+            entry.melting = true;
             entry.next = Pass::AfterMelt(None);
         } else {
             entry.next = pass;
-            apply_effects(host, level, pos, spec, outcome);
         }
+        apply_effects(host, level, pos, spec, outcome);
     }
 
-    pub(crate) fn finish(mut self, host: &mut dyn ServerHost, level: LevelRef) {
+    pub(crate) fn finish(self, host: &mut dyn ServerHost, level: LevelRef) {
+        if self.melt_order.is_empty() {
+            return;
+        }
+        let Some(dimension) = level.dimension().id(host) else {
+            return;
+        };
         for pos in self.melt_order {
-            if let Some(entry) = self.entries.remove(&pos)
-                && let Some(outcome) = entry.melt
-                && crate::network_runtime::reactor_authority(host, level, pos, entry.spec.item.id())
-                    .is_some_and(|(generation, _)| generation == entry.generation)
-            {
-                apply_effects(host, level, pos, entry.spec, outcome);
+            let entry = &self.entries[&pos];
+            let current =
+                crate::network_runtime::reactor_authority(host, level, pos, entry.spec.item.id());
+            let mut pending = DEFERRED.lock().unwrap();
+            let Some(queue) = pending.get_mut(&dimension) else {
+                continue;
+            };
+            let Some(effect) = queue.effects.get_mut(&pos) else {
+                continue;
+            };
+            if effect.generation != entry.generation || effect.reactor.item != entry.spec.item {
+                continue;
+            }
+            match current {
+                Some((generation, _)) if generation == entry.generation => {
+                    prepare_saved_melt(host, level, pos, effect);
+                }
+                Some(_) => queue.remove(pos),
+                // An unavailable marker is not evidence of a replacement.
+                // Recheck the account before the next regulator can poll it.
+                None => {}
             }
         }
     }

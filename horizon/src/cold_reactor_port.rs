@@ -511,7 +511,14 @@ mod tests {
             assert_eq!(next.energy, NUCLEAR.generation);
             queue_effect(&mut host, level, CORE, &mut queue, next.deferred.unwrap());
             let mut request = queue.effects.remove(&CORE).unwrap();
-            assert_eq!(request.earlier_water.len(), usize::from(prior.is_none()));
+            assert_eq!(
+                request
+                    .jobs
+                    .iter()
+                    .filter(|j| j.sample == super::super::Sample::Draw)
+                    .count(),
+                1 + usize::from(prior.is_none())
+            );
             let mut reads = 0;
             assert!(!retry_deferred(
                 &mut host,
