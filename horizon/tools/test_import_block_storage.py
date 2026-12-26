@@ -1214,11 +1214,101 @@ backpacks:
                     self.assertEqual(row["paper_slots"], [0, 53])
                     self.assertEqual([item["slot"] for item in row["paper_items"]], [53])
                     self.assertEqual(len(row["paper_item_issues"]), 2)
-            file.write_text("preset: OTHER\n")
-            self.assertTrue(IMPORT.collect_universal(root)["TEST"]["paper_item_issues"])
             file.write_text("preset: OTHER\npreset: TEST\n")
             with self.assertRaisesRegex(ValueError, "Duplicate YAML storage key"):
                 IMPORT.collect_universal(root)
+
+    def test_universal_inventory_uses_the_declared_paper_preset_after_a_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            menus = source / "universal-inventories"
+            menus.mkdir(parents=True)
+            file = menus / "previous-name.sfi"
+            preset = "Shared_库存"
+            raw = (f"preset: {preset}\r\n'0': null\r\n"
+                   "53: {==: org.bukkit.inventory.ItemStack, schema_version: 1, "
+                   "DataVersion: 4903, id: minecraft:diamond, count: 3}\r\n")
+            file.write_bytes(raw.encode())
+            archive = root / "snapshot.zip"
+            with ZipFile(archive, "w", ZIP_DEFLATED) as backup:
+                backup.write(file, file.relative_to(source))
+            output = root / "output"
+            # The archive must resolve to exactly the same snapshot as the directory.
+            for input_path in (source, archive):
+                result = subprocess.run([sys.executable, MODULE_PATH, input_path, output],
+                                        check=True, capture_output=True, text=True)
+                archived = output / "universal" / (preset.encode().hex() + ".toml")
+                self.assertEqual(list(archived.parent.iterdir()), [archived])
+                self.assertIn(file.name, result.stderr)
+                self.assertIn(preset, result.stderr)
+                row = tomllib.loads(archived.read_text())
+                self.assertEqual((row["preset"], row["inventory_preset"]), (preset, preset))
+                self.assertEqual((row["paper_filename"], row["paper_inventory"]), (file.name, raw))
+                self.assertEqual(row["paper_slots"], [0, 53])
+                self.assertEqual(row["inventory_slots"], 1)
+                self.assertEqual(row["paper_items"], [
+                    {"slot": 53, "data_version": 4903, "id": "minecraft:diamond",
+                     "count": 3, "components": {}},
+                ])
+                self.assertNotIn("paper_item_issues", row)
+            self.assertEqual(file.read_bytes(), raw.encode())
+
+    def test_swapped_universal_file_names_keep_diagnostics_with_their_presets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            menus = source / "universal-inventories"
+            menus.mkdir(parents=True)
+            (menus / "A.sfi").write_text("preset: B\n19: null\n023: null\n")
+            (menus / "B.sfi").write_text("preset: A\n53: null\n")
+            output = root / "output"
+            result = subprocess.run([sys.executable, MODULE_PATH, source, output],
+                                    check=True, capture_output=True, text=True)
+            for name in ("A.sfi", "B.sfi"):
+                self.assertIn(name, result.stderr)
+            a, b = [tomllib.loads((output / "universal" / (preset.encode().hex() + ".toml")).read_text())
+                    for preset in ("A", "B")]
+            self.assertEqual((a["paper_filename"], a["paper_slots"]), ("B.sfi", [53]))
+            self.assertEqual((b["paper_filename"], b["paper_slots"]), ("A.sfi", [19]))
+            self.assertNotIn("paper_item_issues", a)
+            self.assertIn("023", b["paper_item_issues"][0])
+
+    def test_conflicting_universal_presets_never_publish_two_copies_or_pick_a_winner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            menus = source / "universal-inventories"
+            menus.mkdir(parents=True)
+            first = menus / "FIRST.sfi"
+            first.write_text("preset: SHARED\n1: null\n")
+            for name in ("SHARED.sfi", "ANOTHER.sfi"):
+                with self.subTest(name=name):
+                    output = root / ("output-" + name)
+                    other = menus / name
+                    other.write_text("preset: SHARED\n2: null\n")
+                    result = subprocess.run([sys.executable, MODULE_PATH, source, output],
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("SHARED", result.stderr)
+                    self.assertIn(first.name, result.stderr)
+                    self.assertIn(other.name, result.stderr)
+                    self.assertFalse(output.exists())
+                    other.unlink()
+
+    def test_unusable_universal_presets_are_archived_without_inventing_an_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            menus = root / "universal-inventories"
+            menus.mkdir()
+            file = menus / "TEST.sfi"
+            for invalid in (None, False, "", " ", "库" * 41, "test\nmenu", "test\x7fmenu"):
+                with self.subTest(invalid=invalid):
+                    raw = yaml.safe_dump({} if invalid is None else {"preset": invalid})
+                    file.write_text(raw)
+                    row = IMPORT.collect_universal(root)["TEST"]
+                    self.assertEqual(row["inventory"], raw)
+                    self.assertTrue(row["paper_item_issues"])
 
     def test_machine_and_cargo_primitive_metadata_from_paper_zip(self):
         with tempfile.TemporaryDirectory() as tmp:

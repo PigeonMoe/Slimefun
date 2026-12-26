@@ -177,6 +177,9 @@ impl Composters {
             guide.tell_missing_research(host, player, COMPOSTER.id());
             return true;
         }
+        if guide.refuses_device_interaction(host, player, anchor, COMPOSTER.id()) {
+            return true;
+        }
         // Use the actual player and marked cauldron for land authorization.
         if level.replace_block_for_player(
             host,

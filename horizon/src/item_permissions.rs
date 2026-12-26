@@ -281,6 +281,8 @@ pub(crate) mod tests {
         extra_research: Vec<&'static str>,
         tasks: Vec<u32>,
         messages: Vec<Text>,
+        deny_interact: bool,
+        interactions: Vec<serde_json::Value>,
         commands: mod_api::testing::FakeCommands,
         queries: std::cell::RefCell<Vec<String>>,
     }
@@ -418,6 +420,13 @@ pub(crate) mod tests {
         }
     }
     impl mod_api::prelude::ModStateServerHost for World {
+        fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+            assert_eq!(topic, "slimefun:interact_block");
+            self.interactions
+                .push(serde_json::from_str(payload).unwrap());
+            self.deny_interact
+        }
+
         fn schedule_task(
             &mut self,
             delay: u32,
@@ -465,6 +474,7 @@ pub(crate) mod tests {
             let default = self.rules.get(node).ok_or(PermissionError::Unregistered)?;
             let grant = match self.policy.as_deref() {
                 Some("fixture.give") => node.name == "slimefun.cheat.items",
+                Some("fixture.cargo") => node.name == "slimefun.cargo.bypass",
                 Some("fixture.robots") => node.name == "slimefun.android.bypass",
                 Some(_) => return Err(PermissionError::HandlerFailed),
                 None => match default {
@@ -518,7 +528,7 @@ pub(crate) mod tests {
         );
         let mut declarations = Vec::new();
         rules.register(&mut declarations);
-        assert_eq!(declarations.len(), 14);
+        assert_eq!(declarations.len(), 17);
         let mut world = World {
             service: registered(&rules, None),
             ..Default::default()
@@ -562,6 +572,99 @@ pub(crate) mod tests {
                 "{node}"
             );
         }
+    }
+
+    #[test]
+    fn device_protection_uses_the_exact_live_permission_and_paper_denial_messages() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let guide = Guide::default();
+        let rules = &guide.item_permissions;
+        let mut world = World {
+            service: registered(rules, None),
+            dimension: Some("minecraft:the_nether"),
+            deny_interact: true,
+            ..Default::default()
+        };
+        let player = world.player(11).unwrap();
+        let pos = [-13, 64, 3];
+        for (id, node) in [
+            ("CARGO_NODE_INPUT", "slimefun.cargo.bypass"),
+            ("CARGO_NODE_OUTPUT", "slimefun.cargo.bypass"),
+            ("CARGO_NODE_OUTPUT_ADVANCED", "slimefun.cargo.bypass"),
+            ("GPS_CONTROL_PANEL", "slimefun.gps.bypass"),
+            ("GPS_GEO_SCANNER", "slimefun.gps.bypass"),
+            ("OIL_PUMP", "slimefun.inventory.bypass"),
+            ("TRASH_CAN_BLOCK", "slimefun.inventory.bypass"),
+            ("REACTOR_ACCESS_PORT", "slimefun.inventory.bypass"),
+            ("COMPOSTER", "slimefun.inventory.bypass"),
+            ("CRUCIBLE", "slimefun.inventory.bypass"),
+        ] {
+            world.permission_level = 0;
+            assert!(guide.refuses_device_interaction(&mut world, player, pos, id));
+            assert_eq!(world.queries.take(), [node]);
+            assert_eq!(
+                world.interactions.pop().unwrap(),
+                serde_json::json!({
+                    "player": "00000000-0000-0000-0000-00000000000b",
+                    "dimension": "minecraft:the_nether",
+                    "position": pos,
+                    "slimefun_block": id,
+                })
+            );
+            assert_eq!(
+                world.messages.is_empty(),
+                matches!(id, "COMPOSTER" | "CRUCIBLE")
+            );
+            world.messages.clear();
+            world.permission_level = 4;
+            assert!(!guide.refuses_device_interaction(&mut world, player, pos, id));
+            assert_eq!(world.queries.take(), [node]);
+            assert!(world.interactions.is_empty() && world.messages.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cargo_grant_never_grants_gps_or_skips_the_outer_item_permission() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let guide = Guide::default();
+        let rules = &guide.item_permissions;
+        rules.configure(
+            &r#"
+            [item-permissions.CARGO_NODE_INPUT]
+            permission = "example.item"
+        "#
+            .parse()
+            .unwrap(),
+        );
+        let mut world = World {
+            service: registered(rules, Some("fixture.cargo")),
+            deny_interact: true,
+            ..Default::default()
+        };
+        let player = world.player(11).unwrap();
+        let cargo = "CARGO_NODE_INPUT";
+        let pos = [2, 40, 3];
+        assert!(guide.refuses_item_permission(&mut world, player, cargo));
+        assert!(!guide.refuses_device_interaction(&mut world, player, pos, cargo));
+        assert!(world.interactions.is_empty());
+        assert!(guide.refuses_device_interaction(&mut world, player, pos, "GPS_GEO_SCANNER"));
+        assert!(guide.refuses_device_interaction(&mut world, player, pos, "TRASH_CAN_BLOCK"));
+        for provider in [Some("fixture.give"), Some("fixture.policy")] {
+            world.service = registered(rules, provider);
+            assert!(guide.refuses_device_interaction(&mut world, player, pos, cargo));
+        }
+        assert_eq!(world.interactions.len(), 4);
+        world.deny_interact = false;
+        world.service = registered(rules, None);
+        assert!(!guide.refuses_device_interaction(&mut world, player, pos, cargo));
+        assert_eq!(world.interactions.len(), 5);
+        // The same UUID with a different live entity is never an authorised player.
+        let stale = player_ref(EntityRef::new(WorldEpoch::new(1), 7), 11);
+        world.permission_level = 4;
+        assert!(guide.refuses_device_interaction(&mut world, stale, pos, cargo));
+        assert_eq!(world.interactions.len(), 5);
     }
 
     #[test]

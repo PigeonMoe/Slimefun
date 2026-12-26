@@ -324,9 +324,26 @@ def collect_universal(source):
             row = inventory_record(data)
             row["paper_item_issues"].extend(slot_issues)
             paper_slots = sorted(int(key) for key in data if key != "preset")
-            if row["inventory_preset"] != file.stem:
-                row["paper_item_issues"].append("The menu preset differs from its file name")
-            records[file.stem] = {"inventory": raw, "paper_slots": paper_slots, **row}
+            # BlockStorage.loadInventories registers a UniversalBlockMenu under
+            # preset.getID(), even when the backup file has been renamed.
+            preset = row["inventory_preset"]
+            # Match universal_storage::preset_path. Keep unidentifiable menus
+            # for inspection only, never infer a restorable ID from the path.
+            if (not preset or not preset.strip() or len(preset.encode()) > 120
+                    or re.search(r"[\x00-\x1f\x7f-\x9f]", preset)):
+                row["paper_item_issues"].append("Missing or invalid Paper universal inventory preset")
+                preset = file.stem
+            elif preset != file.stem:
+                row["paper_filename"] = file.name
+                print(f"Review {file.name!r}: using declared universal preset {preset!r} "
+                      "instead of the file name.", file=sys.stderr)
+            if preset in records:
+                first = records[preset].get("paper_filename", preset + ".sfi")
+                raise ValueError(
+                    f"Universal inventory {preset!r} conflicts with {first!r}. "
+                    "Resolve the duplicate in a snapshot copy before importing."
+                )
+            records[preset] = {"inventory": raw, "paper_slots": paper_slots, **row}
         except (ValueError, TypeError, yaml.YAMLError) as error:
             raise ValueError(f"{file.relative_to(source)}: {error}") from error
     return records
@@ -964,6 +981,8 @@ def render(records, universal=None, players=None, geo=None, geo_settings=None, a
         yield f"inventory_slots = {record['inventory_slots']}"
         if "inventory" in record:
             yield f"paper_inventory = {string(record['inventory'])}"
+        if "paper_filename" in record:
+            yield f"paper_filename = {string(record['paper_filename'])}"
         if record["inventory_preset"] is not None:
             yield f"inventory_preset = {string(record['inventory_preset'])}"
         yield "paper_items = ["

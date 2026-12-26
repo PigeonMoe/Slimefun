@@ -3612,6 +3612,8 @@ mod tests {
             pub(super) crouching: bool,
             pub(super) shift_key: Option<bool>,
             pub(super) veto: bool,
+            pub(super) device_veto: bool,
+            pub(super) device_grant: Option<&'static str>,
             pub(super) events: Vec<serde_json::Value>,
             pub(super) click_events: Vec<(serde_json::Value, serde_json::Value)>,
             pub(super) click_reply: Option<serde_json::Value>,
@@ -3769,6 +3771,12 @@ mod tests {
             fn permission_query_read(
                 &self, node: &mod_api::PermissionNode, _: u128, _: &[mod_api::PermissionContext],
             ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+                if matches!(node.name.as_str(), "slimefun.gps.bypass" | "slimefun.inventory.bypass") {
+                    return Ok(mod_api::PermissionRead {
+                        value: mod_api::PermissionValue::Boolean(self.device_grant == Some(node.name.as_str())),
+                        builtin: false,
+                    });
+                }
                 assert!(matches!(node.name.as_str(), "test.crafter" | "test.projector"));
                 Ok(mod_api::PermissionRead {
                     value: mod_api::PermissionValue::Boolean(false), builtin: false,
@@ -3973,6 +3981,10 @@ mod tests {
             }
 
             fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+                if topic == "slimefun:interact_block" {
+                    self.block_events.push((topic.into(), serde_json::from_str(payload).unwrap()));
+                    return self.device_veto;
+                }
                 if matches!(topic, "slimefun:block_place" | "slimefun:block_break") {
                     self.block_events.push((topic.into(), serde_json::from_str(payload).unwrap()));
                     return self.veto;
@@ -4150,6 +4162,8 @@ mod tests {
             crouching: true,
             shift_key: None,
             veto: true,
+            device_veto: false,
+            device_grant: None,
             events: Vec::new(),
             click_events: Vec::new(),
             click_reply: None,

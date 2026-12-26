@@ -251,7 +251,9 @@ impl Controls {
         let Some(entity) = host.block_entity(level, pos) else {
             return true;
         };
-        if !guide.refuses_activation(host, player, GPS_CONTROL_PANEL.id()) {
+        if !guide.refuses_activation(host, player, GPS_CONTROL_PANEL.id())
+            && !guide.refuses_device_interaction(host, player, pos, GPS_CONTROL_PANEL.id())
+        {
             self.open_panel(
                 guide,
                 networks,

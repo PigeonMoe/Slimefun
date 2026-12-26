@@ -411,6 +411,23 @@ impl Generator {
         })
     }
 
+    // FuelOperation(MachineFuel) reports the registered input, even when
+    // a renamed or legacy stack paid for it. Tag members register one plain
+    // material each, resolved from the match rather than a new tag lookup.
+    pub(crate) fn registered_input(
+        self,
+        host: &dyn Host,
+        fuel: &Fuel,
+        matched: &ItemStack,
+    ) -> Option<ItemStack> {
+        match self.recipes().get(fuel.order.0)?.0 {
+            FuelIngredient::Item(kind) => kind.stack(host, 1),
+            FuelIngredient::BlockTag(_) | FuelIngredient::ItemTag(_) => {
+                Some(ItemStack::of(matched.item()))
+            }
+        }
+    }
+
     // The guide only asks about the registered templates from fuel_inputs.
     // It has no server inventory or legacy item metadata to resolve.
     pub(crate) fn preview_fuel(
@@ -595,7 +612,14 @@ mod tests {
             for _ in 0..ticks {
                 assert_eq!(poll(&mut host, 0), (spec.production, false), "{machine}");
             }
-            assert_eq!(poll(&mut host, 0), (0, true));
+            let (energy, completed) = host
+                .transaction(|host, _| factory::generate(host, level, pos, machine, 0, &tags))
+                .unwrap();
+            assert_eq!(energy, 0);
+            assert_eq!(
+                completed.unwrap().ingredients,
+                [kind.stack(&host, 1).unwrap()]
+            );
             let saved = network_runtime::fuel_menu_snapshot(&mut host, level, pos, machine)
                 .unwrap()
                 .inventory;
@@ -642,8 +666,13 @@ mod tests {
         };
         let coal = generator("COAL_GENERATOR_2").unwrap();
         let lookup = |id| {
-            let stack = Kind::Vanilla(id).stack(&host, 1).unwrap();
-            coal.fuel(&host, &tagged, &stack).unwrap()
+            let stack = Kind::Vanilla(id).stack(&host, 3).unwrap();
+            let fuel = coal.fuel(&host, &tagged, &stack).unwrap();
+            assert_eq!(
+                coal.registered_input(&host, &fuel, &stack),
+                Kind::Vanilla(id).stack(&host, 1)
+            );
+            fuel
         };
         let (spruce, oak, block) = (
             lookup("minecraft:spruce_log"),

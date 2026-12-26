@@ -90,6 +90,85 @@ fn inventory_handlers_use_the_active_hand_and_secondary_action_in_all_play_modes
 }
 
 #[test]
+fn device_checks_follow_click_and_research_and_precede_inventory_open_or_scan() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for (id, research) in [
+        ("TRASH_CAN_BLOCK", "trash_can"),
+        ("GPS_CONTROL_PANEL", "gps_setup"),
+        ("GPS_GEO_SCANNER", "geo_scanner"),
+        ("ELECTRIC_FURNACE", "electric_furnaces"),
+        ("COMPOSTER", "composter"),
+        ("CRUCIBLE", "crucible"),
+    ] {
+        let (plugin, mut host) = scenario(GameMode::Survival);
+        if matches!(id, "COMPOSTER" | "CRUCIBLE") {
+            host.blocks = &[(POS, "minecraft:cauldron")];
+            let level = host.level;
+            plugin.networks.lock().unwrap().bind_fixture_node(
+                &mut host,
+                level,
+                POS,
+                id,
+                &toml::Table::new(),
+                true,
+            );
+        } else {
+            host.mark_crafter(id);
+            if id == "ELECTRIC_FURNACE" {
+                host.blocks = &[(POS, "minecraft:furnace")];
+            }
+        }
+        host.game
+            .players
+            .get_mut(1)
+            .unwrap()
+            .persistent_data
+            .insert(
+                "PlayerPersisted".into(),
+                Tag::compound([(format!("slimefun:{research}").as_str(), Tag::Byte(1))]),
+            );
+        host.next_window = Some(19);
+        host.device_veto = true;
+        let click = |host: &mut Fixture, block, cancelled| {
+            host.block_click(&plugin, Hand::Main, block, Default, cancelled, None)
+                .0
+        };
+        for (block, cancelled) in [(False, false), (Default, true)] {
+            assert_eq!(click(&mut host, block, cancelled).0, Flow::Continue);
+        }
+        assert!(host.block_events.is_empty());
+        assert_eq!(
+            click(&mut host, Default, false),
+            (Flow::Cancel, InteractionResult::Consume),
+            "{id}"
+        );
+        assert_eq!(host.block_events.len(), 1, "{id}");
+        assert_eq!(host.block_events[0].1["slimefun_block"], id);
+        assert_eq!(host.menu_attempts, 0);
+        assert_eq!(host.tasks, 0);
+        assert_eq!(
+            host.handler_messages.is_empty(),
+            matches!(id, "COMPOSTER" | "CRUCIBLE")
+        );
+        host.device_grant = Some(if id.starts_with("GPS_") {
+            "slimefun.gps.bypass"
+        } else {
+            "slimefun.inventory.bypass"
+        });
+        host.game
+            .players
+            .get_mut(1)
+            .unwrap()
+            .persistent_data
+            .clear();
+        assert_eq!(click(&mut host, Default, false).0, Flow::Cancel, "{id}");
+        assert_eq!(host.menu_attempts, 0);
+        assert_eq!(host.block_events.len(), 1);
+    }
+}
+
+#[test]
 fn blocked_and_unresearched_machines_never_open_an_inventory_in_adventure() {
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);

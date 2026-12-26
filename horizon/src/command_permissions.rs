@@ -15,6 +15,9 @@ pub(crate) const VERSIONS: &str = "slimefun.command.versions";
 pub(crate) const BACKPACK: &str = "slimefun.command.backpack";
 pub(crate) const CHARGE: &str = "slimefun.command.charge";
 pub(crate) const DEBUG: &str = "slimefun.command.debug";
+pub(crate) const CARGO_BYPASS: &str = "slimefun.cargo.bypass";
+pub(crate) const GPS_BYPASS: &str = "slimefun.gps.bypass";
+pub(crate) const INVENTORY_BYPASS: &str = "slimefun.inventory.bypass";
 pub(crate) const ANDROID_BYPASS: &str = "slimefun.android.bypass";
 pub(crate) const DEBUGGING: &str = "slimefun.debugging";
 
@@ -33,6 +36,9 @@ pub(crate) const NODES: &[&str] = &[
     DEBUG,
     DEBUGGING,
     ANDROID_BYPASS,
+    CARGO_BYPASS,
+    GPS_BYPASS,
+    INVENTORY_BYPASS,
 ];
 
 pub(crate) fn allowed(host: &dyn ServerHost, player: PlayerRef, node: &str) -> bool {

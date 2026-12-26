@@ -260,6 +260,9 @@ impl Crucibles {
             guide.tell_missing_research(host, player, CRUCIBLE.id());
             return true;
         }
+        if guide.refuses_device_interaction(host, player, anchor, CRUCIBLE.id()) {
+            return true;
+        }
 
         let [x, y, z] = anchor;
         let Some(pos) = y.checked_add(1).map(|above| [x, above, z]) else {

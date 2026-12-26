@@ -1,6 +1,14 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.75` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.76` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.76 更新
+
+- 货运节点、固定 GPS 设备和普通机器分别检查对应的设备权限。附属插件可通过 `slimefun:interact_block` 限制操作。已有领地保护、物品使用条件和宿主开箱检查仍然生效。
+- 货运管理器切换显示后保留手持物品的正常操作。旧节点只有在成功开窗并绑定槽位后才会写入默认设置。
+- 燃料发电机在完成事件中报告注册的燃料，实际从原槽扣料。空桶可返还到显式记录原版默认组件的桶堆，改名桶和带自定义数据的桶保持独立。
+- **迁移前请备份并核对共享菜单。** 共享库存按文件内声明的预设恢复。文件改过名时请检查导入提示和 `paper_filename`，同一预设有多份文件时先在副本中解决冲突。不要重复导入已取出物品的旧档。
+- 从 dev.74 或更早版本升级时，请先隔离已卸载附属插件的物品。dev.75 起，货运中失效的物品 ID 可能按显示信息合堆，并入部分沿用目标堆的标识和组件。
 
 ## dev.75 更新
 
@@ -303,7 +311,7 @@
 - 在线操作员可用 `/sf teleporter [玩家名]` 打开自己或指定账号的航点菜单，从当前位置传送。指定账号可以在线，也可以是专用服务端用户缓存中仍有有效记录的离线玩家。命令沿用 Paper 的管理传送速度，无需便携传送器或 GPS 矩阵。
 - 操作员可用 `/sf timings [--avg|--low]` 查看最近一轮完成的网络设备、强化熔炉和彩虹方块换色耗时，按物品、区块和插件查看。默认按总耗时降序，`--avg` 将物品分组按每台设备的平均耗时降序排列，`--low` 按总耗时升序。控制台可加 `--verbose` 显示所有条目。报告分别采样发电机与货运输入节点，管理器耗时扣除这些子操作。已加载的强化熔炉按 `[URID]` 的 `custom-ticker-delay` 在原版熔炉更新前采样，空闲的强化熔炉也计入。
 
-### 玩家命令权限
+### 玩家命令与设备权限
 
 `/sf` 和 `/slimefun` 共用 Paper 的权限节点。下表列出内置策略的默认授权。可在 `server.toml` 的 `[permissions]` 中选择自定义策略，单独向非操作员授权或撤销操作员的权限。玩家执行命令时查询当前在线身份，权限查询失败会拒绝操作。控制台和函数等命令源沿用原有权限检查。
 
@@ -318,6 +326,9 @@
 | `backpack <玩家名> <编号>` 补发背包 | `slimefun.command.backpack` | OP |
 | `charge` | `slimefun.command.charge` | OP |
 | 编辑或拆除其他玩家的机器人 | `slimefun.android.bypass` | OP |
+| 跳过输入、输出及高级输出节点的二次交互检查 | `slimefun.cargo.bypass` | OP |
+| 跳过 GPS 控制面板与固定 GEO 扫描仪的二次交互检查 | `slimefun.gps.bypass` | OP |
+| 跳过普通机器、发电机、反应堆、访问端口、垃圾桶、堆肥机和坩埚的二次交互检查 | `slimefun.inventory.bypass` | OP |
 | `teleporter` | `slimefun.command.teleporter` | OP |
 | `timings` | `slimefun.command.timings` | OP |
 | `versions` | `slimefun.command.versions` | OP |
@@ -327,6 +338,10 @@
 右键已有的生存指南书、查看自己的 `/sf stats`、通过 `/sf research <研究编号>` 付费学习均无需对应的管理权限。创造指南领取物品和调试鱼延迟放置会重新检查授权。物品权限配置引用上表同名节点时，命令和物品共享一次注册。
 
 ### 机器与附属插件
+
+对应 Paper 的 `Interaction.INTERACT_BLOCK`，Horizon 附属插件可在 `mod_action_pre` 监听 `slimefun:interact_block`。请求包含 `player`（玩家 UUID）、`dimension`、`position` 和 `slimefun_block`（已放置设备的 ID）。返回 `Flow::Cancel` 会阻止本次操作。一般设备显示无权访问提示，手动堆肥机和坩埚静默停止。便携式 GEO 扫描仪、货运管理器和连接管不发送此查询。
+
+每次操作都按当前在线玩家查询对应设备的权限。只有明确授权才跳过该查询。权限服务失败时仍执行设备保护查询，没有监听器时沿用正常交互。上表的三项设备权限都不能撤销已被拒绝的点击，也不能跳过物品权限、研究、玩家档案或宿主的容器保护。它们不会授予领地管理权。
 
 磨石与增强工作台优先使用已标记的输出箱，其次使用发射器。受保护的发射器会检查领地权限，产物空间不足时回滚库存变更。支持的自定义物品使用原来的 `slimefun:slimefun_item` 持久键和原始 ID。
 
@@ -687,6 +702,8 @@ bash horizon/tools/pm-migrate/build.sh ../horizon build
 归一化后的 PM 档案如含未知研究，导入器使用 v4。未知键及编号分别以 `pm-key=` 和 `pm-id=` 保存，首次发书状态缺失时写入 `pm-guide-issued=unknown`。已提交的交接档案优先。存在编号归属冲突时需先核对原服研究目录。没有未知研究且明确包含 `pm-guide-issued` 时，导入器写出 v3，在 UUID 后保存 `pm-guide-issued=true` 或 `pm-guide-issued=false`。后者即使没有研究也会导出。已有世界存档的玩家会按首次发书设置初始化一次。已发书记录与已完成的实时同步优先，不会因重连或重导重复发书。没有未知研究且缺少该字段的旧档仍按 v1 或 v2 处理。若用旧工具导出过明确为 false 的档案，请从原始快照重新导出到新目录，旧的 v1/v2 文件无法区分缺省和未发。
 
 给方块导入脚本附加 `--player-profiles normalized-pm/Players`，可从同一时间点的方块快照或 ZIP 导入方块，并使用 PM-Sync 导出的背包。该参数指定唯一的玩家档案来源。研究通过 `import-research.py <Paper 配方目录 JSON> normalized-pm/Players <Horizon 研究导入目录>` 转换，保留原命名空间解锁并按原目录映射历史数字 ID。备份、PM-Sync 快照和导出的 Players 文件都应保留以供核对。
+
+导入 `universal-inventories/*.sfi` 时，使用文件中的 `preset` 标识共享库存。例如将 `TEST_SHARED.sfi` 改名为 `copy.sfi` 后，若文内仍写着 `preset: TEST_SHARED`，恢复时使用 `TEST_SHARED`。导入器会提示核对改名记录，并把原文件名写入 `paper_filename`。同一预设有多份文件时停止导入。缺少有效预设的文件仅归档供检查。
 
 二级及以上 OP 可执行 `/sf storage restore-universal TEST_SHARED` 恢复精确名称的共享库存，再执行 `/sf storage open-universal TEST_SHARED` 打开。相同预设的多个菜单会直接访问同一份存档，支持跨维度和重启，重复恢复不会补回已经取走的物品。扩展模组的物理方块权限、无线终端和装饰交互需由对应扩展定义。
 

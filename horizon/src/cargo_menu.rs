@@ -3,9 +3,9 @@
 use std::sync::Mutex;
 
 use mod_api::{
-    BlockEntityRef, Compound, Holder, ITEMS, ItemResource, ItemStack, LevelRef, MenuClickedEvent,
-    MenuClosedEvent, MenuReplace, MenuSlotPlace, PlayerRef, ResourceHandler, ServerHost, Tag, Text,
-    Transaction,
+    BlockEntityRef, Compound, Holder, HostTransaction, ITEMS, ItemResource, ItemStack, LevelRef,
+    MenuClickedEvent, MenuClosedEvent, MenuReplace, MenuSlotBackRefusal, MenuSlotPlace, PlayerRef,
+    ResourceHandler, ServerHost, Tag, Text, Transaction,
 };
 
 use crate::hologram_projector::{colored_label, colored_lore};
@@ -47,7 +47,9 @@ pub(crate) fn use_node(
         Component::TrashCan | Component::CargoInput | Component::CargoOutput { .. }
             if bypass_inventory => return false,
         Component::TrashCan => {
-            trash::open(host, player, level, pos);
+            if !guide.refuses_device_interaction(host, player, pos, &data.id) {
+                trash::open(host, player, level, pos);
+            }
             return true;
         }
         Component::EnergyConnector | Component::CargoConnector => {
@@ -83,7 +85,8 @@ pub(crate) fn use_node(
             {
                 network_visuals::toggled(host, player, disabled);
             }
-            return true;
+            // CargoManager toggles its visualizer without cancelling the held item's use.
+            return false;
         }
         Component::CargoInput | Component::CargoOutput { .. } => {}
         // Other registered network devices, in particular Android interfaces,
@@ -99,18 +102,12 @@ pub(crate) fn use_node(
     let Some(node) = nodes.get(&pos).filter(|node| node.id == data.id) else {
         return false;
     };
-    if data.cargo.is_none() {
-        data.cargo = Some(CargoSettings::legacy(node.channel, node.passes_unfiltered));
-        if NETWORK_STATE
-            .set(host, Holder::BlockEntity(pos), data.clone())
-            .is_err()
-        {
-            return true;
-        }
-    }
-    let Some(cargo) = &data.cargo else {
+    if guide.refuses_device_interaction(host, player, pos, &data.id) {
         return true;
-    };
+    }
+    // Opening a window can be vetoed. Keep a legacy node's defaults local until then.
+    let legacy = CargoSettings::legacy(node.channel, node.passes_unfiltered);
+    let cargo = data.cargo.as_ref().unwrap_or(&legacy);
     let preview = view(host, node, cargo);
     let name = match network_item(&data.id) {
         Some(crate::items::Kind::Slimefun(item)) => item.name,
@@ -125,6 +122,17 @@ pub(crate) fn use_node(
         preview,
         MenuReplace::InPlace,
     ) {
+        // The open hooks and previous window's close can change the block or its filters.
+        let Some(mut current) = block_data(host, level, pos).filter(|current| {
+            host.player(uuid) == Some(player)
+                && player.entity().level(host) == Some(level)
+                && host.block_entity(level, pos) == Some(block)
+                && current.id == data.id
+                && current.cargo == data.cargo
+        }) else {
+            host.close_menu(uuid);
+            return true;
+        };
         let mut backing =
             vec![MenuSlotPlace::Decoration; if node.filters_items() { 54 } else { 27 }];
         if node.filters_items() {
@@ -140,8 +148,26 @@ pub(crate) fn use_node(
                 };
             }
         }
-        if player.back_mod_menu_slots(host, window, backing).is_err() {
-            host.close_menu(uuid);
+        // Binding checks the window and its generation even on the player's own turn,
+        // when host.menu cannot read it. Filter slots resolve only with saved settings.
+        let bind = |host: &mut dyn ServerHost| {
+            player.back_mod_menu_slots(host, window, backing).map_err(Some)
+        };
+        let result = if current.cargo.is_none() {
+            current.cargo = Some(legacy);
+            host.transaction(|host, _| {
+                NETWORK_STATE
+                    .set(host, Holder::BlockEntity(pos), current)
+                    .map_err(|_| None)?;
+                bind(host)
+            })
+        } else {
+            bind(host)
+        };
+        if let Err(refusal) = result {
+            if refusal != Some(MenuSlotBackRefusal::NoPlayerOrWindow) {
+                host.close_menu(uuid);
+            }
             return true;
         }
         networks.lock().unwrap().menus.insert(

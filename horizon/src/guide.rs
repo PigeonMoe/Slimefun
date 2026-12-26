@@ -537,6 +537,44 @@ impl Guide {
         self.refuses_item_permission(host, player, id) || self.refuses_item_research(host, player, id)
     }
 
+    // Paper's ProtectionManager.INTERACT_BLOCK is a second check on a
+    // placed device. The original click, canUse and host container checks
+    // are independent. Never lift a denial from one of those checks.
+    pub(crate) fn refuses_device_interaction(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        pos: [i32; 3],
+        id: &str,
+    ) -> bool {
+        use crate::command_permissions::{CARGO_BYPASS, GPS_BYPASS, INVENTORY_BYPASS, allowed};
+        if host.player(player.uuid()) != Some(player) {
+            return true;
+        }
+        let permission = match id {
+            "CARGO_NODE_INPUT" | "CARGO_NODE_OUTPUT" | "CARGO_NODE_OUTPUT_ADVANCED" => CARGO_BYPASS,
+            "GPS_CONTROL_PANEL" | "GPS_GEO_SCANNER" => GPS_BYPASS,
+            _ => INVENTORY_BYPASS,
+        };
+        if allowed(host, player, permission) {
+            return false;
+        }
+        let request = serde_json::json!({
+            "player": crate::pm_profile::uuid_string(player.uuid()),
+            "dimension": host.dimension(),
+            "position": pos,
+            "slimefun_block": id,
+        });
+        if !host.mod_action_cancelled("slimefun:interact_block", &request.to_string()) {
+            return false;
+        }
+        // Direct BlockUseHandlers for these two silently consume the click.
+        if !matches!(id, "COMPOSTER" | "CRUCIBLE") {
+            self.tell_use_message(host, player, "inventory.no-access");
+        }
+        true
+    }
+
     pub(crate) fn refuses_activation(
         &self,
         host: &mut dyn ServerHost,

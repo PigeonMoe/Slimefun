@@ -975,6 +975,9 @@ pub(crate) fn open(
         let _ = player.tell(host, Text::literal(message));
         return true;
     }
+    if guide.refuses_device_interaction(host, player, pos, furnace.id) {
+        return true;
+    }
     if matches!(furnace.family, RecipeFamily::OilPump) {
         if !Resource::Oil.enabled() {
             let _ = player.tell(
@@ -2933,7 +2936,7 @@ pub(crate) fn generate(
             let returns_bucket = matches!(data.get(&RETURNS_BUCKET.into()), Some(Tag::Byte(1)));
             if returns_bucket {
                 let bucket = Kind::Vanilla("minecraft:bucket").stack(host, 1).ok_or(())?;
-                let resource = ItemResource::of(&bucket);
+                let limit = max_stack(host, &ItemResource::of(&bucket));
                 // A known full inventory finishes the operation on Paper. An
                 // unreadable stack is reserved until its item can be loaded.
                 let mut retry = false;
@@ -2942,15 +2945,25 @@ pub(crate) fn generate(
                         retry = true;
                         continue;
                     };
-                    if output_space(max_stack(host, &resource), &resource, stack.as_ref()) != 0 {
-                        let count = stack.map_or(1, |stack| stack.count() + 1);
-                        let next = resource.to_stack(count).ok_or(())?;
-                        write_stack(host, &mut data, index, Some(next))
-                            .then_some(())
-                            .ok_or(())?;
-                        retry = false;
-                        break;
-                    }
+                    // DirtyChestMenu.pushItem grows the resident stack. A
+                    // restored bucket can explicitly carry vanilla defaults.
+                    let next = match stack {
+                        None if limit > 0 => bucket,
+                        Some(mut existing)
+                            if existing.item() == bucket.item()
+                                && existing.count() < limit
+                                && crate::auto_crafter::plain_ingredient(host, &existing) =>
+                        {
+                            existing.grow(1).map_err(|_| ())?;
+                            existing
+                        }
+                        _ => continue,
+                    };
+                    write_stack(host, &mut data, index, Some(next))
+                        .then_some(())
+                        .ok_or(())?;
+                    retry = false;
+                    break;
                 }
                 if retry {
                     return Ok((0, None));
@@ -2990,12 +3003,13 @@ pub(crate) fn generate(
             else {
                 return Ok((0, None));
             };
-            let mut ingredient = stack.clone();
-            if ingredient.set_count(1).is_ok()
-                && let Some(ingredients) = encode_pending(host, &[ingredient])
-            {
-                data.insert(OPERATION_INGREDIENTS.into(), ingredients);
-            }
+            let Some(ingredients) = generator
+                .registered_input(host, &fuel, &stack)
+                .and_then(|ingredient| encode_pending(host, &[ingredient]))
+            else {
+                return Ok((0, None));
+            };
+            data.insert(OPERATION_INGREDIENTS.into(), ingredients);
             write_stack(host, &mut data, index, stack.shrink(1))
                 .then_some(())
                 .ok_or(())?;
@@ -4162,6 +4176,131 @@ mod tests {
             }
             assert_eq!(remaining(&data), Some(60));
             assert_eq!(data.get(&RETURNS_BUCKET.into()), Some(&Tag::Byte(1)));
+        }
+    }
+
+    #[test]
+    fn generator_completion_reports_registered_fuel_and_leaves_the_original_remainder() {
+        let mut host = recipe_host(["minecraft:player_head", "minecraft:bucket"]);
+        let id = "COMBUSTION_REACTOR";
+        let level = host.level.level();
+        let tagged = TagFuels::default();
+        let machine = ElectricMachine::for_item(id).unwrap();
+        for (index, fuel) in [
+            crate::heated_pressure::BUCKET_OF_OIL,
+            fuel_generators::BUCKET_OF_FUEL,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pos = [3 + index as i32, 64, 2];
+            host.level.block_entity(pos);
+            network_runtime::Networks::default().bind_fixture_node(
+                &mut host,
+                level,
+                pos,
+                id,
+                &toml::Table::new(),
+                true,
+            );
+            let storage = machine.storage(level, pos);
+            let mut original = fuel.stack(&host, 3).unwrap();
+            original
+                .apply_components(&Compound::from([(
+                    "minecraft:custom_name".into(),
+                    Tag::String("Player's reserve".into()),
+                )]))
+                .unwrap();
+            let mut data = Compound::new();
+            assert!(write_stack(&host, &mut data, index, Some(original.clone())));
+            assert!(save(&mut host, storage, data));
+            let poll = |host: &mut FakeHost| {
+                host.transaction(|host, _| generate(host, level, pos, id, 0, &tagged))
+                    .unwrap()
+            };
+            assert!(poll(&mut host).1.is_none());
+            let mut data = data_at(&mut host, storage).unwrap();
+            assert_eq!(stack_in(&host, &data, index), original.shrink(1));
+            assert_eq!(remaining(&data), Some([60, 180][index]));
+            data.insert(REMAINING.into(), Tag::Int(0));
+            let removed = removed_completion(&host, machine, &data).unwrap();
+            assert!(save(&mut host, storage, data));
+            let finished = poll(&mut host).1.unwrap();
+            for operation in [removed, finished] {
+                assert_eq!(operation.ingredients, [fuel.stack(&host, 1).unwrap()]);
+                assert!(operation.returns_bucket);
+            }
+        }
+    }
+
+    #[test]
+    fn returned_bucket_merges_into_restored_plain_buckets_without_losing_the_stack() {
+        let mut host = recipe_host(["minecraft:bucket", "minecraft:stone"]);
+        let id = "LAVA_GENERATOR";
+        let level = host.level.level();
+        let pos = [3, 64, 2];
+        let tagged = TagFuels::default();
+        let storage = ElectricMachine::for_item(id).unwrap().storage(level, pos);
+        let limit = "minecraft:max_stack_size";
+        let bucket = Kind::Vanilla("minecraft:bucket");
+        host.registries
+            .item_component(bucket.material(), limit, Tag::Int(16));
+        host.level.block_entity(pos);
+        network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            id,
+            &toml::Table::new(),
+            true,
+        );
+        for (count, key, value, merge) in [
+            (15, limit, Tag::Int(16), true),
+            (16, limit, Tag::Int(16), false),
+            (10, limit, Tag::Int(12), false),
+            (
+                10,
+                "minecraft:custom_name",
+                Tag::String("Personal".into()),
+                false,
+            ),
+            (
+                10,
+                "minecraft:custom_data",
+                crate::items::paper_item_data("ADDON_BUCKET"),
+                false,
+            ),
+        ] {
+            let mut existing = bucket.stack(&host, count).unwrap();
+            existing
+                .set_components(Compound::from([(key.into(), value)]))
+                .unwrap();
+            let mut data = Compound::from([
+                (REMAINING.into(), Tag::Int(0)),
+                (TOTAL.into(), Tag::Int(80)),
+                (RETURNS_BUCKET.into(), Tag::Byte(1)),
+            ]);
+            let blocked = Kind::Vanilla("minecraft:stone").stack(&host, 64);
+            assert!(write_stack(
+                &host,
+                &mut data,
+                OUTPUT[0],
+                Some(existing.clone())
+            ));
+            assert!(write_stack(&host, &mut data, OUTPUT[1], blocked.clone()));
+            assert!(save(&mut host, storage, data));
+            let (energy, complete) = host
+                .transaction(|host, _| generate(host, level, pos, id, 0, &tagged))
+                .unwrap();
+            assert_eq!(energy, 0);
+            assert!(complete.unwrap().returns_bucket);
+            let data = data_at(&mut host, storage).unwrap();
+            if merge {
+                existing.grow(1).unwrap();
+            }
+            assert_eq!(stack_in(&host, &data, OUTPUT[0]), Some(existing));
+            assert_eq!(stack_in(&host, &data, OUTPUT[1]), blocked);
+            assert_eq!(remaining(&data), None);
         }
     }
 

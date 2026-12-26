@@ -25,6 +25,14 @@ const PLAYER: u128 = 0x5428;
 const POS: Position = [23, 70, 8];
 const WINDOW: i32 = 12;
 
+enum Opening {
+    Allow,
+    Deny,
+    EditCargo,
+    FailBinding,
+    ReplaceWindow,
+}
+
 // Cargo node attachments and player inventory share the same transaction.
 // Only the menu, registry and network-facing player methods are simulated.
 struct CargoHost {
@@ -35,6 +43,11 @@ struct CargoHost {
     refreshes: usize,
     generation: u64,
     closed: bool,
+    opening: Opening,
+    bypass: Result<bool, mod_api::PermissionError>,
+    deny_interact: bool,
+    checks: usize,
+    messages: Vec<String>,
     ignore_write: bool,
     replace_on_write: bool,
 }
@@ -65,6 +78,15 @@ impl ModStateHost for CargoHost {
     }
 }
 impl ModStateServerHost for CargoHost {
+    fn mod_action_cancelled(&mut self, topic: &str, payload: &str) -> bool {
+        assert_eq!(topic, "slimefun:interact_block");
+        let data: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(data["position"], serde_json::json!(POS));
+        assert_eq!(data["dimension"], "minecraft:overworld");
+        self.checks += 1;
+        self.deny_interact
+    }
+
     fn transaction_open(&mut self) -> TransactionSeal {
         self.game.transaction_open()
     }
@@ -125,6 +147,20 @@ impl PlayersHost for CargoHost {
     }
 }
 impl PlayersServerHost for CargoHost {
+    fn permission_query_read(
+        &self,
+        node: &mod_api::PermissionNode,
+        uuid: u128,
+        _: &[mod_api::PermissionContext],
+    ) -> Result<mod_api::PermissionRead, mod_api::PermissionError> {
+        assert_eq!(uuid, PLAYER);
+        assert_eq!(node.name, "slimefun.cargo.bypass");
+        Ok(mod_api::PermissionRead {
+            value: mod_api::PermissionValue::Boolean(self.bypass.clone()?),
+            builtin: false,
+        })
+    }
+
     fn player_frozen_handover(&self, uuid: u128) -> Option<u128> {
         self.game.player_frozen_handover(uuid)
     }
@@ -160,10 +196,22 @@ impl PlayersBackendMut for CargoHost {
         slots: Vec<MenuSlotPlace>,
     ) -> Result<(), mod_api::MenuSlotBackRefusal> {
         assert_eq!(window, WINDOW);
+        // The real filter capability only resolves once the attachment has settings.
+        let level = self.game.level.level();
+        assert!(block_data(self, level, POS).unwrap().cargo.is_some());
+        match self.opening {
+            Opening::FailBinding => return Err(MenuSlotBackRefusal::PlaceUnresolved { index: 19 }),
+            Opening::ReplaceWindow => {
+                self.generation += 1;
+                return Err(MenuSlotBackRefusal::NoPlayerOrWindow);
+            }
+            _ => {}
+        }
         self.backing = slots;
         Ok(())
     }
-    fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, mod_api::TextFormError> {
+    fn player_tell(&mut self, _: PlayerRef, text: Text) -> Result<bool, mod_api::TextFormError> {
+        self.messages.push(text.plain());
         Ok(true)
     }
     fn player_set_inventory_slot(
@@ -205,6 +253,18 @@ impl MenusServerHost for CargoHost {
         );
         assert_eq!(player.uuid(), PLAYER);
         assert_eq!(items.len(), usize::from(rows) * 9);
+        match self.opening {
+            Opening::Deny => return Ok(None),
+            Opening::EditCargo => {
+                let level = self.game.level.level();
+                let mut data = block_data(self, level, POS).unwrap();
+                data.cargo = Some(CargoSettings::legacy(9, false));
+                NETWORK_STATE
+                    .set(&mut self.game.attachments, Holder::BlockEntity(POS), data)
+                    .unwrap();
+            }
+            _ => {}
+        }
         self.closed = false;
         self.shown = items;
         Ok(Some(WINDOW))
@@ -263,6 +323,13 @@ fn open(id: &str, unavailable: bool) -> (CargoHost, Mutex<Networks>) {
 }
 
 fn open_at_channel(id: &str, unavailable: bool, channel: u8) -> (CargoHost, Mutex<Networks>) {
+    let (mut host, networks) = fixture(id, unavailable, channel);
+    assert!(activate(&mut host, &networks, false));
+    assert!(!host.closed);
+    (host, networks)
+}
+
+fn fixture(id: &str, unavailable: bool, channel: u8) -> (CargoHost, Mutex<Networks>) {
     let mut game = FakeHost::new();
     game.registries
         .resolve_items(
@@ -320,7 +387,7 @@ smart-fill = "true"
             ("slimefun:advanced_output_node", Tag::Byte(1)),
         ]),
     );
-    let mut host = CargoHost {
+    let host = CargoHost {
         cursor_reads: Default::default(),
         game,
         backing: Vec::new(),
@@ -328,23 +395,30 @@ smart-fill = "true"
         refreshes: 0,
         generation: 1,
         closed: true,
+        opening: Opening::Allow,
+        bypass: Ok(false),
+        deny_interact: false,
+        checks: 0,
+        messages: Vec::new(),
         ignore_write: false,
         replace_on_write: false,
     };
-    let networks = Mutex::new(networks);
+    (host, Mutex::new(networks))
+}
+
+fn activate(host: &mut CargoHost, networks: &Mutex<Networks>, sneaking_with_item: bool) -> bool {
+    let level = host.game.level.level();
     let player = host.player(PLAYER).unwrap();
-    assert!(use_node(
-        &networks,
-        &mut host,
+    use_node(
+        networks,
+        host,
         player,
         level,
         POS,
         "minecraft:overworld",
         &Guide::default(),
-        false
-    ));
-    assert!(!host.closed);
-    (host, networks)
+        sneaking_with_item,
+    )
 }
 
 fn click(host: &mut CargoHost, networks: &Mutex<Networks>, window: i32, slot: usize, button: u8) {
@@ -376,6 +450,128 @@ fn press(
 fn saved(host: &mut CargoHost) -> CargoSettings {
     let level = host.game.level.level();
     block_data(host, level, POS).unwrap().cargo.unwrap()
+}
+
+#[test]
+fn manager_toggles_the_visualizer_without_consuming_normal_or_sneaking_item_use() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (mut host, networks) = fixture("CARGO_MANAGER", false, 0);
+    let level = host.game.level.level();
+    for disabled in [true, false] {
+        assert!(!activate(&mut host, &networks, !disabled));
+        let data = block_data(&mut host, level, POS).unwrap();
+        assert_eq!(data.cargo_visualizer_disabled, disabled);
+        assert!(data.cargo.is_none());
+        assert!(host.closed);
+    }
+    assert_eq!(
+        host.messages,
+        ["Cargo Net Visualizer: ✘", "Cargo Net Visualizer: ✔"]
+    );
+}
+
+fn legacy_fixture(id: &str) -> (CargoHost, Mutex<Networks>) {
+    let (mut host, mut networks) = fixture(id, false, 5);
+    // The old network stored both values in its registration, outside the attachment.
+    let nodes = networks
+        .get_mut()
+        .unwrap()
+        .levels
+        .get_mut("minecraft:overworld")
+        .unwrap();
+    let node = std::sync::Arc::make_mut(nodes).get_mut(&POS).unwrap();
+    node.channel = 5;
+    node.passes_unfiltered = false;
+    let level = host.game.level.level();
+    let mut data = block_data(&mut host, level, POS).unwrap();
+    data.cargo = None;
+    NETWORK_STATE
+        .set(&mut host.game.attachments, Holder::BlockEntity(POS), data)
+        .unwrap();
+    (host, networks)
+}
+
+#[test]
+fn cargo_permission_only_skips_secondary_protection_and_never_forces_a_container_open() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for id in [
+        "CARGO_NODE_INPUT",
+        "CARGO_NODE_OUTPUT",
+        "CARGO_NODE_OUTPUT_ADVANCED",
+    ] {
+        let (mut host, networks) = legacy_fixture(id);
+        let level = host.game.level.level();
+        host.deny_interact = true;
+        assert!(!activate(&mut host, &networks, true));
+        assert_eq!(host.checks, 0);
+        for grant in [Ok(false), Err(mod_api::PermissionError::HandlerFailed)] {
+            host.bypass = grant;
+            assert!(activate(&mut host, &networks, false));
+            assert!(host.closed && host.shown.is_empty());
+            assert!(block_data(&mut host, level, POS).unwrap().cargo.is_none());
+        }
+        assert_eq!(host.checks, 2);
+        assert_eq!(host.messages.len(), 2);
+        host.bypass = Ok(true);
+        host.opening = Opening::Deny;
+        assert!(activate(&mut host, &networks, false));
+        assert!(host.closed && networks.lock().unwrap().menus.is_empty());
+        assert!(block_data(&mut host, level, POS).unwrap().cargo.is_none());
+        host.opening = Opening::Allow;
+        assert!(activate(&mut host, &networks, false));
+        assert!(!host.closed && networks.lock().unwrap().menus.contains_key(&PLAYER));
+        assert_eq!(host.checks, 2);
+        assert_eq!(saved(&mut host).channel, 5);
+    }
+}
+
+#[test]
+fn legacy_settings_are_saved_only_after_the_container_and_slots_are_accepted() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for id in [
+        "CARGO_NODE_INPUT",
+        "CARGO_NODE_OUTPUT",
+        "CARGO_NODE_OUTPUT_ADVANCED",
+    ] {
+        let (mut host, networks) = legacy_fixture(id);
+        let level = host.game.level.level();
+        for opening in [Opening::Deny, Opening::FailBinding, Opening::ReplaceWindow] {
+            host.opening = opening;
+            assert!(activate(&mut host, &networks, false));
+            assert!(block_data(&mut host, level, POS).unwrap().cargo.is_none());
+            assert!(networks.lock().unwrap().menus.is_empty());
+            assert!(host.backing.is_empty());
+            assert_eq!(host.closed, !matches!(host.opening, Opening::ReplaceWindow));
+        }
+        host.opening = Opening::Allow;
+        assert!(activate(&mut host, &networks, false));
+        assert!(!host.closed);
+        assert!(networks.lock().unwrap().menus.contains_key(&PLAYER));
+        assert_eq!(saved(&mut host), CargoSettings::legacy(5, false));
+        let next = if id == "CARGO_NODE_OUTPUT" { 14 } else { 43 };
+        click(&mut host, &networks, WINDOW, next, 0);
+        assert_eq!(saved(&mut host).channel, 6);
+    }
+}
+
+#[test]
+fn opening_hooks_cannot_be_overwritten_by_a_stale_cargo_preview() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for (mut host, networks) in [
+        legacy_fixture("CARGO_NODE_INPUT"),
+        fixture("CARGO_NODE_INPUT", false, 5),
+    ] {
+        host.opening = Opening::EditCargo;
+        assert!(activate(&mut host, &networks, false));
+        assert_eq!(saved(&mut host), CargoSettings::legacy(9, false));
+        assert!(host.closed);
+        assert!(host.backing.is_empty());
+        assert!(networks.lock().unwrap().menus.is_empty());
+    }
 }
 
 #[test]

@@ -1712,7 +1712,9 @@ pub(crate) fn open_scanner(
         };
         Some(entity)
     };
-    if geology::can_scan(host, player) {
+    if geology::can_scan(host, player)
+        && (portable || !guide.refuses_device_interaction(host, player, pos, "GPS_GEO_SCANNER"))
+    {
         let complexity = networks.lock().unwrap().gps_complexity(player.uuid());
         geology::open_scanner(guide, host, player, level, pos, entity, complexity, rolls);
     }
