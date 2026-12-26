@@ -67,12 +67,19 @@ impl Pass {
         }
     }
 
-    pub(super) fn end(&mut self, data: &mut Compound) {
+    pub(super) fn end(&mut self, data: &mut Compound, operation: Operation) {
         if let Self::AfterMelt(restart) = self {
             *restart = None;
         } else {
             data.remove(&OPERATION.into());
-            *self = Self::First;
+            // Paper ends the fuel before its queued water check runs. A
+            // subsequent regulator may already be lighting another fuel.
+            if operation.pending_water {
+                data.insert(FINAL_WATER.into(), Tag::Int(operation.progress as i32));
+            } else if operation.missing_water {
+                data.insert(FINAL_WATER.into(), Tag::Byte(1));
+            }
+            *self = Self::Peer { water: None };
         }
     }
 
@@ -123,6 +130,9 @@ impl ReactorRound {
             };
             result
         };
+        if outcome.hold_charge {
+            return Ok(None);
+        }
         Ok(Some(Step {
             pos,
             spec,
@@ -144,7 +154,7 @@ impl ReactorRound {
             spec,
             generation,
             pass,
-            outcome,
+            mut outcome,
         } = step;
         let entry = self.entries.entry(pos).or_insert(Entry {
             spec,
@@ -164,6 +174,11 @@ impl ReactorRound {
             }
             entry.next = pass;
         } else if outcome.melt {
+            // The completed output is committed now, independently of the
+            // later block replacement. A new core may take this position.
+            if let Some(finished) = outcome.finished.take() {
+                finished.publish(host, level, pos, spec.item.id());
+            }
             self.melt_order.push(pos);
             entry.melt = Some(outcome);
             entry.next = Pass::AfterMelt(None);

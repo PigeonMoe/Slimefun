@@ -319,6 +319,9 @@ const FUEL_SLOTS: [usize; 3] = [0, 1, 2];
 const COOLANT_SLOTS: [usize; 3] = [3, 4, 5];
 const OUTPUT: usize = 6;
 pub(super) const OPERATION: &str = "reactor_operation";
+// A water check belongs to the installation, even after the producing fuel
+// has ended. This is generation-scoped runtime state, never saved inventory.
+pub(super) const FINAL_WATER: &str = "reactor_final_water";
 pub(super) const PORT_RESTOCK_ROUND: &str = "reactor_port_restock_round";
 const COOLANT_PHASE: &str = "coolant_progress";
 const FUEL_INDEX: &str = "fuel_index";
@@ -379,6 +382,11 @@ impl Operation {
 
     fn store(self, data: &mut Compound) {
         data.remove(&PORT_RESTOCK_ROUND.into());
+        if self.pending_water || self.missing_water {
+            // A new saved sample inherits earlier requests. A known dry
+            // result already determines the fate of this installation.
+            data.remove(&FINAL_WATER.into());
+        }
         let mut value = Compound::from([
             (FUEL_INDEX.into(), Tag::Int(self.fuel_index as i32)),
             (COOLANT_PHASE.into(), Tag::Int(self.progress as i32)),
@@ -394,6 +402,28 @@ impl Operation {
     fn finish_water(&mut self, water: bool) {
         self.pending_water = false;
         self.missing_water = !water;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinalWater {
+    Clear,
+    Pending(u32),
+    Dry,
+}
+
+impl FinalWater {
+    fn read(data: &Compound) -> Self {
+        match data.get(&FINAL_WATER.into()) {
+            Some(Tag::Int(progress)) => Self::Pending(*progress as u32),
+            Some(Tag::Byte(1)) => Self::Dry,
+            _ => Self::Clear,
+        }
+    }
+
+    fn due(self, pass: Pass, operation: Option<Operation>) -> bool {
+        (self == Self::Dry && matches!(pass, Pass::First))
+            || operation.is_some_and(|op| op.missing_water && !pass.sampled(op))
     }
 }
 
@@ -681,10 +711,17 @@ fn paper_button(stack: &ItemStack, button: Button) -> bool {
         .get(&"minecraft:custom_name".into())
         .is_some_and(|name| same_text(name, button.title))
         && lore.len() == button.lore.len()
-        && lore
-            .iter()
-            .zip(button.lore)
-            .all(|(line, expected)| same_text(line, expected))
+        && lore.iter().zip(button.lore).all(|(line, expected)| {
+            // NbtOps wraps blank strings alongside styled components.
+            // A wrapper with extra data must never be discarded as a button.
+            if let Tag::Compound(fields) = line
+                && fields.len() > 1
+                && fields.contains_key(&"".into())
+            {
+                return false;
+            }
+            same_text(crate::network_runtime::unwrap_list_item(line), expected)
+        })
 }
 
 pub(super) fn decorate_controls(
@@ -708,6 +745,8 @@ pub(super) fn decorate_controls(
 
 #[derive(Default)]
 pub(crate) struct Poll {
+    // An unreadable output must not let a known dry core supply this network.
+    hold_charge: bool,
     pub(crate) energy: u32,
     pub(crate) wither: bool,
     pub(crate) melt: bool,
@@ -764,39 +803,44 @@ fn apply_effects(
             );
             let mut pending = DEFERRED.lock().unwrap();
             let queue = pending.entry(dimension).or_default();
-            if let Some(previous) = queue.get_mut(&pos)
-                && previous.world == effect.world
-            {
-                // Retain the original request and receipt across network rounds.
-                if matches!(previous.action, DeferredAction::Melt)
-                    && previous.generation == effect.generation
-                    && previous.reactor.item.id() == effect.reactor.item.id()
-                {
-                    return;
-                }
-                if previous.generation == effect.generation
-                    && previous.scheduled_at == effect.scheduled_at
-                    && previous.reactor.item == effect.reactor.item
-                {
-                    if effect.merge_into(previous) {
-                        return;
-                    }
-                    effect.extra_withers += previous.extra_withers + u32::from(previous.wither);
-                    if let DeferredAction::Water { selected, .. } = previous.action
-                        && matches!(effect.action, DeferredAction::Water { .. })
-                    {
-                        effect.earlier_water = std::mem::take(&mut previous.earlier_water);
-                        effect.earlier_water.push(selected);
-                    }
-                }
-                if previous.saved_melt.is_some() {
-                    let _ = level.cancel_owned_saved_full_block(host, pos);
-                }
-            }
-            prepare_saved_melt(host, level, pos, &mut effect);
-            queue.insert(pos, effect);
+            queue_effect(host, level, pos, queue, effect);
         }
     }
+}
+
+fn queue_effect(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: Position,
+    queue: &mut BTreeMap<Position, Deferred>,
+    mut effect: Deferred,
+) {
+    if let Some(previous) = queue.get_mut(&pos)
+        && previous.world == effect.world
+    {
+        // Retain the original request and receipt across network rounds.
+        if matches!(previous.action, DeferredAction::Melt)
+            && previous.generation == effect.generation
+            && previous.reactor.item.id() == effect.reactor.item.id()
+        {
+            return;
+        }
+        let same = previous.generation == effect.generation
+            && previous.reactor.item == effect.reactor.item;
+        // A completed star fuel can pulse while an older sample is
+        // still busy. Do not replace the request or reroll its position.
+        if same && effect.merge_into(previous) {
+            return;
+        }
+        if same {
+            effect.inherit(previous);
+        }
+        if previous.saved_melt.is_some() {
+            let _ = level.cancel_owned_saved_full_block(host, pos);
+        }
+    }
+    prepare_saved_melt(host, level, pos, &mut effect);
+    queue.insert(pos, effect);
 }
 
 fn owns_pending_melt(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> bool {
@@ -949,15 +993,15 @@ fn required_slots(
     let Some(operation) = operation else {
         return (&[0, 1, 2, 3, 4, 5], &FUEL_SLOTS);
     };
-    if operation.missing_water || operation.pending_water {
-        return (&[], &[]);
-    }
     let fuel = spec.fuels[operation.fuel_index];
     if operation.progress == fuel.ticks {
         if linked || fuel.byproduct.is_some() {
             return (&[OUTPUT], &[OUTPUT]);
         }
-    } else if advancing && (operation.progress + 1).is_multiple_of(COOLANT_DURATION) {
+    } else if !operation.pending_water
+        && advancing
+        && (operation.progress + 1).is_multiple_of(COOLANT_DURATION)
+    {
         return (&COOLANT_SLOTS, &COOLANT_SLOTS);
     }
     (&[], &[])
@@ -994,6 +1038,25 @@ pub(crate) struct Deferred {
 }
 
 impl Deferred {
+    // Another regulator can start the next fuel even when the previous
+    // fuel's final sample is still waiting on a saved column. The requests
+    // belong to the same installation, including across network ticks.
+    fn inherit(&mut self, previous: &mut Self) {
+        self.extra_withers += previous.extra_withers + u32::from(previous.wither);
+        if let DeferredAction::Water { selected, .. } = previous.action
+            && matches!(self.action, DeferredAction::Water { .. })
+        {
+            match previous.water_result {
+                Some(false) => self.water_result = Some(false),
+                Some(true) => {}
+                None => {
+                    self.earlier_water = std::mem::take(&mut previous.earlier_water);
+                    self.earlier_water.push(selected);
+                }
+            }
+        }
+    }
+
     fn merge_into(&self, previous: &mut Self) -> bool {
         if matches!(self.action, DeferredAction::WitherOnly) {
             previous.extra_withers += u32::from(self.wither);
@@ -1303,12 +1366,14 @@ fn retry_deferred(
     let Some(mut data) = data_at(host, storage) else {
         return true;
     };
-    let Ok(Some(mut op)) = Operation::load(&data, spec) else {
+    let Ok(operation) = Operation::load(&data, spec) else {
         return false;
     };
+    let residual = FinalWater::read(&data);
     match &mut effect.action {
         DeferredAction::Water { progress, selected } => {
-            if !op.pending_water || op.progress != *progress {
+            let ended = residual == FinalWater::Pending(*progress);
+            if !ended && !operation.is_some_and(|op| op.pending_water && op.progress == *progress) {
                 return false;
             }
             // A known dry neighbour decides the outcome even if another
@@ -1330,12 +1395,19 @@ fn retry_deferred(
             ) else {
                 return true;
             };
-            op.finish_water(water);
-            op.store(&mut data);
+            if ended {
+                data.remove(&FINAL_WATER.into());
+                if !water {
+                    data.insert(FINAL_WATER.into(), Tag::Byte(1));
+                }
+            } else if let Some(mut op) = operation {
+                op.finish_water(water);
+                op.store(&mut data);
+            }
             !save(host, storage, data)
         }
         DeferredAction::Melt => {
-            if !op.missing_water {
+            if residual != FinalWater::Dry && !operation.is_some_and(|op| op.missing_water) {
                 return false;
             }
             if !needs_saved_melt(pos, |at| level.is_loaded(host, at)) {
@@ -1503,7 +1575,11 @@ fn poll_cold(
         })
         .unwrap_or_else(|_| {
             *pass = original;
-            Some(Poll::default())
+            // A busy port is retryable. A confirmed dry reactor must not
+            // contribute its buffer while the last transfer is retrying.
+            let data = data_at(host, storage(level, pos, spec))?;
+            let op = pass.operation(&data, spec).ok()?;
+            (!FinalWater::read(&data).due(*pass, op)).then(Poll::default)
         }))
 }
 
@@ -1551,6 +1627,11 @@ fn poll_saved(
     let mut data = data_at(host, storage).ok_or(())?;
     let mut result = Poll::default();
     let mut operation = pass.operation(&data, spec)?;
+    let residual = FinalWater::read(&data);
+    if matches!(residual, FinalWater::Pending(_)) && matches!(pass, Pass::First) {
+        return Ok(Some(result));
+    }
+    let dry = residual.due(*pass, operation);
     // A second network can advance fuel after ignition. Only this round's
     // committed water requests may be extended, never a retry from a prior tick.
     let can_generate = spec.capacity.saturating_sub(charge) >= spec.generation;
@@ -1573,6 +1654,7 @@ fn poll_saved(
             .as_ref()
             .is_some_and(|port| !port.readable(host, port_slots))
     {
+        result.hold_charge = dry;
         return Ok(Some(result));
     }
     let Some(mut operation) = operation else {
@@ -1612,26 +1694,20 @@ fn poll_saved(
             data.insert(PORT_RESTOCK_ROUND.into(), Tag::Long(now));
             save_cold(host, storage, data, linked.as_deref())?;
         }
+        if dry {
+            // A prior fuel already finished and published its result. Paper
+            // still checks for spare fuel before calling willExplode.
+            let mut effect = Deferred::new(world, generation, spec, now);
+            effect.wither = false;
+            return Ok(Some(cold_melt(result, effect, None)));
+        }
         return Ok(Some(result));
     };
     let mut deferred = Deferred::new(world, generation, spec, now);
-    if operation.pending_water && pass.shares_sample(operation, now) && spec.withers {
-        // extraTick precedes the capacity check even on a full generator.
-        result.deferred = Some(deferred);
-        return Ok(Some(result));
-    }
-    if operation.pending_water
-        || operation
-            .last_cold_round
-            .is_some_and(|last| now < last || now == last && matches!(pass, Pass::First))
+    if operation
+        .last_cold_round
+        .is_some_and(|last| now < last || now == last && matches!(pass, Pass::First))
     {
-        return Ok(Some(result));
-    }
-    if operation.missing_water {
-        result.melt = true;
-        deferred.action = DeferredAction::Melt;
-        deferred.finished_fuel = finished_fuel(spec, operation);
-        result.deferred = Some(deferred);
         return Ok(Some(result));
     }
     let fuel = spec.fuels[operation.fuel_index];
@@ -1647,13 +1723,26 @@ fn poll_saved(
         if let Some(port) = linked.as_mut() {
             port.forward_output(host, &mut data)?;
         }
-        pass.end(&mut data);
+        pass.end(&mut data, operation);
         save_cold(host, storage, data, linked.as_deref())?;
         result.finished = Some(fuel_finished(host, spec, operation.fuel_index));
+        if dry {
+            return Ok(Some(cold_melt(result, deferred, None)));
+        }
         result.deferred = spec.withers.then_some(deferred);
         return Ok(Some(result));
     }
+    if operation.pending_water {
+        if pass.shares_sample(operation, now) && spec.withers {
+            // extraTick precedes the capacity check even on a full generator.
+            result.deferred = Some(deferred);
+        }
+        return Ok(Some(result));
+    }
     if !can_generate && !production_mode {
+        if dry {
+            return Ok(Some(cold_melt(result, deferred, None)));
+        }
         if spec.withers {
             operation.last_cold_round = Some(now);
             pass.store(&mut data, operation);
@@ -1678,19 +1767,29 @@ fn poll_saved(
             operation.missing_water = true;
             pass.store(&mut data, operation);
             save_cold(host, storage, data, linked.as_deref())?;
-            result.melt = true;
-            deferred.action = DeferredAction::Melt;
-            deferred.finished_fuel = finished_fuel(spec, operation);
-            result.deferred = Some(deferred);
-            return Ok(Some(result));
+            return Ok(Some(cold_melt(
+                result,
+                deferred,
+                finished_fuel(spec, operation),
+            )));
         };
         write_stack(host, &mut data, slot, stack.shrink(1))
             .then_some(())
             .ok_or(())?;
     }
-    operation.pending_water = true;
+    // EnergyNet calls getGeneratedOutput before willExplode. Even a dry
+    // reactor pays the coolant for an advancing step, but supplies no power.
+    operation.pending_water = !dry;
+    operation.missing_water = dry;
     pass.store(&mut data, operation);
     save_cold(host, storage, data, linked.as_deref())?;
+    if dry {
+        return Ok(Some(cold_melt(
+            result,
+            deferred,
+            finished_fuel(spec, operation),
+        )));
+    }
     // Paper can advance a Production job even when its own buffer is full.
     if can_generate {
         result.energy = spec.generation;
@@ -1701,6 +1800,14 @@ fn poll_saved(
     };
     result.deferred = Some(deferred);
     Ok(Some(result))
+}
+
+fn cold_melt(mut result: Poll, mut deferred: Deferred, finished: Option<usize>) -> Poll {
+    result.melt = true;
+    deferred.action = DeferredAction::Melt;
+    deferred.finished_fuel = finished;
+    result.deferred = Some(deferred);
+    result
 }
 
 fn save_cold(
@@ -1749,10 +1856,10 @@ fn warm_melt(
     pos: Position,
     spec: &'static Reactor,
     mut outcome: Poll,
-    operation: Operation,
+    finished: Option<usize>,
 ) -> Result<Poll, ()> {
     outcome.melt = true;
-    outcome.melt_finished_fuel = finished_fuel(spec, operation);
+    outcome.melt_finished_fuel = finished;
     if needs_saved_melt(pos, |at| level.is_loaded(host, at)) {
         let (generation, _) =
             crate::network_runtime::reactor_authority(host, level, pos, spec.item.id()).ok_or(())?;
@@ -1811,17 +1918,12 @@ fn poll_live(
     let port = crate::network_runtime::factory_identity(host, level, port)
         .is_some_and(|id| id == REACTOR_ACCESS_PORT.id())
         .then_some(port);
-    let mut operation = pass.operation(&initial, spec)?;
-    let dry_this_round = operation.is_some_and(|op| op.missing_water && pass.sampled(op));
-    if dry_this_round && let Some(op) = &mut operation {
-        if op.progress == spec.fuels[op.fuel_index].ticks {
-            return Ok(Poll {
-                wither: spec.withers,
-                ..Poll::default()
-            });
-        }
-        op.missing_water = false;
+    let operation = pass.operation(&initial, spec)?;
+    let residual = FinalWater::read(&initial);
+    if matches!(residual, FinalWater::Pending(_)) && matches!(pass, Pass::First) {
+        return Ok(Poll::default());
     }
+    let dry = residual.due(*pass, operation);
     let can_generate = spec.capacity.saturating_sub(charge) >= spec.generation;
     let (core_slots, port_slots) = required_slots(
         operation,
@@ -1836,7 +1938,10 @@ fn poll_live(
                     .is_none_or(|data| !readable(host, &data, port_slots))
             }))
     {
-        return Ok(Poll::default());
+        return Ok(Poll {
+            hold_charge: dry,
+            ..Poll::default()
+        });
     }
     let Some(mut operation) = operation else {
         // Paper finds the next fuel before restocking, so port-only fuel
@@ -1862,19 +1967,17 @@ fn poll_live(
             );
             save(host, storage, next).then_some(()).ok_or(())?;
         }
-        return Ok(Poll::default());
+        return if dry {
+            warm_melt(host, level, pos, spec, Poll::default(), None)
+        } else {
+            Ok(Poll::default())
+        };
     };
 
     let mut outcome = Poll {
         wither: spec.withers,
         ..Poll::default()
     };
-    if operation.missing_water {
-        return warm_melt(host, level, pos, spec, outcome, operation);
-    }
-    if operation.pending_water {
-        return Ok(Poll::default());
-    }
     let fuel = spec.fuels[operation.fuel_index];
     if operation.progress == fuel.ticks {
         if let Some(product) = fuel.byproduct {
@@ -1896,23 +1999,36 @@ fn poll_live(
             }
         }
         let mut next = data_at(host, storage).ok_or(())?;
-        pass.end(&mut next);
+        pass.end(&mut next, operation);
         save(host, storage, next).then_some(()).ok_or(())?;
         outcome.finished = Some(fuel_finished(host, spec, operation.fuel_index));
+        if dry {
+            return warm_melt(host, level, pos, spec, outcome, None);
+        }
         return Ok(outcome);
     }
 
+    if operation.pending_water {
+        return Ok(Poll::default());
+    }
     if !can_generate && !production_mode {
+        if dry {
+            return warm_melt(host, level, pos, spec, outcome, None);
+        }
         return Ok(outcome);
     }
-    let water = select_water(host, level, pos, rolls).ok_or(())?;
-    // Paper samples the block even when it lies across a chunk edge. For a
-    // nonresident column, only its authoritative saved block can supply a sample.
-    let Some(has_water) = sample_at(host, level, water) else {
-        return Ok(outcome);
-    };
+    if !dry {
+        let water = select_water(host, level, pos, rolls).ok_or(())?;
+        // For a nonresident column, only its authoritative saved block can
+        // supply a sample. Keep a dry result from any earlier regulator.
+        let Some(has_water) = sample_at(host, level, water) else {
+            return Ok(outcome);
+        };
+        operation.missing_water |= !has_water;
+    } else {
+        operation.missing_water = true;
+    }
     operation.progress += 1;
-    operation.missing_water = dry_this_round || !has_water;
     if operation.progress % COOLANT_DURATION == 0 {
         if let Some(port) = port {
             restock_coolant(host, tx, port_storage(level, port), storage, spec.coolant)?;
@@ -1935,12 +2051,29 @@ fn poll_live(
             let mut next = data_at(host, storage).ok_or(())?;
             pass.store(&mut next, operation);
             save(host, storage, next).then_some(()).ok_or(())?;
-            return warm_melt(host, level, pos, spec, outcome, operation);
+            return warm_melt(
+                host,
+                level,
+                pos,
+                spec,
+                outcome,
+                finished_fuel(spec, operation),
+            );
         }
     }
     let mut next = data_at(host, storage).ok_or(())?;
     pass.store(&mut next, operation);
     save(host, storage, next).then_some(()).ok_or(())?;
+    if dry {
+        return warm_melt(
+            host,
+            level,
+            pos,
+            spec,
+            outcome,
+            finished_fuel(spec, operation),
+        );
+    }
     if can_generate {
         outcome.energy = spec.generation;
     }
@@ -3323,6 +3456,108 @@ mod tests {
                 Ok(still_burning.then_some(operation))
             );
         }
+    }
+
+    #[test]
+    fn live_final_output_preserves_a_full_slot_and_finishes_before_dry_replacement() {
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        for same_round in [false, true] {
+            let mut host = FakeHost::new();
+            host.registries
+                .resolve_items([Identifier::parse("minecraft:player_head").unwrap()])
+                .unwrap();
+            let level = host.level.level();
+            let pos = [40, 64, 40];
+            host.level.block_entity(pos);
+            crate::network_runtime::Networks::default().bind_fixture_node(
+                &mut host,
+                level,
+                pos,
+                NUCLEAR.item.id(),
+                &toml::Table::new(),
+                true,
+            );
+            let core = storage(level, pos, &NUCLEAR);
+            let ticks = NUCLEAR.fuels[0].ticks;
+            let mut data = Compound::new();
+            let op = Operation {
+                fuel_index: 0,
+                progress: ticks,
+                missing_water: true,
+                pending_water: false,
+                last_cold_round: None,
+            };
+            op.store(&mut data);
+            // A broken stack pauses completion without releasing stored power
+            // to a regulator that already knows this reactor will melt.
+            data.insert(super::super::SLOTS[OUTPUT].into(), Tag::Int(7));
+            assert!(save(&mut host, core, data));
+            let mut data = data_at(&mut host, core).unwrap();
+            let mut pass = if same_round {
+                Pass::Peer { water: Some(ticks) }
+            } else {
+                Pass::First
+            };
+            let step = |host: &mut FakeHost, pass: &mut Pass| {
+                host.transaction(|host, tx| {
+                    poll_live(
+                        &mut crate::network_runtime::EnergyHost(host),
+                        tx,
+                        level,
+                        pos,
+                        &NUCLEAR,
+                        37,
+                        false,
+                        &Rolls::default(),
+                        pass,
+                    )
+                })
+                .unwrap()
+            };
+            let blocked = step(&mut host, &mut pass);
+            assert_eq!(blocked.hold_charge, !same_round);
+            assert!(!blocked.melt && blocked.finished.is_none());
+            assert_eq!(data_at(&mut host, core).unwrap(), data);
+            let full = NEPTUNIUM.stack(&host, 64).unwrap();
+            assert!(write_stack(&host, &mut data, OUTPUT, Some(full.clone())));
+            assert!(save(&mut host, core, data));
+            let done = step(&mut host, &mut pass);
+            assert!(done.finished.is_some() && done.energy == 0);
+            assert_eq!(done.melt, !same_round);
+            assert_eq!(done.melt_finished_fuel, None);
+            let data = data_at(&mut host, core).unwrap();
+            assert!(FinalWater::read(&data) == FinalWater::Dry);
+            assert_eq!(stack_in(&host, &data, OUTPUT), Some(full));
+            assert!(removed_completion(&host, &NUCLEAR, &data).is_none());
+            if same_round {
+                let melt = step(&mut host, &mut Pass::First);
+                assert!(melt.melt && melt.finished.is_none() && melt.melt_finished_fuel.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_dry_live_result_supersedes_a_busy_final_sample_after_reload() {
+        let mut data = Compound::from([(FINAL_WATER.into(), Tag::Int(2400))]);
+        let mut next = Operation {
+            fuel_index: 0,
+            progress: 0,
+            missing_water: false,
+            pending_water: false,
+            last_cold_round: None,
+        };
+        next.store(&mut data);
+        assert!(FinalWater::read(&data) == FinalWater::Pending(2400));
+        next.progress = 1;
+        next.finish_water(false);
+        next.store(&mut data);
+        let residual = FinalWater::read(&data);
+        assert!(residual == FinalWater::Clear);
+        assert!(residual.due(Pass::First, Operation::load(&data, &NUCLEAR).unwrap()));
     }
 
     #[test]

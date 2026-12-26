@@ -215,12 +215,13 @@ impl<'a> LinkedPort<'a> {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        NEPTUNIUM, NUCLEAR, Operation, Poll, Position, REACTOR_COLLANT_CELL, SLOTS, URANIUM,
-        advance_cold, data_at, progress, save, storage,
+        Deferred, DeferredAction, NEPTUNIUM, NUCLEAR, Operation, Pass, Poll, Position,
+        REACTOR_COLLANT_CELL, Rolls, SLOTS, URANIUM, advance_cold, data_at, poll_saved, progress,
+        retry_deferred, save, seed_nuclear_reactor, storage,
     };
     use super::*;
     use mod_api::{
-        HostTransaction, Identifier, InventoryMarkerHolder,
+        ExistingFullBlock, HostTransaction, Identifier, InventoryMarkerHolder, LegacyRandom,
         testing::{FakeHost, FakeLevel},
     };
 
@@ -342,6 +343,233 @@ mod tests {
         operation.progress = progress;
         operation.store(&mut menu);
         assert!(save(host, storage, menu));
+    }
+
+    fn last_uranium_tick(coolant: bool) -> FakeHost {
+        let mut host = setup();
+        let level = host.level.level();
+        seed_nuclear_reactor(&mut host, level, CORE, Some(2399), false);
+        let mut port = Compound::new();
+        let mut add = |slot, kind: Kind, count| {
+            assert!(write_stack(
+                &host,
+                &mut port,
+                slot,
+                kind.stack(&host, count)
+            ));
+        };
+        add(OUTPUT, NEPTUNIUM, 63);
+        if coolant {
+            add(3, REACTOR_COLLANT_CELL, 1);
+        }
+        assert!(save(&mut host, port_storage(level, PORT), port));
+        host
+    }
+
+    fn regulator(
+        host: &mut FakeHost,
+        now: i64,
+        pass: &mut Pass,
+        transfer: Result<bool, SavedBlockReadError>,
+    ) -> Result<Poll, ()> {
+        let mut policy = |_: &dyn Host,
+                          _: &InventoryTransferEndpoint,
+                          _: &InventoryTransferEndpoint,
+                          _: &ItemStack| transfer;
+        let mut port = link(host, &mut policy);
+        let level = host.level.level();
+        // Only a committed network can pass its progress to another regulator.
+        let mut next = *pass;
+        let result = host
+            .transaction(|h, _| {
+                poll_saved(
+                    h,
+                    level,
+                    CORE,
+                    &NUCLEAR,
+                    0,
+                    1,
+                    now,
+                    Some(&mut port),
+                    &mut next,
+                )
+            })
+            .map_err(|_| ())?
+            .ok_or(())?;
+        *pass = next;
+        Ok(result)
+    }
+
+    fn resolve_last_sample(host: &mut FakeHost, mut pending: Deferred, block: &str) {
+        let rolls = Rolls::default();
+        rolls.next_from(8, || Some(LegacyRandom::new(88))).unwrap();
+        let level = host.level.level();
+        let mut reads = Vec::new();
+        for busy in [true, false] {
+            let retry = retry_deferred(
+                host,
+                level,
+                CORE,
+                if busy { 101 } else { 102 },
+                &rolls,
+                &mut pending,
+                |_, _, _| panic!("nuclear reactors never inflict Wither"),
+                |_, _, pos| {
+                    reads.push(pos);
+                    if busy {
+                        Err(SavedBlockReadError::Busy)
+                    } else {
+                        Ok(ExistingFullBlock::Present(block.into()))
+                    }
+                },
+            );
+            assert_eq!(retry, busy);
+        }
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[0], reads[1]);
+    }
+
+    #[test]
+    fn shared_cold_reactor_forwards_the_byproduct_before_the_last_water_sample_returns() {
+        for block in ["minecraft:water", "minecraft:stone"] {
+            let mut host = last_uranium_tick(true);
+            let mut pass = Pass::First;
+            let burn = regulator(&mut host, 100, &mut pass, Ok(true)).unwrap();
+            assert_eq!(burn.energy, NUCLEAR.generation);
+            assert!(!burn.melt && burn.finished.is_none());
+            check_slots(&mut host, CORE, &[]);
+            check_slots(&mut host, PORT, &[(OUTPUT, NEPTUNIUM, 63)]);
+            let done = regulator(&mut host, 100, &mut pass, Ok(true)).unwrap();
+            assert!(done.finished.is_some() && !done.melt && done.energy == 0);
+            check_slots(&mut host, PORT, &[(OUTPUT, NEPTUNIUM, 64)]);
+            resolve_last_sample(&mut host, burn.deferred.unwrap(), block);
+            let next = regulator(&mut host, 110, &mut Pass::First, Ok(true)).unwrap();
+            assert!(next.finished.is_none() && next.energy == 0);
+            assert_eq!(next.melt, block == "minecraft:stone");
+            if next.melt {
+                let melt = next.deferred.unwrap();
+                assert!(matches!(melt.action, DeferredAction::Melt));
+                assert_eq!(melt.finished_fuel, None);
+            }
+            check_slots(&mut host, CORE, &[]);
+            check_slots(&mut host, PORT, &[(OUTPUT, NEPTUNIUM, 64)]);
+        }
+    }
+
+    #[test]
+    fn dry_last_sample_finishes_before_melting_and_retries_busy_port_without_duplication() {
+        for allow in [false, true] {
+            let mut host = last_uranium_tick(true);
+            let burn = regulator(&mut host, 100, &mut Pass::First, Ok(true)).unwrap();
+            resolve_last_sample(&mut host, burn.deferred.unwrap(), "minecraft:stone");
+            let before = host.attachments.to_nbt();
+            let busy = Err(SavedBlockReadError::Busy);
+            assert!(regulator(&mut host, 110, &mut Pass::First, busy).is_err());
+            assert_eq!(host.attachments.to_nbt(), before);
+            let result = regulator(&mut host, 120, &mut Pass::First, Ok(allow)).unwrap();
+            assert!(result.melt && result.finished.is_some() && result.energy == 0);
+            let melt = result.deferred.unwrap();
+            assert!(matches!(melt.action, DeferredAction::Melt));
+            assert_eq!(melt.finished_fuel, None);
+            if allow {
+                check_slots(&mut host, CORE, &[]);
+                check_slots(&mut host, PORT, &[(OUTPUT, NEPTUNIUM, 64)]);
+            } else {
+                check_slots(&mut host, CORE, &[(OUTPUT, NEPTUNIUM, 1)]);
+                check_slots(&mut host, PORT, &[(OUTPUT, NEPTUNIUM, 63)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_water_check_survives_reignition_and_the_next_network_round() {
+        use super::super::{FinalWater, queue_effect};
+        for prior in [None, Some(false), Some(true)] {
+            let mut host = last_uranium_tick(true);
+            let level = host.level.level();
+            let core = storage(level, CORE, &NUCLEAR);
+            let rolls = Rolls::default();
+            rolls.next_from(8, || Some(LegacyRandom::new(88))).unwrap();
+            let mut data = data_at(&mut host, core).unwrap();
+            assert!(write_stack(&host, &mut data, 0, URANIUM.stack(&host, 1)));
+            assert!(save(&mut host, core, data));
+            let burn = regulator(&mut host, 100, &mut Pass::First, Ok(true)).unwrap();
+            let mut queue = std::collections::BTreeMap::new();
+            let mut old = burn.deferred.unwrap();
+            // Model either a busy read or a decision waiting for its write.
+            old.water_result = prior;
+            queue_effect(&mut host, level, CORE, &mut queue, old);
+            let mut pass = Pass::First;
+            let completed = regulator(&mut host, 110, &mut pass, Ok(true)).unwrap();
+            assert!(completed.finished.is_some() && !completed.melt);
+            let data = data_at(&mut host, core).unwrap();
+            assert!(FinalWater::read(&data) == FinalWater::Pending(2400));
+            assert!(Operation::load(&data, &NUCLEAR).unwrap().is_none());
+            let start = regulator(&mut host, 110, &mut pass, Ok(true)).unwrap();
+            assert!(start.finished.is_none() && start.energy == 0);
+            let next = regulator(&mut host, 110, &mut pass, Ok(true)).unwrap();
+            assert_eq!(next.energy, NUCLEAR.generation);
+            queue_effect(&mut host, level, CORE, &mut queue, next.deferred.unwrap());
+            let mut request = queue.remove(&CORE).unwrap();
+            assert_eq!(request.earlier_water.len(), usize::from(prior.is_none()));
+            let mut reads = 0;
+            assert!(!retry_deferred(
+                &mut host,
+                level,
+                CORE,
+                111,
+                &rolls,
+                &mut request,
+                |_, _, _| panic!("no Wither pulse"),
+                |_, _, _| {
+                    reads += 1;
+                    let block = if prior.is_none() {
+                        "minecraft:stone"
+                    } else {
+                        "minecraft:water"
+                    };
+                    Ok(ExistingFullBlock::Present(block.into()))
+                },
+            ));
+            assert_eq!(reads, usize::from(prior != Some(false)));
+            let data = data_at(&mut host, core).unwrap();
+            let op = Operation::load(&data, &NUCLEAR).unwrap().unwrap();
+            assert_eq!(op.progress, 1);
+            assert_eq!(op.missing_water, prior != Some(true));
+            assert!(!op.pending_water && FinalWater::read(&data) == FinalWater::Clear);
+            check_slots(&mut host, PORT, &[(OUTPUT, NEPTUNIUM, 64)]);
+            let result = regulator(&mut host, 120, &mut Pass::First, Ok(true)).unwrap();
+            assert!(result.finished.is_none());
+            assert_eq!(result.melt, prior != Some(true));
+        }
+    }
+
+    #[test]
+    fn previous_dry_sample_still_spends_last_coolant_without_producing_twice() {
+        let mut host = last_uranium_tick(true);
+        let core = storage(host.level.level(), CORE, &NUCLEAR);
+        let mut data = data_at(&mut host, core).unwrap();
+        let mut op = Operation::load(&data, &NUCLEAR).unwrap().unwrap();
+        op.finish_water(false);
+        op.store(&mut data);
+        assert!(save(&mut host, core, data));
+        let result = regulator(&mut host, 100, &mut Pass::First, Ok(true)).unwrap();
+        assert!(result.melt && result.energy == 0 && result.finished.is_none());
+        assert_eq!(result.deferred.unwrap().finished_fuel, Some(0));
+        check_slots(&mut host, PORT, &[(OUTPUT, NEPTUNIUM, 63)]);
+        check_slots(&mut host, CORE, &[]);
+    }
+
+    #[test]
+    fn missing_last_coolant_melts_without_creating_a_byproduct() {
+        let mut host = last_uranium_tick(false);
+        let burn = regulator(&mut host, 100, &mut Pass::First, Ok(true)).unwrap();
+        assert!(burn.melt && burn.finished.is_none() && burn.energy == 0);
+        let melt = burn.deferred.unwrap();
+        assert!(matches!(melt.action, DeferredAction::Melt));
+        assert_eq!(melt.finished_fuel, Some(0));
+        check_slots(&mut host, CORE, &[]);
+        check_slots(&mut host, PORT, &[(OUTPUT, NEPTUNIUM, 63)]);
     }
 
     #[test]

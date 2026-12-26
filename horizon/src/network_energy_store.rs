@@ -821,7 +821,7 @@ pub(crate) fn clear_removals() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::network_runtime::{
         Discovery, Nodes, Order, capacity_updates, connected_nodes, distribute_charge, imported,
@@ -1438,7 +1438,7 @@ mod tests {
 
     // Keep FakeHost's real transaction journal and inventories. A regulator
     // also reads weather for solar panels and a clock for the profiler.
-    struct EnergyHost<'a>(&'a mut FakeHost);
+    pub(crate) struct EnergyHost<'a>(pub(crate) &'a mut FakeHost);
 
     use mod_api::{
         __private::game::{BackendMutRefOf, BackendRefOf},

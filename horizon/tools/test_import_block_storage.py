@@ -1345,6 +1345,54 @@ addon:
                  "count": 1, "components": components},
             ])
 
+    def test_position_menu_keeps_valid_stacks_and_reports_invalid_or_duplicate_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            menus = root / "source/stored-inventories"
+            menus.mkdir(parents=True)
+            stack = ("{==: org.bukkit.inventory.ItemStack, schema_version: 1, "
+                     "DataVersion: 4903, id: minecraft:diamond, count: 3}")
+            files = []
+            for x, slot in enumerate(["-1", "'+19'", "0x13", "023", "19.0", "slot19", "'019'", "54"]):
+                menu = menus / f"world;{x};64;1.sfi"
+                raw = f"preset: REACTOR_ACCESS_PORT\r\n'40': {stack}\r\n{slot}: {stack}\r\n"
+                menu.write_bytes(raw.encode())
+                files.append((menu, raw))
+            for second in ("19", "'19'"):
+                menu = menus / f"world;{len(files)};64;1.sfi"
+                raw = f"40: {stack}\n19: {stack}\n{second}: null\n"
+                menu.write_text(raw)
+                files.append((menu, raw))
+            output = root / "output"
+            subprocess.run([sys.executable, MODULE_PATH, root / "source", output],
+                           check=True, capture_output=True, text=True)
+            chunk = output / "minecraft:overworld".encode().hex() / "0_0.toml"
+            rows = tomllib.loads(chunk.read_text())["records"]
+            self.assertEqual(len(rows), len(files))
+            for row, (menu, raw) in zip(rows, files):
+                with self.subTest(menu=menu.name):
+                    self.assertEqual(row["paper_inventory"], raw)
+                    self.assertEqual(menu.read_bytes(), raw.encode())
+                    self.assertEqual([item["slot"] for item in row["paper_items"]], [40])
+                    self.assertEqual(row["paper_items"][0]["count"], 3)
+                    self.assertEqual(len(row["paper_item_issues"]), 1)
+                    self.assertIn("slot", row["paper_item_issues"][0].lower())
+
+    def test_position_menu_preserves_legacy_empty_slots_and_rejects_ambiguous_presets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            menus = root / "stored-inventories"
+            menus.mkdir()
+            menu = menus / "world;0;64;0.sfi"
+            for prefix in ("", "preset: REACTOR_ACCESS_PORT\n"):
+                menu.write_text(prefix + "'0': null\n53: null\n")
+                row, = IMPORT.collect(root, IMPORT.WORLDS).values()
+                self.assertEqual(row["paper_item_issues"], [])
+                self.assertEqual(row["inventory_preset"], "REACTOR_ACCESS_PORT" if prefix else None)
+            menu.write_text("preset: NUCLEAR_REACTOR\npreset: REACTOR_ACCESS_PORT\n")
+            with self.assertRaisesRegex(ValueError, "Duplicate YAML storage key"):
+                IMPORT.collect(root, IMPORT.WORLDS)
+
     def test_invalid_or_ambiguous_slots_report_issues_with_other_slots_preserved(self):
         stack = {
             "==": "org.bukkit.inventory.ItemStack",

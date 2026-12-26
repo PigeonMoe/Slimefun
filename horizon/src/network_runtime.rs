@@ -32,6 +32,8 @@ use crate::{
 
 #[path = "network_energy_store.rs"]
 mod energy_store;
+#[cfg(test)]
+pub(crate) use energy_store::tests::EnergyHost;
 #[path = "cargo_menu.rs"]
 mod cargo_menu;
 #[path = "cargo_topology.rs"]

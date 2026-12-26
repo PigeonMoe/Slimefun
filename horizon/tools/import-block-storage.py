@@ -177,6 +177,37 @@ def inventory_record(data, size=54):
     }
 
 
+def position_menu(text):
+    # BlockMenu reads keys "0" through "53" and BlockStorage reads "preset".
+    # Inspect their spelling before YAML integer coercion (e.g. 023 -> 19).
+    # Keep normal typed YAML decoding and duplicate checks within each item.
+    loader = UniqueYamlKeys(text)
+    try:
+        node = loader.get_single_node()
+        if node is None:
+            return {}, []
+        if not isinstance(node, yaml.MappingNode):
+            raise ValueError("The Paper inventory must contain a YAML mapping.")
+        data, seen, issues = {}, set(), []
+        for key, value in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                raise ValueError("A Paper inventory key must be a slot number or preset.")
+            name = key.value
+            if name == "preset":
+                if name in data:
+                    raise ValueError("Duplicate YAML storage key.")
+            elif re.fullmatch(r"0|[1-9]|[1-4][0-9]|5[0-3]", name) is None or name in seen:
+                # Neither copy of an ambiguous slot may enter the converted list.
+                data.pop(name, None)
+                issues.append(f"Slot {name!r}: invalid or repeated Paper slot number")
+                continue
+            seen.add(name)
+            data[name] = loader.construct_object(value, deep=True)
+        return data, issues
+    finally:
+        loader.dispose()
+
+
 def block_files(source, info_delay):
     for folder in sorted((source / "stored-blocks").glob("*")):
         files = sorted(folder.glob("*.sfb"))
@@ -243,7 +274,7 @@ def collect(source, mappings, *, duplicate_blocks="error", log_duplicates=True, 
             if "inventory" in record:
                 raise ValueError(f"More than one inventory resolves to {address}.")
             raw = file.read_bytes().decode("utf-8")
-            data = mapping(raw, file)
+            data, slot_issues = position_menu(raw)
             if "duplicates" in record:
                 kept = record["metadata"]["id"]
                 if data.get("preset") is None and address in conflicting_ids:
@@ -259,6 +290,7 @@ def collect(source, mappings, *, duplicate_blocks="error", log_duplicates=True, 
                     )
             record["inventory"] = raw
             record.update(inventory_record(data))
+            record["paper_item_issues"].extend(slot_issues)
         except (ValueError, TypeError, yaml.YAMLError) as error:
             raise ValueError(f"{file.relative_to(source)}: {error}") from error
     return records

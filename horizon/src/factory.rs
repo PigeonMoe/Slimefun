@@ -74,7 +74,7 @@ const FUEL_DISPLAY_REMAINING: &str = "fuel_display_remaining";
 const IMPORT: &str = "paper_inventory_import";
 const RUNNING: &str = "has_machine_operation";
 const OPERATION_GENERATION: &str = "generation";
-const OPERATION_FIELDS: [&str; 9] = [
+const OPERATION_FIELDS: [&str; 10] = [
     PENDING,
     REMAINING,
     TOTAL,
@@ -83,6 +83,7 @@ const OPERATION_FIELDS: [&str; 9] = [
     RETURNS_BUCKET,
     FUEL_DISPLAY_REMAINING,
     reactors::OPERATION,
+    reactors::FINAL_WATER,
     reactors::PORT_RESTOCK_ROUND,
 ];
 const MENU_SLOTS: [usize; 8] = [19, 20, 24, 25, 10, 11, 28, 29];
@@ -4552,12 +4553,17 @@ mod tests {
 
         let button = |host: &FakeHost, kind: Kind, title: &str, lore: &[&str]| {
             let mut item = kind.stack(host, 1).unwrap();
+            // Paper saves empty strings and styled lines in one mixed NBT list.
+            let lines = lore
+                .iter()
+                .map(|&line| match line {
+                    "" => Tag::compound([("", Tag::String("".into()))]),
+                    _ => colored_lore(line),
+                })
+                .collect();
             item.apply_components(&Compound::from([
                 ("minecraft:custom_name".into(), colored_lore(title)),
-                (
-                    "minecraft:lore".into(),
-                    Tag::List(lore.iter().copied().map(colored_lore).collect()),
-                ),
+                ("minecraft:lore".into(), Tag::List(lines)),
             ]))
             .unwrap();
             item
@@ -4604,6 +4610,25 @@ mod tests {
         let start = host.attachments.to_nbt();
         assert!(prepare_paper_inventory(&mut host, level, pos, id, malformed).is_err());
         assert_eq!(host.attachments.to_nbt(), start);
+
+        for invalid in [
+            Tag::compound([("", Tag::String("not blank".into()))]),
+            Tag::compound([
+                ("", Tag::String("".into())),
+                ("text", Tag::String("".into())),
+            ]),
+        ] {
+            let mut malformed = raw.clone();
+            let focus = malformed.get_mut(&4).unwrap();
+            let mut parts = focus.components().unwrap().as_nbt().clone();
+            let Tag::List(lines) = parts.get_mut(&"minecraft:lore".into()).unwrap() else {
+                panic!("expected Paper reactor focus lore")
+            };
+            lines[0] = invalid;
+            focus.set_components(parts).unwrap();
+            assert!(prepare_paper_inventory(&mut host, level, pos, id, malformed).is_err());
+            assert_eq!(host.attachments.to_nbt(), start);
+        }
 
         let prepared = prepare_paper_inventory(&mut host, level, pos, id, raw.clone()).unwrap();
         assert_eq!(prepared.len(), 3);
@@ -4652,6 +4677,10 @@ mod tests {
         assert!(reactors::paper_control(&reopened, port, 49, &link));
         assert!(!reactors::paper_control(&reopened, port, 40, &link));
         assert!(!reactors::paper_control(&reopened, machine, 49, &link));
+        let port_menu = BTreeMap::from([(40, link.clone()), (49, link.clone())]);
+        let prepared = prepare_paper_slots(&reopened, port, port_menu).unwrap();
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(stack_in(&reopened, &prepared, 6), Some(link));
     }
 
     #[test]
