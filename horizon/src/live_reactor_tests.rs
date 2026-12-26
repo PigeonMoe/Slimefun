@@ -62,6 +62,54 @@ fn queued(pos: Position) -> Deferred {
 }
 
 #[test]
+fn only_the_owning_region_can_spend_a_live_reactors_wither_pulses() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let pos = [-17, 64, 15];
+    let mut host = running(&NETHER, pos, 0);
+    let level = host.level.level();
+    let rolls = Rolls::default();
+    let mut round = ReactorRound::default();
+    for charge in [0, 512] {
+        let step = poll(&mut host, &round, pos, &NETHER, charge);
+        assert_eq!(step.outcome.energy, 512);
+        round.commit(&mut EnergyHost(&mut host), level, &rolls, step);
+    }
+    let mut effect = queued(pos);
+    // A different region ticks first. It can see the server attachment, but
+    // neither the core's live column nor the entities next to it.
+    let local = std::mem::take(&mut host.level);
+    EnergyHost::set_foreign_column(Some(pos));
+    let mut pulses = Vec::new();
+    let mut reads = 0;
+    let mut run = |host: &mut FakeHost, now, effect: &mut Deferred| {
+        retry_deferred(
+            &mut EnergyHost(host),
+            level,
+            pos,
+            now,
+            &rolls,
+            effect,
+            |host, level, at| pulses.push((at, level.is_loaded(host, at))),
+            |_, _, _| {
+                reads += 1;
+                Ok(ExistingFullBlock::Present("minecraft:water".into()))
+            },
+        )
+    };
+    let waiting = run(&mut host, 151, &mut effect);
+    EnergyHost::set_foreign_column(None);
+    host.level = local;
+    assert!(waiting);
+    assert!(!run(&mut host, 151, &mut effect));
+    assert_eq!(pulses, [(pos, true), (pos, true)]);
+    assert_eq!(reads, 2);
+}
+
+#[test]
 fn a_live_reactor_keeps_its_cross_chunk_sample_and_wither_after_commit_only() {
     if !crate::player_sync::isolated_test() {
         return;

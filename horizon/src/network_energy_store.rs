@@ -1440,6 +1440,16 @@ pub(super) mod tests {
     // also reads weather for solar panels and a clock for the profiler.
     pub(crate) struct EnergyHost<'a>(pub(crate) &'a mut FakeHost);
 
+    std::thread_local! {
+        static FOREIGN_COLUMN: std::cell::Cell<Option<[i32; 2]>> = const { std::cell::Cell::new(None) };
+    }
+
+    impl EnergyHost<'_> {
+        pub(crate) fn set_foreign_column(pos: Option<Position>) {
+            FOREIGN_COLUMN.set(pos.map(|[x, _, z]| [x >> 4, z >> 4]));
+        }
+    }
+
     use mod_api::{
         __private::game::{BackendMutRefOf, BackendRefOf},
         Backend, BackendRef, BlockEntityRef, ItemKey, Transaction, TransactionSeal,
@@ -1531,11 +1541,14 @@ pub(super) mod tests {
         fn level_saved_block_at(
             &self,
             _: LevelRef,
-            _: Position,
+            [x, _, z]: Position,
             _: mod_api::SavedBlockAttachment,
             _: &str,
             _: &str,
         ) -> Result<Option<SavedBlock>, mod_api::SavedBlockReadError> {
+            if FOREIGN_COLUMN.get() == Some([x >> 4, z >> 4]) {
+                return Err(mod_api::SavedBlockReadError::Busy);
+            }
             Ok(None)
         }
         fn level_random(&self, _: LevelRef) -> Option<mod_api::LegacyRandom> {

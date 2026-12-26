@@ -1288,6 +1288,22 @@ fn retry_deferred(
     if generation != effect.generation {
         return false;
     }
+    // Each region runs level_tick_post. The shared energy account can identify
+    // a reactor even in a region that cannot see the entities around it. A
+    // saved read reports Busy for a foreign column without loading it. Keep
+    // every pulse until the owner ticks or the column is known to be cold.
+    if (effect.wither || effect.extra_withers > 0)
+        && !level.is_loaded(host, pos)
+        && matches!(
+            crate::network_runtime::saved_reactor_endpoint(host, level, pos, id, generation),
+            Err(SavedBlockReadError::Busy
+                | SavedBlockReadError::Resident
+                | SavedBlockReadError::Unavailable
+                | SavedBlockReadError::ReadFailed)
+        )
+    {
+        return true;
+    }
     // A saved replacement may retire the account. Emit earlier committed
     // pulses first, reserving the last one for the guarded replacement.
     while effect.extra_withers > 0 {
@@ -2678,6 +2694,8 @@ mod tests {
 
     #[test]
     fn a_second_full_star_reactor_poll_keeps_the_pending_sample_and_both_pulses() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let mut host = FakeHost::new();
         let level = host.level.level();
         let pos = [56, 74, 56];
@@ -2726,7 +2744,7 @@ mod tests {
         for busy in [true, false] {
             assert_eq!(
                 retry_deferred(
-                    &mut host,
+                    &mut crate::network_runtime::EnergyHost(&mut host),
                     level,
                     pos,
                     201,
@@ -2753,6 +2771,8 @@ mod tests {
     fn cold_nether_star_reactor_pays_512_and_defers_wither_and_its_own_coolant() {
         use mod_api::{HostTransaction, testing::FakeLevel};
 
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let mut host = FakeHost::new();
         host.registries
             .resolve_items([
@@ -2837,7 +2857,7 @@ mod tests {
         let mut pulses = Vec::new();
         let mut tick = |host: &mut FakeHost, now| {
             retry_deferred(
-                host,
+                &mut crate::network_runtime::EnergyHost(host),
                 level,
                 pos,
                 now,
@@ -2885,7 +2905,7 @@ mod tests {
             true,
         );
         assert!(!retry_deferred(
-            &mut host,
+            &mut crate::network_runtime::EnergyHost(&mut host),
             level,
             pos,
             1150,
@@ -2971,7 +2991,7 @@ mod tests {
                 assert!(blocked.deferred.is_none());
                 assert_eq!(
                     retry_deferred(
-                        &mut host,
+                        &mut crate::network_runtime::EnergyHost(&mut host),
                         level,
                         *pos,
                         now,
@@ -2997,7 +3017,7 @@ mod tests {
 
         for ((spec, pos, rolls), effect) in reactors.iter().zip(&mut pending) {
             assert!(!retry_deferred(
-                &mut host,
+                &mut crate::network_runtime::EnergyHost(&mut host),
                 level,
                 *pos,
                 166,
