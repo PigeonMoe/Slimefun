@@ -3665,7 +3665,10 @@ mod tests {
 
         impl mod_api::prelude::EntitiesHost for Fixture {
             fn level(&self, dimension: &str) -> Option<LevelRef> {
-                (dimension == self.dimension()).then_some(self.level)
+                match dimension {
+                    "minecraft:the_nether" => Some(LevelRef::new(self.level.epoch(), DimensionKey::NETHER)),
+                    _ => self.game.level(dimension),
+                }
             }
         }
         impl mod_api::prelude::EntitiesServerHost for Fixture {
@@ -3927,6 +3930,9 @@ mod tests {
         impl mod_api::prelude::LevelsClientBackend for Fixture {}
 
         impl LevelsBackend for Fixture {
+            fn level_world_uid(&self, level: LevelRef) -> Option<u128> {
+                self.game.level_world_uid(level)
+            }
             fn level_all_entities(&self, _: LevelRef) -> Option<Vec<EntityRef>> {
                 Some(vec![])
             }

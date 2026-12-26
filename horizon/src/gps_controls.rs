@@ -33,7 +33,7 @@ const NEXT: usize = 51;
 pub(super) struct WaypointPage {
     index: usize,
     last: usize,
-    pub(super) entries: BTreeMap<usize, (String, Waypoint)>,
+    pub(super) entries: BTreeMap<usize, (String, Waypoint, Option<u128>)>,
 }
 
 impl WaypointPage {
@@ -41,7 +41,7 @@ impl WaypointPage {
         host: &dyn Host,
         language: Language,
         items: &mut [Option<ItemStack>],
-        points: gps_waypoints::Waypoints,
+        mut points: gps_waypoints::Waypoints,
         requested: usize,
         lore: impl Fn(&Waypoint) -> Vec<String>,
     ) -> Self {
@@ -53,10 +53,13 @@ impl WaypointPage {
             last,
             entries: BTreeMap::new(),
         };
-        let visible = points.entries.into_iter().skip(index * VISIBLE.len());
+        let visible = std::mem::take(&mut points.entries)
+            .into_iter()
+            .skip(index * VISIBLE.len());
         for (slot, (id, point)) in VISIBLE.into_iter().zip(visible) {
             items[slot] = waypoint_icon(host, &point, &lore(&point));
-            page.entries.insert(slot, (id, point));
+            let world = points.world_uuid(&id);
+            page.entries.insert(slot, (id, point, world));
         }
         if last > 0 {
             let position = [String::new(), format!("&7({} / {})", index + 1, last + 1)];
@@ -408,10 +411,12 @@ impl Controls {
             (Tab::Waypoints, slot) if let Some(target) = view.page.target(slot) => {
                 (Tab::Waypoints, target)
             }
-            (Tab::Waypoints, slot) if let Some((id, selected)) = view.page.entries.get(&slot) => {
+            (Tab::Waypoints, slot)
+                if let Some((id, selected, world)) = view.page.entries.get(&slot) =>
+            {
                 let removed = (|| {
                     let mut points = gps_waypoints::load(host, event.uuid)?;
-                    if points.entries.get(id) == Some(selected) {
+                    if points.entries.get(id) == Some(selected) && points.world_uuid(id) == *world {
                         points.entries.remove(id);
                         gps_waypoints::save(host, event.uuid, &points)?;
                         let _ = player.play_sound(

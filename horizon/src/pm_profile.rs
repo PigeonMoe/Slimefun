@@ -569,6 +569,9 @@ fn capture_state(
         // over the SFP1 archive for bags, and live records win for both formats.
         profile.backpacks.clear();
     }
+    // Cached SFP1 slots own their bytes, just like freshly encoded items.
+    // Only a live replacement (including an empty bag) supersedes a baseline.
+    let mut inherited = std::mem::take(&mut profile.backpacks);
     let mut encoded_bytes = 0;
     backpacks::visit_snapshot_bags(host, owner, bags, MAX_BACKPACKS, |host, id, bag| {
         let mut slots = vec![Cow::Borrowed(&[][..]); bag.size as usize];
@@ -582,22 +585,22 @@ fn capture_state(
             }
             slots[slot as usize] = Cow::Owned(bytes);
         }
+        inherited.remove(&id);
         profile.backpacks.insert(id, slots);
-        if profile.backpacks.len() > MAX_BACKPACKS {
+        if profile.backpacks.len() + inherited.len() > MAX_BACKPACKS {
             return Err(INVALID_DATA.into());
         }
         Ok(())
     })?;
-    for (&id, slots) in &profile.backpacks {
+    for (id, slots) in inherited {
         for (slot, bytes) in slots.iter().enumerate() {
-            if let Cow::Borrowed(bytes) = bytes
-                && !bytes.is_empty()
-            {
+            if !bytes.is_empty() {
                 let item = decode_item(host, bytes)
                     .ok_or_else(|| format!("无法解码同步档案中背包 {id} 的第 {slot} 槽。"))?;
                 backpacks::validate_imported_slot(host, id, slot, &item)?;
             }
         }
+        profile.backpacks.insert(id, slots);
     }
     Ok(profile.encode(owner)?)
 }
@@ -682,9 +685,12 @@ mod tests {
     #[test]
     fn source_capture_requires_the_current_owner_and_exports_live_research() {
         let mut host = FakeHost::new();
-        let paper = Profile::decode(OWNER, PAPER_PROFILE).unwrap();
+        // FakeHost has no gzip item codec. Exercise the production capture
+        // entry point with an empty bag and check real slots below via a codec.
+        let mut paper = Profile::decode(OWNER, PAPER_PROFILE).unwrap();
+        paper.backpacks.get_mut(&14).unwrap()[7] = Cow::Borrowed(&[]);
         host.transfer_profiles
-            .insert((OWNER, (*SECTION).clone()), (41, PAPER_PROFILE.to_vec()));
+            .insert((OWNER, (*SECTION).clone()), (41, paper.encode(OWNER).unwrap()));
         assert!(capture_prepared(&host, OWNER, &SECTION, 1).is_err());
         let level = host.level.level();
         let player = host.players.join(OWNER, 1, level);
@@ -705,6 +711,38 @@ mod tests {
         assert!(captured.legacy_researches.is_empty());
         assert!(captured.guide_issued);
         assert_eq!(captured.backpacks, paper.backpacks);
+    }
+
+    #[test]
+    fn source_rejects_an_unreadable_committed_slot_until_a_live_bag_replaces_it() {
+        let mut host = FakeHost::new();
+        host.join(OWNER, 1);
+        let mut profile = Profile::default();
+        let mut slots = vec![Cow::Borrowed(&[][..]); 9];
+        slots[7] = Cow::Owned(b"invalid compressed item".to_vec());
+        profile.backpacks.insert(14, slots);
+        let key = (OWNER, (*SECTION).clone());
+        let payload = profile.encode(OWNER).unwrap();
+        host.transfer_profiles
+            .insert(key.clone(), (52, payload.clone()));
+        let baseline = refresh_committed_profile(&host, OWNER, 52).unwrap();
+        let error = capture_state(
+            &host,
+            OWNER,
+            &Compound::new(),
+            (*baseline).clone(),
+            CaptureBags::Committed(52),
+            |_, _| None,
+            |_, _| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(error.contains("背包 14 的第 7 槽"), "{error}");
+        remember_live_bag(&mut host, OWNER, 14, Compound::new());
+        let bytes = capture_prepared(&host, OWNER, &SECTION, 1).unwrap();
+        let captured = Profile::decode(OWNER, &bytes).unwrap();
+        assert_eq!(captured.backpacks[&14].len(), 9);
+        assert!(captured.backpacks[&14].iter().all(|slot| slot.is_empty()));
+        assert_eq!(host.transfer_profiles[&key].1, payload);
     }
 
     #[test]
@@ -1048,16 +1086,21 @@ mod tests {
         remember_live_bag(&mut host, OWNER, 14, Compound::new());
         remember_live_bag(&mut host, OWNER, 19, contents);
 
+        let decodes = Cell::new(0);
         let output = capture_state(
             &host,
             OWNER,
             &Compound::new(),
-            baseline,
+            baseline.into_owned(),
             CaptureBags::Committed(41),
-            |_, bytes| (bytes == paper_item).then(|| diamond.clone()),
+            |_, bytes| {
+                decodes.set(decodes.get() + 1);
+                (bytes == paper_item).then(|| diamond.clone())
+            },
             |_, stack| (*stack == diamond).then(|| paper_item.clone()),
         )
         .unwrap();
+        assert_eq!(decodes.get(), 1, "only inherited bag 18 needs decoding");
         let profile = Profile::decode(OWNER, &output).unwrap();
         assert_eq!(
             profile.backpacks.keys().copied().collect::<Vec<_>>(),

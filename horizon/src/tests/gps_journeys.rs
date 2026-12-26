@@ -546,6 +546,31 @@ fn three_high_altitude_transmitters_keep_papers_estimate_and_integer_progress() 
 }
 
 #[test]
+fn a_replaced_world_cancels_the_countdown_without_moving_the_player() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host) = setup();
+    host.game.level.world_uuid = Some(11);
+    point(&host, 1, WORLD);
+    open(&plugin, &mut host, 1, 1);
+    plugin.menu_clicked(&mut host, &mut click(1, 19, 0, 0));
+    assert_eq!(host.gps.titles.last().unwrap(), "Teleporting...");
+    host.game.level.world_uuid = Some(12);
+    host.gps.result = Some(Ok(PlayerTeleportStatus::Moved));
+    tick(&plugin, &mut host, 10);
+    assert_eq!(host.gps.titles.last().unwrap(), "Teleportation cancelled!");
+    assert!(host.gps.moves.is_empty());
+    assert!(gps_waypoints::load(&host, 1).unwrap().entries.is_empty());
+
+    host.game.level.world_uuid = Some(11);
+    open(&plugin, &mut host, 1, 2);
+    plugin.menu_clicked(&mut host, &mut click(2, 19, 0, 0));
+    tick(&plugin, &mut host, 20);
+    assert_eq!(host.gps.moves.len(), 1);
+    assert_eq!(host.gps.titles.last().unwrap(), "Teleported!");
+}
+
+#[test]
 fn queued_cross_world_timeout_allows_retry_and_ignores_late_arrival() {
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);

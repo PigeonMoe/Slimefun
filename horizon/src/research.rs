@@ -77,6 +77,7 @@ pub(crate) fn unlock(host: &mut dyn ServerHost, player: PlayerRef, research: &Re
 const PENDING: &str = "slimefun:pending_research";
 const SYNC_GUIDE_ISSUED: &str = "slimefun:sync_guide_issued";
 const SYNC_PROFILE_REPLACED: &str = "slimefun:sync_profile_replaced";
+const SYNC_RESEARCH_PROJECTION: &str = "slimefun:sync_research_projection";
 pub(crate) const SKIP_LEGACY_IMPORT: &str = "slimefun:skip_legacy_research_import";
 const UPDATE_ERROR: &str = "远古工艺无法更新你的研究数据。";
 
@@ -479,14 +480,21 @@ pub(crate) fn stage_replacement(
 ) -> Result<Compound, &'static str> {
     let mut replacement = base.clone();
     let saved = saved_data(&mut replacement).ok_or(UPDATE_ERROR)?;
+    // Paper separates opaque values at load time. Keep that decision with
+    // this generation, even across a restart or a research config reload.
+    let mut projection = Compound::new();
     for (id, _) in crate::pm_profile::paper_researches() {
         let key = format!("slimefun:{id}");
         if known.contains(&key) {
             saved.insert(key.as_str().into(), Tag::Byte(1));
+            // Disabled topics project explicit keys but never claim an old number.
+            projection.insert(id.into(), Tag::Byte(i8::from(policy::registered(id))));
         } else {
             saved.remove(&key.as_str().into());
         }
     }
+    // An empty projection supersedes the previous generation, too.
+    saved.insert(SYNC_RESEARCH_PROJECTION.into(), Tag::Compound(projection));
     saved.remove(&PENDING.into());
     // The coordinator publishes these flags with the authoritative replacement.
     // A local import must not restore research or guide state from an older archive.
@@ -512,19 +520,36 @@ pub(crate) fn update_capture(
     if saved.is_some_and(|saved| saved.contains_key(&PENDING.into())) {
         return Err("正在进行已付费的研究，暂时无法同步档案。");
     }
+    let projection = match saved.and_then(|saved| saved.get(&SYNC_RESEARCH_PROJECTION.into())) {
+        Some(Tag::Compound(entries)) if has_synchronized_replacement(data) => Some(entries),
+        Some(_) => return Err(UPDATE_ERROR),
+        None => None,
+    };
 
     // The prepared caller has already completed `onSyncLoaded` (which records
     // the first guide initialization even when the guide gift is disabled).
     profile.guide_issued = true;
     for (id, legacy) in crate::pm_profile::paper_researches() {
         let key = format!("slimefun:{id}");
-        let registered = policy::registered(id);
-        if registered {
+        let (projected_key, resolved_number) = match projection {
+            Some(entries) => match entries.get(&id.into()) {
+                Some(Tag::Byte(1)) => (true, true),
+                Some(Tag::Byte(0)) => (true, false),
+                None => (false, false),
+                _ => return Err(UPDATE_ERROR),
+            },
+            // Local imports and pre-projection generations use the old registry rule.
+            None => {
+                let registered = policy::registered(id);
+                (registered, registered)
+            }
+        };
+        if resolved_number {
             profile.legacy_researches.remove(&legacy);
         }
         if saved.is_some_and(|saved| saved.get(&key.as_str().into()) == Some(&Tag::Byte(1))) {
             profile.researches.insert(key);
-        } else if registered {
+        } else if projected_key {
             profile.researches.remove(&key);
         }
     }
@@ -982,6 +1007,120 @@ mod tests {
         include_archived_unknowns(&mod_api::testing::FakeHost::new(), 1, &replacement, &mut current)
             .unwrap();
         assert!(current.researches.is_empty() && current.legacy_researches.is_empty());
+    }
+
+    fn stage_profile(base: &Compound, profile: &crate::pm_profile::Profile<'_>) -> Compound {
+        crate::pm_profile::stage_apply(
+            &mod_api::testing::FakeHost::new(),
+            1,
+            base,
+            &profile.encode(1).unwrap(),
+        )
+        .unwrap()
+        .player_data
+    }
+
+    #[test]
+    fn old_replacements_use_the_registry_but_invalid_projections_block_export() {
+        let mut profile = crate::pm_profile::Profile {
+            researches: BTreeSet::from(["slimefun:lumps".into(), "addon:opaque".into()]),
+            legacy_researches: BTreeSet::from([8, -72]),
+            ..Default::default()
+        };
+        let mut old = Compound::new();
+        let saved = saved_data(&mut old).unwrap();
+        saved.insert(SYNC_PROFILE_REPLACED.into(), Tag::Byte(1));
+        saved.insert(SKIP_LEGACY_IMPORT.into(), Tag::Byte(1));
+        update_capture(&old, &mut profile).unwrap();
+        assert_eq!(profile.researches, BTreeSet::from(["addon:opaque".into()]));
+        assert_eq!(profile.legacy_researches, BTreeSet::from([-72]));
+        saved_data(&mut old)
+            .unwrap()
+            .insert(SYNC_RESEARCH_PROJECTION.into(), Tag::Byte(1));
+        assert_eq!(update_capture(&old, &mut profile), Err(UPDATE_ERROR));
+    }
+
+    #[test]
+    fn reset_before_disabling_a_topic_does_not_replay_its_key_or_alias() {
+        use crate::pm_profile::Profile;
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let mut profile = Profile {
+            researches: BTreeSet::from(["slimefun:lumps".into(), "addon:opaque".into()]),
+            legacy_researches: BTreeSet::from([8, 173, -72]),
+            ..Default::default()
+        };
+        let mut data = stage_profile(&Compound::new(), &profile);
+        assert_eq!(apply_bulk_change(&mut data, BulkChange::Clear, |_| true), Ok(3));
+        grant_shared(&mut data, ["slimefun:walking_sticks"]).unwrap();
+        let disabled = toml::Value::Table(
+            "slimefun.lumps.enabled = false\nslimefun.coal_generator.enabled = false\n\
+             slimefun.bio_reactor.enabled = false"
+                .parse()
+                .unwrap(),
+        );
+        policy::configure(Some(&disabled));
+        update_capture(&data, &mut profile).unwrap();
+        assert_eq!(profile.legacy_researches, BTreeSet::from([-72]));
+        assert_eq!(
+            profile.researches,
+            BTreeSet::from(["addon:opaque".into(), "slimefun:walking_sticks".into()])
+        );
+        policy::configure(None);
+        let next = stage_profile(&data, &profile);
+        assert!(!learned_key(&next, "slimefun:lumps"));
+        assert!(learned_key(&next, "slimefun:walking_sticks"));
+    }
+
+    #[test]
+    fn a_new_generation_keeps_unresolved_numbers_across_reenable() {
+        use crate::pm_profile::Profile;
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let mut profile = Profile {
+            legacy_researches: BTreeSet::from([8, 173]),
+            ..Default::default()
+        };
+        let previous = stage_profile(&Compound::new(), &profile);
+        assert!(learned_key(&previous, "slimefun:lumps"));
+        let disabled = toml::Value::Table(
+            "slimefun.lumps.enabled = false\nslimefun.coal_generator.enabled = false"
+                .parse()
+                .unwrap(),
+        );
+        policy::configure(Some(&disabled));
+        let data = stage_profile(&previous, &profile);
+        assert!(!learned_key(&data, "slimefun:lumps"));
+        assert!(!learned_key(&data, "slimefun:coal_generator"));
+        assert!(learned_key(&data, "slimefun:bio_reactor"));
+        policy::configure(None);
+        update_capture(&data, &mut profile).unwrap();
+        assert_eq!(profile.legacy_researches, BTreeSet::from([8]));
+        assert_eq!(profile.researches, BTreeSet::from(["slimefun:bio_reactor".into()]));
+        let next = stage_profile(&data, &profile);
+        assert!(learned_key(&next, "slimefun:lumps"));
+        assert!(!learned_key(&next, "slimefun:coal_generator"));
+
+        // Even a completely empty projection must replace prior registrations.
+        policy::configure(Some(&disabled));
+        profile.researches.clear();
+        let empty = stage_profile(&next, &profile);
+        policy::configure(None);
+        update_capture(&empty, &mut profile).unwrap();
+        assert_eq!(profile.legacy_researches, BTreeSet::from([8]));
+        assert!(profile.researches.is_empty());
+
+        // A disabled topic's explicit key and its unresolved number are independent.
+        policy::configure(Some(&disabled));
+        profile.researches.insert("slimefun:lumps".into());
+        let explicit = stage_profile(&empty, &profile);
+        assert!(learned_key(&explicit, "slimefun:lumps"));
+        policy::configure(None);
+        update_capture(&explicit, &mut profile).unwrap();
+        assert_eq!(profile.legacy_researches, BTreeSet::from([8]));
+        assert_eq!(profile.researches, BTreeSet::from(["slimefun:lumps".into()]));
     }
 
     #[test]

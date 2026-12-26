@@ -238,7 +238,12 @@ mod dispatch_tests {
             self.game.backend_mut()
         }
     }
-    mod_api::impl_host_areas!(Listener, except(mod_state, players));
+    mod_api::impl_host_areas!(Listener, except(entities, mod_state, players));
+    impl mod_api::prelude::EntitiesHost for Listener {
+        fn level(&self, dimension: &str) -> Option<mod_api::LevelRef> {
+            self.game.level(dimension)
+        }
+    }
     impl PlayersHost for Listener {
         fn player(&self, owner: u128) -> Option<PlayerRef> {
             self.game.player(owner)

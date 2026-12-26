@@ -259,6 +259,7 @@ struct View {
 #[derive(Clone)]
 struct Journey {
     location: Location,
+    world_uuid: Option<u128>,
     origin: LevelRef,
     source: [f64; 3],
     progress: u32,
@@ -609,12 +610,12 @@ impl Transport {
             self.open(guide, host, player, source, target);
             return;
         }
-        let Some((id, point)) = view.page.entries.get(&slot) else {
+        let Some((id, point, world)) = view.page.entries.get(&slot) else {
             return;
         };
-        if !gps_waypoints::load(host, source.owner)
-            .is_ok_and(|points| points.entries.get(id) == Some(point))
-        {
+        if !gps_waypoints::load(host, source.owner).is_ok_and(|points| {
+            points.entries.get(id) == Some(point) && points.world_uuid(id) == *world
+        }) {
             let message = if guide.player_language(host, player) == Language::CHINESE {
                 "&c该传送点已更改，请重新打开传送菜单。"
             } else {
@@ -631,6 +632,7 @@ impl Transport {
         );
         let journey = Journey {
             location: point.location.clone(),
+            world_uuid: *world,
             origin: source.level,
             source: position,
             progress: 0,
@@ -733,6 +735,12 @@ impl Transport {
                 continue;
             }
             let destination = &journey.location;
+            if !gps_waypoints::MountedWorld::get(host, &destination.dimension)
+                .is_some_and(|world| world.uuid == journey.world_uuid)
+            {
+                cancelled(guide, host, player);
+                continue;
+            }
             match player.teleport_checked(
                 host,
                 &destination.dimension,
@@ -1126,6 +1134,7 @@ mod tests {
                     position: [0.0; 3],
                     rotation: [0.0; 2],
                 },
+                world_uuid: None,
                 origin: level,
                 source: [0.0; 3],
                 progress: 50,

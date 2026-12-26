@@ -1006,20 +1006,12 @@ pub(crate) enum CaptureBags<'a> {
     Committed(u128),
 }
 
-pub(crate) fn visit_snapshot_bags(
+fn live_bag_records(
     host: &dyn ServerHost,
     owner: u128,
-    bags: CaptureBags<'_>,
+    generation: Option<u128>,
     limit: usize,
-    mut visit: impl FnMut(&dyn ServerHost, u32, Backpack) -> Result<(), String>,
-) -> Result<(), String> {
-    let (generation, paper) = match bags {
-        CaptureBags::Legacy(paper) => (None, paper),
-        CaptureBags::Committed(generation) => (Some(generation), None),
-    };
-    if crate::pm_profile::committed_generation(host, owner)? != generation {
-        return Err("采集期间背包档案版本已更换。".into());
-    }
+) -> Result<BTreeMap<u32, Compound>, String> {
     let prefix = storage_prefix(owner, generation);
     let records = host
         .server_attachment_entries(&RECORDS_ID, &prefix, limit as u32)
@@ -1038,6 +1030,24 @@ pub(crate) fn visit_snapshot_bags(
             return Err("存档中有重复的背包编号。".into());
         }
     }
+    Ok(live)
+}
+
+pub(crate) fn visit_snapshot_bags(
+    host: &dyn ServerHost,
+    owner: u128,
+    bags: CaptureBags<'_>,
+    limit: usize,
+    mut visit: impl FnMut(&dyn ServerHost, u32, Backpack) -> Result<(), String>,
+) -> Result<(), String> {
+    let (generation, paper) = match bags {
+        CaptureBags::Legacy(paper) => (None, paper),
+        CaptureBags::Committed(generation) => (Some(generation), None),
+    };
+    if crate::pm_profile::committed_generation(host, owner)? != generation {
+        return Err("采集期间背包档案版本已更换。".into());
+    }
+    let live = live_bag_records(host, owner, generation, limit)?;
     let archived = paper
         .map(|paper| archived_records(paper, owner))
         .transpose()?;
@@ -1081,12 +1091,26 @@ fn next_number(
     archived: Option<u32>,
 ) -> Result<u32, String> {
     let mut maximum = archived;
-    let generation = crate::pm_profile::committed_generation(host, owner)?;
-    let prefix = storage_prefix(owner, generation);
-    if let Some(records) = RECORDS
+    if let Some(generation) = crate::pm_profile::committed_generation(host, owner)? {
+        use crate::pm_profile::{MAX_BACKPACKS, with_committed_profile};
+
+        // Match export's union of sparse IDs. An edited or emptied incoming
+        // bag still occupies exactly one entry in this generation's profile.
+        let live = live_bag_records(host, owner, Some(generation), MAX_BACKPACKS)?;
+        maximum = with_committed_profile(host, owner, generation, |profile| {
+            let incoming = &profile.backpacks;
+            let added = live.keys().filter(|id| !incoming.contains_key(id)).count();
+            if incoming.len() + added >= MAX_BACKPACKS {
+                return Err("Slimefun 同步档案的背包数量已达上限，无法创建新背包。".into());
+            }
+            let last = incoming.keys().next_back().max(live.keys().next_back());
+            Ok(last.copied())
+        })?;
+    } else if let Some(records) = RECORDS
         .get_existing(host, Holder::Server)
         .map_err(|_| "The global backpack store is unavailable.")?
     {
+        let prefix = storage_prefix(owner, None);
         for key in records.keys() {
             let Ok(key) = key.to_string() else { continue };
             if let Some(suffix) = key.strip_prefix(&prefix) {
@@ -2404,6 +2428,71 @@ mod tests {
         save(&mut host);
         assert_eq!(restore(&mut host), conflict);
         assert_eq!(GlobalBackpacks.load(&mut host, ID).unwrap(), Some(local));
+    }
+
+    #[test]
+    fn transferred_bag_limit_counts_distinct_ids_and_keeps_a_full_profile_exportable() {
+        use crate::pm_profile::{MAX_BACKPACKS, Profile, SECTION, capture_prepared};
+
+        let mut host = fixture();
+        let owner = OWNER + 801;
+        let key = (owner, SECTION.clone());
+        let hand = ItemPlace::PlayerHand {
+            player: owner,
+            hand: Hand::Main,
+        };
+        let blank = SMALL_BACKPACK.stack(&host, 1).unwrap();
+        host.join(owner, 6).slots.insert(0, blank.clone());
+        let incoming = Profile {
+            backpacks: (0..MAX_BACKPACKS as u32 - 1)
+                .map(|i| (2 * i, vec![std::borrow::Cow::Borrowed(&[][..]); 9]))
+                .collect(),
+            ..Default::default()
+        };
+        let last = *incoming.backpacks.last_key_value().unwrap().0;
+        host.transfer_profiles
+            .insert(key.clone(), (801, incoming.encode(owner).unwrap()));
+        // Upgrading an existing bag shadows a snapshot entry without adding an ID.
+        let first = BackpackId { owner, number: 0 };
+        host.transaction(|host, tx| upgrade_bound(host, tx, first, 9, 18))
+            .unwrap();
+        let reserved = archived_max(&host, owner).unwrap();
+        let (new, _) = initialize_held(&mut host, &hand, owner, reserved).unwrap();
+        assert_eq!(new.number, last + 1);
+
+        host.players
+            .get_mut(owner)
+            .unwrap()
+            .slots
+            .insert(0, blank.clone());
+        let before = host.attachments.to_nbt();
+        assert!(initialize_held(&mut host, &hand, owner, reserved).is_err());
+        assert_eq!(hand.stack(&mut host), Some(blank.clone()));
+        assert_eq!(host.attachments.to_nbt(), before);
+        host.transaction(|host, tx| upgrade_bound(host, tx, first, 18, 27))
+            .unwrap();
+        let exported = capture_prepared(&host, owner, &SECTION, 1).unwrap();
+        let saved = Profile::decode(owner, &exported).unwrap();
+        assert_eq!(saved.backpacks.len(), MAX_BACKPACKS);
+        assert_eq!(saved.backpacks[&0].len(), 27);
+        assert_eq!(saved.backpacks[&new.number].len(), 9);
+
+        // A completely lazy full profile also refuses one more bag. A later
+        // generation with room may reuse the previous generation's number.
+        host.transfer_profiles.insert(key.clone(), (802, exported));
+        let player = (&host as &dyn Host).player(owner).unwrap();
+        let mut output = blank.clone();
+        let slots = Default::default();
+        assert!(
+            host.transaction(|host, tx| prepare_craft(host, tx, player, &slots, &mut output))
+                .is_err()
+        );
+        assert_eq!(output, blank);
+        host.transfer_profiles
+            .insert(key, (803, incoming.encode(owner).unwrap()));
+        let (reused, _) = initialize_held(&mut host, &hand, owner, reserved).unwrap();
+        assert_eq!(reused, new);
+        assert_eq!(load_bag(&mut host, first).unwrap().unwrap().size, 9);
     }
 
     #[test]
