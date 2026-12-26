@@ -325,6 +325,16 @@ impl Discovery {
         }
     }
 
+    pub(super) fn bind_cargo_menu(&mut self, pos: Position, block: BlockEntityRef) {
+        // The first filter menu after a chunk reload may precede any delivery.
+        // Keep the cached direction until that live menu edits or closes.
+        for graph in self.graphs.values_mut() {
+            if let Some((holder, _)) = graph.cargo_targets.get_mut(&pos) {
+                *holder = block;
+            }
+        }
+    }
+
     pub(super) fn invalidate_cargo_configuration(&mut self, pos: Position, block: BlockEntityRef) {
         // A shared terminal has one physical menu. Do not leave a second manager
         // routing through stale rules, or invalidate a replacement block's menu.

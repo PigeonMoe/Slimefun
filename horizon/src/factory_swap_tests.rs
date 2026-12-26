@@ -675,6 +675,43 @@ fn furnace_throw_checks_cursor_on_input_output_and_player_slots_only() {
 }
 
 #[test]
+fn unguarded_reactor_and_experience_slots_still_allow_hotkey_takes_with_a_cursor() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    for (id, storage_slot, raw) in [
+        ("XP_COLLECTOR", 0, 12),
+        ("NUCLEAR_REACTOR", 6, 40),
+        ("REACTOR_ACCESS_PORT", 6, 40),
+    ] {
+        let (mut host, viewers, storage) = machine_menu(id);
+        let before = host.cursor.clone();
+        assert!(before.is_some());
+        let item = Kind::Vanilla("minecraft:iron_ingot")
+            .stack(&host, 3)
+            .unwrap();
+        let mut data = Compound::new();
+        assert!(write_stack(
+            &host,
+            &mut data,
+            storage_slot,
+            Some(item.clone())
+        ));
+        assert!(save(&mut host, storage, data));
+        host.shown[raw] = Some(item.clone());
+        assert!(!host.backing[raw].allows_insertion());
+        click(&mut host, &viewers, WINDOW, raw as i32, 0);
+        assert_eq!(
+            host.game.players.get(PLAYER).unwrap().slots.get(&0),
+            Some(&item),
+            "{id}"
+        );
+        let after = data_at(&mut host, storage).unwrap();
+        assert!(stack_in(&host, &after, storage_slot).is_none());
+        assert_eq!(host.cursor, before);
+    }
+}
+
+#[test]
 fn furnace_menu_swaps_hotbar_and_offhand_without_allowing_output_deposits() {
     mod_api::__private::initialize().unwrap();
     let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
@@ -727,6 +764,12 @@ fn furnace_menu_swaps_hotbar_and_offhand_without_allowing_output_deposits() {
     click(&mut host, &viewers, WINDOW, 19, 3);
     assert_eq!(machine(&mut host, 0), None);
     click(&mut host, &viewers, WINDOW, 20, 40);
+    for button in [0, 40] {
+        click(&mut host, &viewers, WINDOW, 24, button);
+        assert_eq!(machine(&mut host, 2), Some(ingots.clone()));
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots.len(), 1);
+    }
+    host.cursor = None;
     click(&mut host, &viewers, WINDOW, 24, 40);
     assert_eq!(machine(&mut host, 1), Some(ore));
     assert_eq!(machine(&mut host, 2), None);

@@ -26,6 +26,7 @@ const WINDOW: i32 = 12;
 // Only the menu, registry and network-facing player methods are simulated.
 struct RobotHost {
     game: FakeHost,
+    cursor: Option<ItemStack>,
     cursor_reads: std::cell::Cell<usize>,
     backing: Vec<MenuSlotPlace>,
     generation: u64,
@@ -171,6 +172,16 @@ impl PlayersBackendMut for RobotHost {
     fn player_tell(&mut self, _: PlayerRef, _: Text) -> Result<bool, mod_api::TextFormError> {
         Ok(true)
     }
+    fn player_back_mod_menu_slots_with_empty_cursor(
+        &mut self,
+        player: PlayerRef,
+        window: i32,
+        places: Vec<MenuSlotPlace>,
+        outputs: Vec<usize>,
+    ) -> Result<(), mod_api::MenuSlotBackRefusal> {
+        assert_eq!(outputs, [20, 21, 22, 29, 30, 31]);
+        self.player_back_mod_menu_slots(player, window, places)
+    }
     fn player_back_mod_menu_slots(
         &mut self,
         _: PlayerRef,
@@ -240,8 +251,7 @@ impl MenusClientBackend for RobotHost {}
 impl MenusBackend for RobotHost {
     fn menu_carried(&self, _: MenuRef) -> Option<Option<ItemStack>> {
         self.cursor_reads.set(self.cursor_reads.get() + 1);
-        let id = Identifier::parse("minecraft:stone").unwrap();
-        Some(Some(ItemStack::of(self.item_key(&id).unwrap())))
+        Some(self.cursor.clone())
     }
     fn menu_slot_count(&self, _: MenuRef) -> Option<usize> {
         Some(self.backing.len() + 36)
@@ -285,6 +295,7 @@ fn robot() -> (crate::Slimefun, RobotHost) {
     game.level.block_entity(POS);
     let mut host = RobotHost {
         cursor_reads: Default::default(),
+        cursor: Kind::Vanilla("minecraft:stone").stack(&game, 1),
         game,
         backing: Vec::new(),
         shown: Vec::new(),
@@ -415,6 +426,14 @@ fn android_number_and_offhand_keys_swap_fuel_and_only_take_from_output() {
     swap(&plugin, &mut host, 43, 8);
     assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&8], fuel);
     assert_eq!(host.shown[43].as_ref(), Some(&original[&8]));
+    host.cursor = Some(product.clone());
+    for button in [0, 40] {
+        swap(&plugin, &mut host, 31, button);
+        assert_eq!(host.shown[31].as_ref(), Some(&product));
+        assert_eq!(host.cursor.as_ref(), Some(&product));
+        assert_eq!(host.game.players.get(PLAYER).unwrap().slots.len(), 1);
+    }
+    host.cursor = None;
     swap(&plugin, &mut host, 31, 40);
     assert_eq!(host.game.players.get(PLAYER).unwrap().slots[&-106], product);
     assert!(host.shown[31].is_none());

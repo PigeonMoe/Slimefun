@@ -275,7 +275,17 @@ impl Menus {
             items,
             MenuReplace::CloseFirst,
         ) {
-            if player.back_mod_menu_slots(host, window, backing).is_err() {
+            let bound = if matches!(screen, Screen::Main) {
+                player.back_mod_menu_slots_with_empty_cursor(
+                    host,
+                    window,
+                    backing,
+                    PAPER_SLOTS[..FUEL].to_vec(),
+                )
+            } else {
+                player.back_mod_menu_slots(host, window, backing)
+            };
+            if bound.is_err() {
                 host.close_menu(player.uuid());
                 return;
             }
@@ -384,6 +394,12 @@ impl Menus {
                         })
             };
             if menu.slot_count(host) != Some(90) || !current(host, FUEL) {
+                return;
+            }
+            if matches!(event.mode, 2 | 6)
+                && PAPER_SLOTS[..FUEL].contains(&(event.slot as usize))
+                && menu.carried(host) != Some(None)
+            {
                 return;
             }
             let source = |host: &mut dyn ServerHost, slot: usize| {

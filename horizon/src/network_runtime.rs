@@ -740,6 +740,27 @@ struct CargoDispatch {
     plan: cargo_topology::Plan,
 }
 
+impl CargoDispatch {
+    // A reloaded terminal can reconnect, but the level and the manager
+    // that scheduled this transfer must still be the original instances.
+    fn is_current(
+        &self,
+        networks: &Mutex<Networks>,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        dimension: &str,
+    ) -> bool {
+        level == self.level
+            && host.block_entity(level, self.root) == Some(self.manager)
+            && block_data(host, level, self.root).is_some_and(|data| data.id == "CARGO_MANAGER")
+            && networks
+                .lock()
+                .unwrap()
+                .cargo_cursors((dimension, self.root))
+                .is_some()
+    }
+}
+
 pub(crate) fn energy_or_cargo_device(id: &str) -> bool {
     Component::for_item(id).is_some_and(|component| {
         component.family() != Network::Independent
@@ -884,6 +905,11 @@ impl Networks {
     }
 
     pub(crate) fn invalidate_saved_network_column(&mut self, dimension: &str, column: [i32; 2]) {
+        if let Some(pending) = self.cargo_dispatches.get_mut(dimension) {
+            for dispatch in pending {
+                dispatch.plan.column_loaded(column);
+            }
+        }
         for nodes in [
             self.cargo_relays.get_mut(dimension),
             self.solar_sources.get_mut(dimension),
@@ -1177,6 +1203,11 @@ impl Networks {
         };
         if let Some(saved_nodes) = saved_nodes {
             saved_nodes.forget(pos);
+        }
+        if fresh_cargo_node && let Some(pending) = self.cargo_dispatches.get_mut(&dimension) {
+            for dispatch in pending {
+                dispatch.plan.retire(pos);
+            }
         }
         if let Some(discovery) = self.discoveries.get_mut(&dimension) {
             if fresh_cargo_node {
@@ -2376,23 +2407,12 @@ pub(crate) fn submit_cargo(
         return;
     }
     for dispatch in ready {
-        let CargoDispatch {
-            level: planned_level,
-            root,
-            manager,
-            round,
-            plan,
-            ..
-        } = dispatch;
-        // Compare generation-bearing identities against the current level and
-        // manager. All reads and writes use current handles.
-        if level != planned_level
-            || host.block_entity(level, root) != Some(manager)
-            || !block_data(host, level, root).is_some_and(|data| data.id == "CARGO_MANAGER")
-            || networks.lock().unwrap().cargo_cursors((&dimension, root)).is_none()
-        {
+        if !dispatch.is_current(networks, host, level, &dimension) {
             continue;
         }
+        let CargoDispatch {
+            root, round, plan, ..
+        } = dispatch;
         let mut cycle = crate::timings::Cycle::new(dimension.clone(), round);
         let started = host.server_monotonic_nanos();
         let children = cargo_topology::submit(

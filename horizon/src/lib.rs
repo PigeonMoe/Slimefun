@@ -4044,6 +4044,18 @@ mod tests {
                 Ok(())
             }
 
+            fn player_back_mod_menu_slots_with_empty_cursor(
+                &mut self,
+                player: PlayerRef,
+                window: i32,
+                places: Vec<mod_api::MenuSlotPlace>,
+                outputs: Vec<usize>,
+            ) -> Result<(), mod_api::MenuSlotBackRefusal> {
+                assert_eq!(self.gps.title, "Programmable Android");
+                assert_eq!(outputs, [20, 21, 22, 29, 30, 31]);
+                self.player_back_mod_menu_slots(player, window, places)
+            }
+
             fn player_back_mod_menu_slots(
                 &mut self, _: PlayerRef, window: i32, places: Vec<mod_api::MenuSlotPlace>,
             ) -> Result<(), mod_api::MenuSlotBackRefusal> {

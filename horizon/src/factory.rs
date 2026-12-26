@@ -273,6 +273,15 @@ impl FactoryViewers {
             return;
         };
         let machine = viewer.furnace;
+        // These callbacks also run on hosts that dispatch the hotkey or collect
+        // event directly. Only the slot that started the click has a handler.
+        if matches!(event.mode, 2 | 6)
+            && let Ok(slot) = usize::try_from(event.slot)
+            && machine.empty_cursor_outputs().any(|output| output == slot)
+            && menu.carried(host) != Some(None)
+        {
+            return;
+        }
         let source = |host: &dyn Host, at: u32| {
             let at = at as usize;
             let index = machine.menu_slots().iter().position(|&slot| slot == at)?;
@@ -873,6 +882,17 @@ impl ElectricMachine {
             .ok_or(())
     }
 
+    // ChestMenuUtils.getDefaultOutputHandler is distinct from the storage's
+    // insertion policy. ExpCollector and both reactor menus omit the handler.
+    fn empty_cursor_outputs(self) -> impl Iterator<Item = usize> {
+        let guarded =
+            !self.reactor_menu() && !matches!(self.family, RecipeFamily::ExperienceCollector);
+        self.menu_slots()
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, &slot)| (guarded && !self.input_slot(index)).then_some(slot))
+    }
+
     fn input_slot(self, index: usize) -> bool {
         if matches!(self.family, RecipeFamily::Assembler(_)) {
             return index < assemblers::MENU_SLOTS.len();
@@ -1036,7 +1056,13 @@ pub(crate) fn open(
         for (slot, &menu_slot) in furnace.menu_slots().iter().enumerate() {
             backing[menu_slot] = furnace.backing(block, storage, entity, slot);
         }
-        if player.back_mod_menu_slots(host, window, backing).is_err() {
+        let outputs: Vec<_> = furnace.empty_cursor_outputs().collect();
+        let bound = if outputs.is_empty() {
+            player.back_mod_menu_slots(host, window, backing)
+        } else {
+            player.back_mod_menu_slots_with_empty_cursor(host, window, backing, outputs)
+        };
+        if bound.is_err() {
             host.close_menu(player.uuid());
         } else {
             VIEWERS.0.lock().unwrap().insert(

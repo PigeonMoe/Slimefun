@@ -321,11 +321,8 @@ pub(crate) fn cursor_click(
         (6, 0 | 1) if carried.is_some() => false,
         _ => return,
     };
-    // Paper's output handlers require an empty cursor. Output stacks
-    // can still be swept from another slot.
-    if !clone && matches!(start, MenuSlotBacking::Place(place) if !place.allows_insertion()) {
-        return;
-    }
+    // The menu applies its click handler to the starting slot. A sweep
+    // from another slot can still collect matching take-only outputs.
     let Some(here) = menu.slot(host, clicked) else {
         return;
     };

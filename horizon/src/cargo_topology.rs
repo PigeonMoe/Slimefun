@@ -1010,16 +1010,34 @@ fn inventory_kind(host: &mut dyn ServerHost, level: LevelRef, pos: Position) -> 
 struct PlannedNode {
     pos: Position,
     block: Option<BlockEntityRef>,
+    retired: bool,
     node: Node,
 }
 
 impl PlannedNode {
-    fn at(host: &dyn ServerHost, level: LevelRef, pos: Position, node: &Node) -> Self {
-        Self {
-            pos,
-            block: host.block_entity(level, pos),
-            node: node.clone(),
-        }
+    fn at(
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        pos: Position,
+        node: &Node,
+        cold_channels: &BTreeMap<Position, u8>,
+    ) -> (Self, u8) {
+        let (block, channel) = match cold_channels.get(&pos) {
+            Some(&channel) => (None, channel),
+            None => (
+                host.block_entity(level, pos),
+                node.cargo_settings(host, level, pos).channel,
+            ),
+        };
+        (
+            Self {
+                pos,
+                block,
+                retired: false,
+                node: node.clone(),
+            },
+            channel,
+        )
     }
 }
 
@@ -1032,19 +1050,26 @@ fn terminal<'a>(
 ) -> Option<Terminal<'a>> {
     let PlannedNode { pos, node, .. } = planned;
     let pos = *pos;
-    let block = planned.block?;
-    // The queued handle is only an identity. Reloaded or replaced heads do not
-    // inherit a pending transfer, even if they are the same type.
-    if host.block_entity(level, pos) != Some(block) || !node.accepts_block(host, level, pos) {
+    // CargoNetworkTask checks the attachment when it visits this location.
+    // block_entity only resolves loaded chunks. A cold or reloaded head also
+    // needs a matching marker, and must not have been replaced in the meantime.
+    if planned.retired {
+        return None;
+    }
+    let block = host.block_entity(level, pos)?;
+    if planned.block.is_some_and(|old| old != block) || !node.accepts_block(host, level, pos) {
         return None;
     }
     let data = block_data(host, level, pos).filter(|data| data.id == node.id)?;
     let options = data
         .cargo
         .unwrap_or_else(|| CargoSettings::legacy(node.channel, node.passes_unfiltered));
-    let inventory = networks.lock().unwrap().discoveries.get_mut(network.0)?.cargo_target(
-        network.1, pos, block, || attached_block(host, level, pos),
-    )?;
+    let inventory = networks
+        .lock()
+        .unwrap()
+        .discoveries
+        .get_mut(network.0)?
+        .cargo_target(network.1, pos, block, || attached_block(host, level, pos))?;
     let kind = match inventory_kind(host, level, inventory) {
         Some(kind) => kind,
         // Paper checks an advanced node's filter before inspecting its destination inventory.
@@ -1076,6 +1101,32 @@ pub(super) struct Plan {
     outputs: BTreeMap<u8, Vec<PlannedNode>>,
 }
 
+impl Plan {
+    fn terminals(&mut self) -> impl Iterator<Item = &mut PlannedNode> {
+        self.inputs
+            .iter_mut()
+            .map(|(node, _)| node)
+            .chain(self.outputs.values_mut().flatten())
+    }
+
+    pub(super) fn column_loaded(&mut self, column: [i32; 2]) {
+        for node in self.terminals() {
+            let [x, _, z] = node.pos;
+            if [x.div_euclid(16), z.div_euclid(16)] == column {
+                node.block = None;
+            }
+        }
+    }
+
+    pub(super) fn retire(&mut self, pos: Position) {
+        // Keep the position in the channel's round-robin order, even across
+        // a subsequent reload. A new installation waits for its own plan.
+        for node in self.terminals().filter(|node| node.pos == pos) {
+            node.retired = true;
+        }
+    }
+}
+
 pub(super) fn plan(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -1091,19 +1142,14 @@ pub(super) fn plan(
         if node.component != Component::CargoInput {
             continue;
         }
-        let cold = cold_channels.get(&pos);
-        let channel = cold
-            .copied()
-            .unwrap_or_else(|| node.cargo_settings(host, level, pos).channel);
+        let (planned, channel) = PlannedNode::at(host, level, pos, node, cold_channels);
         if channel >= 16 {
             continue;
         }
         // Paper builds a fresh location map from its persistent input set.
         // An unattached input still affects the fresh map's bucket order.
         input_map.insert(world_uuid, pos);
-        if cold.is_none() {
-            input_channels.insert(pos, (PlannedNode::at(host, level, pos, node), channel));
-        }
+        input_channels.insert(pos, (planned, channel));
     }
     let inputs = input_map
         .iter()
@@ -1117,21 +1163,7 @@ pub(super) fn plan(
         }
         // CargoNet groups all known outputs by frequency first. Its task advances
         // the cursor even when getAttachedBlock later skips an unloaded head.
-        let (channel, planned) = if let Some(&channel) = cold_channels.get(&pos) {
-            (
-                channel,
-                PlannedNode {
-                    pos,
-                    block: None,
-                    node: node.clone(),
-                },
-            )
-        } else {
-            (
-                node.cargo_settings(host, level, pos).channel,
-                PlannedNode::at(host, level, pos, node),
-            )
-        };
+        let (planned, channel) = PlannedNode::at(host, level, pos, node, cold_channels);
         output_channels.entry(channel).or_default().push(planned);
     }
     Plan {
@@ -1991,6 +2023,240 @@ pub(super) mod tests {
         );
     }
 
+    const SOURCE: Position = [-1, 70, 2];
+    const PREFERRED: Position = [2, 70, -1];
+    const FALLBACK: Position = [3, 70, 2];
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Change {
+        StayUnloaded,
+        Load,
+        Reload,
+        Replace,
+        MissingMarker,
+        DifferentNode,
+        NewChannel,
+        MovedManager,
+        ReplacedManager,
+        DamagedManager,
+    }
+
+    // Resolve the actual queued terminals with live markers and cached facings,
+    // then use the fake game's transactional inventories for the transfer.
+    fn dispatch_after_load(changed: Position, change: Change) -> [u32; 3] {
+        let cold = matches!(
+            change,
+            Change::StayUnloaded | Change::Load | Change::MissingMarker
+        );
+        const ROOT: Position = [1, 70, 1];
+        const DIM: &str = "minecraft:overworld";
+        const INVENTORIES: [Position; 3] = [[-2, 70, 2], [2, 70, -2], [3, 70, 3]];
+        let mut host = crate::tests::click_world();
+        let level = host.game.level.level();
+        host.blocks = &[
+            (ROOT, "minecraft:player_head"),
+            (SOURCE, "minecraft:player_wall_head"),
+            (PREFERRED, "minecraft:player_wall_head"),
+            (FALLBACK, "minecraft:player_wall_head"),
+            (INVENTORIES[0], "minecraft:chest"),
+            (INVENTORIES[1], "minecraft:chest"),
+            (INVENTORIES[2], "minecraft:chest"),
+        ];
+        let device = |id| imported(id, &toml::Table::new()).unwrap();
+        let mut nodes = Nodes::from([(ROOT, device("CARGO_MANAGER").0)]);
+        host.game.level.block_entity(ROOT);
+        host.devices.insert(ROOT, mod_api::Attachments::default());
+        write_marker(&mut host, ROOT, device("CARGO_MANAGER").1).unwrap();
+        for (pos, inventory) in [SOURCE, PREFERRED, FALLBACK].into_iter().zip(INVENTORIES) {
+            let (node, marker) = device(if pos == SOURCE {
+                "CARGO_NODE_INPUT"
+            } else {
+                "CARGO_NODE_OUTPUT"
+            });
+            nodes.insert(pos, node);
+            host.devices.insert(pos, mod_api::Attachments::default());
+            host.game.level.block_entity(pos);
+            host.game.level.block_entity(inventory).with_items(1);
+            write_marker(&mut host, pos, marker).unwrap();
+        }
+        let active = nodes.iter().map(|(&pos, node)| (pos, (node, 0))).collect();
+        let mut networks = Networks::default();
+        let graph = networks.discoveries.entry(DIM.into()).or_default();
+        assert_eq!(graph.discover(&active, 200, |_| true).len(), 1);
+        for (pos, inventory) in [SOURCE, PREFERRED, FALLBACK].into_iter().zip(INVENTORIES) {
+            let block = host.block_entity(level, pos).unwrap();
+            graph
+                .cargo_target(ROOT, pos, block, || Some(inventory))
+                .unwrap();
+        }
+        let mut cold_channels = BTreeMap::new();
+        if cold {
+            host.game.level.remove_block_entity(changed);
+            cold_channels.insert(changed, 0);
+        }
+        let plan = plan(
+            &mut host,
+            level,
+            &active,
+            &cold_channels,
+            (&[SOURCE], &[PREFERRED, FALLBACK]),
+            0,
+        );
+        networks.cargo_dispatches.insert(
+            DIM.into(),
+            vec![CargoDispatch {
+                tick: 1,
+                level,
+                root: ROOT,
+                manager: host.block_entity(level, ROOT).unwrap(),
+                round: 1,
+                plan,
+            }],
+        );
+        if !cold {
+            host.game.level.remove_block_entity(changed);
+        }
+        if change != Change::StayUnloaded {
+            host.game.level.block_entity(changed);
+            networks.invalidate_saved_network_column(
+                DIM,
+                [changed[0].div_euclid(16), changed[2].div_euclid(16)],
+            );
+        }
+        if change == Change::MissingMarker {
+            host.devices.remove(&changed);
+        }
+        if change == Change::DifferentNode {
+            write_marker(&mut host, changed, device("CARGO_NODE_INPUT").1).unwrap();
+        }
+        if change == Change::NewChannel {
+            let mut marker = device(&nodes[&changed].id).1;
+            marker.cargo.as_mut().unwrap().channel = 7;
+            write_marker(&mut host, changed, marker).unwrap();
+        }
+        if change == Change::Replace {
+            host.devices
+                .insert(changed, mod_api::Attachments::default());
+            let (node, data) = device(&nodes[&changed].id);
+            networks.levels.insert(DIM.into(), nodes.into());
+            networks
+                .register(
+                    &mut host,
+                    level,
+                    changed,
+                    node,
+                    data,
+                    crate::network_runtime::Registration::Placement,
+                )
+                .unwrap();
+            let block = host.block_entity(level, changed).unwrap();
+            networks
+                .discoveries
+                .get_mut(DIM)
+                .unwrap()
+                .cargo_target(ROOT, changed, block, || Some(INVENTORIES[1]))
+                .unwrap();
+        }
+        let item = item_key(&host, "minecraft:stick").unwrap();
+        stock_cargo_slot(
+            &mut host.game,
+            INVENTORIES[0],
+            ItemStack::new(item, 5).unwrap(),
+        );
+        networks.begin_tick(Some(2));
+        match change {
+            Change::DamagedManager => {
+                host.devices.remove(&ROOT);
+            }
+            Change::MovedManager => {
+                let moved = [ROOT[0] + 1, ROOT[1], ROOT[2]];
+                host.game.level.remove_block_entity(ROOT);
+                host.game.level.block_entity(moved);
+                let marker = host.devices.remove(&ROOT).unwrap();
+                host.devices.insert(moved, marker);
+            }
+            Change::ReplacedManager => {
+                host.game.level.remove_block_entity(ROOT);
+                host.game.level.block_entity(ROOT);
+            }
+            _ => {}
+        }
+        let mut ready = networks.take_ready_cargo(DIM);
+        assert!(networks.cargo_dispatches.is_empty());
+        assert_eq!(ready.len(), 1);
+        let dispatch = ready.pop().unwrap();
+        let networks = Mutex::new(networks);
+        // Use the production manager check and the same working inventory
+        // transfer for both the live control and the stale manager cases.
+        if !dispatch.is_current(&networks, &mut host, level, DIM) {
+            return INVENTORIES.map(|pos| cargo_test_count(&host.game, pos));
+        }
+        let plan = dispatch.plan;
+        for (planned, channel) in plan.inputs {
+            let Some(input) = terminal(&mut host, level, &planned, &networks, (DIM, ROOT)) else {
+                continue;
+            };
+            let outputs = plan.outputs[&channel]
+                .iter()
+                .map(|out| terminal(&mut host, level, out, &networks, (DIM, ROOT)))
+                .collect::<Vec<_>>();
+            route(&mut host.game, level, &input, &outputs, 0, |_, _, _, _| {
+                true
+            });
+        }
+        INVENTORIES.map(|pos| cargo_test_count(&host.game, pos))
+    }
+
+    #[test]
+    fn cargo_uses_the_input_loaded_between_planning_and_delivery() {
+        assert_eq!(dispatch_after_load(SOURCE, Change::StayUnloaded), [5, 0, 0]);
+        assert_eq!(dispatch_after_load(SOURCE, Change::Load), [0, 5, 0]);
+    }
+
+    #[test]
+    fn cargo_uses_the_first_output_loaded_before_delivery() {
+        assert_eq!(
+            dispatch_after_load(PREFERRED, Change::StayUnloaded),
+            [0, 0, 5]
+        );
+        assert_eq!(
+            dispatch_after_load(PREFERRED, Change::MissingMarker),
+            [0, 0, 5]
+        );
+        assert_eq!(dispatch_after_load(PREFERRED, Change::Load), [0, 5, 0]);
+    }
+
+    #[test]
+    fn cargo_rebinds_a_reloaded_output_but_not_a_new_placement() {
+        assert_eq!(
+            dispatch_after_load(PREFERRED, Change::DifferentNode),
+            [0, 0, 5]
+        );
+        assert_eq!(dispatch_after_load(PREFERRED, Change::Replace), [0, 0, 5]);
+        assert_eq!(dispatch_after_load(PREFERRED, Change::Reload), [0, 5, 0]);
+    }
+
+    #[test]
+    fn cargo_uses_the_queued_channel_across_a_terminal_reload() {
+        assert_eq!(dispatch_after_load(SOURCE, Change::NewChannel), [0, 5, 0]);
+        assert_eq!(
+            dispatch_after_load(PREFERRED, Change::NewChannel),
+            [0, 5, 0]
+        );
+    }
+
+    #[test]
+    fn cargo_cancels_pending_delivery_if_the_original_manager_is_gone() {
+        assert_eq!(dispatch_after_load(PREFERRED, Change::Reload), [0, 5, 0]);
+        for change in [
+            Change::DamagedManager,
+            Change::MovedManager,
+            Change::ReplacedManager,
+        ] {
+            assert_eq!(dispatch_after_load(PREFERRED, change), [5, 0, 0]);
+        }
+    }
+
     #[test]
     fn a_cold_cargo_relay_bridges_live_terminals_and_a_vanilla_head_breaks_the_route() {
         let root = [10, 70, -1];
@@ -2265,8 +2531,17 @@ pub(super) mod tests {
             (&[input.pos, cold_input], &[first, cold_output, other, last]),
             0,
         );
-        assert_eq!(plan.inputs.len(), 1);
-        assert_eq!(plan.inputs[0].0.pos, input.pos);
+        assert_eq!(plan.inputs.len(), 2);
+        assert!(
+            plan.inputs
+                .iter()
+                .any(|(node, _)| node.pos == input.pos && node.block.is_some())
+        );
+        assert!(
+            plan.inputs
+                .iter()
+                .any(|(node, _)| node.pos == cold_input && node.block.is_none())
+        );
         assert_eq!(plan.outputs[&7][0].pos, other);
         let planned = &plan.outputs[&0];
         assert_eq!(planned.len(), 3);

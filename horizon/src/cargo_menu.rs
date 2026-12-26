@@ -170,7 +170,13 @@ pub(crate) fn use_node(
             }
             return true;
         }
-        networks.lock().unwrap().menus.insert(
+        let mut networks = networks.lock().unwrap();
+        if node.filters_items()
+            && let Some(discovery) = networks.discoveries.get_mut(dimension)
+        {
+            discovery.bind_cargo_menu(pos, block);
+        }
+        networks.menus.insert(
             uuid,
             Session {
                 dimension: dimension.to_owned(),

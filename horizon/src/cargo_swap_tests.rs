@@ -578,6 +578,59 @@ fn opening_hooks_cannot_be_overwritten_by_a_stale_cargo_preview() {
 }
 
 #[test]
+fn the_first_filter_menu_after_a_chunk_reload_can_refresh_the_cached_attachment() {
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    const DIM: &str = "minecraft:overworld";
+    const ROOT: Position = [21, 70, 8];
+    let south = [23, 70, 9];
+    let west = [22, 70, 8];
+    for id in [
+        "CARGO_NODE_OUTPUT",
+        "CARGO_NODE_INPUT",
+        "CARGO_NODE_OUTPUT_ADVANCED",
+    ] {
+        let (mut host, networks) = fixture(id, false, 0);
+        let level = host.game.level.level();
+        let before = host.block_entity(level, POS).unwrap();
+        let manager = super::super::imported("CARGO_MANAGER", &toml::Table::new())
+            .unwrap()
+            .0;
+        let node = super::super::imported(id, &toml::Table::new()).unwrap().0;
+        let active = BTreeMap::from([(ROOT, (&manager, 0)), (POS, (&node, 0))]);
+        {
+            let mut guard = networks.lock().unwrap();
+            let graph = guard.discoveries.entry(DIM.into()).or_default();
+            graph.discover(&active, 200, |_| true);
+            assert_eq!(
+                graph.cargo_target(ROOT, POS, before, || Some(south)),
+                Some(south)
+            );
+            host.game.level.remove_block_entity(POS);
+            host.game.level.block_entity(POS);
+            guard.invalidate_saved_network_column(DIM, [1, 0]);
+        }
+        let after = host.block_entity(level, POS).unwrap();
+        assert_ne!(before, after);
+        assert!(activate(&mut host, &networks, false));
+        menu_closed(
+            &networks,
+            &MenuClosedEvent {
+                uuid: PLAYER,
+                window: WINDOW,
+            },
+        );
+        let mut guard = networks.lock().unwrap();
+        let graph = guard.discoveries.get_mut(DIM).unwrap();
+        assert_eq!(
+            graph.cargo_target(ROOT, POS, after, || Some(west)),
+            Some(if node.filters_items() { west } else { south }),
+            "{id}"
+        );
+    }
+}
+
+#[test]
 fn a_channel_edit_before_unload_preserves_the_new_turn_while_storage_is_busy() {
     use crate::network_runtime::network_saved_nodes::cargo_member;
 
