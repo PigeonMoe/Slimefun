@@ -30,6 +30,7 @@ PERMISSION_NODE = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
 MAX_NODE_NAME_LEN = 256
 COMPONENT = re.compile(r"!?[a-z0-9_.-]+:[a-z0-9_./-]+\Z")
 PAPER_ITEM_CLASS = "org.bukkit.inventory.ItemStack"
+PM_FIELDS = {"pm-snapshot-revision", "pm-research-keys", "pm-guide-issued"}
 WORLD_ENVIRONMENTS = "world-environments.yml"
 GEO_ENVIRONMENTS = {"NORMAL", "NETHER", "THE_END", "CUSTOM"}
 DATA_FILE_MAX = 64 << 20  # Horizon DATA_FILE_MAX
@@ -856,20 +857,39 @@ def collect_backpacks(source, profiles=None):
             owner = UUID(file.stem).hex
         except ValueError:
             continue
-        raw = file.read_bytes().decode("utf-8")
+        try:
+            raw = file.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{file}: {error}") from error
         bags, issues, seen = {}, [], set()
+        # If YAML is truncated before a root node can be composed we can still
+        # recognize the literal markers emitted by PaperSyncedProfiles.
+        normalized = any(name in raw for name in PM_FIELDS)
         try:
             with paper_document(raw) as (loader, node):
                 if node is None or node.tag == "tag:yaml.org,2002:null":
                     continue
-                data = profile_fields(node).get("backpacks")
+                if isinstance(node, yaml.MappingNode):
+                    normalized = any(isinstance(k, yaml.ScalarNode) and k.value in PM_FIELDS
+                                     for k, _ in node.value)
+                profile = profile_fields(node)
+                data = profile.get("backpacks")
                 # PaperSyncedProfiles emits an explicit empty mapping for an
                 # authoritative profile with no bags. Omitting its TOML would
                 # allow an older SFP1 fallback to restore obsolete inventories.
-                if data is None:
+                if data is None and not normalized:
                     continue
                 if not isinstance(data, yaml.MappingNode):
                     raise ValueError("backpacks must be a mapping.")
+                if normalized:
+                    revision = profile.get("pm-snapshot-revision")
+                    if (not isinstance(revision, yaml.ScalarNode)
+                            or revision.tag != "tag:yaml.org,2002:int"
+                            or not re.fullmatch(r"[1-9][0-9]{0,18}", revision.value)
+                            or int(revision.value) >= 1 << 63):
+                        raise ValueError("pm-snapshot-revision must be a positive Java long.")
+                    if len(data.value) > 4096:
+                        raise ValueError("More than 4096 PM-Sync backpacks.")
                 for key, bag in raw_entries(data):
                     try:
                         bag_id = backpack_number(key)
@@ -877,10 +897,14 @@ def collect_backpacks(source, profiles=None):
                             bags.pop(bag_id, None)
                             raise ValueError(f"Repeated backpack ID {key!r}.")
                         seen.add(bag_id)
-                        bags[bag_id] = backpack_record(loader, bag_id, bag)
+                        bags[bag_id] = backpack_record(loader, bag_id, bag, normalized=normalized)
                     except ValueError as error:
+                        if normalized:
+                            raise
                         issues.append(str(error))
         except (ValueError, TypeError, yaml.YAMLError) as error:
+            if normalized:
+                raise ValueError(f"{file}: invalid PM-Sync backpack profile. {error}") from error
             issues.append(str(error))
         if owner in records:
             raise ValueError(f"{file}: More than one profile has this UUID.")
@@ -895,19 +919,27 @@ def backpack_number(key):
     return int(number)
 
 
-def backpack_record(loader, key, node):
+def backpack_record(loader, key, node, *, normalized=False):
     if not isinstance(node, yaml.MappingNode):
         raise ValueError(f"Backpack {key} must contain its size and contents.")
     bag = profile_fields(node)
+    if normalized and bag.keys() - {"size", "contents"}:
+        raise ValueError(f"Unexpected fields for backpack {key}.")
     size = loader.construct_object(bag["size"], deep=True) if bag.get("size") else None
     if type(size) is not int or not 9 <= size <= 54 or size % 9:
         raise ValueError(f"Invalid size for backpack {key}.")
     contents = bag.get("contents")
-    if contents is not None and not isinstance(contents, yaml.MappingNode):
+    if (normalized or contents is not None) and not isinstance(contents, yaml.MappingNode):
         raise ValueError(f"Backpack {key} contents must be a slot mapping.")
     slots, issues = ({}, []) if contents is None else decode_slots(loader, contents, backpack_size=size)
     converted = inventory_record(slots, size)
     converted["paper_item_issues"].extend(issues)
+    if normalized:
+        if converted["paper_item_issues"]:
+            raise ValueError(f"Backpack {key}: {converted['paper_item_issues'][0]}")
+        # Paper writes only occupied slots, never a null or air placeholder.
+        if len(converted["paper_items"]) != len(slots):
+            raise ValueError(f"Backpack {key} contains an empty item entry.")
     return {"size": size, **converted}
 
 

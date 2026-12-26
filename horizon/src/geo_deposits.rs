@@ -326,6 +326,17 @@ deposit!(NETHER_ICE_DEPOSIT, "geo_nether_ice", NetherIce);
 deposit!(URANIUM_DEPOSIT, "geo_uranium", Uranium);
 deposit!(SALT_DEPOSIT, "geo_salt", Salt);
 
+// BlockStorage.getChunkInfo creates an empty entry on an oil pump lookup.
+// saveChunks omits empty entries. Never let that lookup create a zero reserve.
+static OIL_LOOKUP: AttachmentType<()> = AttachmentType {
+    namespace: "slimefun",
+    name: "geo_oil_lookup",
+    default: || (),
+    codec: None,
+    copy_on_death: false,
+    sync: false,
+};
+
 pub(crate) fn chunk([x, _, z]: [i32; 3]) -> [i32; 2] {
     [x.div_euclid(16), z.div_euclid(16)]
 }
@@ -355,7 +366,21 @@ pub(crate) fn supply(
     resource: Resource,
 ) -> Result<Option<u32>, &'static str> {
     let holder = holder(host, level, chunk(pos))?;
-    read(host, holder, resource).map(|reserve| reserve.map(|reserve| reserve.remaining))
+    supply_in_chunk(host, holder, resource)
+}
+
+fn supply_in_chunk(
+    host: &mut dyn ServerHost,
+    holder: Holder,
+    resource: Resource,
+) -> Result<Option<u32>, &'static str> {
+    let reserve = read(host, holder, resource)?;
+    if reserve.is_none() && resource == Resource::Oil {
+        OIL_LOOKUP
+            .get(host, holder)
+            .map_err(|_| "The GEO chunk could not be opened.")?;
+    }
+    Ok(reserve.map(|reserve| reserve.remaining))
 }
 
 /// Call within the same transaction that records the pending machine output.
@@ -591,9 +616,31 @@ pub(crate) fn mining(
     pos: [i32; 3],
 ) -> Result<Mining, &'static str> {
     let holder = holder(host, level, chunk(pos))?;
-    // GEOMiner.start only requests a scan for a registered mineable resource.
-    // With none registered, even an untouched chunk immediately shows Finished.
-    choose(registered_miner_resources(), |resource| {
+    mining_in_chunk(host, holder, registered_miner_resources())
+}
+
+fn mining_in_chunk(
+    host: &mut dyn ServerHost,
+    holder: Holder,
+    resources: impl Iterator<Item = Resource>,
+) -> Result<Mining, &'static str> {
+    // GEOMiner.tick checks hasChunkInfo before start. With any mineable
+    // resource, choose already distinguishes an empty chunk on the first read.
+    let mut resources = resources.peekable();
+    if resources.peek().is_none() {
+        let unavailable = |_| "The GEO chunk could not be read.";
+        for resource in SCANNER_RESOURCES {
+            if resource.deposit().has(host, holder).map_err(unavailable)? {
+                return Ok(Mining::Exhausted);
+            }
+        }
+        return Ok(if OIL_LOOKUP.has(host, holder).map_err(unavailable)? {
+            Mining::Exhausted
+        } else {
+            Mining::Unscanned
+        });
+    }
+    choose(resources, |resource| {
         read(host, holder, resource).map(|saved| saved.map(|saved| saved.remaining))
     })
 }
@@ -639,17 +686,74 @@ mod tests {
     }
 
     #[test]
-    fn no_mineable_resources_finishes_without_reading_or_requiring_an_oil_scan() {
+    fn a_miner_without_registered_ores_still_checks_for_chunk_info() {
         for oil in [true, false] {
+            let mut host = mod_api::testing::FakeHost::new();
+            let holder = Holder::Chunk([4, -2]);
             let config = format!("nether_ice=false\nuranium=false\nsalt=false\noil={oil}")
                 .parse::<toml::Table>()
                 .unwrap();
             let mask = disabled_resources(Some(&toml::Value::Table(config)));
-            assert_eq!(
-                choose(miner_resources(mask), |_| panic!("no mineable reserves")),
-                Ok(Mining::Exhausted)
-            );
+            let status =
+                |host: &mut dyn ServerHost| mining_in_chunk(host, holder, miner_resources(mask));
+            assert_eq!(status(&mut host), Ok(Mining::Unscanned));
+            assert_eq!(status(&mut host), Ok(Mining::Unscanned));
+            if oil {
+                assert_eq!(supply_in_chunk(&mut host, holder, Resource::Oil), Ok(None));
+                assert_eq!(status(&mut host), Ok(Mining::Exhausted));
+            }
+            for resource in SCANNER_RESOURCES {
+                assert!(read(&mut host, holder, resource).unwrap().is_none());
+            }
+            let resources = SCANNER_RESOURCES
+                .into_iter()
+                .filter(|r| r.disabled_bit() & mask == 0);
+            let scanned = scan_reserves(&mut host, holder, resources, |_, r| {
+                assert_eq!(r, Resource::Oil);
+                Ok(7)
+            })
+            .unwrap();
+            if oil {
+                assert_eq!(scanned, [(Resource::Oil, 7)]);
+                assert_eq!(status(&mut host), Ok(Mining::Exhausted));
+            } else {
+                assert!(scanned.is_empty());
+                assert_eq!(status(&mut host), Ok(Mining::Unscanned));
+            }
         }
+    }
+
+    #[test]
+    fn partial_geo_imports_preserve_scan_priority_without_generating_reserves() {
+        let mut host = mod_api::testing::FakeHost::new();
+        let holder = Holder::Chunk([3, -5]);
+        restore_entries(&mut host, holder, &[(Resource::Oil, 0)]).unwrap();
+        let status =
+            |host: &mut dyn ServerHost, mask| mining_in_chunk(host, holder, miner_resources(mask));
+        assert_eq!(status(&mut host, u8::MAX), Ok(Mining::Exhausted));
+        assert_eq!(status(&mut host, 0), Ok(Mining::Unscanned));
+        restore_entries(&mut host, holder, &[(Resource::Uranium, 2)]).unwrap();
+        assert_eq!(
+            status(&mut host, 0),
+            Ok(Mining::Available(Resource::Uranium))
+        );
+        assert_eq!(
+            status(&mut host, Resource::Uranium.disabled_bit()),
+            Ok(Mining::Unscanned)
+        );
+        assert_eq!(
+            read(&mut host, holder, Resource::Uranium)
+                .unwrap()
+                .unwrap()
+                .remaining,
+            2
+        );
+        assert!(
+            read(&mut host, holder, Resource::NetherIce)
+                .unwrap()
+                .is_none()
+        );
+        assert!(read(&mut host, holder, Resource::Salt).unwrap().is_none());
     }
 
     #[test]

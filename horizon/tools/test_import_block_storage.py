@@ -47,6 +47,68 @@ class BlockStorageTest(unittest.TestCase):
                 })
                 self.assertEqual(tomllib.loads((output / "index.toml").read_text())["backpacks"], 0)
 
+    def test_pm_backpacks_require_complete_maps_before_publishing_any_player(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            (source / "stored-blocks").mkdir(parents=True)
+            profiles = root / "Players"
+            profiles.mkdir()
+            (profiles / "00000000-0000-0000-0000-000000000001.yml").write_text(
+                "pm-snapshot-revision: 1\nbackpacks: {}\n")
+            file = profiles / "341da016-f646-4030-af46-6e652265fa34.yml"
+            output = root / "import"
+            header = "pm-snapshot-revision: 2\npm-research-keys: []\n"
+            for tail, reason in [
+                ("", "backpacks must be a mapping"),
+                ("backpacks: null", "backpacks must be a mapping"),
+                ("backpacks: []", "backpacks must be a mapping"),
+                ("backpacks: {14: {size: 9}}", "Backpack 14 contents"),
+                ("backpacks: {14: {size: 9, contents: null}}", "Backpack 14 contents"),
+                ("backpacks: {14: {size: 9, contents: []}}", "Backpack 14 contents"),
+                ("backpacks: {14: {size: 9, contents: {8: null}}}", "empty item entry"),
+                ("backpacks: {14: {size: 9, contents: {9: null}}}", "invalid or repeated"),
+                ("backpacks: {14: {size: 9, contents: {8: {id: diamond}}}}", "Slot 8"),
+                ("backpacks: {14: {size: 9, contents: {}", "PM-Sync"),
+                ("backpacks: {}\nbackpacks: {}", "Duplicate YAML storage key"),
+            ]:
+                with self.subTest(tail=tail):
+                    raw = header + tail
+                    file.write_text(raw)
+                    result = subprocess.run([sys.executable, MODULE_PATH, source, output,
+                                             "--player-profiles", profiles], capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(file.name, result.stderr)
+                    self.assertIn(reason, result.stderr)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(file.read_text(), raw)
+
+    def test_pm_explicit_empty_contents_and_legacy_omitted_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "Players"
+            directory.mkdir()
+            owner = "341da016f6464030af466e652265fa34"
+            file = directory / f"{owner}.yml"
+            for raw in [
+                "backpacks: {14: {size: 9}}",
+                "backpacks: {14: {size: 9, contents: null}}",
+                "pm-snapshot-revision: 2\nbackpacks: {14: {size: 9, contents: {}}}",
+                "pm-snapshot-revision: 2\npm-guide-issued: false\nbackpacks: {14: {size: 9, contents: {}}}",
+            ]:
+                file.write_text(raw)
+                profile = IMPORT.collect_backpacks(root)[owner]
+                self.assertFalse(profile["issues"])
+                self.assertEqual(profile["backpacks"][14]["paper_items"], [])
+            for marker in ["pm-guide-issued: true", "pm-research-keys: []", "pm-snapshot-revision: 2"]:
+                file.write_text(marker)
+                with self.assertRaisesRegex(ValueError, "backpacks must be a mapping"):
+                    IMPORT.collect_backpacks(root)
+            for revision in ["0", "01", "-1", "true", "'123'", "9223372036854775808"]:
+                file.write_text(f"pm-snapshot-revision: {revision}\nbackpacks: {{}}")
+                with self.assertRaisesRegex(ValueError, "pm-snapshot-revision"):
+                    IMPORT.collect_backpacks(root)
+
     def test_ender_backpack_preserves_player_head_components_in_the_last_slot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -206,6 +268,31 @@ class BlockStorageTest(unittest.TestCase):
                     profile.write_text(yaml.safe_dump(record))
                     with self.assertRaisesRegex(ValueError, "PM-Sync"):
                         RESEARCH.collect(root, {})
+
+    def test_incomplete_pm_research_never_falls_back_to_legacy_unlocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = "341da016f6464030af466e652265fa34"
+            profile = root / f"{owner}.yml"
+            header = "pm-snapshot-revision: 1\npm-research-keys: []\n"
+            for raw in [
+                "pm-snapshot-revision: 1\nresearches: {31: true}",
+                header + "researches: null",
+                header + "researches: {31: null}",
+                header + "researches: {31: 'false'}",
+                header + "researches: {31: {invalid: true}}",
+                *(f"pm-snapshot-revision: {bad}\npm-research-keys: []" for bad in
+                  ["00", "023", "+1", "0x20", "9_9", "9223372036854775808", "true", "'2'"]),
+            ]:
+                with self.subTest(raw=raw):
+                    profile.write_text(raw)
+                    with self.assertRaisesRegex(ValueError, profile.name):
+                        RESEARCH.collect(root, {31: {"slimefun:cactus_armor"}})
+            # A valid false still has the key-presence meaning of Paper's LegacyStorage.
+            profile.write_text(header.replace(": 1\n", ": 9223372036854775807\n")
+                               + "researches: {31: false}")
+            self.assertEqual(RESEARCH.collect(root, {31: {"slimefun:cactus_armor"}}),
+                             ({owner: {"slimefun:cactus_armor"}}, set()))
 
     def test_normalized_pm_unknown_research_preserves_keys_and_signed_numbers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1090,6 +1177,11 @@ backpacks:
             source = profiles / f"{owner}.yml"
             source.write_bytes(raw)
             output = root / "out"
+            with self.assertRaisesRegex(ValueError, "Invalid backpack ID '023'"):
+                IMPORT.collect_backpacks(root / "source")
+            # Unmarked Paper profiles retain diagnostics and the exact original YAML.
+            raw = raw[raw.index(b"backpacks:"):]
+            source.write_bytes(raw)
             subprocess.run([sys.executable, MODULE_PATH, root / "source", output],
                            check=True, capture_output=True, text=True)
             path = output / "backpacks" / f"{owner.replace('-', '')}.toml"

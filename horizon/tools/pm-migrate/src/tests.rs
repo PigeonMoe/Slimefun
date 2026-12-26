@@ -148,6 +148,49 @@ fn prior_transfers_cannot_shadow_new_plugin_data() {
         assert_eq!(data, original);
     }
 }
+
+#[test]
+fn player_overlay_never_replays_pending_repairs_or_overrides_a_research_reset() {
+    for field in [
+        "slimefun:pending_anvil_repairs",
+        "slimefun:pending_research",
+        "slimefun:skip_legacy_research_import",
+    ] {
+        let mut original = base();
+        let value = if field == "slimefun:skip_legacy_research_import" {
+            Tag::Byte(1)
+        } else {
+            Tag::compound([("job", Tag::Int(42))])
+        };
+        player::check(&mut original, OWNER).unwrap().insert(
+            "NeoForgeData".into(),
+            Tag::compound([("PlayerPersisted", Tag::compound([(field, value)]))]),
+        );
+        let mut data = original.clone();
+        let error = player::check(&mut data, OWNER).unwrap_err().to_string();
+        assert!(error.contains(field), "{error}");
+        assert_eq!(data, original);
+    }
+    // Prior guide issuance is compatible with merging a fresh profile.
+    let mut data = base();
+    let guide = Tag::compound([(
+        "PlayerPersisted",
+        Tag::compound([
+            ("slimefun:sync_guide_issued", Tag::Byte(1)),
+            ("other:state", Tag::Int(8)),
+        ]),
+    )]);
+    player::check(&mut data, OWNER)
+        .unwrap()
+        .insert("NeoForgeData".into(), guide.clone());
+    assert_eq!(
+        player::check(&mut data, OWNER)
+            .unwrap()
+            .get(&"NeoForgeData".into()),
+        Some(&guide)
+    );
+}
+
 #[test]
 fn refuse_even_an_empty_existing_directory() {
     let dir = tempfile::tempdir().unwrap();

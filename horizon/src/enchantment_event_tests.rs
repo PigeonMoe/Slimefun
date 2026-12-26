@@ -24,7 +24,7 @@ impl Listener {
         }
     }
 
-    fn run(&mut self, id: &str, inputs: &[Option<ItemStack>; 2]) -> Option<Plan> {
+    fn run(&mut self, id: &str, inputs: &[Option<ItemStack>; 2]) -> Option<(Plan, [ItemStack; 2])> {
         live_plan(
             self,
             machine(id),
@@ -117,7 +117,9 @@ fn enchanting_edits_the_target_then_the_book_and_charges_the_original_slots() {
     let process = json!({"item": target, "enchanted_book": stack_value(&host, &stronger).unwrap()});
     host.replies = [Some(target.clone()), Some(process)].into();
     let inputs = [Some(book.clone()), Some(sword.clone())];
-    let plan = host.run("AUTO_ENCHANTER", &inputs).unwrap();
+    let (plan, ingredients) = host.run("AUTO_ENCHANTER", &inputs).unwrap();
+    assert_eq!(ingredients, [changed, stronger]);
+    assert_eq!(plan.consumed, [(1, sword, 1), (0, book.clone(), 1)]);
     assert_eq!(host.calls.len(), 2);
     let (topic, context, _) = &host.calls[0];
     assert_eq!(topic, "slimefun:auto_enchant");
@@ -147,6 +149,47 @@ fn enchanting_edits_the_target_then_the_book_and_charges_the_original_slots() {
         assert_eq!(
             stack_value(&host, &stack),
             stack_value(&host, inputs[slot].as_ref().unwrap())
+        );
+    }
+}
+
+#[test]
+fn live_ingredients_follow_recipe_order_in_both_slot_layouts() {
+    let mut host = Listener::new();
+    let plain = Kind::Vanilla(SWORD).stack(&host, 1).unwrap();
+    let sharp = item(
+        &host,
+        Kind::Vanilla(SWORD),
+        DIRECT,
+        &[("minecraft:sharpness", 1)],
+    );
+    let enchanted = item(&host, ENCHANTED_BOOK, STORED, &[("minecraft:sharpness", 1)]);
+    let books = BOOK.stack(&host, 4).unwrap();
+    let single = BOOK.stack(&host, 1).unwrap();
+    for target_slot in 0..2 {
+        let book_slot = 1 - target_slot;
+        let mut inputs = [None, None];
+        inputs[target_slot] = Some(plain.clone());
+        inputs[book_slot] = Some(enchanted.clone());
+        let (plan, ingredients) = host.run("AUTO_ENCHANTER", &inputs).unwrap();
+        assert_eq!(ingredients, [plain.clone(), enchanted.clone()]);
+        assert_eq!(
+            plan.consumed,
+            [
+                (target_slot, plain.clone(), 1),
+                (book_slot, enchanted.clone(), 1)
+            ]
+        );
+        inputs[target_slot] = Some(sharp.clone());
+        inputs[book_slot] = Some(books.clone());
+        let (plan, ingredients) = host.run("AUTO_DISENCHANTER", &inputs).unwrap();
+        assert_eq!(ingredients, [single.clone(), sharp.clone()]);
+        assert_eq!(
+            plan.consumed,
+            [
+                (book_slot, books.clone(), 1),
+                (target_slot, sharp.clone(), 1)
+            ]
         );
     }
 }
@@ -208,7 +251,7 @@ fn candidate_order_precedes_book_matching_and_disenchant_has_no_process_event() 
         );
     }
     host.calls.clear();
-    let pair = [BOOK.stack(&host, 4), Some(sword)];
+    let pair = [BOOK.stack(&host, 4), Some(sword.clone())];
     host.replies.push_back(None);
     assert!(host.run("AUTO_DISENCHANTER_2", &pair).is_none());
     let changed = item(
@@ -218,7 +261,12 @@ fn candidate_order_precedes_book_matching_and_disenchant_has_no_process_event() 
         &[("minecraft:smite", 3)],
     );
     host.replies.push_back(stack_value(&host, &changed));
-    let plan = host.run("AUTO_DISENCHANTER_2", &pair).unwrap();
+    let (plan, ingredients) = host.run("AUTO_DISENCHANTER_2", &pair).unwrap();
+    assert_eq!(ingredients, [BOOK.stack(&host, 1).unwrap(), changed]);
+    assert_eq!(
+        plan.consumed,
+        [(0, BOOK.stack(&host, 4).unwrap(), 1), (1, sword, 1)]
+    );
     assert_eq!(host.calls.len(), 2);
     assert!(
         host.calls

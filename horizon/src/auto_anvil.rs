@@ -224,7 +224,8 @@ pub(crate) fn next(
         }
         .to_stack(1)?;
         return Some(Plan {
-            consumed: vec![(slot, item.clone(), 1), (1 - slot, tape.clone(), 1)],
+            // AutoAnvil's MachineRecipe lists tape first regardless of the menu layout.
+            consumed: vec![(1 - slot, tape.clone(), 1), (slot, item.clone(), 1)],
             outputs: vec![repaired],
             work_ticks: 60,
         });
@@ -236,6 +237,45 @@ pub(crate) fn next(
 mod tests {
     use super::*;
     use mod_api::{Compound, Identifier, testing::FakeHost};
+
+    #[test]
+    fn anvil_ingredients_keep_tape_first_and_debit_the_original_slots() {
+        let mut host = FakeHost::new();
+        let tool_id = "minecraft:shears";
+        host.registries
+            .resolve_items([tool_id, DUCT_TAPE.material()].map(|id| Identifier::parse(id).unwrap()))
+            .unwrap();
+        host.registries
+            .item_component(tool_id, "minecraft:max_damage", Tag::Int(238));
+        let mut tool = Kind::Vanilla(tool_id).stack(&host, 1).unwrap();
+        tool.set_damage(60);
+        let tape = DUCT_TAPE.stack(&host, 5).unwrap();
+        for machine in MACHINES {
+            for tape_slot in 0..2 {
+                let mut inputs = [None, None];
+                inputs[tape_slot] = Some(tape.clone());
+                inputs[1 - tape_slot] = Some(tool.clone());
+                let plan = next(&host, machine, &inputs).unwrap();
+                assert_eq!(
+                    plan.consumed,
+                    [
+                        (tape_slot, tape.clone(), 1),
+                        (1 - tape_slot, tool.clone(), 1)
+                    ]
+                );
+                for (slot, original, amount) in plan.consumed {
+                    assert_eq!(inputs[slot].as_ref(), Some(&original));
+                    assert_eq!(
+                        original.count() - amount,
+                        if slot == tape_slot { 4 } else { 0 }
+                    );
+                }
+                assert_eq!(plan.outputs.len(), 1);
+                assert_eq!(plan.outputs[0].item(), tool.item());
+                assert_eq!(plan.outputs[0].count(), 1);
+            }
+        }
+    }
 
     #[test]
     fn anvil_repairs_inherited_damage_and_preserves_an_explicit_zero_across_saves() {
@@ -261,7 +301,7 @@ mod tests {
             let plan = repair(&MACHINES[1], damaged.clone()).unwrap();
             assert_eq!(
                 plan.consumed,
-                [(0, damaged.clone(), 1), (1, tape.clone(), 1)]
+                [(1, tape.clone(), 1), (0, damaged.clone(), 1)]
             );
             let fixed =
                 ItemStack::from_nbt(&host, &plan.outputs[0].to_nbt(&host).unwrap()).unwrap();
@@ -302,7 +342,7 @@ mod tests {
         for (machine, remaining) in MACHINES.iter().zip([37, 1]) {
             let inputs = [Some(tool.clone()), Some(tape.clone())];
             let plan = next(&host, machine, &inputs).unwrap();
-            assert_eq!(plan.consumed, [(0, tool.clone(), 1), (1, tape.clone(), 1)]);
+            assert_eq!(plan.consumed, [(1, tape.clone(), 1), (0, tool.clone(), 1)]);
             assert_eq!(plan.outputs[0].damage_component(), Some(remaining));
             let mut wrong_id = legacy.clone();
             wrong_id.insert(
@@ -359,7 +399,7 @@ mod tests {
                 assert_eq!(plan.work_ticks, 60);
                 assert_eq!(
                     plan.consumed,
-                    [(1, damaged.clone(), 1), (0, tape.clone(), 1)]
+                    [(0, tape.clone(), 1), (1, damaged.clone(), 1)]
                 );
                 assert_eq!(plan.outputs[0].damage_component(), damage);
                 assert_eq!(plan.outputs[0].components().unwrap().as_nbt(), &components);

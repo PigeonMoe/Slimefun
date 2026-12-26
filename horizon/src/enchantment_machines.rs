@@ -539,14 +539,31 @@ fn evaluate(
     if !config.allows_item(target, machine.family) || !rules.accepts_lore(host, target) {
         return None;
     }
-    plan(host, machine, slots, (target, slots[book]), rules, viewed)
+    plan(
+        host,
+        machine,
+        slots,
+        (1 - book, target, slots[book]),
+        rules,
+        viewed,
+    )
+}
+
+// Both the physical debits and the listener-edited snapshots follow the
+// MachineRecipe input order, which differs between the two machines.
+fn recipe_order<T>(family: Family, target: T, book: T) -> [T; 2] {
+    match family {
+        Family::AutoEnchanter => [target, book],
+        Family::AutoDisenchanter => [book, target],
+        _ => unreachable!("checked by recipe_kind"),
+    }
 }
 
 fn plan(
     host: &dyn Host,
     machine: &Machine,
     slots: [&ItemStack; 2],
-    (target, book): (&ItemStack, &ItemStack),
+    (target_slot, target, book): (usize, &ItemStack, &ItemStack),
     rules: &MachineRules,
     viewed: bool,
 ) -> Attempt<Plan> {
@@ -564,17 +581,17 @@ fn plan(
     let work_ticks = (seconds.checked_mul(transfers)? / machine.speed).checked_mul(2)?;
     i32::try_from(work_ticks).ok()?;
     Some(Ok(Plan {
-        consumed: slots
+        consumed: recipe_order(machine.family, target_slot, 1 - target_slot)
             .into_iter()
-            .enumerate()
-            .map(|(slot, stack)| (slot, stack.clone(), 1))
+            .map(|slot| (slot, slots[slot].clone(), 1))
             .collect(),
         outputs,
         work_ticks,
     }))
 }
 
-/// Only the live recipe search fires events. Menu previews must stay side-effect free.
+/// Only the live recipe search fires events. The plan debits the original
+/// slots, while the completion event receives the accepted recipe ingredients.
 pub(crate) fn live_plan(
     host: &mut dyn ServerHost,
     machine: &Machine,
@@ -583,7 +600,7 @@ pub(crate) fn live_plan(
     menu_slots: [usize; 2],
     inputs: &[Option<ItemStack>; 2],
     viewed: bool,
-) -> Option<Plan> {
+) -> Option<(Plan, [ItemStack; 2])> {
     use crate::item_action::{edit_output, stack_value, validated_stack};
 
     let (kind, _) = recipe_kind(machine)?;
@@ -645,17 +662,20 @@ pub(crate) fn live_plan(
         // Extract the real inputs in the factory transaction. Listener edits
         // affect the recipe only and cannot replace unrelated stacked items.
         let slots = [inputs[0].as_ref()?, inputs[1].as_ref()?];
-        return settings::with_rules(|config| {
+        let operation = settings::with_rules(|config| {
             plan(
                 host,
                 machine,
                 slots,
-                (&target, &material),
+                (index, &target, &material),
                 config.machine(machine)?,
                 viewed,
             )?
             .ok()
-        });
+        })?;
+        target.set_count(1).ok()?;
+        material.set_count(1).ok()?;
+        return Some((operation, recipe_order(machine.family, target, material)));
     }
     None
 }
@@ -790,7 +810,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(plan.work_ticks, 150);
-        assert_eq!(plan.consumed, [(0, book, 1), (1, sword, 1)]);
+        assert_eq!(plan.consumed, [(1, sword, 1), (0, book, 1)]);
         let upgraded = item(
             &host,
             Kind::Vanilla(SWORD),

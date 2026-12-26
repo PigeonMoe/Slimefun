@@ -26,6 +26,18 @@ def valid_research_key(key):
 
 
 class ProfileLoader(yaml.SafeLoader):
+    def construct_document(self, node):
+        # Like the backpack importer, inspect the exact root-level revision
+        # before YAML 1.1 can turn e.g. 023 into an otherwise valid 19.
+        if isinstance(node, yaml.MappingNode):
+            for field, value in node.value:
+                if field.value == "pm-snapshot-revision" and (
+                        not isinstance(value, yaml.ScalarNode)
+                        or value.tag != "tag:yaml.org,2002:int"
+                        or not re.fullmatch(r"[1-9][0-9]{0,18}", value.value)):
+                    raise ValueError("pm-snapshot-revision must be a positive Java long.")
+        return super().construct_document(node)
+
     def construct_mapping(self, node, deep=False):
         # Integer.valueOf uses decimal. Refuse ambiguous YAML 1.1 numbers
         # before SafeLoader can turn an unquoted 023 into research 19.
@@ -100,19 +112,24 @@ def collect(players, keys):
             continue
         if not isinstance(profile, dict):
             raise ValueError(f"{source.name} must contain a player profile mapping.")
-        researches = profile.get("researches")
-        if researches is None:
+        # The v2 exporter always includes the namespaced key list. A truncated
+        # PM profile must not be treated as a legacy list of numeric grants.
+        normalized = any(key in profile for key in (
+            "pm-snapshot-revision", "pm-research-keys", "pm-guide-issued"))
+        researches = profile.get("researches", {})
+        if researches is None and not normalized:
             researches = {}
         if not isinstance(researches, dict):
             raise ValueError(f"{source.name} must contain research IDs as a mapping.")
 
         unlocked = set()
-        normalized = "pm-research-keys" in profile or "pm-guide-issued" in profile
         if normalized:
             revision = profile.get("pm-snapshot-revision")
             keys_in_snapshot = profile.get("pm-research-keys")
             guide_issued = profile.get("pm-guide-issued", False)
-            if (type(revision) is not int or revision < 1 or not isinstance(keys_in_snapshot, list)
+            if (type(revision) is not int or not 0 < revision < (1 << 63)
+                    or not isinstance(keys_in_snapshot, list)
+                    or any(type(value) is not bool for value in researches.values())
                     or type(guide_issued) is not bool
                     or max(len(keys_in_snapshot), len(researches)) > MAX_RESEARCHES
                     or any(not valid_research_key(key) for key in keys_in_snapshot)

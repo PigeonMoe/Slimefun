@@ -136,14 +136,27 @@ pub fn check<'a>(named: &'a mut NamedTag, owner: &str) -> Result<&'a mut Compoun
             return Err("destination has a committed or invalid transfer profile".into());
         }
     }
-    if let Some(persisted) = tag
-        .get(&"NeoForgeData".into())
-        .and_then(|data| data.get("PlayerPersisted"))
-    {
-        if !matches!(persisted, Tag::Compound(_))
-            || persisted.get("slimefun:sync_profile_replaced").is_some()
-        {
-            return Err("destination has already replaced its Slimefun profile".into());
+    // Keep the same handover barriers as the live plugin. Local repairs
+    // reinsert a stack into the original slot on login, paid research resumes,
+    // and an administrator's reset suppresses all subsequent legacy unlocks.
+    if let Some(data) = tag.get(&"NeoForgeData".into()) {
+        if !matches!(data, Tag::Compound(_)) {
+            return Err("invalid destination NeoForgeData".into());
+        }
+        if let Some(persisted) = data.get("PlayerPersisted") {
+            if !matches!(persisted, Tag::Compound(_)) {
+                return Err("invalid destination PlayerPersisted".into());
+            }
+            for field in [
+                "slimefun:sync_profile_replaced",
+                "slimefun:pending_anvil_repairs",
+                "slimefun:pending_research",
+                "slimefun:skip_legacy_research_import",
+            ] {
+                if persisted.get(field).is_some() {
+                    return Err(format!("destination has conflicting local state: {field}").into());
+                }
+            }
         }
     }
     Ok(tag)

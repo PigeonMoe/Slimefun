@@ -2396,6 +2396,30 @@ fn advanced_run(
     })
 }
 
+// Listeners edit the two ingredients before Paper builds its MachineRecipe.
+// Save those snapshots for the completion event but debit the real stacks.
+fn live_enchantment(
+    host: &mut dyn ServerHost,
+    data: &Compound,
+    spec: &advanced_processing::Machine,
+    dimension: &str,
+    pos: Position,
+    viewed: bool,
+) -> Option<(RecipeRun, Tag)> {
+    let stored = INPUT.map(|index| stack_in(host, data, index));
+    let (plan, ingredients) = crate::enchantment_machines::live_plan(
+        host,
+        spec,
+        dimension,
+        pos,
+        INPUT.map(|index| MENU_SLOTS[index]),
+        &stored,
+        viewed,
+    )?;
+    let run = advanced_run(host, data, &INPUT, plan)?;
+    Some((run, encode_pending(host, &ingredients)?))
+}
+
 fn find_recipe(
     host: &dyn ServerHost,
     data: &Compound,
@@ -2649,35 +2673,29 @@ pub(crate) fn tick(
             })
             .ok();
     }
-    let run = if matches!(furnace.family, RecipeFamily::ProduceCollector) {
-        find_produce(host, &data, |recipe| {
-            recipe.has_animal(host, level, pos, settings.produce_collector_range)
-        })
-    } else if let Some(spec) = furnace.enchanting() {
+    let (run, saved_ingredients) = if let Some(spec) = furnace.enchanting() {
         let viewed = VIEWERS.has_viewer(host, storage, furnace);
         let dimension = level.dimension().id(host)?;
-        let stored = INPUT.map(|index| stack_in(host, &data, index));
-        let plan = crate::enchantment_machines::live_plan(
-            host,
-            spec,
-            &dimension,
-            pos,
-            INPUT.map(|index| MENU_SLOTS[index]),
-            &stored,
-            viewed,
-        )?;
-        advanced_run(host, &data, &INPUT, plan)
+        live_enchantment(host, &data, spec, &dimension, pos, viewed)?
     } else {
-        find_recipe(
-            host,
-            &data,
-            furnace,
-            settings,
-            false,
-            furnace_recipes,
-            |bound| rolls.next(host, level, bound),
-        )
-    }?;
+        let run = if matches!(furnace.family, RecipeFamily::ProduceCollector) {
+            find_produce(host, &data, |recipe| {
+                recipe.has_animal(host, level, pos, settings.produce_collector_range)
+            })
+        } else {
+            find_recipe(
+                host,
+                &data,
+                furnace,
+                settings,
+                false,
+                furnace_recipes,
+                |bound| rolls.next(host, level, bound),
+            )
+        }?;
+        let ingredients = run.ingredients(host)?;
+        (run, ingredients)
+    };
     let pumping_oil = matches!(furnace.family, RecipeFamily::OilPump);
     if pumping_oil
         && geo_deposits::supply(host, level, pos, Resource::Oil)
@@ -2691,7 +2709,6 @@ pub(crate) fn tick(
             .then_some(MachineTick::running(charge));
     }
     let saved_result = encode_pending(host, &run.outputs)?;
-    let saved_ingredients = run.ingredients(host)?;
     let work_ticks = i32::try_from(run.work_override.unwrap_or(furnace.work_ticks)).ok()?;
     host.transaction(|host, tx| {
         if pumping_oil {
@@ -4898,6 +4915,58 @@ mod tests {
             false,
             roll,
         )
+    }
+
+    #[test]
+    fn completion_reports_listener_edits_but_charges_the_original_enchanting_slots() {
+        use crate::hand_machine::craft_tests::CraftHost;
+        use crate::item_action::stack_value;
+
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let pos = [4, 60, -8];
+        let machine = ElectricMachine::for_item("AUTO_ENCHANTER").unwrap();
+        for target in INPUT {
+            let mut host = CraftHost::new("minecraft:oak_log", None);
+            host.game.registries.allow_enchantment("minecraft:sharpness", "minecraft:diamond_sword");
+            let mut data = Compound::new();
+            let sword = host.stock("minecraft:diamond_sword", 1);
+            let mut edited = sword.clone();
+            edited.set_damage(23);
+            let mut book = host.stock("minecraft:enchanted_book", 1);
+            book.apply_components(&Compound::from([(
+                "minecraft:stored_enchantments".into(),
+                Tag::compound([("minecraft:sharpness", Tag::Int(3))]),
+            )])).unwrap();
+            assert!(write_stack(&host, &mut data, target, Some(sword.clone())));
+            assert!(write_stack(&host, &mut data, 1 - target, Some(book.clone())));
+            let changed = stack_value(&host, &edited).unwrap();
+            host.auxiliary_response = Some(Some(changed.to_string()));
+            let (run, reported) = live_enchantment(
+                &mut host, &data, machine.enchanting().unwrap(), "minecraft:overworld", pos, false,
+            ).unwrap();
+            assert_eq!(run.inputs, [(target, sword, 1), (1 - target, book.clone(), 1)]);
+            assert_eq!(run.outputs[0].damage_component(), Some(23));
+            assert_eq!(host.auxiliary_actions.len(), 2);
+            assert_eq!(host.auxiliary_actions[1].2["item"], changed);
+            let mut pending = Compound::new();
+            set_pending(
+                &mut pending, machine.id, encode_pending(&host, &run.outputs).unwrap(),
+                run.work_override.unwrap() as i32,
+            );
+            pending.insert(OPERATION_INGREDIENTS.into(), reported);
+            assert!(removed_completion(&host, machine, &pending).is_none());
+            pending.insert(REMAINING.into(), Tag::Int(0));
+            let finished = removed_completion(&host, machine, &pending).unwrap();
+            let level = host.active_level;
+            finished.publish(&mut host, level, pos, machine.id);
+            let [(topic, payload)] = host.notifications.as_slice() else {
+                panic!("expected one completion event");
+            };
+            assert_eq!(topic, "slimefun:async_machine_operation_finish");
+            assert_eq!(payload["ingredients"], serde_json::json!([
+                changed, stack_value(&host, &book).unwrap()
+            ]));
+        }
     }
 
     #[test]

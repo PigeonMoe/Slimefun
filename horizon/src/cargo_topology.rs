@@ -611,13 +611,42 @@ pub(crate) fn similar(
     b: &ItemStack,
     check_lore: bool,
 ) -> bool {
+    compare_items(host, a, b, check_lore, false)
+}
+
+// ItemFilter wraps the sample, while CargoUtils wraps the incoming shipment.
+// The wrapper is always the right operand, even when the left is also wrapped.
+fn cargo_similar(
+    host: &dyn ServerHost,
+    subject: &ItemStack,
+    wrapper: &ItemStack,
+    check_lore: bool,
+) -> bool {
+    compare_items(host, subject, wrapper, check_lore, true)
+}
+
+fn compare_items(
+    host: &dyn ServerHost,
+    a: &ItemStack,
+    b: &ItemStack,
+    check_lore: bool,
+    wrapped_sample: bool,
+) -> bool {
     if a.item() != b.item() {
         return false;
     }
     let ids = (item_id(a), item_id(b));
     // Two bags of the same tier match even when their live ownership lore differs.
     if let (Some(left), Some(right)) = &ids {
-        return left == right;
+        if left == right {
+            return true;
+        }
+        // SlimefunItem.getByItem resolves the ID in the live registry. If an
+        // addon is no longer installed, its wrapper still has ItemMeta and
+        // SlimefunUtils compares that metadata when the raw IDs differ.
+        if !wrapped_sample || crate::guide::has_stock_item_id(right) {
+            return false;
+        }
     }
     // Paper's hasItemMeta checks the effective item. An explicit copy of a
     // default component in a saved stack must not bypass a plain-item filter
@@ -691,7 +720,7 @@ impl Filter {
     fn accepts(&self, host: &dyn ServerHost, item: &ItemStack) -> bool {
         self.items
             .iter()
-            .any(|filter| similar(host, item, filter, self.lore))
+            .any(|filter| cargo_similar(host, item, filter, self.lore))
             != self.blacklist
     }
 }
@@ -1604,14 +1633,14 @@ fn move_to_first(
                 let resource = destination.resource(host, slot)?;
                 let held = destination.amount(host, slot);
                 let current = resource.to_stack(held)?;
-                similar(host, &current, stack, true)
+                cargo_similar(host, &current, stack, true)
                     .then(|| (held, destination.capacity(host, slot, &resource)))
             }),
             InventoryKind::HeatedPressure => pressure_slots(size, stack.count(), |slot| {
                 let resource = destination.resource(host, slot)?;
                 let count = destination.amount(host, slot);
                 let current = resource.to_stack(count)?;
-                similar(host, &current, stack, true).then_some(count)
+                cargo_similar(host, &current, stack, true).then_some(count)
             }),
             _ => Vec::new(),
         };
@@ -1637,12 +1666,15 @@ fn move_to_first(
             if let Some(held) = &stored {
                 existing = destination.amount(host, slot);
                 let current = held.to_stack(existing).ok_or(())?;
-                if !similar(host, &current, stack, true) {
+                if !cargo_similar(host, &current, stack, true) {
                     continue;
                 }
                 // CargoUtils grows a matching stack up to the material's limit,
                 // even if its components permit a taller stack. An empty slot
                 // takes the shipment as-is. The handler still enforces lower caps.
+                // An unregistered shipment may match by display metadata
+                // alone. Paper adds to the resident stack, so the merged units
+                // take its ID and components. Only the remainder keeps its own.
                 insert_resource = held;
                 let limit = host.max_stack_size(held.item()).ok_or(())?;
                 offered = offered.min(limit.saturating_sub(existing));
@@ -3689,6 +3721,128 @@ mod tests {
         assert_eq!(cargo_test_slot(&host, sugar_bin), Some(&sugar));
         assert_eq!(cargo_test_slot(&host, fallback), Some(&dust));
         assert_eq!(cargo_test_slot(&host, source.inventory), None);
+    }
+
+    fn warehouse_stack(item: ItemKey, id: &str, count: u32) -> ItemStack {
+        let mut stack = ItemStack::new(item, count).unwrap();
+        stack
+            .set_components(Compound::from([
+                (
+                    "minecraft:custom_data".into(),
+                    Tag::compound([(
+                        "PublicBukkitValues",
+                        Tag::compound([("slimefun:slimefun_item", Tag::String(id.into()))]),
+                    )]),
+                ),
+                (
+                    "minecraft:custom_name".into(),
+                    Tag::String("Warehouse".into()),
+                ),
+                (
+                    "minecraft:lore".into(),
+                    Tag::List(vec![Tag::String("Batch".into())]),
+                ),
+            ]))
+            .unwrap();
+        stack
+    }
+
+    #[test]
+    fn cargo_filters_compare_unregistered_wrappers_by_live_meta_in_one_direction() {
+        let (host, stone, _, _) = cargo_fixture(&[crate::items::TIN_DUST.material()]);
+        let sugar = item_key(&host, crate::items::TIN_DUST.material()).unwrap();
+        let tin = warehouse_stack(sugar, "TIN_DUST", 8);
+        let old = warehouse_stack(sugar, "OLD_DUST", 1);
+        let other = warehouse_stack(sugar, "LEGACY_DUST", 4);
+        // A filter sample is the second argument. A registered sample refuses
+        // different IDs. With a missing addon, the same comparison can reverse.
+        assert!(!restored_filter(&host, &tin).accepts(&host, &old));
+        assert!(
+            !restored_filter(&host, &tin).accepts(&host, &warehouse_stack(sugar, "ZINC_DUST", 1))
+        );
+        assert!(!similar(&host, &tin, &old, true));
+        assert!(!similar(&host, &other, &old, true));
+        let mut filter = restored_filter(&host, &old);
+        let changed = |mut stack: ItemStack, key: &str, value: Tag| {
+            stack
+                .apply_components(&Compound::from([(key.into(), value)]))
+                .unwrap();
+            stack
+        };
+        let different_name = changed(
+            other.clone(),
+            "minecraft:custom_name",
+            Tag::String("Other".into()),
+        );
+        let different_lore = changed(other.clone(), "minecraft:lore", Tag::List(vec![]));
+        let different_model = changed(other.clone(), "minecraft:custom_model_data", Tag::Int(7));
+        let same_id = changed(
+            old.clone(),
+            "minecraft:custom_name",
+            Tag::String("Renamed".into()),
+        );
+        for blacklist in [false, true] {
+            filter.blacklist = blacklist;
+            for lore in [false, true] {
+                filter.lore = lore;
+                for subject in [&tin, &other, &same_id] {
+                    assert_eq!(filter.accepts(&host, subject), !blacklist);
+                }
+                for subject in [
+                    &different_name,
+                    &different_model,
+                    &warehouse_stack(stone, "OLD_DUST", 1),
+                ] {
+                    assert_eq!(filter.accepts(&host, subject), blacklist);
+                }
+                assert_eq!(filter.accepts(&host, &different_lore), lore == blacklist);
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_partial_merge_keeps_the_resident_id_and_only_the_remainder_keeps_the_old_id() {
+        let (mut host, _, input, outputs) = cargo_fixture(&[crate::items::TIN_DUST.material()]);
+        let level = host.level.level();
+        let sugar = item_key(&host, crate::items::TIN_DUST.material()).unwrap();
+        let first = outputs[0].as_ref().unwrap().inventory;
+        let second = outputs[1].as_ref().unwrap().inventory;
+        for (shipment, resident, merged) in [
+            ("OLD_DUST", "TIN_DUST", true),
+            ("OLD_DUST", "LEGACY_DUST", true),
+            ("TIN_DUST", "OLD_DUST", false),
+        ] {
+            stock_cargo_slot(
+                &mut host,
+                input.inventory,
+                warehouse_stack(sugar, shipment, 8),
+            );
+            stock_cargo_slot(&mut host, first, warehouse_stack(sugar, resident, 61));
+            host.level
+                .block_entity(second)
+                .items
+                .as_mut()
+                .unwrap()
+                .slots[0] = None;
+            assert_eq!(
+                route(&mut host, level, &input, &outputs[..2], 0, |_, _, _, _| {
+                    true
+                }),
+                Some(0)
+            );
+            assert_eq!(cargo_test_slot(&host, input.inventory), None);
+            let moved = if merged { 3 } else { 0 };
+            // Paper grows the destination, so only the unmerged part retains
+            // the shipment's metadata, including its Slimefun ID.
+            assert_eq!(
+                cargo_test_slot(&host, first),
+                Some(&warehouse_stack(sugar, resident, 61 + moved))
+            );
+            assert_eq!(
+                cargo_test_slot(&host, second),
+                Some(&warehouse_stack(sugar, shipment, 8 - moved))
+            );
+        }
     }
 
     #[test]

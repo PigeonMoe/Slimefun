@@ -202,7 +202,8 @@ pub(crate) fn next(host: &dyn Host, inputs: &[Option<ItemStack>], rules: Rules) 
         )]))
         .ok()?;
     Some(Plan {
-        consumed: vec![(0, first.clone(), 1), (1, second.clone(), 1)],
+        // BookBinder combines item then target but publishes target then item.
+        consumed: vec![(1, second.clone(), 1), (0, first.clone(), 1)],
         outputs: vec![output],
         work_ticks,
     })
@@ -253,7 +254,7 @@ mod tests {
             plan.outputs,
             [book(&host, &[(SHARPNESS, 3), (MENDING, 1)], 1)]
         );
-        assert_eq!(plan.consumed, [(0, first.clone(), 1), (1, second, 1)]);
+        assert_eq!(plan.consumed, [(1, second, 1), (0, first.clone(), 1)]);
         assert_eq!(plan.work_ticks, 100);
 
         let duplicate = [Some(first.clone()), Some(first)];
@@ -270,6 +271,25 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn binder_reports_the_opposite_slot_first_without_reversing_the_merge() {
+        let host = fixture();
+        let sharp = book(&host, &[(SHARPNESS, 3)], 1);
+        let durable = book(&host, &[(UNBREAKING, 1)], 1);
+        for (first, second) in [(&sharp, &durable), (&durable, &sharp)] {
+            let inputs = [Some(first.clone()), Some(second.clone())];
+            let plan = next(&host, &inputs, Rules::default()).unwrap();
+            assert_eq!(
+                plan.consumed,
+                [(1, second.clone(), 1), (0, first.clone(), 1)]
+            );
+            assert_eq!(
+                plan.outputs,
+                [book(&host, &[(SHARPNESS, 3), (UNBREAKING, 1)], 1)]
+            );
+        }
     }
 
     #[test]

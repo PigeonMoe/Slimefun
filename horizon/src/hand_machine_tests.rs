@@ -189,6 +189,10 @@ impl BlockStatesHost for CraftHost {
     }
 }
 impl ItemsHost for CraftHost {
+    fn enchantment_supports(&self, id: &str, item: ItemKey) -> bool {
+        self.game.enchantment_supports(id, item)
+    }
+
     fn item_key(&self, id: &Identifier) -> Option<ItemKey> {
         self.game.item_key(id)
     }
@@ -530,12 +534,16 @@ impl ModStateServerHost for CraftHost {
         if matches!(
             topic,
             "slimefun:ancient_altar_craft" | "slimefun:cooler_feed_player"
+                | "slimefun:auto_enchant" | "slimefun:async_auto_enchanter_process"
         ) {
             self.auxiliary_actions.push((
                 topic.to_owned(),
                 serde_json::from_str(context).unwrap(),
                 serde_json::from_str(proposed).unwrap(),
             ));
+            if topic == "slimefun:async_auto_enchanter_process" {
+                return Some(proposed.to_owned());
+            }
             return self
                 .auxiliary_response
                 .clone()
@@ -582,6 +590,9 @@ impl CraftHost {
         game.registries
             .resolve_items(
                 [
+                    "minecraft:diamond_sword",
+                    "minecraft:enchanted_book",
+                    "minecraft:book",
                     "minecraft:oak_log",
                     "minecraft:oak_planks",
                     "minecraft:diamond",
