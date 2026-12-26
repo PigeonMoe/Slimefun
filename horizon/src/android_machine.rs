@@ -717,13 +717,23 @@ pub(crate) fn matches_fuel(host: &dyn ServerHost, fuel: Kind, stack: &ItemStack)
     matches_head(host, fuel, stack)
 }
 
-// Some old machine inputs (including cans and liquid fuels) have no lore.
-// Require the original texture and Paper's display metadata on untagged heads.
+// Only these recipes accept untagged Paper heads. Shared skins (e.g. cans)
+// still need the matching display name and complete ingredient lore.
 pub(crate) fn matches_head(host: &dyn ServerHost, kind: Kind, stack: &ItemStack) -> bool {
     if kind.matches(host, stack) {
         return true;
     }
-    if stack.item().id(host) != DEVICE {
+    let supported = matches!(
+        kind.id(),
+        "CAN"
+            | "BUCKET_OF_OIL"
+            | "BUCKET_OF_FUEL"
+            | "REACTOR_COLLANT_CELL"
+            | "NETHER_ICE_COOLANT_CELL"
+            | "URANIUM"
+            | "PLUTONIUM"
+    ) || kind.id().starts_with("ORGANIC_FOOD_");
+    if !supported || stack.item().id(host) != DEVICE {
         return false;
     }
     let Some(parts) = stack.components().map(|patch| patch.as_nbt()) else {
@@ -750,22 +760,19 @@ pub(crate) fn matches_head(host: &dyn ServerHost, kind: Kind, stack: &ItemStack)
         .components()
         .and_then(|patch| patch.as_nbt().get(&"minecraft:profile".into()))
         .and_then(|profile| profile.get("properties"));
-    (expected == Some(properties) || paper_coolant_properties(kind).as_ref() == Some(properties))
+    (expected == Some(properties) || paper_head_properties(kind).as_ref() == Some(properties))
         && crate::network_runtime::paper_item_similar(host, stack, &template, true)
 }
 
 // SlimefunItemStack.getTexture encodes HeadTexture hashes with http. Derive
 // that exact alternate property from our trusted https texture, never by
 // normalizing arbitrary saved properties or changing the resident stack.
-fn paper_coolant_properties(kind: Kind) -> Option<Tag> {
+fn paper_head_properties(kind: Kind) -> Option<Tag> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
     let Kind::Slimefun(item) = kind else {
         return None;
     };
-    if !matches!(item.id, "REACTOR_COLLANT_CELL" | "NETHER_ICE_COOLANT_CELL") {
-        return None;
-    }
     let bytes = STANDARD.decode(item.texture.as_ref()?.value).ok()?;
     let skin = std::str::from_utf8(&bytes).ok()?;
     let value = STANDARD.encode(skin.replacen("https://", "http://", 1));

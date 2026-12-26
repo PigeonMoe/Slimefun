@@ -83,30 +83,13 @@ pub(crate) fn decode_inventory(
     if !row.contains_key("paper_inventory") {
         return Ok(None);
     }
-    decode_slots(host, row, 54, record_id(row)).map(Some)
+    decode_archived_slots(host, row, 54).map(Some)
 }
 
 pub(crate) fn decode_archived_slots(
     host: &dyn ServerHost,
     row: &toml::Table,
     size: u32,
-) -> Result<BTreeMap<u32, ItemStack>, String> {
-    decode_slots(host, row, size, None)
-}
-
-pub(crate) fn decode_menu_slots(
-    host: &dyn ServerHost,
-    row: &toml::Table,
-    id: &str,
-) -> Result<BTreeMap<u32, ItemStack>, String> {
-    decode_slots(host, row, 54, Some(id))
-}
-
-fn decode_slots(
-    host: &dyn ServerHost,
-    row: &toml::Table,
-    size: u32,
-    menu: Option<&str>,
 ) -> Result<BTreeMap<u32, ItemStack>, String> {
     if let Some(issues) = row.get("paper_item_issues") {
         let issues = issues.as_array().ok_or("Invalid Paper item diagnostics.")?;
@@ -151,30 +134,16 @@ fn decode_slots(
             .map(|(id, value)| Some((id.clone(), value.as_str()?.to_owned())))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(error)?;
-        // Some exporters serialize NbtOps' blank list element as {"":""}.
-        // The host SNBT reader rejects empty keys. Only accept this spelling
-        // for a verified, recreated button, never to change player inventory.
-        let mut unwrapped = false;
-        if menu.is_some() {
-            for (name, value) in &mut components {
-                if name == "minecraft:lore"
-                    && let Some(lore) = unwrap_blank_lines(value)
-                {
-                    *value = lore;
-                    unwrapped = true;
-                }
+        for (name, value) in &mut components {
+            if name == "minecraft:lore"
+                && let Some(lore) = unwrap_lore_strings(value)
+            {
+                *value = lore;
             }
         }
         let stack = host
             .item_from_saved_components(version, id, count, components)
             .ok_or_else(error)?;
-        if unwrapped {
-            let menu = menu.ok_or_else(error)?;
-            let component = Component::for_item(menu).ok_or_else(error)?;
-            if !crate::network_runtime::paper_menu_button(host, menu, component, slot, &stack) {
-                return Err(error());
-            }
-        }
         if stacks.insert(slot, stack).is_some() {
             return Err(format!("The Paper inventory repeats slot {slot}."));
         }
@@ -182,21 +151,40 @@ fn decode_slots(
     Ok(stacks)
 }
 
-// Only the outer lore list can contain these wrappers. Leave nested objects,
-// quoted SNBT and escapes intact, and let the host parse the complete result.
-fn unwrap_blank_lines(lore: &str) -> Option<String> {
-    fn empty_string(text: &str) -> Option<&str> {
-        let text = text.trim_ascii_start();
-        text.strip_prefix("\"\"")
-            .or_else(|| text.strip_prefix("''"))
+// NbtOps encodes strings alongside styled lines as {"":"..."}. The host
+// rejects empty SNBT keys. Keep the exact quoted payload and let the host
+// parse it, including all escapes. Only direct lore list elements qualify.
+fn unwrap_lore_strings(lore: &str) -> Option<String> {
+    fn quoted(text: &str) -> Option<(&str, &str)> {
+        let mut chars = text.char_indices();
+        let (_, quote @ ('\'' | '"')) = chars.next()? else {
+            return None;
+        };
+        while let Some((offset, ch)) = chars.next() {
+            if ch == quote {
+                return Some(text.split_at(offset + 1));
+            }
+            if ch == '\\' {
+                chars.next()?;
+            }
+        }
+        None
     }
-    fn after_blank(text: &str) -> Option<&str> {
-        let key = empty_string(text.strip_prefix('{')?)?;
-        let value = empty_string(key.trim_ascii_start().strip_prefix(':')?)?;
-        let tail = value.trim_ascii_start().strip_prefix('}')?;
+
+    fn wrapped(text: &str) -> Option<(&str, &str)> {
+        let key = text.strip_prefix('{')?.trim_ascii_start();
+        let rest = key
+            .strip_prefix("\"\"")
+            .or_else(|| key.strip_prefix("''"))?;
+        let value = rest
+            .trim_ascii_start()
+            .strip_prefix(':')?
+            .trim_ascii_start();
+        let (line, rest) = quoted(value)?;
+        let tail = rest.trim_ascii_start().strip_prefix('}')?;
         tail.trim_ascii_start()
             .starts_with([',', ']'])
-            .then_some(tail)
+            .then_some((line, tail))
     }
 
     if !lore.contains("\"\"") && !lore.contains("''") {
@@ -205,38 +193,32 @@ fn unwrap_blank_lines(lore: &str) -> Option<String> {
     let mut text = lore.trim_ascii_start().strip_prefix('[')?;
     let mut remaining = lore;
     let mut output = String::new();
-    let mut quote = None;
     let mut depth = 0usize;
     let mut start = true;
     while !text.is_empty() {
         if start {
             text = text.trim_ascii_start();
-            if let Some(tail) = after_blank(text) {
+            if let Some((line, tail)) = wrapped(text) {
                 output.push_str(&remaining[..remaining.len() - text.len()]);
-                output.push_str("\"\"");
+                output.push_str(line);
                 remaining = tail;
                 text = tail;
             }
             start = false;
         }
         let ch = text.chars().next()?;
-        text = &text[ch.len_utf8()..];
-        if let Some(end) = quote {
-            if ch == '\\' {
-                text = &text[text.chars().next()?.len_utf8()..];
-            } else if ch == end {
-                quote = None;
-            }
-            continue;
-        }
         match ch {
-            '\'' | '"' => quote = Some(ch),
+            '\'' | '"' => {
+                text = quoted(text)?.1;
+                continue;
+            }
             '[' | '{' => depth += 1,
             ']' if depth == 0 => break,
             ']' | '}' => depth = depth.checked_sub(1)?,
             ',' if depth == 0 => start = true,
             _ => {}
         }
+        text = &text[ch.len_utf8()..];
     }
     if output.is_empty() {
         return None;
@@ -723,7 +705,7 @@ fn restore_orphan_inventory(
         if !has_restorable_menu(Some(component)) || crate::auto_crafter::is_machine(&id) {
             return Err("This inventory-only Paper menu preset is unsupported.".into());
         }
-        let items = decode_menu_slots(host, row, &id)?;
+        let items = decode_archived_slots(host, row, 54)?;
         let Some(receipt) = crate::network_runtime::prepare_network_receipt(
             host, pos, row, &id, component, &items,
         )?

@@ -1474,21 +1474,140 @@ fn ambiguous_product_archives_and_nonempty_skulls_require_review() {
 }
 
 #[test]
-fn blank_lore_compatibility_is_limited_to_single_empty_list_wrappers() {
+fn blank_lore_compatibility_is_limited_to_single_key_string_wrappers() {
     assert_eq!(
-        unwrap_blank_lines(r#"[ { "" : '' },{text:"中,{\"\":\"\"}",color:yellow},{'':''} ]"#)
+        unwrap_lore_strings(r#"[ { "" : '' },{text:"中,{\"\":\"\"}",color:yellow},{'':''} ]"#)
             .unwrap(),
-        r#"[ "",{text:"中,{\"\":\"\"}",color:yellow},"" ]"#
+        r#"[ '',{text:"中,{\"\":\"\"}",color:yellow},'' ]"#
+    );
+    assert_eq!(
+        unwrap_lore_strings(
+            r#"[{"":"x"},{"":" "},{'':'it\'s }, {'},{"":"\"中\\\""}, {text:"{,}",extra:[{"":""}]}]"#
+        )
+        .unwrap(),
+        r#"["x"," ",'it\'s }, {',"\"中\\\"", {text:"{,}",extra:[{"":""}]}]"#
     );
     for unchanged in [
         r#"[{"":"","data":1}]"#,
+        r#"[{"":"x","":"y"}]"#,
+        r#"[{"":"x" "extra":1}]"#,
+        r#"[{"":"unfinished}]"#,
+        r#"[{"":"x"}"next"]"#,
+        r#"[{" ": "x"}]"#,
+        r#"[{"": ["x"]}]"#,
         r#"[{"":{"":""}}]"#,
-        r#"[{"":"x"}]"#,
+        r#"[{"":1}]"#,
         r#"[{text:'{"":""}',extra:[{"":""}]}]"#,
         r#"[["",{"":""}]]"#,
         r#"[{"text":""}]"#,
         r#"["",{"text":"X"}]"#,
     ] {
-        assert_eq!(unwrap_blank_lines(unchanged), None, "{unchanged}");
+        assert_eq!(unwrap_lore_strings(unchanged), None, "{unchanged}");
     }
+}
+
+fn archived_material(lore: &str) -> toml::Table {
+    format!(
+        r#"
+        paper_inventory = 'materials'
+        inventory_preset = 'ELECTRIC_GOLD_PAN_2'
+        inventory_slots = 1
+        [[paper_items]]
+        slot = 19
+        id = 'minecraft:gravel'
+        count = 3
+        data_version = 4903
+        [paper_items.components]
+        'minecraft:custom_name' = '"§a矿砂"'
+        'minecraft:lore' = '{lore}'
+        [metadata]
+        id = 'ELECTRIC_GOLD_PAN_2'
+        "#
+    )
+    .parse()
+    .unwrap()
+}
+
+#[test]
+fn wrapped_blank_lines_do_not_discard_a_player_stack_or_its_other_components() {
+    let mut host = fixture_host(CARRIER);
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let material = Identifier::parse("minecraft:gravel").unwrap();
+    host.0.registries.resolve_items([material.clone()]).unwrap();
+    let mut row = archived_material(r#"["第一行",{"":""},{"":"§e最后一行"},{"":" "}]"#);
+    row.remove("metadata");
+    row.remove("inventory_preset");
+    row.remove("paper_inventory");
+    row["paper_items"][0]["slot"] = 8.into();
+    let raw = row.clone();
+    let slots = decode_archived_slots(&host, &row, 9).unwrap();
+    let mut expected = ItemStack::new(host.item_key(&material).unwrap(), 3).unwrap();
+    expected
+        .apply_components(&Compound::from([
+            ("minecraft:custom_name".into(), Tag::String("§a矿砂".into())),
+            (
+                "minecraft:lore".into(),
+                Tag::List(
+                    ["第一行", "", "§e最后一行", " "]
+                        .map(|line| Tag::String(line.into()))
+                        .to_vec(),
+                ),
+            ),
+        ]))
+        .unwrap();
+    assert_eq!(slots, BTreeMap::from([(8, expected)]));
+    assert_eq!(row, raw);
+    assert!(decode_archived_slots(&host, &row, 8).is_err());
+    row["paper_items"][0]["components"]["minecraft:custom_name"] = r#"{"":""}"#.into();
+    assert!(decode_archived_slots(&host, &row, 9).is_err());
+}
+
+#[test]
+fn wrapped_material_lore_is_inventory_and_still_counts_toward_the_receipt() {
+    let mut host = fixture_host(CARRIER);
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let level = host.0.level.level();
+    let networks = Mutex::new(Networks::default());
+    host.0
+        .registries
+        .resolve_items([Identifier::parse("minecraft:gravel").unwrap()])
+        .unwrap();
+    let row = archived_material(r#"[{"":""},"§eMaterial"]"#);
+    let before = host.0.attachments.to_nbt();
+    for lore in [
+        r#"[{"":"","extra":1},"§eMaterial"]"#,
+        r#"[{"":""},{"":{"":""}}]"#,
+        r#"[{"":""}] trailing"#,
+    ] {
+        let bad = archived_material(lore);
+        assert!(restore_record(&mut host, level, POSITION, &bad, &networks).is_err());
+        assert_eq!(host.0.attachments.to_nbt(), before);
+    }
+    let mut bad_slot = row.clone();
+    bad_slot["paper_items"][0]["slot"] = 22.into();
+    assert!(restore_record(&mut host, level, POSITION, &bad_slot, &networks).is_err());
+    assert_eq!(host.0.attachments.to_nbt(), before);
+    let restored = restore_record(&mut host, level, POSITION, &row, &networks).unwrap();
+    assert!(
+        restored.contains("1 archived Paper menu slots"),
+        "{restored}"
+    );
+    let saved = host.0.attachments.to_nbt();
+    let stack = saved
+        .get(&"slimefun".into())
+        .unwrap()
+        .get("machine_positions")
+        .and_then(|entries| entries.get("value"))
+        .and_then(|positions| positions.get("770,112,132"))
+        .and_then(|menu| menu.get("19"))
+        .unwrap();
+    let decoded = decode_archived_slots(&host, &row, 54).unwrap();
+    assert_eq!(stack, &Tag::Compound(decoded[&19].to_nbt(&host).unwrap()));
+    let mut orphan = row.clone();
+    orphan.remove("metadata");
+    let replay = restore_record(&mut host, level, POSITION, &orphan, &networks).unwrap();
+    assert!(replay.contains("already restored"));
+    let changed = archived_material(r#"[{"":""},"§eChanged"]"#);
+    assert!(restore_record(&mut host, level, POSITION, &changed, &networks).is_err());
+    assert_eq!(host.0.attachments.to_nbt(), saved);
 }

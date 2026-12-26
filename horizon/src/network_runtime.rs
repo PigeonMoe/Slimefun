@@ -1066,7 +1066,7 @@ impl Networks {
                 || matches!(node.component, Component::Android | Component::TrashCan))
         {
             crate::storage::validate_block_inventory_preset(row, id)?;
-            let items = crate::storage::decode_menu_slots(host, row, id)?;
+            let items = crate::storage::decode_archived_slots(host, row, 54)?;
             if !level.in_place(host) {
                 return Err(
                     "Load the matching Paper network block in the active dimension.".into(),
@@ -1259,7 +1259,7 @@ pub(crate) fn prepare_network_receipt(
     crate::storage::prepare_receipt(host, pos, row, id, &controls)
 }
 
-pub(crate) fn paper_menu_button(
+fn paper_menu_button(
     host: &dyn ServerHost,
     id: &str,
     component: Component,

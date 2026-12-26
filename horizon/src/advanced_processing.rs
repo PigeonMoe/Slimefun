@@ -447,11 +447,7 @@ pub(crate) fn matches_input(host: &dyn ServerHost, kind: Kind, input: &ItemStack
             input.item().id(host) == id && crate::auto_crafter::plain_ingredient(host, input)
         }
         Kind::Slimefun(item) if item.texture.is_some() => {
-            if matches!(item.id, "CAN" | "BUCKET_OF_OIL") || item.id.starts_with("ORGANIC_FOOD_") {
-                crate::android_machine::matches_head(host, kind, input)
-            } else {
-                kind.matches(host, input)
-            }
+            crate::android_machine::matches_head(host, kind, input)
         }
         _ => kind.matches_ingredient(host, input),
     }
