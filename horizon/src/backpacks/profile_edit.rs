@@ -11,7 +11,7 @@ const JSON_LIMIT: usize = 64 * 1024;
 pub(crate) struct Snapshot {
     owner: u128,
     generation: Option<u128>,
-    paper: BTreeMap<u32, bool>,
+    originals: BTreeMap<u32, Backpack>,
 }
 
 impl Snapshot {
@@ -27,13 +27,13 @@ impl Snapshot {
             None => CaptureBags::Legacy(legacy.as_ref()),
         };
         let mut bags = Bags::new();
-        let mut paper = BTreeMap::new();
+        let mut originals = BTreeMap::new();
         let mut remaining = JSON_LIMIT;
         let mut add = |id, bag: Backpack| -> Result<(), String> {
             let mut slots = vec![Value::Null; bag.size as usize];
-            for (slot, stack) in bag.slots {
+            for (&slot, stack) in &bag.slots {
                 slots[slot as usize] =
-                    item_action::stack_value(host, &stack).ok_or("背包物品无法编码。")?;
+                    item_action::stack_value(host, stack).ok_or("背包物品无法编码。")?;
             }
             remaining = remaining
                 .checked_sub(
@@ -42,7 +42,7 @@ impl Snapshot {
                         .len(),
                 )
                 .ok_or("背包超出事件容量。")?;
-            paper.insert(id, bag.paper);
+            originals.insert(id, bag);
             bags.insert(id, slots);
             Ok(())
         };
@@ -87,7 +87,7 @@ impl Snapshot {
             Self {
                 owner,
                 generation,
-                paper,
+                originals,
             },
             bags,
         ))
@@ -101,7 +101,7 @@ impl Snapshot {
     ) -> Option<Changes> {
         // Paper's getBackpack edits slots in place. createBackpack appends max(id)+1.
         if after.len() > pm_profile::MAX_BACKPACKS
-            || before.keys().ne(self.paper.keys())
+            || before.keys().ne(self.originals.keys())
             || !before.keys().all(|id| after.contains_key(id))
         {
             return None;
@@ -112,9 +112,10 @@ impl Snapshot {
             let size = u32::try_from(slots.len())
                 .ok()
                 .filter(|&size| valid_size(size))?;
-            let paper = match before.get(&number) {
+            let previous = before.get(&number);
+            let mut bag = match previous {
                 Some(previous) if previous == slots => continue,
-                Some(previous) if previous.len() == slots.len() => self.paper[&number],
+                Some(previous) if previous.len() == slots.len() => self.originals[&number].clone(),
                 Some(_) => return None,
                 None => {
                     let next = match last {
@@ -125,16 +126,22 @@ impl Snapshot {
                         return None;
                     }
                     last = Some(number);
-                    false
+                    Backpack {
+                        size,
+                        slots: BTreeMap::new(),
+                        paper: false,
+                    }
                 }
             };
-            let mut bag = Backpack {
-                size,
-                slots: BTreeMap::new(),
-                paper,
-            };
             for (slot, value) in slots.iter().enumerate() {
-                if !value.is_null() {
+                // The public JSON omits private stack identities. Keep the original
+                // only at its unchanged position, even if another slot is identical.
+                if previous.is_some_and(|old| old[slot] == *value) {
+                    continue;
+                }
+                if value.is_null() {
+                    bag.slots.remove(&(slot as u32));
+                } else {
                     let item = item_action::validated_stack(host, value)?;
                     bag.slots.insert(slot as u32, item);
                 }
@@ -269,12 +276,19 @@ mod tests {
     fn edited_bags_require_complete_existing_sizes_valid_items_and_the_next_paper_id() {
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let mut host = CraftHost::new("minecraft:oak_log", None);
+        let ender = special::ENDER_BACKPACK.stack(&host, 1).unwrap();
         let snapshot = Snapshot {
             owner: 1,
             generation: None,
-            paper: BTreeMap::from([(3, true)]),
+            originals: BTreeMap::from([(
+                3,
+                Backpack {
+                    size: 9,
+                    paper: true,
+                    slots: BTreeMap::from([(8, ender.clone())]),
+                },
+            )]),
         };
-        let ender = special::ENDER_BACKPACK.stack(&host, 1).unwrap();
         let mut original = Bags::from([(3, vec![Value::Null; 9])]);
         original.get_mut(&3).unwrap()[8] = item_action::stack_value(&host, &ender).unwrap();
         let mut edited = original.clone();
@@ -299,6 +313,73 @@ mod tests {
         }
         edited.get_mut(&4).unwrap()[17] = json!({"id":"minecraft:diamond","count":65});
         assert!(snapshot.stage(&mut host, &original, &edited).is_none());
+    }
+
+    #[test]
+    fn editing_one_checkpoint_slot_keeps_local_ids_private_and_in_place() {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut validator = CraftHost::new("minecraft:oak_log", None);
+        let host = &mut validator.game;
+        let owner = 914;
+        let id = BackpackId { owner, number: 3 };
+        host.join(owner, 7);
+        let baseline = pm_profile::Profile::default().encode(owner).unwrap();
+        host.transfer_profiles
+            .insert((owner, pm_profile::SECTION.clone()), (914, baseline));
+        let plain = Kind::Vanilla("minecraft:diamond")
+            .stack(host, 1)
+            .unwrap()
+            .to_nbt(host)
+            .unwrap();
+        let mut tracked = plain.clone();
+        tracked.insert("horizon:provenance".into(), Tag::LongArray(vec![714]));
+        let mut legacy = plain.clone();
+        legacy.insert("count".into(), Tag::Int(65));
+        let record = Compound::from([
+            ("size".into(), Tag::Int(9)),
+            ("paper".into(), Tag::Byte(0)),
+            (
+                "slots".into(),
+                Tag::compound([
+                    ("0", Tag::Compound(tracked.clone())),
+                    ("1", Tag::Compound(plain.clone())),
+                    ("3", Tag::Compound(legacy.clone())),
+                ]),
+            ),
+        ]);
+        host.transaction(|host, tx| GlobalBackpacks.save(host, tx, id, record))
+            .unwrap();
+        let (snapshot, before) = Snapshot::capture(host, owner).unwrap();
+        assert_eq!(before[&3][0], json!({"id":"minecraft:diamond","count":1}));
+        let mut edited = before.clone();
+        edited.get_mut(&3).unwrap()[1] = Value::Null;
+        let changes = snapshot.stage(&mut validator, &before, &edited).unwrap();
+        let host = &mut validator.game;
+        host.transaction(|host, tx| changes.apply(host, tx))
+            .unwrap();
+        let saved = load_bag(host, id).unwrap().unwrap();
+        assert_eq!(saved.slots[&0].to_saved_nbt(host), Some(tracked));
+        assert!(!saved.slots.contains_key(&1));
+        assert_eq!(saved.slots[&3].to_saved_nbt(host), Some(legacy));
+
+        let (snapshot, before) = Snapshot::capture(host, owner).unwrap();
+        assert_eq!(before, edited);
+        let slots = edited.get_mut(&3).unwrap();
+        slots[2] = slots[0].clone();
+        slots[0] = json!({"id":"minecraft:diamond","count":2,"horizon:provenance":[715]});
+        let changes = snapshot.stage(&mut validator, &before, &edited).unwrap();
+        let host = &mut validator.game;
+        host.transaction(|host, tx| changes.apply(host, tx))
+            .unwrap();
+        let saved = load_bag(host, id).unwrap().unwrap();
+        assert_eq!(saved.slots[&0].count(), 2);
+        assert_eq!(
+            saved.slots[&0].to_saved_nbt(host),
+            saved.slots[&0].to_nbt(host)
+        );
+        assert_eq!(saved.slots[&2].to_saved_nbt(host), Some(plain));
+        let (_, public) = Snapshot::capture(host, owner).unwrap();
+        assert_eq!(public[&3][0], json!({"id":"minecraft:diamond","count":2}));
     }
 
     #[test]
@@ -346,7 +427,7 @@ mod tests {
         let snapshot = Snapshot {
             owner,
             generation: None,
-            paper: BTreeMap::new(),
+            originals: BTreeMap::new(),
         };
         let after = Bags::from([(0, vec![Value::Null; 9])]);
         let prepare =

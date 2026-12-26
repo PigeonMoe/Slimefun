@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 use mod_api::{
     Compound, ConfigFileError, ConfigPath, Host, HostTransaction, Identifier, PlayerRef,
@@ -78,6 +81,7 @@ const PENDING: &str = "slimefun:pending_research";
 const SYNC_GUIDE_ISSUED: &str = "slimefun:sync_guide_issued";
 const SYNC_PROFILE_REPLACED: &str = "slimefun:sync_profile_replaced";
 const SYNC_RESEARCH_PROJECTION: &str = "slimefun:sync_research_projection";
+const LOCAL_RESEARCH_PROJECTION: &str = "slimefun:local_research_projection";
 pub(crate) const SKIP_LEGACY_IMPORT: &str = "slimefun:skip_legacy_research_import";
 const UPDATE_ERROR: &str = "远古工艺无法更新你的研究数据。";
 
@@ -144,6 +148,16 @@ fn apply_bulk_change(
             }
         }
         BulkChange::Clear => {
+            if let Some(mut projection) = local_projection(saved)? {
+                for (id, number) in crate::pm_profile::paper_researches() {
+                    if policy::registered(id)
+                        && let Some(consumed) = projection.get_mut(&number)
+                    {
+                        *consumed = true;
+                    }
+                }
+                save_local_projection(saved, projection);
+            }
             saved.remove(&PENDING.into());
             let legacy = include_str!("knowledge_researches.tsv")
                 .lines()
@@ -391,29 +405,92 @@ pub(crate) fn import_synchronized_profile(host: &mut dyn ServerHost, player: Pla
     if has_synchronized_replacement(&data) {
         return;
     }
-    let profile = crate::pm_profile::with_archive(host, player.uuid(), |profile| {
-        Ok((profile.guide_issued, profile.slimefun_researches()))
+    let merged = crate::pm_profile::with_archive(host, player.uuid(), |profile| {
+        Ok(merge_sfp1(data, &profile))
     });
-    let (guide_issued, researches) = match profile {
-        Ok(Some(profile)) => profile,
-        Ok(None) => return,
+    match merged {
+        Ok(Some(Some(data))) => {
+            let stored = player.set_persistent_data(host, data).is_ok();
+            crate::developer_commands::log(crate::developer_commands::PLAYER_PROFILE_DATA, || {
+                format!(
+                    "Imported synchronized profile for {:032x}: stored={stored}",
+                    player.uuid()
+                )
+            });
+        }
+        Ok(_) => {}
         Err(error) => {
             let _ = player.tell(host, mod_api::Text::literal(error));
-            return;
         }
-    };
-    if let Some(data) = merge_synchronized_profile(data, Some(guide_issued), &researches) {
-        let stored = player.set_persistent_data(host, data).is_ok();
-        crate::developer_commands::log(crate::developer_commands::PLAYER_PROFILE_DATA, || {
-            format!("Imported synchronized profile for {:032x}: stored={stored}", player.uuid())
-        });
     }
 }
 
-fn merge_synchronized_profile(
+fn merge_sfp1(data: Compound, profile: &crate::pm_profile::Profile<'_>) -> Option<Compound> {
+    // An explicit stock key is independent of whether its old numeric alias
+    // resolved. Never turn opaque extension keys into player settings.
+    let keys = profile
+        .researches
+        .iter()
+        .filter(|key| {
+            key.strip_prefix("slimefun:")
+                .is_some_and(|id| RESEARCH_IDS.contains(id))
+        })
+        .cloned()
+        .collect();
+    merge_local_profile(
+        data,
+        Some(profile.guide_issued),
+        &keys,
+        Some(&profile.legacy_researches),
+    )
+}
+
+// Both offline files are immutable and may be read again on every login.
+// A number remains pending until its first match, then stays consumed even
+// when another alias is enabled later. Foreign IDs never enter player data.
+fn local_projection(saved: &Compound) -> Result<Option<BTreeMap<i32, bool>>, &'static str> {
+    let Some(tag) = saved.get(&LOCAL_RESEARCH_PROJECTION.into()) else {
+        return Ok(None);
+    };
+    let Tag::Compound(entries) = tag else {
+        return Err(UPDATE_ERROR);
+    };
+    if entries.len() > RESEARCH_NUMBERS.len() {
+        return Err(UPDATE_ERROR);
+    }
+    let mut result = BTreeMap::new();
+    for (key, state) in entries {
+        let number = research_number(&key.to_string_lossy())
+            .filter(|number| RESEARCH_NUMBERS.contains(number))
+            .ok_or(UPDATE_ERROR)?;
+        let consumed = match state {
+            Tag::Byte(0) => false,
+            Tag::Byte(1) => true,
+            _ => return Err(UPDATE_ERROR),
+        };
+        result.insert(number, consumed);
+    }
+    Ok(Some(result))
+}
+
+fn save_local_projection(saved: &mut Compound, numbers: BTreeMap<i32, bool>) {
+    let entries = numbers
+        .into_iter()
+        .map(|(number, consumed)| {
+            (
+                number.to_string().as_str().into(),
+                Tag::Byte(i8::from(consumed)),
+            )
+        })
+        .collect();
+    saved.insert(LOCAL_RESEARCH_PROJECTION.into(), Tag::Compound(entries));
+}
+
+fn merge_local_profile(
     mut data: Compound,
     guide_issued: Option<bool>,
     researches: &BTreeSet<String>,
+    numbers: Option<&BTreeSet<i32>>,
 ) -> Option<Compound> {
     if has_synchronized_replacement(&data) {
         return None;
@@ -431,8 +508,38 @@ fn merge_synchronized_profile(
         }
         _ => false,
     };
+    let mut aliases = Vec::new();
+    if let Some(numbers) = numbers {
+        let previous = local_projection(saved).ok()?;
+        let mut projection = previous.clone().unwrap_or_default();
+        if !skip {
+            for &number in numbers.intersection(&RESEARCH_NUMBERS) {
+                projection.entry(number).or_insert(false);
+            }
+            // Check against the previous login for every alias. Multiple
+            // registered topics may share a number on the first match.
+            for (id, number) in crate::pm_profile::paper_researches() {
+                if numbers.contains(&number)
+                    && !previous
+                        .as_ref()
+                        .is_some_and(|p| p.get(&number) == Some(&true))
+                    && policy::registered(id)
+                {
+                    aliases.push(format!("slimefun:{id}"));
+                    projection.insert(number, true);
+                }
+            }
+        }
+        // A pre-upgrade reset has no projection. Keep the live flags
+        // authoritative, even when the archived topic is disabled now.
+        if Some(&projection) != previous.as_ref() {
+            save_local_projection(saved, projection);
+            changed = true;
+        }
+    }
     if !skip {
-        changed |= grant_shared(&mut data, researches).is_ok_and(|learned| !learned.is_empty());
+        changed |= grant_shared(&mut data, researches.iter().chain(&aliases))
+            .is_ok_and(|learned| !learned.is_empty());
     }
     changed.then_some(data)
 }
@@ -495,6 +602,7 @@ pub(crate) fn stage_replacement(
     }
     // An empty projection supersedes the previous generation, too.
     saved.insert(SYNC_RESEARCH_PROJECTION.into(), Tag::Compound(projection));
+    saved.remove(&LOCAL_RESEARCH_PROJECTION.into());
     saved.remove(&PENDING.into());
     // The coordinator publishes these flags with the authoritative replacement.
     // A local import must not restore research or guide state from an older archive.
@@ -525,21 +633,29 @@ pub(crate) fn update_capture(
         Some(_) => return Err(UPDATE_ERROR),
         None => None,
     };
+    let local = if has_synchronized_replacement(data) {
+        None
+    } else {
+        saved.map(local_projection).transpose()?.flatten()
+    };
 
     // The prepared caller has already completed `onSyncLoaded` (which records
     // the first guide initialization even when the guide gift is disabled).
     profile.guide_issued = true;
     for (id, legacy) in crate::pm_profile::paper_researches() {
         let key = format!("slimefun:{id}");
-        let (projected_key, resolved_number) = match projection {
-            Some(entries) => match entries.get(&id.into()) {
+        let (projected_key, resolved_number) = match (projection, &local) {
+            (Some(entries), _) => match entries.get(&id.into()) {
                 Some(Tag::Byte(1)) => (true, true),
                 Some(Tag::Byte(0)) => (true, false),
                 None => (false, false),
                 _ => return Err(UPDATE_ERROR),
             },
-            // Local imports and pre-projection generations use the old registry rule.
-            None => {
+            // Live flags own stock keys. Do not re-resolve an imported number
+            // against a different registry after an online config reload.
+            (None, Some(numbers)) => (true, numbers.get(&legacy) != Some(&false)),
+            // Preserve the old registry rule for saves without a projection.
+            (None, None) => {
                 let registered = policy::registered(id);
                 (registered, registered)
             }
@@ -557,7 +673,13 @@ pub(crate) fn update_capture(
 }
 
 fn legacy_research_ids(uuid: &str, text: &str) -> Option<Vec<String>> {
-    parse_legacy_import(uuid, text).map(|import| import.keys)
+    let mut import = parse_legacy_import(uuid, text)?;
+    for (id, legacy) in crate::pm_profile::paper_researches() {
+        if import.numbers.contains(&legacy) && policy::registered(id) {
+            import.keys.push(format!("slimefun:{id}"));
+        }
+    }
+    Some(import.keys)
 }
 
 // Explicit Paper keys survive disabled topics. Only these keys can ever
@@ -581,7 +703,7 @@ const NORMALIZED_PM: &str = "slimefun-research-import-v4";
 struct LegacyImport {
     guide_issued: Option<bool>,
     keys: Vec<String>,
-    unresolved: BTreeSet<i32>,
+    numbers: BTreeSet<i32>,
     opaque_keys: BTreeSet<String>,
     opaque_ids: BTreeSet<i32>,
 }
@@ -649,17 +771,7 @@ fn parse_legacy_import(uuid: &str, text: &str) -> Option<LegacyImport> {
     {
         return None;
     }
-    if !numbers.is_empty() {
-        // Paper consumes a number once any registered alias matches it.
-        // Keep the original set for matching all aliases, even after the first.
-        import.unresolved = numbers.intersection(&RESEARCH_NUMBERS).copied().collect();
-        for (id, legacy) in crate::pm_profile::paper_researches() {
-            if numbers.contains(&legacy) && policy::registered(id) {
-                import.keys.push(format!("slimefun:{id}"));
-                import.unresolved.remove(&legacy);
-            }
-        }
-    }
+    import.numbers = numbers.intersection(&RESEARCH_NUMBERS).copied().collect();
     Some(import)
 }
 
@@ -696,10 +808,14 @@ fn include_import_unknowns(
         .ok_or("The saved Paper research archive is invalid.")?;
     profile.researches.extend(import.opaque_keys);
     profile.legacy_researches.extend(import.opaque_ids);
-    // A reset must not resurrect a formerly registered topic if this
-    // backend disabled it after the reset. Foreign PM numbers are opaque.
-    if !learned_key(data, SKIP_LEGACY_IMPORT) {
-        profile.legacy_researches.extend(import.unresolved);
+    // Only include numbers from the source file. update_capture removes
+    // those already consumed, using the same rule as for a raw SFP1.
+    if !learned_key(data, SKIP_LEGACY_IMPORT)
+        || data
+            .get(&PERSISTED.into())
+            .is_some_and(|tag| tag.get(LOCAL_RESEARCH_PROJECTION).is_some())
+    {
+        profile.legacy_researches.extend(import.numbers);
     }
     Ok(())
 }
@@ -708,7 +824,12 @@ fn merge_import(data: Compound, uuid: &str, text: &str) -> Option<Compound> {
     let import = parse_legacy_import(uuid, text)?;
     // Use the same owner-local merge as SFP1. A manual research reset leaves
     // guide initialization intact, while a committed transfer owns both.
-    merge_synchronized_profile(data, import.guide_issued, &import.keys.into_iter().collect())
+    merge_local_profile(
+        data,
+        import.guide_issued,
+        &import.keys.into_iter().collect(),
+        (!import.numbers.is_empty()).then_some(&import.numbers),
+    )
 }
 
 #[cfg(test)]
@@ -721,9 +842,9 @@ mod tests {
     #[test]
     fn synchronized_research_does_not_regrant_manually_cleared_research_or_a_guide() {
         let flags = BTreeSet::from(["slimefun:lumps".to_owned()]);
-        let imported = merge_synchronized_profile(Compound::new(), Some(true), &flags).unwrap();
+        let imported = merge_local_profile(Compound::new(), Some(true), &flags, None).unwrap();
         assert!(unlocked(&imported, &LUMPS));
-        assert!(merge_synchronized_profile(imported.clone(), Some(true), &flags).is_none());
+        assert!(merge_local_profile(imported.clone(), Some(true), &flags, None).is_none());
 
         let mut cleared = imported;
         apply_bulk_change(&mut cleared, BulkChange::Clear, |_| true).unwrap();
@@ -735,7 +856,7 @@ mod tests {
                 .get(SYNC_GUIDE_ISSUED),
             Some(&Tag::Byte(1))
         );
-        assert!(merge_synchronized_profile(cleared, Some(true), &flags).is_none());
+        assert!(merge_local_profile(cleared, Some(true), &flags, None).is_none());
     }
 
     #[test]
@@ -853,13 +974,7 @@ mod tests {
 
         let bytes = Profile::default().encode(1).unwrap();
         let profile = Profile::decode(1, &bytes).unwrap();
-        check_unissued_guide(|data| {
-            merge_synchronized_profile(
-                data,
-                Some(profile.guide_issued),
-                &profile.slimefun_researches(),
-            )
-        });
+        check_unissued_guide(|data| merge_sfp1(data, &profile));
     }
 
     #[test]
@@ -1234,7 +1349,7 @@ mod tests {
     #[test]
     fn a_transferred_replacement_ignores_both_older_local_imports() {
         let old_research = BTreeSet::from(["slimefun:lumps".to_owned()]);
-        let old = merge_synchronized_profile(Compound::new(), Some(true), &old_research).unwrap();
+        let old = merge_local_profile(Compound::new(), Some(true), &old_research, None).unwrap();
         let replaced = stage_replacement(&old, &BTreeSet::new(), false).unwrap();
 
         assert!(!unlocked(&replaced, &LUMPS));
@@ -1243,7 +1358,7 @@ mod tests {
             None
         );
         assert!(merge_import(replaced.clone(), ID, IMPORT).is_none());
-        assert!(merge_synchronized_profile(replaced, Some(true), &old_research).is_none());
+        assert!(merge_local_profile(replaced, Some(true), &old_research, None).is_none());
     }
 
     #[test]
@@ -1305,5 +1420,275 @@ mod tests {
     fn legacy_import_rejects_the_wrong_uuid_or_foreign_keys() {
         assert!(merge_import(Compound::new(), "other-player", IMPORT).is_none());
         assert!(merge_import(Compound::new(), ID, &format!("{IMPORT}other:flag\n")).is_none());
+    }
+
+    #[test]
+    fn first_transfer_after_reenable_keeps_only_numbers_unresolved_at_login() {
+        use crate::pm_profile::Profile;
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let disabled = toml::Value::Table(
+            "slimefun.lumps.enabled = false\nslimefun.coal_generator.enabled = false"
+                .parse()
+                .unwrap(),
+        );
+        for (version, metadata) in [
+            (2, ""),
+            (3, "pm-guide-issued=true\n"),
+            (4, "pm-guide-issued=false\npm-key=addon:opaque\npm-id=-72\n"),
+        ] {
+            for shared in [true, false] {
+                policy::configure(Some(&disabled));
+                let alias = if shared { "legacy:173\n" } else { "" };
+                let archive = format!(
+                    "slimefun-research-import-v{version}\n{ID}\n{metadata}legacy:8\n{alias}"
+                );
+                let data = merge_import(Compound::new(), ID, &archive).unwrap_or_default();
+                assert!(!learned_key(&data, "slimefun:lumps"));
+                assert!(!learned_key(&data, "slimefun:coal_generator"));
+                assert_eq!(learned_key(&data, "slimefun:bio_reactor"), shared);
+
+                // The player stays online while the server re-enables both
+                // topics. 173 already matched Bio-Reactor, but 8 matched none.
+                policy::configure(None);
+                let mut profile = Profile::default();
+                include_import_unknowns(ID, &archive, &data, &mut profile).unwrap();
+                update_capture(&data, &mut profile).unwrap();
+                assert!(
+                    profile.legacy_researches.contains(&8),
+                    "v{version} {shared}"
+                );
+                assert!(!profile.legacy_researches.contains(&173));
+                assert_eq!(profile.legacy_researches.contains(&-72), version == 4);
+                assert_eq!(profile.researches.contains("addon:opaque"), version == 4);
+                let next = stage_profile(&Compound::new(), &profile);
+                assert!(learned_key(&next, "slimefun:lumps"));
+                assert_eq!(learned_key(&next, "slimefun:bio_reactor"), shared);
+                assert!(!learned_key(&next, "slimefun:coal_generator"));
+                update_capture(&next, &mut profile).unwrap();
+                assert!(!profile.legacy_researches.contains(&8));
+                assert!(profile.researches.contains("slimefun:lumps"));
+            }
+        }
+    }
+
+    #[test]
+    fn first_transfer_after_reset_and_reload_does_not_replay_offline_research() {
+        use crate::pm_profile::Profile;
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let archive = format!(
+            "{NORMALIZED_PM}\n{ID}\npm-guide-issued=true\nlegacy:8\nlegacy:173\n\
+             pm-key=addon:opaque\npm-id=-72\n"
+        );
+        let mut data = merge_import(Compound::new(), ID, &archive).unwrap();
+        assert_eq!(
+            apply_bulk_change(&mut data, BulkChange::Clear, |_| true),
+            Ok(3)
+        );
+        grant_shared(&mut data, ["slimefun:walking_sticks"]).unwrap();
+        let disabled = toml::Value::Table(
+            "slimefun.lumps.enabled = false\nslimefun.coal_generator.enabled = false\n\
+             slimefun.bio_reactor.enabled = false"
+                .parse()
+                .unwrap(),
+        );
+        policy::configure(Some(&disabled));
+        let mut profile = Profile::default();
+        include_import_unknowns(ID, &archive, &data, &mut profile).unwrap();
+        update_capture(&data, &mut profile).unwrap();
+        assert_eq!(profile.legacy_researches, BTreeSet::from([-72]));
+        assert_eq!(
+            profile.researches,
+            BTreeSet::from(["addon:opaque".into(), "slimefun:walking_sticks".into()])
+        );
+        policy::configure(None);
+        let next = stage_profile(&Compound::new(), &profile);
+        for id in ["lumps", "coal_generator", "bio_reactor"] {
+            assert!(!learned_key(&next, &format!("slimefun:{id}")));
+        }
+        assert!(learned_key(&next, "slimefun:walking_sticks"));
+    }
+
+    #[test]
+    fn cleared_raw_sfp1_cannot_replay_recognized_aliases_after_a_reload() {
+        use crate::pm_profile::Profile;
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let mut profile = Profile {
+            guide_issued: true,
+            researches: BTreeSet::from(["slimefun:lumps".into(), "addon:other".into()]),
+            legacy_researches: BTreeSet::from([8, 173, -72]),
+            ..Default::default()
+        };
+        let mut data = merge_sfp1(Compound::new(), &profile).unwrap();
+        assert_eq!(
+            apply_bulk_change(&mut data, BulkChange::Clear, |_| true),
+            Ok(3)
+        );
+        policy::configure(Some(&toml::Value::Table(
+            "slimefun.lumps.enabled=false\nslimefun.bio_reactor.enabled=false\nslimefun.coal_generator.enabled=false"
+                .parse()
+                .unwrap(),
+        )));
+        update_capture(&data, &mut profile).unwrap();
+        assert_eq!(profile.legacy_researches, BTreeSet::from([-72]));
+        assert_eq!(profile.researches, BTreeSet::from(["addon:other".into()]));
+        policy::configure(None);
+        let next = stage_profile(&data, &profile);
+        assert!(profile.slimefun_researches().is_empty());
+        assert!(!learned_key(&next, "slimefun:lumps"));
+    }
+
+    #[test]
+    fn offline_sfp1_preserves_explicit_keys_and_unmatched_numbers_independently() {
+        use crate::pm_profile::Profile;
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let disabled: toml::Table =
+            "slimefun.lumps.enabled=false\nslimefun.coal_generator.enabled=false"
+                .parse()
+                .unwrap();
+        policy::configure(Some(&toml::Value::Table(disabled)));
+        let mut raw = Profile {
+            guide_issued: false,
+            researches: BTreeSet::from(["slimefun:lumps".into(), "addon:future".into()]),
+            legacy_researches: BTreeSet::from([8, 173, -72]),
+            ..Default::default()
+        };
+        let data = merge_sfp1(Compound::new(), &raw).unwrap();
+        assert!(learned_key(&data, "slimefun:lumps"));
+        assert!(learned_key(&data, "slimefun:bio_reactor"));
+        assert!(!learned_key(&data, "slimefun:coal_generator"));
+        assert!(!learned_key(&data, "addon:future"));
+        assert!(merge_sfp1(data.clone(), &raw).is_none());
+        policy::configure(None);
+        update_capture(&data, &mut raw).unwrap();
+        assert_eq!(raw.legacy_researches, BTreeSet::from([8, -72]));
+        assert_eq!(
+            raw.researches,
+            BTreeSet::from([
+                "slimefun:lumps".into(),
+                "slimefun:bio_reactor".into(),
+                "addon:future".into(),
+            ])
+        );
+        let next = stage_profile(&data, &raw);
+        assert!(
+            next.get(&PERSISTED.into())
+                .unwrap()
+                .get(LOCAL_RESEARCH_PROJECTION)
+                .is_none()
+        );
+        assert!(learned_key(&next, "slimefun:lumps"));
+        assert!(!learned_key(&next, "slimefun:coal_generator"));
+
+        // A relog actually loads the archive again, so the previously
+        // unresolved number can now be consumed. A live reset also clears it.
+        let reloaded = merge_sfp1(data.clone(), &raw).unwrap();
+        let mut next_export = raw.clone();
+        update_capture(&reloaded, &mut next_export).unwrap();
+        assert_eq!(next_export.legacy_researches, BTreeSet::from([-72]));
+        let mut cleared = data;
+        apply_bulk_change(&mut cleared, BulkChange::Clear, |_| true).unwrap();
+        update_capture(&cleared, &mut raw).unwrap();
+        assert_eq!(raw.legacy_researches, BTreeSet::from([-72]));
+        assert_eq!(raw.researches, BTreeSet::from(["addon:future".into()]));
+    }
+
+    #[test]
+    fn a_malformed_local_research_projection_cannot_be_exported() {
+        for record in [
+            Tag::Byte(1),
+            Tag::compound([("8", Tag::Byte(2))]),
+            Tag::compound([("08", Tag::Byte(1))]),
+            Tag::compound([("2147483647", Tag::Byte(0))]),
+        ] {
+            let data = Compound::from([(
+                PERSISTED.into(),
+                Tag::compound([(LOCAL_RESEARCH_PROJECTION, record)]),
+            )]);
+            let mut archive = crate::pm_profile::Profile::default();
+            assert_eq!(update_capture(&data, &mut archive), Err(UPDATE_ERROR));
+            assert!(archive.legacy_researches.is_empty());
+            assert!(!archive.guide_issued);
+        }
+    }
+
+    #[test]
+    fn reading_the_original_archive_on_rejoin_cannot_consume_a_shared_id_again() {
+        use crate::pm_profile::Profile;
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let original = Profile {
+            guide_issued: true,
+            legacy_researches: BTreeSet::from([8, 173]),
+            ..Default::default()
+        };
+        let archive =
+            format!("{NORMALIZED_PM}\n{ID}\npm-guide-issued=true\nlegacy:8\nlegacy:173\n");
+        for raw in [false, true] {
+            let join = |data| {
+                if raw {
+                    merge_sfp1(data, &original)
+                } else {
+                    merge_import(data, ID, &archive)
+                }
+            };
+            policy::configure(Some(&toml::Value::Table(
+                "slimefun.lumps.enabled=false\nslimefun.coal_generator.enabled=false"
+                    .parse()
+                    .unwrap(),
+            )));
+            let data = join(Compound::new()).unwrap();
+            assert!(learned_key(&data, "slimefun:bio_reactor"));
+            assert!(!learned_key(&data, "slimefun:coal_generator"));
+            policy::configure(Some(&toml::Value::Table(
+                "slimefun.lumps.enabled=false\nslimefun.bio_reactor.enabled=false\nslimefun.coal_generator.enabled=false".parse().unwrap(),
+            )));
+            let data = join(data.clone()).unwrap_or(data);
+            policy::configure(None);
+            let mut exported = original.clone();
+            update_capture(&data, &mut exported).unwrap();
+            assert_eq!(exported.legacy_researches, BTreeSet::from([8]));
+            let data = join(data).unwrap();
+            assert!(learned_key(&data, "slimefun:lumps"));
+            assert!(!learned_key(&data, "slimefun:coal_generator"));
+            assert!(join(data).is_none());
+        }
+    }
+
+    #[test]
+    fn an_old_reset_prevents_raw_archive_replay_after_upgrading() {
+        use crate::pm_profile::Profile;
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        let old = Compound::from([(
+            PERSISTED.into(),
+            Tag::compound([
+                (SKIP_LEGACY_IMPORT, Tag::Byte(1)),
+                (SYNC_GUIDE_ISSUED, Tag::Byte(1)),
+            ]),
+        )]);
+        let mut raw = Profile {
+            guide_issued: true,
+            researches: BTreeSet::from(["slimefun:lumps".into(), "addon:future".into()]),
+            legacy_researches: BTreeSet::from([8, -72]),
+            ..Default::default()
+        };
+        policy::configure(Some(&toml::Value::Table(
+            "slimefun.lumps.enabled=false".parse().unwrap(),
+        )));
+        let data = merge_sfp1(old.clone(), &raw).unwrap_or(old);
+        update_capture(&data, &mut raw).unwrap();
+        policy::configure(None);
+        assert_eq!(raw.researches, BTreeSet::from(["addon:future".into()]));
+        assert_eq!(raw.legacy_researches, BTreeSet::from([-72]));
     }
 }

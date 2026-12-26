@@ -153,6 +153,7 @@ fn prior_transfers_cannot_shadow_new_plugin_data() {
 fn player_overlay_never_replays_pending_repairs_or_overrides_a_research_reset() {
     for field in [
         "slimefun:sync_research_projection",
+        "slimefun:local_research_projection",
         "slimefun:pending_anvil_repairs",
         "slimefun:pending_research",
         "slimefun:skip_legacy_research_import",

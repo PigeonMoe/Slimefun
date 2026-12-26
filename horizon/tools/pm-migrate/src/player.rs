@@ -150,6 +150,7 @@ pub fn check<'a>(named: &'a mut NamedTag, owner: &str) -> Result<&'a mut Compoun
             for field in [
                 "slimefun:sync_profile_replaced",
                 "slimefun:sync_research_projection",
+                "slimefun:local_research_projection",
                 "slimefun:pending_anvil_repairs",
                 "slimefun:pending_research",
                 "slimefun:skip_legacy_research_import",

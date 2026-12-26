@@ -582,7 +582,7 @@ pub(crate) fn assign_item_id(stack: &mut ItemStack, id: BackpackId) -> Result<()
         .map_err(|_| "Could not update the backpack ID.")
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Backpack {
     pub size: u32,
     pub slots: BTreeMap<u32, ItemStack>,
@@ -595,6 +595,15 @@ fn valid_size(size: u32) -> bool {
 
 impl Backpack {
     pub(crate) fn to_nbt(&self, host: &dyn Host) -> Result<Compound, &'static str> {
+        // The world store and the player's handover checkpoint are both local.
+        self.encode_items(host, ItemStack::to_saved_nbt)
+    }
+
+    fn encode_items(
+        &self,
+        host: &dyn Host,
+        encode: impl Fn(&ItemStack, &dyn Host) -> Option<Compound>,
+    ) -> Result<Compound, &'static str> {
         let mut items = Compound::new();
         if !valid_size(self.size) {
             return Err("Invalid backpack size.");
@@ -603,7 +612,7 @@ impl Backpack {
             if slot >= self.size || !allowed_contents(host, stack) {
                 return Err("The backpack contains an invalid slot or a prohibited item.");
             }
-            let item = stack.to_nbt(host).ok_or("Cannot save the backpack item.")?;
+            let item = encode(stack, host).ok_or("Cannot save the backpack item.")?;
             items.insert(slot.to_string().as_str().into(), Tag::Compound(item));
         }
         Ok(Compound::from([
@@ -638,7 +647,7 @@ impl Backpack {
             let Tag::Compound(data) = item else {
                 return Err("Invalid saved backpack item.");
             };
-            let stack = ItemStack::from_nbt(host, data)
+            let stack = ItemStack::from_saved_nbt(host, data)
                 .filter(|stack| allowed_contents(host, stack))
                 .ok_or("The saved backpack contains an invalid or prohibited item.")?;
             slots.insert(slot, stack);
@@ -669,13 +678,13 @@ pub(crate) fn stage_snapshot_bag<'a>(
             slots.insert(slot as u32, item);
         }
     }
-    // This record comes from an authoritative profile, not the legacy backpack recovery flow.
+    // A transfer imports item values. Stack identities belong to the source server.
     Backpack {
         size,
         slots,
         paper: false,
     }
-    .to_nbt(host)
+    .encode_items(host, ItemStack::to_nbt)
     .map_err(|error| format!("无法保存同步档案中的背包 {number}。{error}"))
 }
 
@@ -1487,7 +1496,8 @@ fn bind_paper(
     if !imported.paper || expected_size.is_some_and(|size| imported.size != size) {
         return Err("The archived backpack does not match this item.".into());
     }
-    let data = imported.to_nbt(host)?;
+    // Manually recovered Paper and SFP1 archives also create new local stacks.
+    let data = imported.encode_items(host, ItemStack::to_nbt)?;
     store.save(host, tx, id, data)?;
     Ok(Restored::Installed)
 }
@@ -1846,10 +1856,15 @@ impl ResourceHandler<ItemResource> for BackpackInventory {
         if moved == 0 {
             return 0;
         }
-        let Some(stack) = resource.to_stack(count + moved) else {
+        // As in Horizon's item containers, a top-up grows the resident stack.
+        // Only an empty slot takes the incoming stack's identity.
+        let stack = bag
+            .slots
+            .entry(slot)
+            .or_insert_with(|| resource.as_stack().clone());
+        if stack.set_count(count + moved).is_err() {
             return 0;
-        };
-        bag.slots.insert(slot, stack);
+        }
         if self.write(host, tx, &bag) { moved } else { 0 }
     }
 
@@ -2294,6 +2309,7 @@ mod tests {
             "minecraft:player_head",
             "minecraft:diamond",
             "minecraft:red_shulker_box",
+            "minecraft:bundle",
         ]
         .map(|id| Identifier::parse(id).unwrap());
         host.registries.resolve_items(ids).unwrap();
@@ -2530,6 +2546,150 @@ mod tests {
     #[test]
     fn player_only_checkpoint_never_loses_a_deposited_stack() {
         check_checkpoint_after_move(false);
+    }
+
+    #[test]
+    fn local_bag_and_player_checkpoint_keep_the_bundle_and_its_child_origins() {
+        use crate::pm_profile::{Profile, SECTION};
+
+        for generation in [None, Some(912)] {
+            let mut host = fixture();
+            let contents = Tag::List(vec![Tag::Compound(
+                material(&host, "minecraft:diamond", 3)
+                    .to_nbt(&host)
+                    .unwrap(),
+            )]);
+            let mut bundle = material(&host, "minecraft:bundle", 1);
+            let patch = Compound::from([("minecraft:bundle_contents".into(), contents)]);
+            bundle.set_components(patch.clone()).unwrap();
+            let mut tracked = bundle.to_nbt(&host).unwrap();
+            tracked.insert("horizon:provenance".into(), Tag::LongArray(vec![712, 713]));
+            tracked.insert("horizon:provenance_binding".into(), Tag::Compound(patch));
+            let stack = ItemStack::from_saved_nbt(&host, &tracked).unwrap();
+            assert_eq!(stack.to_saved_nbt(&host).as_ref(), Some(&tracked));
+            let held = bag(&host, "SMALL_BACKPACK", tagged_lines());
+            host.join(OWNER, 7).slots.insert(0, held);
+            if let Some(generation) = generation {
+                host.transfer_profiles.insert(
+                    (OWNER, SECTION.clone()),
+                    (generation, Profile::default().encode(OWNER).unwrap()),
+                );
+            }
+            let record = Backpack {
+                size: 9,
+                paper: false,
+                slots: BTreeMap::new(),
+            }
+            .to_nbt(&host)
+            .unwrap();
+            host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, record))
+                .unwrap();
+            let hand = ItemPlace::PlayerHand {
+                player: OWNER,
+                hand: Hand::Main,
+            };
+            let inventory = BackpackInventory::held(&mut host, &hand).unwrap();
+            host.transaction(|host, tx| {
+                assert_eq!(
+                    inventory.insert(host, tx, 8, &ItemResource::of(&stack), 1),
+                    1
+                );
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            let mut restarted = fixture();
+            restarted.players = host.players;
+            restarted.transfer_profiles = host.transfer_profiles;
+            restarted.transfer_profile_entries = host.transfer_profile_entries;
+            restarted.attachments = mod_api::Attachments::from_nbt(host.attachments.to_nbt());
+            let reopened = BackpackInventory::held(&mut restarted, &hand).unwrap();
+            let saved = reopened.resource(&mut restarted, 8).unwrap();
+            assert_eq!(
+                saved.as_stack().to_saved_nbt(&restarted).as_ref(),
+                Some(&tracked),
+                "storage generation {generation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn topping_up_and_partly_emptying_a_bag_slot_keep_the_resident_origin() {
+        let mut host = fixture();
+        let held = bag(&host, "SMALL_BACKPACK", tagged_lines());
+        host.join(OWNER, 7).slots.insert(0, held);
+        let hand = ItemPlace::PlayerHand {
+            player: OWNER,
+            hand: Hand::Main,
+        };
+        let tracked = |origin| {
+            let mut data = material(&host, "minecraft:diamond", 1)
+                .to_nbt(&host)
+                .unwrap();
+            data.insert("horizon:provenance".into(), Tag::LongArray(vec![origin]));
+            ItemResource::of(&ItemStack::from_saved_nbt(&host, &data).unwrap())
+        };
+        let resident = tracked(716);
+        let incoming = tracked(717);
+        let record = Backpack {
+            size: 9,
+            paper: false,
+            slots: BTreeMap::from([(8, resident.to_stack(62).unwrap())]),
+        }
+        .to_nbt(&host)
+        .unwrap();
+        host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, record))
+            .unwrap();
+        let inventory = BackpackInventory::held(&mut host, &hand).unwrap();
+        let check = |host: &mut dyn ServerHost, resource: &ItemResource, count| {
+            let current = inventory.resource(host, 8).unwrap();
+            assert_eq!(inventory.amount(host, 8), count);
+            assert_eq!(
+                current.as_stack().to_saved_nbt(host),
+                resource.as_stack().to_saved_nbt(host)
+            );
+        };
+        host.transaction(|host, tx| {
+            assert_eq!(inventory.insert(host, tx, 8, &incoming, 5), 2);
+            check(host, &resident, 64);
+            assert_eq!(inventory.extract(host, tx, 8, &resident, 1), 1);
+            check(host, &resident, 63);
+            assert_eq!(inventory.extract(host, tx, 8, &resident, 64), 63);
+            assert!(inventory.resource(host, 8).is_none());
+            assert_eq!(inventory.insert(host, tx, 8, &incoming, 3), 3);
+            check(host, &incoming, 3);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn incoming_bag_does_not_adopt_source_server_item_origins() {
+        let mut host = fixture();
+        let plain = material(&host, "minecraft:diamond", 1)
+            .to_nbt(&host)
+            .unwrap();
+        let mut remote = plain.clone();
+        remote.insert("horizon:provenance".into(), Tag::LongArray(vec![799]));
+        let contents: [&[u8]; 9] = [b"item", b"", b"", b"", b"", b"", b"", b"", b""];
+        let record = stage_snapshot_bag(&host, 3, contents.into_iter(), |_| {
+            ItemStack::from_saved_nbt(&host, &remote)
+        })
+        .unwrap();
+        let loaded = Backpack::from_nbt(&host, &record).unwrap();
+        assert_eq!(loaded.slots[&0].to_saved_nbt(&host), Some(plain.clone()));
+        let recovered = host.transaction(|host, tx| {
+            bind_paper(host, tx, &GlobalBackpacks, ID, Some(9), |host, _, _| {
+                let stack = ItemStack::from_saved_nbt(host, &remote).unwrap();
+                Ok(Backpack {
+                    size: 9,
+                    paper: true,
+                    slots: BTreeMap::from([(0, stack)]),
+                })
+            })
+        });
+        assert_eq!(recovered, Ok(Restored::Installed));
+        let restored = load_bag(&mut host, ID).unwrap().unwrap();
+        assert_eq!(restored.slots[&0].to_saved_nbt(&host), Some(plain));
     }
 
     fn check_checkpoint_after_move(withdraw: bool) {

@@ -576,7 +576,12 @@ fn capture_state(
     backpacks::visit_snapshot_bags(host, owner, bags, MAX_BACKPACKS, |host, id, bag| {
         let mut slots = vec![Cow::Borrowed(&[][..]); bag.size as usize];
         for (slot, item) in bag.slots {
-            let bytes = encode_item(host, &item)
+            // A local checkpoint can carry the owning server's stack and
+            // child IDs. Only the vanilla item value belongs in SFP1.
+            let bytes = item
+                .to_nbt(host)
+                .and_then(|nbt| ItemStack::from_nbt(host, &nbt))
+                .and_then(|portable| encode_item(host, &portable))
                 .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_ITEM_BYTES)
                 .ok_or_else(|| format!("无法编码背包 {id} 的第 {slot} 槽。"))?;
             encoded_bytes += bytes.len();
@@ -1268,5 +1273,41 @@ mod tests {
             profile.researches,
             BTreeSet::from(["addon:research".into()])
         );
+    }
+
+    #[test]
+    fn a_local_bag_never_sends_its_item_origins_to_the_sfp1_encoder() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:diamond_sword").unwrap()])
+            .unwrap();
+        let plain = Kind::Vanilla("minecraft:diamond_sword")
+            .stack(&host, 1)
+            .unwrap();
+        let mut tracked = plain.to_nbt(&host).unwrap();
+        tracked.insert("horizon:provenance".into(), Tag::LongArray(vec![714]));
+        remember_live_bag(
+            &mut host,
+            OWNER,
+            4,
+            Compound::from([("7".into(), Tag::Compound(tracked))]),
+        );
+        let before = host.attachments.to_nbt();
+        let payload = capture_state(
+            &host,
+            OWNER,
+            &Compound::new(),
+            Profile::default(),
+            CaptureBags::Legacy(None),
+            |_, _| panic!("no archived items"),
+            |host, item| {
+                assert_eq!(item.to_saved_nbt(host), plain.to_nbt(host));
+                Some(b"public item".to_vec())
+            },
+        )
+        .unwrap();
+        let profile = Profile::decode(OWNER, &payload).unwrap();
+        assert_eq!(profile.backpacks[&4][7].as_ref(), b"public item");
+        assert_eq!(host.attachments.to_nbt(), before);
     }
 }
