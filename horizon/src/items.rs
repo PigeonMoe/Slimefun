@@ -26,6 +26,56 @@ pub(crate) fn effective_damage(host: &dyn Host, resource: &ItemResource) -> Opti
     }
 }
 
+// Imported slots can spell out a material's defaults. Compare only the
+// differences against its prototype, without rewriting either stack. Callers
+// that already verified Paper display metadata may exempt those fields.
+pub(crate) fn same_stack_components(
+    host: &dyn Host,
+    a: &ItemStack,
+    b: &ItemStack,
+    ignored: &[&str],
+) -> bool {
+    if !a.same_item(b) {
+        return false;
+    }
+    if a.same_components(b) {
+        return true;
+    }
+    let plain = ItemResource::of(&ItemStack::of(a.item()));
+    let unchanged = |key: &str, value: &Tag| {
+        if let Some(id) = key.strip_prefix('!') {
+            return matches!(value, Tag::Compound(empty) if empty.is_empty())
+                && ComponentId::new(id)
+                    .is_some_and(|id| plain.without_component(host, &id) == plain);
+        }
+        ComponentId::new(key).is_some_and(|id| {
+            plain
+                .with_component(host, &id, value.clone())
+                .is_ok_and(|result| result == plain)
+        })
+    };
+    if a.damage_component() != b.damage_component()
+        && [a, b].iter().any(|stack| {
+            stack
+                .damage_component()
+                .is_some_and(|damage| !unchanged("minecraft:damage", &Tag::Long(i64::from(damage))))
+        })
+    {
+        return false;
+    }
+    let compatible = |from: &ItemStack, to: &ItemStack| {
+        from.components().is_none_or(|patch| {
+            patch.as_nbt().iter().all(|(key, value)| {
+                to.components().and_then(|other| other.as_nbt().get(key)) == Some(value)
+                    || key
+                        .to_string()
+                        .is_ok_and(|id| ignored.contains(&id.as_str()) || unchanged(&id, value))
+            })
+        })
+    };
+    compatible(a, b) && compatible(b, a)
+}
+
 pub(crate) fn stack_limit(host: &dyn Host, stack: &ItemStack) -> u32 {
     resource_limit(host, &ItemResource::of(stack)).unwrap_or(1)
 }

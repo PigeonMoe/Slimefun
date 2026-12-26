@@ -128,9 +128,7 @@ pub(super) fn entries(
             stack(crate::heated_pressure::BUCKET_OF_OIL, 1),
         ),
         "PRODUCE_COLLECTOR" => produce_collector(host),
-        _ if fuel::has_fuels(id) => {
-            fuel::entries(host, id, registered.map(|recipes| &recipes.fuels))
-        }
+        _ if fuel::has_fuels(id) => fuel::entries(host, id, registered),
         _ => resources::entries(host, id, settings),
     }
 }

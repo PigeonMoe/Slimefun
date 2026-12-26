@@ -354,7 +354,7 @@ fn append_paper_text(
             output.push(char::from_digit(index as u32, 16)?);
         } else {
             output.push_str("§x");
-            for digit in format!("{:06x}", rgb?).chars() {
+            for digit in format!("{:06X}", rgb?).chars() {
                 output.push('§');
                 output.push(digit);
             }
@@ -428,7 +428,60 @@ fn nonliteral_contents(host: &dyn ServerHost, tag: &Tag, depth: usize) -> Option
     if let Some(reference) = tag.get("keybind").or_else(|| tag.get("selector")) {
         return text_string(reference);
     }
-    None
+    // CraftChatMessage visits content without a command source. An unresolved
+    // score or NBT reference contributes no text, but its formatting and
+    // siblings still participate in the legacy display name or lore.
+    // A source-less reference is malformed, not a component with empty text.
+    if let Some(score) = tag.get("score") {
+        return (matches!(score.get("name"), Some(Tag::String(_)))
+            && matches!(score.get("objective"), Some(Tag::String(_))))
+        .then(String::new);
+    }
+    if let Some(path) = tag.get("nbt") {
+        return (matches!(path, Tag::String(_))
+            && ["block", "entity", "storage"]
+                .iter()
+                .any(|key| matches!(tag.get(key), Some(Tag::String(_)))))
+        .then(String::new);
+    }
+    object_contents(host, tag, depth)
+}
+
+fn object_contents(host: &dyn ServerHost, tag: &Tag, depth: usize) -> Option<String> {
+    // ObjectContents visits the unstyled fallback (like a translation
+    // argument), or supplies a short label for the sprite or player head.
+    let label = match (tag.get("sprite"), tag.get("player")) {
+        (Some(sprite), None) => {
+            let sprite = text_string(sprite)?;
+            let sprite = sprite.strip_prefix("minecraft:").unwrap_or(&sprite);
+            let atlas = match tag.get("atlas") {
+                Some(atlas) => text_string(atlas)?,
+                None => "blocks".into(),
+            };
+            match atlas.strip_prefix("minecraft:").unwrap_or(&atlas) {
+                "blocks" => format!("[{sprite}]"),
+                atlas => format!("[{sprite}@{atlas}]"),
+            }
+        }
+        (None, Some(player)) => {
+            let name = match player {
+                Tag::String(_) => text_string(player)?,
+                Tag::Compound(_) => match player.get("name") {
+                    Some(name) => text_string(name)?,
+                    None => "unknown player".into(),
+                },
+                _ => return None,
+            };
+            format!("[{name} head]")
+        }
+        _ => return None,
+    };
+    if let Some(fallback) = tag.get("fallback") {
+        let mut text = String::new();
+        append_argument(host, fallback, &mut text, depth + 1)?;
+        return Some(text);
+    }
+    Some(label)
 }
 
 fn append_argument(
@@ -456,8 +509,6 @@ fn append_argument(
         Tag::String(_) => text_string(tag)?,
         Tag::Compound(_) => match tag.get("text") {
             Some(text) => text_string(text)?,
-            // Paper's unstyled visit of an unresolved score or NBT component is empty.
-            None if tag.get("score").is_some() || tag.get("nbt").is_some() => String::new(),
             None => nonliteral_contents(host, tag, depth)?,
         },
         _ => return None,
@@ -560,9 +611,6 @@ fn same_lore(host: &dyn ServerHost, a: &ItemStack, b: &ItemStack) -> bool {
         // Each lore line is itself a list element. A plain line next to a styled
         // component may acquire an NbtOps wrapper when the sample is saved.
         let line = unwrap_list_item(line);
-        if crate::soulbound_rune::is_soulbound_lore(line) {
-            return None;
-        }
         // SlimefunUtils.equalsLore skips the exact legacy string returned by
         // ItemMeta.getLore(), including a translated or nested component.
         let text = render_paper_text(line, Some(host));
@@ -4027,6 +4075,137 @@ mod tests {
         assert_eq!(cargo_test_slot(&host, source.inventory), None);
         assert_eq!(cargo_test_slot(&host, first), Some(&saved));
         assert_eq!(cargo_test_slot(&host, fallback), Some(&shipment));
+    }
+
+    #[test]
+    fn cargo_does_not_merge_split_soulbound_text_into_a_plain_batch() {
+        let (mut host, stone, input, outputs) = round_robin_fixture();
+        let level = host.level.level();
+        let [first, second, _] = outputs
+            .each_ref()
+            .map(|output| output.as_ref().unwrap().inventory);
+        let batch = |last: Option<Tag>| {
+            let mut stack = ItemStack::new(stone, 3).unwrap();
+            let mut lines = vec![crate::items::text("Warehouse", "aqua", false)];
+            lines.extend(last);
+            stack
+                .set_components(Compound::from([(
+                    "minecraft:lore".into(),
+                    Tag::List(lines),
+                )]))
+                .unwrap();
+            stack
+        };
+        let resident = batch(None);
+        let bound = batch(Some(crate::items::text("Soulbound", "gray", false)));
+        // CraftChatMessage inserts a reset before the unstyled child. The
+        // resulting §7Soul§rbound is not the line SlimefunUtils.equalsLore skips.
+        let split = batch(Some(Tag::compound([
+            ("text", Tag::String("Soul".into())),
+            ("color", Tag::String("gray".into())),
+            ("extra", Tag::List(vec![Tag::String("bound".into())])),
+        ])));
+        let mut filter = restored_filter(&host, &resident);
+        for blacklist in [false, true] {
+            filter.blacklist = blacklist;
+            assert_eq!(filter.accepts(&host, &bound), !blacklist);
+            assert_eq!(filter.accepts(&host, &split), blacklist);
+        }
+        filter.lore = false;
+        assert!(!filter.accepts(&host, &split));
+
+        stock_cargo_slot(&mut host, first, resident.clone());
+        stock_cargo_slot(&mut host, input.inventory, split.clone());
+        assert_eq!(
+            route(&mut host, level, &input, &outputs, 0, |_, _, _, _| true),
+            Some(2)
+        );
+        assert_eq!(cargo_test_slot(&host, input.inventory), None);
+        assert_eq!(cargo_test_slot(&host, first), Some(&resident));
+        assert_eq!(cargo_test_slot(&host, second), Some(&split));
+    }
+
+    #[test]
+    fn cargo_filters_compare_saved_names_using_paper_legacy_components() {
+        let (host, stone, _, _) = round_robin_fixture();
+        let literal = |s: &str| Tag::String(s.into());
+        let named = |name| {
+            let mut stack = ItemStack::of(stone);
+            stack
+                .set_components(Compound::from([("minecraft:custom_name".into(), name)]))
+                .unwrap();
+            stack
+        };
+        // Expected legacy strings from Paper 26.2 CraftChatMessage.fromComponent.
+        let cases = [
+            (
+                Tag::compound([("text", literal("Tin")), ("color", literal("#1ab2cd"))]),
+                "§x§1§A§B§2§C§DTin",
+            ),
+            (
+                Tag::compound([
+                    (
+                        "score",
+                        Tag::compound([("name", literal("@s")), ("objective", literal("order"))]),
+                    ),
+                    ("color", literal("green")),
+                    ("extra", Tag::List(vec![literal("Tin")])),
+                ]),
+                "§a§rTin",
+            ),
+            (
+                Tag::compound([
+                    ("nbt", literal("stage")),
+                    ("storage", literal("warehouse:order")),
+                    ("extra", Tag::List(vec![literal("Batch")])),
+                ]),
+                "Batch",
+            ),
+            (
+                Tag::compound([("sprite", literal("minecraft:item/stone"))]),
+                "[item/stone]",
+            ),
+            (
+                Tag::compound([
+                    ("sprite", literal("custom:stone")),
+                    ("atlas", literal("custom:blocks")),
+                ]),
+                "[custom:stone@custom:blocks]",
+            ),
+            (
+                Tag::compound([("player", literal("Henry"))]),
+                "[Henry head]",
+            ),
+            (
+                Tag::compound([(
+                    "player",
+                    Tag::compound([("id", Tag::IntArray(vec![1, 2, 3, 4]))]),
+                )]),
+                "[unknown player head]",
+            ),
+            (
+                Tag::compound([
+                    ("player", literal("Henry")),
+                    ("fallback", crate::items::text("Stone", "green", false)),
+                ]),
+                "Stone",
+            ),
+        ];
+        for (name, expected) in cases {
+            let filter = restored_filter(&host, &named(name));
+            assert!(
+                filter.accepts(&host, &named(literal(expected))),
+                "{expected}"
+            );
+            assert!(!filter.accepts(&host, &named(literal(&format!("{expected}!")))));
+        }
+        // A missing source cannot turn a malformed reference into its visible suffix.
+        let filter = restored_filter(&host, &named(literal("Batch")));
+        let no_source = Tag::compound([
+            ("nbt", literal("stage")),
+            ("extra", Tag::List(vec![literal("Batch")])),
+        ]);
+        assert!(!filter.accepts(&host, &named(no_source)));
     }
 
     #[test]

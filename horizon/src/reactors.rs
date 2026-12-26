@@ -196,11 +196,13 @@ pub(crate) fn coolant(host: &dyn Host, stack: &ItemStack) -> bool {
 // exception to known reactor materials with the same Slimefun ID: the output
 // slot can also hold arbitrary player items.
 fn reactor_stackable(host: &dyn ServerHost, incoming: &ItemStack, held: &ItemStack) -> bool {
-    if ItemResource::of(incoming).matches(held) {
+    if incoming.is_stackable_with(held) {
         return true;
     }
     let Some(id) = crate::items::item_id(incoming) else {
-        return false;
+        // A port can supply plain Nether Stars to a restored stack with an
+        // explicit copy of the material's default components.
+        return crate::items::same_stack_components(host, incoming, held, &[]);
     };
     let known = [
         URANIUM,
@@ -217,17 +219,12 @@ fn reactor_stackable(host: &dyn ServerHost, incoming: &ItemStack, held: &ItemSta
     }
     // Do not copy or erase other payloads (e.g. a soulbound marker) just
     // because their display text is the same.
-    let (Some(a), Some(b)) = (incoming.components(), held.components()) else {
-        return false;
-    };
-    let (a, b) = (a.as_nbt(), b.as_nbt());
-    a.keys().chain(b.keys()).all(|key| {
-        a.get(key) == b.get(key)
-            || matches!(
-                key.to_string().as_deref(),
-                Ok("minecraft:profile" | "minecraft:custom_name" | "minecraft:lore")
-            )
-    })
+    crate::items::same_stack_components(
+        host,
+        incoming,
+        held,
+        &["minecraft:profile", "minecraft:custom_name", "minecraft:lore"],
+    )
 }
 
 // A failed decode is not an empty slot. Return an error so that a pending
@@ -3607,6 +3604,81 @@ mod tests {
             assert_eq!(result.energy, 0);
             assert!(!result.melt && result.deferred.is_none() && result.finished.is_none());
             assert_eq!(data_at(&mut host, core), Some(before));
+        }
+    }
+
+    #[test]
+    fn completed_uranium_grows_a_restored_neptunium_stack_once_in_a_saved_core() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = FakeHost::new();
+        let carrier = "minecraft:player_head";
+        host.registries
+            .resolve_items([Identifier::parse(carrier).unwrap()])
+            .unwrap();
+        host.registries
+            .item_component(carrier, "minecraft:max_stack_size", Tag::Int(64));
+        let level = host.level.level();
+        let pos = [40, 64, 40];
+        host.level.block_entity(pos);
+        crate::network_runtime::Networks::default().bind_fixture_node(
+            &mut host,
+            level,
+            pos,
+            NUCLEAR.item.id(),
+            &toml::Table::new(),
+            true,
+        );
+        let core = storage(level, pos, &NUCLEAR);
+        seed_nuclear_reactor(&mut host, level, pos, Some(2400), false);
+        let mut data = data_at(&mut host, core).unwrap();
+        let mut held = NEPTUNIUM.stack(&host, 63).unwrap();
+        held.apply_components(&Compound::from([(
+            "minecraft:max_stack_size".into(),
+            Tag::Int(64),
+        )]))
+        .unwrap();
+        assert!(write_stack(&host, &mut data, OUTPUT, Some(held.clone())));
+        assert!(save(&mut host, core, data));
+        host.level = mod_api::testing::FakeLevel::new("minecraft:overworld");
+        held.grow(1).unwrap();
+        for at in [24_000, 24_010] {
+            let outcome = host.transaction(|host, _| {
+                advance_cold(host, level, pos, &NUCLEAR, 0, 1, at, None)
+            }).unwrap().unwrap();
+            assert_eq!(outcome.finished.is_some(), at == 24_000);
+            let current = data_at(&mut host, core).unwrap();
+            assert_eq!(stack_in(&host, &current, OUTPUT), Some(held.clone()));
+        }
+    }
+
+    #[test]
+    fn restored_nether_star_stacks_accept_fuel_only_with_a_matching_stack_limit() {
+        let mut host = FakeHost::new();
+        host.registries
+            .resolve_items([Identifier::parse(STAR.material()).unwrap()])
+            .unwrap();
+        host.registries
+            .item_component(STAR.material(), "minecraft:max_stack_size", Tag::Int(64));
+        let incoming = STAR.stack(&host, 3).unwrap();
+        let mut port = Compound::new();
+        assert!(write_stack(&host, &mut port, 0, Some(incoming.clone())));
+        for limit in [32, 64] {
+            let mut core = Compound::new();
+            let mut held = STAR.stack(&host, 31).unwrap();
+            held.apply_components(&Compound::from([(
+                "minecraft:max_stack_size".into(),
+                Tag::Int(limit),
+            )]))
+            .unwrap();
+            assert!(write_stack(&host, &mut core, 0, Some(held)));
+            for slot in [1, 2] {
+                assert!(write_stack(&host, &mut core, slot, STAR.stack(&host, 64)));
+            }
+            assert_eq!(
+                restock_candidate(&host, &NETHER, &port, &core),
+                (limit == 64).then(|| (0, incoming.clone()))
+            );
         }
     }
 

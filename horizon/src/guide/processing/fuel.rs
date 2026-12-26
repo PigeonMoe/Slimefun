@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::{
-    android_machine,
-    android_program::{self, Tier},
+    android_machine, android_program,
     factory::reactors,
     fuel_generators::{self, TagFuels},
 };
@@ -15,10 +14,16 @@ pub(super) fn has_fuels(id: &str) -> bool {
         || matches!(id, "INDUSTRIAL_MINER" | "ADVANCED_INDUSTRIAL_MINER")
 }
 
-pub(super) fn entries(host: &dyn Host, id: &str, registered: Option<&TagFuels>) -> DisplayItems {
+pub(super) fn entries(
+    host: &dyn Host,
+    id: &str,
+    registered: Option<&MachineRecipes>,
+) -> DisplayItems {
     if let Some(generator) = fuel_generators::generator(id) {
         let fallback = TagFuels::default();
-        let tags = registered.unwrap_or(&fallback);
+        let tags = registered
+            .map(|recipes| &recipes.fuels)
+            .unwrap_or(&fallback);
         return generator
             .fuel_inputs(host, tags)
             .into_iter()
@@ -42,12 +47,14 @@ pub(super) fn entries(host: &dyn Host, id: &str, registered: Option<&TagFuels>) 
             .collect();
     }
     if let Some(android) = android_program::mode(id) {
-        return android_inputs(host, android.tier())
+        let fallback = android_machine::Recipes::default();
+        let recipes = registered
+            .map(|recipes| &recipes.android)
+            .unwrap_or(&fallback);
+        return recipes
+            .display(host, android.tier())
             .into_iter()
-            .map(|fuel| {
-                let seconds = android_machine::fuel_ticks(host, android.tier(), &fuel)? / 2;
-                with_lore(fuel, &[&format!("&8⇨ &7持续 {}", duration(seconds))])
-            })
+            .map(|(fuel, seconds)| with_lore(fuel, &[&format!("&8⇨ &7持续 {}", duration(seconds))]))
             .collect();
     }
     let advanced = id == "ADVANCED_INDUSTRIAL_MINER";
@@ -134,37 +141,6 @@ fn liquid_inputs(host: &dyn Host) -> Vec<ItemStack> {
             fuel_generators::BUCKET_OF_FUEL,
         ],
     )
-}
-
-fn android_inputs(host: &dyn Host, tier: Tier) -> Vec<ItemStack> {
-    match tier {
-        Tier::Solid => {
-            let mut candidates = vanilla_inputs(
-                host,
-                &[
-                    "minecraft:coal_block",
-                    "minecraft:blaze_rod",
-                    "minecraft:dried_kelp_block",
-                    "minecraft:coal",
-                    "minecraft:charcoal",
-                    "minecraft:bamboo",
-                ],
-            );
-            for tag in ["minecraft:logs", "minecraft:planks"] {
-                candidates.extend(kinds_in_tag(host, tag, 1));
-            }
-            candidates
-        }
-        Tier::Liquid => liquid_inputs(host),
-        Tier::Nuclear => from_kinds(
-            host,
-            &[
-                crate::heated_pressure::URANIUM,
-                reactors::NEPTUNIUM,
-                crate::heated_pressure::BOOSTED_URANIUM,
-            ],
-        ),
-    }
 }
 
 #[cfg(test)]

@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use mod_api::{
     AttachmentCodec, AttachmentError, AttachmentType, BlockDropsEvent, BlockState,
-    BlockUpdateFlags, Compound, Flow, Holder, Host, HostBlockStates, HostTransaction, ITEMS, Identifier,
-    ItemDrop, ItemResource, ItemStack, LevelHost, LevelRef, PlayerRef, Registrar, ResourceHandler,
-    ServerHost, Tag, Transaction,
+    BlockUpdateFlags, Compound, Flow, Holder, Host, HostBlockStates, HostTransaction, ITEMS,
+    Identifier, ItemDrop, ItemKey, ItemResource, ItemStack, LevelHost, LevelRef, PlayerRef,
+    Registrar, ResourceHandler, ServerHost, Tag, Transaction,
 };
 
 use crate::{
@@ -610,6 +610,15 @@ pub(crate) fn register(registrar: &mut dyn Registrar) {
     });
 }
 
+const SOLID_FUELS: &[(Kind, u32)] = &[
+    (Kind::Vanilla("minecraft:coal_block"), 80),
+    (Kind::Vanilla("minecraft:blaze_rod"), 45),
+    (Kind::Vanilla("minecraft:dried_kelp_block"), 70),
+    (Kind::Vanilla("minecraft:coal"), 8),
+    (Kind::Vanilla("minecraft:charcoal"), 8),
+    (Kind::Vanilla("minecraft:bamboo"), 1),
+];
+
 const LIQUID_FUELS: &[(Kind, u32)] = &[
     (Kind::Vanilla("minecraft:lava_bucket"), 100),
     (BUCKET_OF_OIL, 200),
@@ -619,8 +628,89 @@ const LIQUID_FUELS: &[(Kind, u32)] = &[
 const NUCLEAR_FUELS: &[(Kind, u32)] =
     &[(URANIUM, 2500), (NEPTUNIUM, 1200), (BOOSTED_URANIUM, 3000)];
 
-pub(crate) fn fuel_ticks(host: &dyn Host, tier: Tier, stack: &ItemStack) -> Option<u32> {
-    fuel_duration(host, tier, stack, |fuel| matches_fuel_template(host, fuel, stack))
+fn fixed_fuels(tier: Tier) -> &'static [(Kind, u32)] {
+    match tier {
+        Tier::Solid => SOLID_FUELS,
+        Tier::Liquid => LIQUID_FUELS,
+        Tier::Nuclear => NUCLEAR_FUELS,
+    }
+}
+
+/// Paper copies block-tag fuels and the item-tag fishing table at construction.
+/// Both lists survive data pack reloads until the next server start.
+#[derive(Default)]
+pub(crate) struct Recipes {
+    wood: Vec<(ItemKey, u32)>,
+    fish: Vec<ItemKey>,
+}
+
+impl Recipes {
+    pub(crate) fn register(host: &dyn Host) -> Self {
+        let tags = host.tags();
+        let key = |name| tags.key(&Identifier::parse(name).ok()?);
+        let mut wood = Vec::new();
+        for (tag, seconds) in [("minecraft:logs", 2), ("minecraft:planks", 1)] {
+            let Some(blocks) = key(tag).and_then(|key| tags.blocks(key)) else {
+                continue;
+            };
+            wood.extend(blocks.into_iter().filter_map(|block| {
+                let item = host.item_key(&Identifier::parse(&block.id(host)).ok()?)?;
+                Some((item, seconds))
+            }));
+        }
+        let fish = key("minecraft:fishes")
+            .and_then(|key| tags.items(key))
+            .unwrap_or_default();
+        Self { wood, fish }
+    }
+
+    // The guide lists every registration with its own burn time. When burning
+    // overlapping fuels, the first matching registration wins.
+    pub(crate) fn display(&self, host: &dyn Host, tier: Tier) -> Vec<(ItemStack, u32)> {
+        let mut fuels: Vec<_> = fixed_fuels(tier)
+            .iter()
+            .filter_map(|&(kind, seconds)| Some((kind.stack(host, 1)?, seconds)))
+            .collect();
+        if tier == Tier::Solid {
+            fuels.extend(
+                self.wood
+                    .iter()
+                    .map(|&(key, seconds)| (ItemStack::of(key), seconds)),
+            );
+        }
+        fuels
+    }
+
+    fn fuel_ticks(&self, host: &dyn ServerHost, tier: Tier, stack: &ItemStack) -> Option<u32> {
+        // Paper registers seconds but stores the remaining Slimefun ticks.
+        let seconds = if tier == Tier::Solid {
+            if !crate::auto_crafter::plain_ingredient(host, stack) {
+                return None;
+            }
+            let id = stack.item().id(host);
+            SOLID_FUELS
+                .iter()
+                .find(|(kind, _)| kind.material() == id)
+                .map(|&(_, seconds)| seconds)
+                .or_else(|| {
+                    self.wood
+                        .iter()
+                        .find(|(key, _)| *key == stack.item())
+                        .map(|&(_, seconds)| seconds)
+                })?
+        } else {
+            fixed_fuels(tier)
+                .iter()
+                .find(|(kind, _)| matches_fuel(host, *kind, stack))?
+                .1
+        };
+        Some(seconds * 2)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fuel_ticks(host: &dyn ServerHost, tier: Tier, stack: &ItemStack) -> Option<u32> {
+    Recipes::register(host).fuel_ticks(host, tier, stack)
 }
 
 // Paper compares effective item meta. A component equal to the material's
@@ -632,22 +722,6 @@ pub(crate) fn matches_fuel_template(host: &dyn Host, fuel: Kind, stack: &ItemSta
         }
         _ => fuel.matches(host, stack),
     }
-}
-
-fn fuel_duration(
-    host: &dyn Host,
-    tier: Tier,
-    stack: &ItemStack,
-    matches: impl Fn(Kind) -> bool,
-) -> Option<u32> {
-    // MachineFuel's constructor takes seconds, but consumeFuel stores Slimefun
-    // ticks. Persisted fuel is already in ticks, including imported Paper data.
-    let seconds = match tier {
-        Tier::Solid => solid_fuel(host, stack)?,
-        Tier::Liquid => LIQUID_FUELS.iter().find(|(fuel, _)| matches(*fuel))?.1,
-        Tier::Nuclear => NUCLEAR_FUELS.iter().find(|(fuel, _)| matches(*fuel))?.1,
-    };
-    Some(seconds * 2)
 }
 
 pub(crate) fn matches_fuel(host: &dyn ServerHost, fuel: Kind, stack: &ItemStack) -> bool {
@@ -702,73 +776,17 @@ pub(crate) fn matches_head(host: &dyn ServerHost, kind: Kind, stack: &ItemStack)
         && crate::network_runtime::paper_item_similar(host, stack, &template, true)
 }
 
-fn solid_fuel(host: &dyn Host, stack: &ItemStack) -> Option<u32> {
-    if !crate::auto_crafter::plain_ingredient(host, stack) {
-        return None;
-    }
-    let id = stack.item().id(host);
-    let seconds = match id.as_str() {
-        "minecraft:coal_block" => 80,
-        "minecraft:blaze_rod" => 45,
-        "minecraft:dried_kelp_block" => 70,
-        "minecraft:coal" | "minecraft:charcoal" => 8,
-        "minecraft:bamboo" => 1,
-        _ if host
-            .tags()
-            .key(&Identifier::parse("minecraft:logs").expect("built-in tag"))
-            .and_then(|tag| host.tags().is_in_tag(stack.item(), tag))
-            == Some(true) =>
-        {
-            2
-        }
-        _ if host
-            .tags()
-            .key(&Identifier::parse("minecraft:planks").expect("built-in tag"))
-            .and_then(|tag| host.tags().is_in_tag(stack.item(), tag))
-            == Some(true) =>
-        {
-            1
-        }
-        _ => return None,
-    };
-    Some(seconds)
-}
-
 // DirtyChestMenu.pushItem compares displayed names and lore and grows the
 // resident stack. An imported Paper component may encode the same text another
 // way. Still require exact identity for custom data, contents and other payloads.
 fn output_matches(host: &dyn ServerHost, incoming: &ItemStack, held: &ItemStack) -> bool {
-    if incoming.is_stackable_with(held) {
-        return true;
-    }
-    if incoming.item() != held.item() {
-        return false;
-    }
-    // Restored slots can spell out vanilla defaults that a fresh drop omits.
-    // Only treat the two patches as plain if both match the item prototype.
-    if crate::auto_crafter::plain_ingredient(host, incoming)
-        && crate::auto_crafter::plain_ingredient(host, held)
-    {
-        return true;
-    }
-    if incoming.damage_component() != held.damage_component() {
-        return false;
-    }
-    let (Some(a), Some(b)) = (incoming.components(), held.components()) else {
-        return false;
-    };
-    let (a, b) = (a.as_nbt(), b.as_nbt());
-    a.len() == b.len()
-        && a.iter().all(|(key, value)| {
-            b.get(key).is_some_and(|other| {
-                value == other
-                    || matches!(
-                        key.to_string().as_deref(),
-                        Ok("minecraft:custom_name" | "minecraft:lore")
-                    )
-            })
-        })
-        && crate::output_chest::paper_can_stack(host, incoming, held)
+    crate::items::same_stack_components(host, incoming, held, &[])
+        || (crate::items::same_stack_components(
+            host,
+            incoming,
+            held,
+            &["minecraft:custom_name", "minecraft:lore"],
+        ) && crate::output_chest::paper_can_stack(host, incoming, held))
 }
 
 /// Insert as much of the output as Paper would accept, in menu order.
@@ -802,10 +820,14 @@ pub(crate) fn push(host: &dyn ServerHost, machine: &mut Machine, stack: ItemStac
     stack.count() - left
 }
 
-fn refill(host: &dyn ServerHost, tier: Tier, machine: &mut Machine) -> Option<()> {
+fn refill(
+    host: &dyn ServerHost,
+    tier: Tier,
+    machine: &mut Machine,
+    recipes: &Recipes,
+) -> Option<()> {
     let stack = slot(host, machine, FUEL)?;
-    machine.fuel =
-        fuel_duration(host, tier, &stack, |fuel| matches_fuel(host, fuel, &stack))? as f32;
+    machine.fuel = recipes.fuel_ticks(host, tier, &stack)? as f32;
     replace_slot(host, machine, FUEL, stack.shrink(1))?;
     if tier == Tier::Liquid {
         let empty = Kind::Vanilla("minecraft:bucket").stack(host, 1)?;
@@ -823,6 +845,7 @@ pub(crate) fn tick(
     rolls: &Rolls,
     generators: android_mining::GeneratorMode,
     butchers: &Butchers,
+    recipes: &Recipes,
 ) -> Option<Movement> {
     let mode = android_program::mode(item)?;
     let tier = mode.tier();
@@ -831,7 +854,7 @@ pub(crate) fn tick(
         return None;
     }
     if state.fuel < 0.001 {
-        refill(host, tier, &mut state)?;
+        refill(host, tier, &mut state, recipes)?;
         save(host, pos, state);
         return None;
     }
@@ -881,7 +904,7 @@ pub(crate) fn tick(
             }
         }
         Instruction::CatchFish => {
-            android_fishing::fish(host, level, pos, tier, rolls);
+            android_fishing::fish(host, level, pos, tier, rolls, &recipes.fish);
         }
         Instruction::AttackMobsAnimals
         | Instruction::AttackMobs
@@ -1258,6 +1281,7 @@ mod tests {
         allowed: bool,
         veto: bool,
         generator: bool,
+        tags_reloaded: bool,
         soil: Option<BlockKey>,
         change_during_harvest: bool,
         farm: Option<FarmFixture>,
@@ -1334,8 +1358,34 @@ mod tests {
         }
 
         fn blocks(&self, tag: TagKey) -> Option<Vec<BlockKey>> {
-            (self.game.tags().name(tag)?.to_string() == "minecraft:logs")
-                .then(|| vec![block_key(8)])
+            if self.tags_reloaded {
+                return Some(Vec::new());
+            }
+            Some(match self.game.tags().name(tag)?.to_string().as_str() {
+                "minecraft:logs" => vec![block_key(8)],
+                "minecraft:planks" => vec![block_key(11), block_key(8)],
+                _ => Vec::new(),
+            })
+        }
+
+        fn items(&self, tag: TagKey) -> Option<Vec<ItemKey>> {
+            if self.game.tags().name(tag)?.to_string() != "minecraft:fishes" {
+                return Some(Vec::new());
+            }
+            let id = if self.tags_reloaded {
+                "minecraft:cod"
+            } else {
+                "minecraft:salmon"
+            };
+            Some(vec![self.item_key(&Identifier::parse(id).ok()?)?])
+        }
+
+        fn is_in_tag(&self, item: ItemKey, tag: TagKey) -> Option<bool> {
+            // A data pack can independently replace the item and block tags.
+            Some(
+                self.game.tags().name(tag)?.to_string() == "minecraft:logs"
+                    && item.id(self) == "minecraft:cobblestone",
+            )
         }
     }
 
@@ -1419,6 +1469,8 @@ mod tests {
                 "minecraft:dirt".into()
             } else if block == block_key(10) {
                 "minecraft:oak_sapling".into()
+            } else if block == block_key(11) {
+                "minecraft:oak_planks".into()
             } else if block == block_key(2) {
                 "minecraft:wheat".into()
             } else {
@@ -1584,6 +1636,10 @@ mod tests {
             _: f32,
             _: f32,
         ) -> bool {
+            if sound == "minecraft:entity.player.splash" {
+                self.trace.get_mut().push("splash");
+                return true;
+            }
             assert_eq!(sound, "minecraft:block.fire.extinguish");
             self.trace.get_mut().push("regenerate");
             true
@@ -1692,6 +1748,9 @@ mod tests {
                     "minecraft:player_head",
                     "minecraft:spawner",
                     "minecraft:oak_log",
+                    "minecraft:oak_planks",
+                    "minecraft:cod",
+                    "minecraft:salmon",
                     "minecraft:oak_sapling",
                 ]
                 .map(|id| Identifier::parse(id).unwrap()),
@@ -1705,6 +1764,7 @@ mod tests {
             allowed,
             veto,
             generator: false,
+            tags_reloaded: false,
             soil: None,
             change_during_harvest: false,
             farm: None,
@@ -1750,6 +1810,7 @@ mod tests {
                         &Rolls::default(),
                         android_mining::GeneratorMode::Keep,
                         &Butchers::default(),
+                        &Recipes::default(),
                     )
                     .is_none()
                 );
@@ -1845,7 +1906,8 @@ mod tests {
                     MINER,
                     &Rolls::default(),
                     mode,
-                    &Butchers::default()
+                    &Butchers::default(),
+                    &Recipes::default(),
                 )
                 .is_none()
             );
@@ -1928,6 +1990,7 @@ mod tests {
                 &Rolls::default(),
                 android_mining::GeneratorMode::Break,
                 &Butchers::default(),
+                &Recipes::default(),
             );
             assert_eq!(
                 movement.map(|step| step.to),
@@ -1983,6 +2046,7 @@ mod tests {
                 &Rolls::default(),
                 android_mining::GeneratorMode::Break,
                 &Butchers::default(),
+                &Recipes::default(),
             );
             let state = data(&mut host, level, MINER_POS).unwrap();
             let output = slot(&host, &state, 0);
@@ -2033,6 +2097,7 @@ mod tests {
             allowed: true,
             veto: false,
             generator: false,
+            tags_reloaded: false,
             soil: None,
             change_during_harvest: false,
             farm: Some(FarmFixture {
@@ -2061,6 +2126,7 @@ mod tests {
                 &Rolls::default(),
                 android_mining::GeneratorMode::Break,
                 &Butchers::default(),
+                &Recipes::default(),
             )
             .is_none()
         );
@@ -2209,7 +2275,7 @@ mod tests {
     fn farmer_merges_paper_text_into_the_last_available_space_without_rewriting_saved_data() {
         mod_api::__private::initialize().unwrap();
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
-        for variant in ["equivalent", "name", "lore", "payload"] {
+        for variant in ["equivalent", "restored", "limit", "name", "lore", "payload"] {
             let mut host = farmer("FARM_EXOTIC_DOWN", 2, 7, FarmReply::Keep);
             let mut held = replacement(&host, 63);
             held.apply_components(&Compound::from([
@@ -2223,6 +2289,13 @@ mod tests {
                 ),
             ]))
             .unwrap();
+            if matches!(variant, "restored" | "limit") {
+                let key = "minecraft:max_stack_size";
+                host.game.registries.item_component("minecraft:diamond", key, Tag::Int(64));
+                let limit = if variant == "restored" { 64 } else { 99 };
+                held.apply_components(&Compound::from([(key.into(), Tag::Int(limit))]))
+                    .unwrap();
+            }
             let mut drop = replacement(&host, 1);
             let text = |value: &str| Tag::compound([("text", Tag::String(value.into()))]);
             let name = if variant == "name" { "Gem" } else { "Harvest" };
@@ -2255,7 +2328,7 @@ mod tests {
             }
             assert!(save(&mut host, MINER_POS, state));
             let result = tick_farmer(&mut host, ADVANCED_FARMER);
-            if variant == "equivalent" {
+            if matches!(variant, "equivalent" | "restored") {
                 held.grow(1).unwrap();
                 assert_eq!(host.target.ordinal(), 0);
             } else {
@@ -2282,6 +2355,98 @@ mod tests {
                 if in_border { &["protection"][..] } else { &[] }
             );
         }
+    }
+
+    #[test]
+    fn fishing_uses_the_fish_registered_before_a_tag_reload() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = miner("CATCH_FISH", false, true, false);
+        host.target_at = [0, 63, 0];
+        host.target = BlockStateRecord::new(block_key(5), 0).into();
+        let level = host.game.level.level();
+        let recipes = Recipes::register(&host);
+        host.tags_reloaded = true;
+        let rolls = Rolls::default();
+        // Next rolls are 20/100 (tier III catches) and 19/75 (first fish).
+        rolls.next_from(1, || Some(LegacyRandom::new(17))).unwrap();
+        assert!(
+            tick(
+                &mut host,
+                level,
+                MINER_POS,
+                "PROGRAMMABLE_ANDROID_3_FISHERMAN",
+                &rolls,
+                android_mining::GeneratorMode::Keep,
+                &Butchers::default(),
+                &recipes,
+            )
+            .is_none()
+        );
+        let state = data(&mut host, level, MINER_POS).unwrap();
+        assert_eq!(&*host.trace.borrow(), &["splash"]);
+        assert_eq!((state.index, state.fuel), (1, 2.0));
+        let catch = slot(&host, &state, 0).unwrap();
+        assert_eq!(catch.item().id(&host), "minecraft:salmon");
+        assert_eq!(catch.count(), 1);
+    }
+
+    #[test]
+    fn android_refuels_from_registered_block_tags_not_current_item_tags() {
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut host = miner("WAIT", false, true, false);
+        let level = host.game.level.level();
+        let recipes = Recipes::register(&host);
+        host.tags_reloaded = true;
+        let shown: Vec<_> = recipes
+            .display(&host, Tier::Solid)
+            .into_iter()
+            .map(|(fuel, seconds)| (fuel.item().id(&host), seconds))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("minecraft:oak_log".to_owned(), 2),
+                ("minecraft:oak_planks".to_owned(), 1),
+                ("minecraft:oak_log".to_owned(), 1),
+            ]
+        );
+        assert!(
+            Recipes::register(&host)
+                .display(&host, Tier::Solid)
+                .is_empty()
+        );
+        let mut results = Vec::new();
+        for id in [
+            "minecraft:oak_log",
+            "minecraft:oak_planks",
+            "minecraft:cobblestone",
+        ] {
+            let mut state = data(&mut host, level, MINER_POS).unwrap();
+            state.fuel = 0.0;
+            replace_slot(&host, &mut state, FUEL, Kind::Vanilla(id).stack(&host, 2)).unwrap();
+            assert!(save(&mut host, MINER_POS, state));
+            assert!(
+                tick(
+                    &mut host,
+                    level,
+                    MINER_POS,
+                    MINER,
+                    &Rolls::default(),
+                    android_mining::GeneratorMode::Keep,
+                    &Butchers::default(),
+                    &recipes,
+                )
+                .is_none()
+            );
+            let state = data(&mut host, level, MINER_POS).unwrap();
+            let rest = slot(&host, &state, FUEL).unwrap();
+            assert_eq!(rest.item().id(&host), id);
+            results.push((state.index, state.fuel, rest.count()));
+        }
+        // LOGS registers before PLANKS, even when both contain the same material.
+        assert_eq!(results, [(0, 4.0, 1), (0, 2.0, 1), (0, 0.0, 2)]);
     }
 
     #[test]
@@ -2312,6 +2477,7 @@ mod tests {
                     &Rolls::default(),
                     android_mining::GeneratorMode::Keep,
                     &Butchers::default(),
+                    &Recipes::default(),
                 )
                 .is_none()
             );
@@ -2470,6 +2636,7 @@ mod tests {
                             &Rolls::default(),
                             android_mining::GeneratorMode::Keep,
                             &Butchers::default(),
+                            &Recipes::default(),
                         )
                         .is_none()
                     );
@@ -2544,7 +2711,7 @@ mod tests {
         let mut state = Machine::new(1, Facing::South);
         state.slots = paper_slots(&host, items.clone()).unwrap();
         let mut reloaded = Machine::decode(&state.encode().unwrap()).unwrap();
-        refill(&host, Tier::Liquid, &mut reloaded).unwrap();
+        refill(&host, Tier::Liquid, &mut reloaded, &Recipes::default()).unwrap();
         assert_eq!(reloaded.fuel, 200.0);
         items.remove(&43);
         items.insert(31, saved(16, limit, Tag::Int(16)));
@@ -2641,7 +2808,7 @@ mod tests {
         let mut device = Machine::new(1, Facing::South);
         let lava = Kind::Vanilla("minecraft:lava_bucket").stack(&host, 1);
         replace_slot(&host, &mut device, FUEL, lava).unwrap();
-        refill(&host, Tier::Liquid, &mut device).unwrap();
+        refill(&host, Tier::Liquid, &mut device, &Recipes::default()).unwrap();
         assert_eq!(device.fuel, 200.0);
         assert!(slot(&host, &device, FUEL).is_none());
         assert!(

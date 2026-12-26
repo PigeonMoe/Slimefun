@@ -29,6 +29,7 @@ pub(crate) fn fish(
     position: Position,
     tier: Tier,
     rolls: &Rolls,
+    fish: &[ItemKey],
 ) -> Option<()> {
     let [x, y, z] = position;
     let below = [x, y.checked_sub(1)?, z];
@@ -48,9 +49,6 @@ pub(crate) fn fish(
         return None;
     }
 
-    let fish_tag = Identifier::parse("minecraft:fishes").ok()?;
-    let fish_tag = host.tags().key(&fish_tag)?;
-    let fish = host.tags().items(fish_tag)?;
     let fish_end = u32::try_from(fish.len()).ok()?.checked_mul(FISH_WEIGHT)?;
     let roll = rolls.next(
         host,

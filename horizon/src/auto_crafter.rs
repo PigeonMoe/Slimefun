@@ -6,7 +6,7 @@ use std::{
 };
 
 use mod_api::{
-    AttachmentCodec, AttachmentError, AttachmentType, BlockEntityRef, Capability, ComponentId,
+    AttachmentCodec, AttachmentError, AttachmentType, BlockEntityRef, Capability,
     Compound, Hand, Holder, Host, ITEMS, Identifier, Ingredient, ItemPlace, ItemResource,
     ItemStack, LevelRef, MenuClickedEvent, MenuClosedEvent, MenuReplace, ParticleKey,
     ParticleOptions, PlayerRef, Registrar, ResourceHandler, ServerHost, SoundSource, Tag, Text,
@@ -507,33 +507,7 @@ impl IngredientKind<'_> {
 // inventories can still contain explicit copies of the item's defaults.
 // Let the same component codec as a host write distinguish those from edits.
 pub(crate) fn plain_ingredient(host: &dyn Host, stack: &ItemStack) -> bool {
-    if stack.components().is_none() && stack.damage_component().is_none() {
-        return true;
-    }
-    let plain = ItemResource::of(&ItemStack::of(stack.item()));
-    let unchanged = |key: &str, value: &Tag| {
-        if let Some(id) = key.strip_prefix('!') {
-            return matches!(value, Tag::Compound(empty) if empty.is_empty())
-                && ComponentId::new(id)
-                    .is_some_and(|id| plain.without_component(host, &id) == plain);
-        }
-        ComponentId::new(key).is_some_and(|id| {
-            plain
-                .with_component(host, &id, value.clone())
-                .is_ok_and(|result| result == plain)
-        })
-    };
-    if let Some(damage) = stack.damage_component()
-        && !unchanged("minecraft:damage", &Tag::Long(i64::from(damage)))
-    {
-        return false;
-    }
-    stack.components().is_none_or(|patch| {
-        patch
-            .as_nbt()
-            .iter()
-            .all(|(key, value)| key.to_string().is_ok_and(|id| unchanged(&id, value)))
-    })
+    crate::items::same_stack_components(host, stack, &ItemStack::of(stack.item()), &[])
 }
 
 enum RecipeView<'a> {

@@ -8,7 +8,7 @@ use std::{
 use mod_api::{
     AttachmentCodec, AttachmentForm, AttachmentPolicy, AttachmentType, AttachmentWrite,
     BlockDropsEvent, BlockEntityRef, BlockPart, BlockUpdateFlags, CanDropFromExplosionEvent,
-    ComponentId, Compound, Holder, Host, HostTransaction, ITEMS, Identifier, ItemDrop, ItemKey,
+    Compound, Holder, Host, HostTransaction, ITEMS, Identifier, ItemDrop, ItemKey,
     ItemPlace, ItemResource, ItemStack, LevelHost, LevelRef, MenuClosedEvent, MenuReplace,
     MenuSlotPlace, OnBlockExplodedEvent, OnMobBlockBreakEvent, PlayerRef, ResourceHandler,
     ServerHost, Tag, Text, Transaction,
@@ -1905,11 +1905,7 @@ fn write_slot(host: &dyn Host, data: &mut Compound, key: &str, stack: Option<Ite
 }
 
 pub(crate) fn max_stack(host: &dyn Host, resource: &ItemResource) -> u32 {
-    let key = ComponentId::new("minecraft:max_stack_size").expect("a built-in component id");
-    match resource.value(host, &key) {
-        Some(Tag::Int(max @ 1..=99)) => max.min(64) as u32,
-        _ => host.max_stack_size(resource.item()).unwrap_or(0).min(64),
-    }
+    crate::items::resource_limit(host, resource).unwrap_or(0).min(64)
 }
 
 struct MachineInventory {
@@ -2032,16 +2028,53 @@ fn fits(host: &dyn Host, data: &Compound, output: &ItemStack) -> bool {
     let limit = max_stack(host, &resource);
     OUTPUT.into_iter().any(|index| {
         checked_slot(host, data, SLOTS[index])
-            .is_ok_and(|slot| output_space(limit, &resource, slot.as_ref()) >= output.count())
+            .is_ok_and(|slot| output_space(host, limit, &resource, slot.as_ref()) >= output.count())
     })
 }
 
-fn output_space(limit: u32, resource: &ItemResource, stack: Option<&ItemStack>) -> u32 {
+fn output_space(
+    host: &dyn Host,
+    limit: u32,
+    resource: &ItemResource,
+    stack: Option<&ItemStack>,
+) -> u32 {
     match stack {
         None => limit,
-        Some(stack) if resource.matches(stack) => limit.saturating_sub(stack.count()),
+        Some(stack) if crate::items::same_stack_components(host, resource.as_stack(), stack, &[]) => {
+            limit.saturating_sub(stack.count())
+        }
         Some(_) => 0,
     }
+}
+
+// DirtyChestMenu.pushItem grows the resident stack. Use its exact patch for
+// the write, so the strict inventory handler still rejects stale resources.
+fn push_output(
+    host: &mut dyn ServerHost,
+    tx: &Transaction,
+    destination: ItemPlace,
+    resource: &ItemResource,
+    limit: u32,
+    left: u32,
+    overflow: OutputOverflow,
+) -> Result<u32, ()> {
+    let resident = destination.stack(host);
+    let space = output_space(host, limit, resource, resident.as_ref());
+    let requested = left.min(space);
+    if requested == 0 {
+        return Ok(left);
+    }
+    let existing = resident.as_ref().map(ItemResource::of);
+    let inserted = destination.insert(host, tx, existing.as_ref().unwrap_or(resource), requested);
+    // A handler may reserve an undecodable slot or impose a lower cap.
+    // Try later slots, except when a short write could be mistaken for
+    // ordinary overflow and discarded by the exhausted pump.
+    if inserted > requested
+        || (inserted < requested && matches!(overflow, OutputOverflow::Discard))
+    {
+        return Err(());
+    }
+    Ok(left - inserted)
 }
 
 fn fits_all(host: &dyn Host, data: &Compound, outputs: &[ItemStack]) -> bool {
@@ -2056,7 +2089,7 @@ fn fits_all(host: &dyn Host, data: &Compound, outputs: &[ItemStack]) -> bool {
         let Some(slot) = slots
             .iter_mut()
             .flatten()
-            .find(|slot| output_space(limit, &resource, slot.as_ref()) >= output.count())
+            .find(|slot| output_space(host, limit, &resource, slot.as_ref()) >= output.count())
         else {
             return false;
         };
@@ -2647,9 +2680,18 @@ pub(crate) fn tick(
             .transaction(|host, tx| {
                 for output in &completed.results {
                     let resource = ItemResource::of(output);
+                    let limit = max_stack(host, &resource);
                     let mut left = output.count();
                     for index in indices.clone() {
-                        left -= place(level, pos, index).insert(host, tx, &resource, left);
+                        left = push_output(
+                            host,
+                            tx,
+                            place(level, pos, index),
+                            &resource,
+                            limit,
+                            left,
+                            OutputOverflow::Retry,
+                        )?;
                         if left == 0 {
                             break;
                         }
@@ -2800,10 +2842,10 @@ fn miner_fits(host: &dyn Host, data: &Compound, output: &ItemStack) -> bool {
     let limit = max_stack(host, &resource);
     geology::MINER_SLOT_KEYS
         .iter()
-        .any(|key| match checked_slot(host, data, key) {
-            Ok(None) => true,
-            Ok(Some(stack)) => resource.matches(&stack) && stack.count() < limit,
-            Err(()) => false,
+        .any(|key| {
+            checked_slot(host, data, key).is_ok_and(|slot| {
+                output_space(host, limit, &resource, slot.as_ref()) >= output.count()
+            })
         })
 }
 
@@ -2858,7 +2900,7 @@ fn charge_items(
                     storage.pos,
                     slot,
                     &stack,
-                    OutputOverflow::KeepInput,
+                    OutputOverflow::Retry,
                 )
                 .then_some(charge);
             }
@@ -2869,7 +2911,7 @@ fn charge_items(
                     storage.pos,
                     slot,
                     &stack,
-                    OutputOverflow::KeepInput,
+                    OutputOverflow::Retry,
                 ) {
                     data = data_at(host, storage)?;
                 }
@@ -2880,8 +2922,9 @@ fn charge_items(
     None
 }
 
+#[derive(Clone, Copy)]
 enum OutputOverflow {
-    KeepInput,
+    Retry,
     Discard,
 }
 
@@ -2895,33 +2938,22 @@ fn move_input_to_output(
 ) -> bool {
     let resource = ItemResource::of(stack);
     let discard = matches!(overflow, OutputOverflow::Discard);
-    let limit = if discard {
-        max_stack(host, &resource)
-    } else {
-        0
-    };
-    if discard && limit == 0 {
+    let limit = max_stack(host, &resource);
+    if limit == 0 {
         return false;
     }
     host.transaction(|host, tx| {
         let mut left = stack.count();
         for output in OUTPUT {
-            let destination = place(level, pos, output);
-            let requested = if discard {
-                left.min(output_space(
-                    limit,
-                    &resource,
-                    destination.stack(host).as_ref(),
-                ))
-            } else {
-                left
-            };
-            let inserted = destination.insert(host, tx, &resource, requested);
-            // A refused write must roll back even when actual capacity overflow is discarded.
-            if discard && inserted != requested {
-                return Err(());
-            }
-            left -= inserted;
+            left = push_output(
+                host,
+                tx,
+                place(level, pos, output),
+                &resource,
+                limit,
+                left,
+                overflow,
+            )?;
             if left == 0 {
                 break;
             }
@@ -4915,6 +4947,226 @@ mod tests {
     }
 
     #[test]
+    fn washer_counts_a_restored_output_only_for_the_same_product_and_components() {
+        let mut host = recipe_host(["minecraft:sand", "minecraft:sugar", "minecraft:stone"]);
+        let limit = "minecraft:max_stack_size";
+        host.registries
+            .item_component("minecraft:sugar", limit, Tag::Int(64));
+        let mut data = Compound::new();
+        for (slot, kind, count) in [
+            (INPUT[0], Kind::Vanilla("minecraft:sand"), 2),
+            (OUTPUT[1], Kind::Vanilla("minecraft:stone"), 64),
+        ] {
+            assert!(write_stack(
+                &host,
+                &mut data,
+                slot,
+                kind.stack(&host, count)
+            ));
+        }
+        let accepts = |stack: ItemStack| {
+            let mut stored = data.clone();
+            assert!(write_stack(&host, &mut stored, OUTPUT[0], Some(stack)));
+            test_recipe(
+                &host,
+                "ELECTRIC_DUST_WASHER_2",
+                &stored,
+                Settings::default(),
+                |_| None,
+            )
+            .is_some()
+        };
+        let mut salt = SALT.stack(&host, 63).unwrap();
+        salt.apply_components(&Compound::from([(limit.into(), Tag::Short(64))]))
+            .unwrap();
+        assert!(accepts(salt.clone()));
+        assert!(!accepts(
+            Kind::Vanilla("minecraft:sugar").stack(&host, 1).unwrap()
+        ));
+        for (key, value) in [
+            (limit, Tag::Int(32)),
+            ("minecraft:custom_name", Tag::String("Reserved".into())),
+            (
+                "minecraft:custom_data",
+                Tag::compound([("other:owner", Tag::Int(1))]),
+            ),
+        ] {
+            let mut edited = salt.clone();
+            edited.set_count(1).unwrap();
+            edited
+                .apply_components(&Compound::from([(key.into(), value)]))
+                .unwrap();
+            assert!(!accepts(edited), "{key}");
+        }
+        salt.grow(1).unwrap();
+        assert!(!accepts(salt));
+    }
+
+    #[test]
+    fn freezer_delivers_both_results_to_restored_stacks_without_replacing_their_patches() {
+        use mod_api::__private::{ModPhase, PhaseOwner};
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = recipe_host(["minecraft:bucket", "minecraft:ice"]);
+        let level = host.level.level();
+        let pos = [6, 71, 3];
+        let machine = ElectricMachine::for_item("FREEZER").unwrap();
+        let storage = machine.storage(level, pos);
+        let mut data = Compound::new();
+        let mut results = Vec::new();
+        let mut full = Vec::new();
+        let mut slots = vec![None; 4];
+        for (index, material, max) in [
+            (OUTPUT[0], "minecraft:bucket", 16),
+            (OUTPUT[1], "minecraft:ice", 64),
+        ] {
+            let limit = "minecraft:max_stack_size";
+            host.registries
+                .item_component(material, limit, Tag::Int(max));
+            results.push(Kind::Vanilla(material).stack(&host, 1).unwrap());
+            let mut resident = Kind::Vanilla(material)
+                .stack(&host, max as u32 - 1)
+                .unwrap();
+            resident
+                .set_components(Compound::from([(limit.into(), Tag::Int(max))]))
+                .unwrap();
+            slots[index] = Some(resident.clone());
+            assert!(write_stack(&host, &mut data, index, slots[index].clone()));
+            resident.grow(1).unwrap();
+            full.push(Some(resident));
+        }
+        let reserved = fits_all(&host, &data, &results);
+        set_pending(
+            &mut data,
+            machine.id,
+            encode_pending(&host, &results).unwrap(),
+            4,
+        );
+        data.insert(REMAINING.into(), Tag::Int(0));
+        assert!(save(&mut host, storage, data));
+        host.level
+            .block_entity(pos)
+            .with_items(4)
+            .items
+            .as_mut()
+            .unwrap()
+            .slots = slots;
+        let done = tick(
+            &mut host,
+            level,
+            Settings::default(),
+            &Rolls::default(),
+            pos,
+            machine.id,
+            machine.cost,
+            &FurnaceRecipes::default(),
+        )
+        .expect("the two output slots have space");
+        assert!(reserved);
+        assert_eq!(done.charge, 0);
+        assert_eq!(done.completed.unwrap().results, results);
+        assert_eq!(
+            host.level.block_entity(pos).items.as_ref().unwrap().slots[OUTPUT[0]..],
+            full
+        );
+        assert!(
+            !data_at(&mut host, storage)
+                .unwrap()
+                .contains_key(&PENDING.into())
+        );
+    }
+
+    #[test]
+    fn machine_capacity_respects_removed_and_numeric_stack_limits_in_saved_slots() {
+        let mut host = recipe_host(["minecraft:ice"]);
+        let machine = ElectricMachine::for_item("FREEZER").unwrap();
+        let storage = machine.storage(host.level.level(), [4, 70, 12]);
+        let inventory = MachineInventory {
+            storage,
+            slot_keys: machine.slot_keys(),
+            size: machine.slot_count(),
+        };
+        let limit = "minecraft:max_stack_size";
+        host.registries
+            .item_component("minecraft:ice", limit, Tag::Int(64));
+        for (field, value, expected) in [
+            (
+                "!minecraft:max_stack_size",
+                Tag::Compound(Compound::new()),
+                1,
+            ),
+            (limit, Tag::Byte(16), 16),
+            (limit, Tag::Long(64), 64),
+            (limit, Tag::Long(99), 64),
+        ] {
+            let mut stack = Kind::Vanilla("minecraft:ice").stack(&host, 1).unwrap();
+            stack
+                .set_components(Compound::from([(field.into(), value)]))
+                .unwrap();
+            let resource = ItemResource::of(&stack);
+            let mut data = Compound::new();
+            assert!(write_stack(&host, &mut data, OUTPUT[1], Some(stack.clone())));
+            assert!(save(&mut host, storage, data));
+            host.transaction(|host, tx| {
+                assert_eq!(inventory.insert(host, tx, OUTPUT[1], &resource, 64), expected - 1);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            stack.set_count(expected).unwrap();
+            let saved = data_at(&mut host, storage).unwrap();
+            assert_eq!(stack_in(&host, &saved, OUTPUT[1]), Some(stack));
+        }
+    }
+
+    #[test]
+    fn a_refused_output_slot_does_not_block_delivery_to_the_next_one() {
+        use mod_api::__private::{ModPhase, PhaseOwner};
+        mod_api::__private::initialize().unwrap();
+        let _phase = PhaseOwner::scope(ModPhase::World);
+        let mut host = recipe_host(["minecraft:glass"]);
+        let machine = ElectricMachine::for_item("ELECTRIC_FURNACE").unwrap();
+        let level = host.level.level();
+        let pos = [11, 64, 5];
+        let storage = machine.storage(level, pos);
+        let glass = Kind::Vanilla("minecraft:glass").stack(&host, 1).unwrap();
+        let mut data = Compound::new();
+        set_pending(
+            &mut data,
+            machine.id,
+            encode_pending(&host, std::slice::from_ref(&glass)).unwrap(),
+            0,
+        );
+        assert!(save(&mut host, storage, data));
+        // A handler can return zero even when the item itself would stack,
+        // e.g. an occupied, undecodable slot. Exercise that with a local cap.
+        let container = host
+            .level
+            .block_entity(pos)
+            .with_items(4)
+            .items
+            .as_mut()
+            .unwrap();
+        container.limit = 1;
+        container.slots[OUTPUT[0]] = Some(glass.clone());
+        let result = tick(
+            &mut host,
+            level,
+            Settings::default(),
+            &Rolls::default(),
+            pos,
+            machine.id,
+            machine.cost,
+            &FurnaceRecipes::default(),
+        )
+        .expect("the second slot is available");
+        assert_eq!(result.charge, 0);
+        assert_eq!(result.completed.unwrap().results, [glass.clone()]);
+        let slots = &host.level.block_entity(pos).items.as_ref().unwrap().slots;
+        assert_eq!(slots[OUTPUT[0]..], [Some(glass.clone()), Some(glass)]);
+    }
+
+
+    #[test]
     fn machine_preflight_checks_for_space_for_a_whole_result_in_one_output_slot() {
         let mut host = FakeHost::new();
         let identifiers = [
@@ -6145,7 +6397,7 @@ mod tests {
             pos,
             INPUT[0],
             buckets,
-            OutputOverflow::KeepInput
+            OutputOverflow::Retry
         ));
         let denied = host.transaction(|host, _| {
             assert!(return_buckets(host));

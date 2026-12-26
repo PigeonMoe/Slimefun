@@ -701,6 +701,7 @@ fn accepts_carrier(component: Component, actual: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct MachineRecipes {
     pub fuels: crate::fuel_generators::TagFuels,
+    pub android: crate::android_machine::Recipes,
     pub furnaces: crate::factory::FurnaceRecipes,
 }
 
@@ -783,6 +784,7 @@ impl Networks {
     pub(crate) fn register_machine_recipes(&mut self, host: &dyn mod_api::Host) -> Arc<MachineRecipes> {
         self.machine_recipes = Arc::new(MachineRecipes {
             fuels: crate::fuel_generators::TagFuels::register(host),
+            android: crate::android_machine::Recipes::register(host),
             furnaces: crate::factory::FurnaceRecipes::register(host),
         });
         self.machine_recipes.clone()
@@ -2528,6 +2530,7 @@ pub(crate) fn tick(
                     rolls,
                     settings.android_generators,
                     butchers,
+                    &machine_recipes.android,
                 ) {
                     move_android(networks, host, level, &dimension, node, movement);
                 }
