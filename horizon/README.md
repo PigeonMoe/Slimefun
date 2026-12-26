@@ -1,6 +1,13 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.73` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.74` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.74 更新
+
+- 新增 PM-Sync v2 离线迁移工具。Paper 26.2 的物品、装备、末影箱和 Slimefun 档案可按同一条快照生成，完整模式另处理角色、统计、成就和配方。工具只向新目录写入待核对的文件，使用前请保留原始备份。
+- 背包编号、背包物品和共享菜单按 YAML 原始键检查。类似 `023` 的歧义编号、越界和重复槽会留下诊断。请重新导出旧档并核对原文，避免将缺失槽位当作空槽恢复。
+- 归一化后的 PM 研究清单保留未知键和未知数字编号。它们只随档案交接，不会授予玩家研究或管理权限。
+- 沿用 dev.73 的多功能工具消耗规则。升级前核对旧工具自定义槽位，知识瓶在创造模式也可能消耗整把工具。
 
 ## dev.73 更新
 
@@ -640,11 +647,33 @@ WHERE snapshot IS NOT NULL
 ORDER BY player_uuid;
 ```
 
+### 同一快照迁移玩家与 Slimefun
+
+在 Slimefun 源码根目录执行以下命令。用 [Horizon 26.4.1 的配套源码](https://github.com/PigeonMoe/horizon/commit/7c07c93970b68de0175bedb3398b304ed78fd184) 和已准备的资源，替换示例路径。工具只读上面导出的 TSV、资源和**已停服的目标世界备份**。该世界需保留完整的 `level.horizon.dat` 或 `level.dat`，以及每名玩家相同 UUID 的 `players/data/<uuid>.dat`（DataVersion 5141）。新世界需先有经过核对的角色基底。请使用可信备份并限制目录访问权限。
+
+```bash
+export HORIZON_TEST_RESOURCES="/path/to/26.4.1"
+export CARGO_TARGET_DIR="$PWD/horizon/target/pm-migrate"
+bash horizon/tools/pm-migrate/build.sh ../horizon test
+bash horizon/tools/pm-migrate/build.sh ../horizon build
+"$CARGO_TARGET_DIR/debug/slimefun-pm-migrate" --full snappy \
+  pm-snapshots.tsv /path/to/world-copy "$HORIZON_TEST_RESOURCES" ./pm-review
+```
+
+- 根据源服 HuskSync 的 `compress_data` 选择 `snappy` 或 `json`。每行必须有小写标准 UUID、正整数版本和十六进制快照，且只出现一次。要求 PM-Sync v2 内含该 UUID 的 SFP1 和 Paper 26.2 的 Bukkit HuskSync 数据。
+- 两种模式均**替换**普通背包、四件护甲、副手、选中槽和末影箱，同时导出同一行的原始 SFP1。原有位置、维度和游戏模式保留。只想处理这部分时使用 `--inventory-only`。SFP1 中的扩展研究或物品仍需对应插件支持。
+- `--full` 还要求生命、饥饿、经验、药水、属性、持久数据、统计和成就齐全。生命使用 HuskSync 的值，PM 外层生命仅在报告中记录。药水列表整体替换，同名属性连同修饰符替换，BukkitValues 按顶层键合并。统计覆盖相应计数，成就合并已获条件，配方追加到原配方书。遇到不支持的属性、缩放生命、缺失配方或无法读取的物品时应先排查原档和资源。
+- 遇到已有交接或替换标记、手持未归还物品、全局背包、同名研究清单、背包 TOML 或 SFP1 冲突时，先核对各档版本和归属。不要删除旧记录来绕过检查。任意一行失败都不会发布结果，已有输出目录不会被覆盖。
+- 在 `pm-review/migration.json` 逐人核对版本、原档与新档摘要、非空槽数量和未应用字段。保留原 TSV 中其他插件的区段。确认目标存档与基底摘要一致、没有更新的角色或研究进度，再将 `pm-review/world/` 中对应文件按相对路径放入独立的测试世界副本。输出仅含迁移涉及的文件，不能替换整个世界。不要叠加另一套归一化导入。上线前逐槽核对物品、组件、装备、研究和背包，验证重连后未重复发放。失败时整套恢复同一时间点的备份。
+- 当前为单次离线迁移，未接入数据库持续双向同步。已用 macOS arm64、仓库夹具和合成角色测试。未验证真实玩家备份或客户端联机。
+
+### 单独迁移 Slimefun 研究和背包
+
 在装有同一 Paper 导出工具的本地控制台执行 `sf-export-synced-profiles pm-snapshots.tsv normalized-pm`。工具校验 PM-Sync v2 和 Slimefun SFP1 的 SHA-256，再核对玩家 UUID，逐一用 Paper 恢复原槽物品组件。任意记录损坏会阻止整个新目录写入。此命令只读导出的文件，处理 Slimefun 背包和研究字段。仍需按对应迁移流程处理角色、末影箱及其他同步插件的数据。
 
 使用支持版本化 gzip 物品 NBT 的 Horizon SDK 时，可以把导出的 `SFP1` 目录内容直接放进世界内的 `horizon-mod-data/slimefun/pm-sync-import/`。原玩家进入时，插件会合并已知的研究键和历史数字 ID，并保留档案中的首次发书状态。用 `/sf restore-backpack` 或 `/sf backpack` 恢复背包时，Horizon 会按原编号、原容量和原槽位读取该档案，并用对应的 DataVersion 转换物品。已有的标准 TOML 背包档案优先，已恢复的当前背包不会被旧档覆盖。未识别的附属插件研究仍保存在原始 SFP1 文件中。
 
-归一化的研究档案明确包含 `pm-guide-issued` 时，导入器写出 v3，在 UUID 后保存 `pm-guide-issued=true` 或 `pm-guide-issued=false`。后者即使没有研究也会导出。已有世界存档的玩家会按首次发书设置初始化一次。已发书记录与已完成的实时同步优先，不会因重连或重导重复发书。缺少该字段的旧档仍按 v1 或 v2 处理。若用旧工具导出过明确为 false 的档案，请从原始快照重新导出到新目录，旧的 v1/v2 文件无法区分缺省和未发。
+归一化后的 PM 档案如含未知研究，导入器使用 v4。未知键及编号分别以 `pm-key=` 和 `pm-id=` 保存，首次发书状态缺失时写入 `pm-guide-issued=unknown`。已提交的交接档案优先。存在编号归属冲突时需先核对原服研究目录。没有未知研究且明确包含 `pm-guide-issued` 时，导入器写出 v3，在 UUID 后保存 `pm-guide-issued=true` 或 `pm-guide-issued=false`。后者即使没有研究也会导出。已有世界存档的玩家会按首次发书设置初始化一次。已发书记录与已完成的实时同步优先，不会因重连或重导重复发书。没有未知研究且缺少该字段的旧档仍按 v1 或 v2 处理。若用旧工具导出过明确为 false 的档案，请从原始快照重新导出到新目录，旧的 v1/v2 文件无法区分缺省和未发。
 
 给方块导入脚本附加 `--player-profiles normalized-pm/Players`，可从同一时间点的方块快照或 ZIP 导入方块，并使用 PM-Sync 导出的背包。该参数指定唯一的玩家档案来源。研究通过 `import-research.py <Paper 配方目录 JSON> normalized-pm/Players <Horizon 研究导入目录>` 转换，保留原命名空间解锁并按原目录映射历史数字 ID。备份、PM-Sync 快照和导出的 Players 文件都应保留以供核对。
 

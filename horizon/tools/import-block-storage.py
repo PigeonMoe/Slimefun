@@ -177,35 +177,53 @@ def inventory_record(data, size=54):
     }
 
 
-def position_menu(text):
-    # BlockMenu reads keys "0" through "53" and BlockStorage reads "preset".
-    # Inspect their spelling before YAML integer coercion (e.g. 023 -> 19).
-    # Keep normal typed YAML decoding and duplicate checks within each item.
+def raw_entries(node):
+    # Paper writes decimal keys. Inspect their spelling before YAML integer
+    # coercion (e.g. 023 -> 19), including in nested backpack inventories.
+    if not isinstance(node, yaml.MappingNode):
+        raise ValueError("The Paper inventory must contain a YAML mapping.")
+    for key, value in node.value:
+        if not isinstance(key, yaml.ScalarNode):
+            raise ValueError("A Paper storage key must be a scalar.")
+        yield key.value, value
+
+
+def decode_slots(loader, node, *, backpack_size=None):
+    # Both BlockMenu and UniversalBlockMenu accept "preset" and slots 0..53.
+    # A backpack contains only item slots and may have a smaller capacity.
+    data, seen, issues = {}, set(), []
+    for name, value in raw_entries(node):
+        if name == "preset" and backpack_size is None:
+            if name in data:
+                raise ValueError("Duplicate YAML storage key.")
+        elif re.fullmatch(r"0|[1-9]|[1-4][0-9]|5[0-3]", name) is None:
+            if backpack_size is not None:
+                issues.append(f"Invalid backpack inventory slot {name!r}.")
+            else:
+                issues.append(f"Slot {name!r}: invalid or repeated Paper slot number")
+            continue
+        elif name in seen or (backpack_size is not None and int(name) >= backpack_size):
+            # Neither copy of an ambiguous slot may enter the converted list.
+            data.pop(name, None)
+            issues.append(f"Slot {name}: invalid or repeated Paper slot number")
+            continue
+        seen.add(name)
+        data[name] = loader.construct_object(value, deep=True)
+    return data, issues
+
+
+@contextmanager
+def paper_document(text):
     loader = UniqueYamlKeys(text)
     try:
-        node = loader.get_single_node()
-        if node is None:
-            return {}, []
-        if not isinstance(node, yaml.MappingNode):
-            raise ValueError("The Paper inventory must contain a YAML mapping.")
-        data, seen, issues = {}, set(), []
-        for key, value in node.value:
-            if not isinstance(key, yaml.ScalarNode):
-                raise ValueError("A Paper inventory key must be a slot number or preset.")
-            name = key.value
-            if name == "preset":
-                if name in data:
-                    raise ValueError("Duplicate YAML storage key.")
-            elif re.fullmatch(r"0|[1-9]|[1-4][0-9]|5[0-3]", name) is None or name in seen:
-                # Neither copy of an ambiguous slot may enter the converted list.
-                data.pop(name, None)
-                issues.append(f"Slot {name!r}: invalid or repeated Paper slot number")
-                continue
-            seen.add(name)
-            data[name] = loader.construct_object(value, deep=True)
-        return data, issues
+        yield loader, loader.get_single_node()
     finally:
         loader.dispose()
+
+
+def paper_menu(text):
+    with paper_document(text) as (loader, node):
+        return ({}, []) if node is None else decode_slots(loader, node)
 
 
 def block_files(source, info_delay):
@@ -274,7 +292,7 @@ def collect(source, mappings, *, duplicate_blocks="error", log_duplicates=True, 
             if "inventory" in record:
                 raise ValueError(f"More than one inventory resolves to {address}.")
             raw = file.read_bytes().decode("utf-8")
-            data, slot_issues = position_menu(raw)
+            data, slot_issues = paper_menu(raw)
             if "duplicates" in record:
                 kept = record["metadata"]["id"]
                 if data.get("preset") is None and address in conflicting_ids:
@@ -301,20 +319,13 @@ def collect_universal(source):
     for file in sorted((source / "universal-inventories").glob("*.sfi")):
         try:
             raw = file.read_bytes().decode("utf-8")
-            data = mapping(raw, file)
+            data, slot_issues = paper_menu(raw)
             row = inventory_record(data)
-            paper_slots = set()
-            for key in data:
-                if key == "preset":
-                    continue
-                number = str(key)
-                if re.fullmatch(r"0|[1-9]|[1-4][0-9]|5[0-3]", number) is None:
-                    row["paper_item_issues"].append(f"Unknown universal inventory slot {key!r}")
-                else:
-                    paper_slots.add(int(number))
+            row["paper_item_issues"].extend(slot_issues)
+            paper_slots = sorted(int(key) for key in data if key != "preset")
             if row["inventory_preset"] != file.stem:
                 row["paper_item_issues"].append("The menu preset differs from its file name")
-            records[file.stem] = {"inventory": raw, "paper_slots": sorted(paper_slots), **row}
+            records[file.stem] = {"inventory": raw, "paper_slots": paper_slots, **row}
         except (ValueError, TypeError, yaml.YAMLError) as error:
             raise ValueError(f"{file.relative_to(source)}: {error}") from error
     return records
@@ -827,6 +838,16 @@ def collect_geo(source, mappings):
     return records
 
 
+def profile_fields(node):
+    # Leave nested mappings intact until their ID or slot keys are checked.
+    fields = {}
+    for name, value in raw_entries(node):
+        if name in fields:
+            raise ValueError("Duplicate YAML storage key.")
+        fields[name] = None if value.tag == "tag:yaml.org,2002:null" else value
+    return fields
+
+
 def collect_backpacks(source, profiles=None):
     records = {}
     directory = profiles if profiles is not None else source / "Players"
@@ -838,24 +859,27 @@ def collect_backpacks(source, profiles=None):
         raw = file.read_bytes().decode("utf-8")
         bags, issues, seen = {}, [], set()
         try:
-            data = mapping(raw, file).get("backpacks")
-            # PaperSyncedProfiles emits an explicit empty mapping for an
-            # authoritative profile with no bags. Omitting its TOML would
-            # allow an older SFP1 fallback to restore obsolete inventories.
-            if data is None:
-                continue
-            if not isinstance(data, dict):
-                raise ValueError("backpacks must be a mapping.")
-            for key, bag in data.items():
-                try:
-                    bag_id = backpack_number(key)
-                    if bag_id in seen:
-                        bags.pop(bag_id, None)
-                        raise ValueError(f"Repeated backpack ID {key!r}.")
-                    seen.add(bag_id)
-                    bags[bag_id] = backpack_record(bag_id, bag)
-                except ValueError as error:
-                    issues.append(str(error))
+            with paper_document(raw) as (loader, node):
+                if node is None or node.tag == "tag:yaml.org,2002:null":
+                    continue
+                data = profile_fields(node).get("backpacks")
+                # PaperSyncedProfiles emits an explicit empty mapping for an
+                # authoritative profile with no bags. Omitting its TOML would
+                # allow an older SFP1 fallback to restore obsolete inventories.
+                if data is None:
+                    continue
+                if not isinstance(data, yaml.MappingNode):
+                    raise ValueError("backpacks must be a mapping.")
+                for key, bag in raw_entries(data):
+                    try:
+                        bag_id = backpack_number(key)
+                        if bag_id in seen:
+                            bags.pop(bag_id, None)
+                            raise ValueError(f"Repeated backpack ID {key!r}.")
+                        seen.add(bag_id)
+                        bags[bag_id] = backpack_record(loader, bag_id, bag)
+                    except ValueError as error:
+                        issues.append(str(error))
         except (ValueError, TypeError, yaml.YAMLError) as error:
             issues.append(str(error))
         if owner in records:
@@ -871,20 +895,19 @@ def backpack_number(key):
     return int(number)
 
 
-def backpack_record(key, bag):
-    if not isinstance(bag, dict):
+def backpack_record(loader, key, node):
+    if not isinstance(node, yaml.MappingNode):
         raise ValueError(f"Backpack {key} must contain its size and contents.")
-    size = bag.get("size")
+    bag = profile_fields(node)
+    size = loader.construct_object(bag["size"], deep=True) if bag.get("size") else None
     if type(size) is not int or not 9 <= size <= 54 or size % 9:
         raise ValueError(f"Invalid size for backpack {key}.")
-    slots = bag.get("contents")
-    if slots is not None and not isinstance(slots, dict):
+    contents = bag.get("contents")
+    if contents is not None and not isinstance(contents, yaml.MappingNode):
         raise ValueError(f"Backpack {key} contents must be a slot mapping.")
-    slots = slots or {}
+    slots, issues = ({}, []) if contents is None else decode_slots(loader, contents, backpack_size=size)
     converted = inventory_record(slots, size)
-    for slot in slots:
-        if re.fullmatch(r"[0-9]+", str(slot)) is None:
-            converted["paper_item_issues"].append(f"Invalid backpack inventory slot {slot!r}.")
+    converted["paper_item_issues"].extend(issues)
     return {"size": size, **converted}
 
 

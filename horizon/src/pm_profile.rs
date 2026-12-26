@@ -33,7 +33,7 @@ pub(crate) fn uuid_string(uuid: u128) -> String {
 
 const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ITEM_BYTES: usize = 1024 * 1024;
-const MAX_RESEARCHES: usize = 16_384;
+pub(crate) const MAX_RESEARCHES: usize = 16_384;
 const MAX_RESEARCH_KEY_BYTES: usize = 512;
 pub(crate) const MAX_BACKPACKS: usize = 4_096;
 const DIGEST_BYTES: usize = 32;
@@ -333,7 +333,7 @@ impl<'a> Input<'a> {
     }
 }
 
-fn valid_research_key(key: &str) -> bool {
+pub(crate) fn valid_research_key(key: &str) -> bool {
     let valid = |part: &str, allow_slash: bool| {
         !part.is_empty()
             && part.bytes().all(|byte| {
@@ -530,11 +530,12 @@ pub(crate) fn capture_prepared(
         );
     }
     let archive = read_archive(host, owner)?;
-    let profile = archive
+    let mut profile = archive
         .as_deref()
         .map(|bytes| Profile::decode(owner, bytes))
         .transpose()?
         .unwrap_or_default();
+    research::include_archived_unknowns(host, owner, &data, &mut profile)?;
     let paper = backpacks::read_profile(host, owner)?;
     capture_state(
         host,

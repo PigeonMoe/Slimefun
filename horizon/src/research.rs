@@ -532,11 +532,11 @@ pub(crate) fn update_capture(
 }
 
 fn legacy_research_ids(uuid: &str, text: &str) -> Option<Vec<String>> {
-    parse_legacy_import(uuid, text).map(|(_, keys)| keys)
+    parse_legacy_import(uuid, text).map(|import| import.keys)
 }
 
-// Explicit Paper keys survive disabled topics. Unknown add-on research stays
-// in the source archive and must not become arbitrary PlayerPersisted flags.
+// Explicit Paper keys survive disabled topics. Only these keys can ever
+// become PlayerPersisted flags, including when consuming a normalized PM file.
 static RESEARCH_IDS: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
     crate::pm_profile::paper_researches()
         .map(|(id, _)| id)
@@ -546,7 +546,26 @@ static RESEARCH_IDS: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
         .collect()
 });
 
-fn parse_legacy_import(uuid: &str, text: &str) -> Option<(Option<bool>, Vec<String>)> {
+static RESEARCH_NUMBERS: LazyLock<BTreeSet<i32>> = LazyLock::new(|| {
+    crate::pm_profile::paper_researches().map(|(_, number)| number).collect()
+});
+
+const NORMALIZED_PM: &str = "slimefun-research-import-v4";
+
+#[derive(Default)]
+struct LegacyImport {
+    guide_issued: Option<bool>,
+    keys: Vec<String>,
+    opaque_keys: BTreeSet<String>,
+    opaque_ids: BTreeSet<i32>,
+}
+
+fn research_number(number: &str) -> Option<i32> {
+    let id = number.parse::<i32>().ok()?;
+    (id.to_string() == number).then_some(id)
+}
+
+fn parse_legacy_import(uuid: &str, text: &str) -> Option<LegacyImport> {
     let mut lines = text.lines();
     let version = lines.next()?;
     if lines.next()? != uuid {
@@ -555,22 +574,35 @@ fn parse_legacy_import(uuid: &str, text: &str) -> Option<(Option<bool>, Vec<Stri
     let (has_numbers, guide_issued) = match version {
         "slimefun-research-import-v1" => (false, None),
         "slimefun-research-import-v2" => (true, None),
-        "slimefun-research-import-v3" => {
+        "slimefun-research-import-v3" | NORMALIZED_PM => {
             let issued = match lines.next()? {
-                "pm-guide-issued=true" => true,
-                "pm-guide-issued=false" => false,
+                "pm-guide-issued=true" => Some(true),
+                "pm-guide-issued=false" => Some(false),
+                "pm-guide-issued=unknown" if version == NORMALIZED_PM => None,
                 _ => return None,
             };
-            (true, Some(issued))
+            (true, issued)
         }
         _ => return None,
     };
-    let mut keys = Vec::new();
+    let mut import = LegacyImport { guide_issued, ..LegacyImport::default() };
     let mut numbers = BTreeSet::new();
     for line in lines {
-        if has_numbers && let Some(number) = line.strip_prefix("legacy:") {
-            let id = number.parse::<i32>().ok()?;
-            if id.to_string() != number {
+        if version == NORMALIZED_PM && let Some(key) = line.strip_prefix("pm-key=") {
+            if !crate::pm_profile::valid_research_key(key)
+                || key.strip_prefix("slimefun:").is_some_and(|id| RESEARCH_IDS.contains(id))
+                || !import.opaque_keys.insert(key.to_owned())
+            {
+                return None;
+            }
+        } else if version == NORMALIZED_PM && let Some(number) = line.strip_prefix("pm-id=") {
+            let id = research_number(number)?;
+            if RESEARCH_NUMBERS.contains(&id) || !import.opaque_ids.insert(id) {
+                return None;
+            }
+        } else if has_numbers && let Some(number) = line.strip_prefix("legacy:") {
+            let id = research_number(number)?;
+            if version == NORMALIZED_PM && !RESEARCH_NUMBERS.contains(&id) {
                 return None;
             }
             numbers.insert(id);
@@ -580,23 +612,62 @@ fn parse_legacy_import(uuid: &str, text: &str) -> Option<(Option<bool>, Vec<Stri
                 return None;
             }
             if RESEARCH_IDS.contains(id.path()) {
-                keys.push(line.to_owned());
+                import.keys.push(line.to_owned());
+            } else if version == NORMALIZED_PM {
+                return None;
             }
         }
     }
+    if import.opaque_keys.len() > crate::pm_profile::MAX_RESEARCHES
+        || import.opaque_ids.len() > crate::pm_profile::MAX_RESEARCHES
+    {
+        return None;
+    }
     if !numbers.is_empty() {
-        keys.extend(crate::pm_profile::paper_researches()
+        import.keys.extend(crate::pm_profile::paper_researches()
             .filter(|(id, legacy)| numbers.contains(legacy) && policy::registered(id))
             .map(|(id, _)| format!("slimefun:{id}")));
     }
-    Some((guide_issued, keys))
+    Some(import)
+}
+
+// Only used before the first committed generation. Never replay known unlocks
+// here: the player may already have lost them to a reset or a profile edit.
+pub(crate) fn include_archived_unknowns(
+    host: &dyn ServerHost,
+    owner: u128,
+    data: &Compound,
+    profile: &mut crate::pm_profile::Profile<'_>,
+) -> Result<(), &'static str> {
+    if has_synchronized_replacement(data) {
+        return Ok(());
+    }
+    let uuid = format!("{owner:032x}");
+    if let Some(text) = read_legacy(host, &uuid)?
+        && text.lines().next() == Some(NORMALIZED_PM)
+    {
+        include_normalized_unknowns(&uuid, &text, profile)?;
+    }
+    Ok(())
+}
+
+fn include_normalized_unknowns(
+    uuid: &str,
+    text: &str,
+    profile: &mut crate::pm_profile::Profile<'_>,
+) -> Result<(), &'static str> {
+    let import = parse_legacy_import(uuid, text)
+        .ok_or("The saved Paper research archive is invalid.")?;
+    profile.researches.extend(import.opaque_keys);
+    profile.legacy_researches.extend(import.opaque_ids);
+    Ok(())
 }
 
 fn merge_import(data: Compound, uuid: &str, text: &str) -> Option<Compound> {
-    let (guide_issued, keys) = parse_legacy_import(uuid, text)?;
+    let import = parse_legacy_import(uuid, text)?;
     // Use the same owner-local merge as SFP1. A manual research reset leaves
     // guide initialization intact, while a committed transfer owns both.
-    merge_synchronized_profile(data, guide_issued, &keys.into_iter().collect())
+    merge_synchronized_profile(data, import.guide_issued, &import.keys.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -853,6 +924,71 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn normalized_pm_unknown_research_round_trips_without_granting_flags() {
+        use crate::pm_profile::Profile;
+        let archive = format!(
+            "{NORMALIZED_PM}\n{ID}\npm-guide-issued=unknown\nslimefun:lumps\n\
+             pm-key=addon:research\npm-key={SYNC_PROFILE_REPLACED}\npm-key={PENDING}\n\
+             pm-id=-2147483648\npm-id=2147483647\n"
+        );
+        assert_eq!(legacy_research_ids(ID, &archive).unwrap(), ["slimefun:lumps"]);
+        let mut data = merge_import(Compound::new(), ID, &archive).unwrap();
+        assert!(unlocked(&data, &LUMPS));
+        assert_eq!(
+            data.get(&PERSISTED.into()),
+            Some(&Tag::compound([("slimefun:lumps", Tag::Byte(1))]))
+        );
+
+        apply_bulk_change(&mut data, BulkChange::Clear, |_| true).unwrap();
+        assert!(merge_import(data.clone(), ID, &archive).is_none());
+        let mut profile = Profile::default();
+        include_normalized_unknowns(ID, &archive, &mut profile).unwrap();
+        update_capture(&data, &mut profile).unwrap();
+        let bytes = profile.encode(1).unwrap();
+        let received = Profile::decode(1, &bytes).unwrap();
+        assert_eq!(
+            received.researches,
+            BTreeSet::from(["addon:research".into(), SYNC_PROFILE_REPLACED.into(), PENDING.into()])
+        );
+        assert_eq!(received.legacy_researches, BTreeSet::from([i32::MIN, i32::MAX]));
+        assert!(received.slimefun_researches().is_empty());
+        let replacement = stage_replacement(&data, &received.slimefun_researches(), true).unwrap();
+        assert!(merge_import(replacement.clone(), ID, &archive).is_none());
+        assert!(!unlocked(&replacement, &LUMPS));
+        let saved = replacement.get(&PERSISTED.into()).unwrap();
+        assert!(saved.get("addon:research").is_none());
+        assert!(saved.get(PENDING).is_none());
+        // A transferred profile must not consult a local archive on retry.
+        let mut current = Profile::default();
+        include_archived_unknowns(&mod_api::testing::FakeHost::new(), 1, &replacement, &mut current)
+            .unwrap();
+        assert!(current.researches.is_empty() && current.legacy_researches.is_empty());
+    }
+
+    #[test]
+    fn normalized_pm_import_rejects_invalid_or_ambiguous_opaque_data() {
+        let header = format!("{NORMALIZED_PM}\n{ID}\npm-guide-issued=false\nslimefun:lumps\n");
+        for row in [
+            "pm-key=slimefun:lumps", "pm-id=8", "pm-id=-2147483649", "pm-id=2147483648",
+            "pm-id=+99999", "pm-id=099999", "pm-id=99999\npm-id=99999", "pm-key=addon:Mixed",
+            "pm-key=addon:research\npm-key=addon:research", "pm-key=invalid", "legacy:99999",
+            "slimefun:sync_profile_replaced", "pm-guide-issued=true",
+        ] {
+            let bad = format!("{header}{row}\n");
+            assert!(merge_import(Compound::new(), ID, &bad).is_none(), "{row}");
+            let mut profile = crate::pm_profile::Profile::default();
+            assert!(include_normalized_unknowns(ID, &bad, &mut profile).is_err());
+            assert!(profile.researches.is_empty() && profile.legacy_researches.is_empty());
+        }
+        let valid = format!("{header}pm-key=addon:research\n");
+        assert!(parse_legacy_import("another", &valid).is_none());
+        assert!(parse_legacy_import(ID, &valid.replace("-v4", "-v3")).is_none());
+        assert!(parse_legacy_import(ID, &format!("{header}pm-key=a:{}\n", "b".repeat(511))).is_none());
+        let data = merge_import(Compound::new(), ID, &valid).unwrap();
+        assert_eq!(data.get(&PERSISTED.into()).unwrap().get(SYNC_GUIDE_ISSUED), Some(&Tag::Byte(0)));
     }
 
     #[test]

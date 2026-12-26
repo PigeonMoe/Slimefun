@@ -207,6 +207,53 @@ class BlockStorageTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "PM-Sync"):
                         RESEARCH.collect(root, {})
 
+    def test_normalized_pm_unknown_research_preserves_keys_and_signed_numbers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = "341da016f6464030af466e652265fa34"
+            profile = root / f"{owner}.yml"
+            record = {
+                "pm-snapshot-revision": 3,
+                "pm-research-keys": ["addon:kept/sub", "slimefun:sync_profile_replaced", "slimefun:lumps"],
+                "researches": {-2147483648: True, "2147483647": True, 31: True},
+            }
+            for state in (False, True, None):
+                with self.subTest(state=state):
+                    if state is None:
+                        record.pop("pm-guide-issued")
+                    else:
+                        record["pm-guide-issued"] = state
+                    profile.write_text(yaml.safe_dump(record))
+                    records, unknown = RESEARCH.collect(root, {
+                        31: {"slimefun:cactus_armor"}, -2147483648: set(),
+                    })
+                    self.assertFalse(unknown)
+                    output = root / str(state)
+                    for _ in range(2):
+                        RESEARCH.write_imports(output, records)
+                    guide = "unknown" if state is None else str(state).lower()
+                    self.assertEqual((output / f"{owner}.txt").read_text().splitlines(), [
+                        "slimefun-research-import-v4", owner, f"pm-guide-issued={guide}",
+                        "pm-id=-2147483648", "pm-id=2147483647", "pm-key=addon:kept/sub",
+                        "pm-key=slimefun:sync_profile_replaced", "slimefun:cactus_armor", "slimefun:lumps",
+                    ])
+
+    def test_normalized_pm_unknown_research_rejects_invalid_keys_and_unreadable_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = "341da016f6464030af466e652265fa34"
+            profile = root / f"{owner}.yml"
+            for keys in (["addon:bad key"], ["addon:path\nslimefun:lumps"], ["addon:k", "addon:k"],
+                         ["a:" + "x" * 511], ["Upper:case"], [45]):
+                with self.subTest(keys=keys):
+                    profile.write_text(yaml.safe_dump({"pm-snapshot-revision": 2, "pm-research-keys": keys}))
+                    with self.assertRaisesRegex(ValueError, "PM-Sync"):
+                        RESEARCH.collect(root, {})
+            output = root / "import"
+            with self.assertRaisesRegex(ValueError, "64 KiB"):
+                RESEARCH.write_imports(output, {owner: {f"pm-key=addon:{i}" for i in range(5000)}})
+            self.assertFalse((output / f"{owner}.txt").exists())
+
     def test_research_ids_follow_signed_paper_integers_and_preserve_shared_numbers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -234,7 +281,7 @@ class BlockStorageTest(unittest.TestCase):
             root = Path(tmp)
             profile = root / "341da016f6464030af466e652265fa34.yml"
             keys = {0: {"slimefun:walking_sticks"}, 1: {"slimefun:portable_crafter"}}
-            for number in ("true", "false", "1.0", "1.9", "-0.5", "' 1'", "'0_1'",
+            for number in ("true", "false", "1.0", "1.9", "-0.5", "' 1'", "'0_1'", "023", "0x10",
                            "-2147483649", "'2147483648'"):
                 with self.subTest(number=number):
                     profile.write_text(f"researches:\n  {number}: true\n")
@@ -272,13 +319,14 @@ class BlockStorageTest(unittest.TestCase):
                 "researches": {269: False, 99999: True},
             }))
             records, unknown = RESEARCH.collect(root, {})
-            self.assertEqual(unknown, {99999})
+            self.assertFalse(unknown)
             player = owner.replace("-", "")
-            self.assertEqual(records[player], {"slimefun:energy_connectors", "legacy:269"})
+            self.assertEqual(records[player], {"slimefun:energy_connectors", "legacy:269", "pm-id=99999"})
             output = root / "import"
             RESEARCH.write_imports(output, records)
             self.assertEqual((output / f"{player}.txt").read_text().splitlines(), [
-                "slimefun-research-import-v2", player, "legacy:269", "slimefun:energy_connectors",
+                "slimefun-research-import-v4", player, "pm-guide-issued=unknown",
+                "legacy:269", "pm-id=99999", "slimefun:energy_connectors",
             ])
             # A registered addon owning this number makes it a foreign legacy
             # ID; the missing stock connector must not acquire its unlock.
@@ -287,8 +335,8 @@ class BlockStorageTest(unittest.TestCase):
                 {"id": "addon:custom", "legacy_id": 269},
             ]}))
             records, unknown = RESEARCH.collect(root, RESEARCH.read_research_ids(catalog))
-            self.assertEqual(records[player], {"slimefun:energy_connectors"})
-            self.assertEqual(unknown, {269, 99999})
+            self.assertEqual(records[player], {"slimefun:energy_connectors", "pm-id=99999"})
+            self.assertEqual(unknown, {269})
 
     def test_workbench_switch_preserves_explicit_false_and_rejects_string_booleans(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -900,7 +948,9 @@ addon:
             self.assertEqual((stack["slot"], stack["count"]), (7, 3))
             research, unknown = RESEARCH.collect(profiles, {3: {"slimefun:lumps"}, 31: {"slimefun:cactus_armor"}})
             self.assertFalse(unknown)
-            self.assertEqual(research, {owner.replace("-", ""): {"slimefun:lumps", "slimefun:cactus_armor"}})
+            self.assertEqual(research, {owner.replace("-", ""): {
+                "slimefun:lumps", "slimefun:cactus_armor", "pm-key=addon:research",
+            }})
             research_output = root / "research-import"
             RESEARCH.write_imports(research_output, research)
             RESEARCH.write_imports(research_output, research)
@@ -1005,6 +1055,78 @@ addon:
             self.assertEqual([record["id"] for record in profile["backpacks"]], [4, 5])
             self.assertEqual(profile["backpacks"][0]["paper_item_issues"],
                              ["Invalid backpack inventory slot 'invalid_slot'."])
+
+    def test_backpack_ids_and_contents_use_original_yaml_keys(self):
+        owner = "341da016-f646-4030-af46-6e652265fa34"
+        stack = ("{==: org.bukkit.inventory.ItemStack, schema_version: 1, "
+                 "DataVersion: 4903, id: minecraft:diamond, count: 3}")
+        raw = f"""pm-snapshot-revision: 4
+pm-guide-issued: true
+backpacks:
+  023: {{size: 9}}
+  0x2A: {{size: 9}}
+  +7: {{size: 9}}
+  2147483648: {{size: 9}}
+  4: {{size: 9}}
+  4: {{size: 18}}
+  '19':
+    size: 27
+    contents:
+      023: {stack}
+      0x13: {stack}
+      +19: {stack}
+      9: {stack}
+      '9': null
+      10: {stack}
+      10: null
+      27: null
+      26: {stack}
+  2147483647: {{size: 9, contents: {{0: null, '8': {stack}}}}}
+""".replace("\n", "\r\n").encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles = root / "source" / "Players"
+            profiles.mkdir(parents=True)
+            source = profiles / f"{owner}.yml"
+            source.write_bytes(raw)
+            output = root / "out"
+            subprocess.run([sys.executable, MODULE_PATH, root / "source", output],
+                           check=True, capture_output=True, text=True)
+            path = output / "backpacks" / f"{owner.replace('-', '')}.toml"
+            profile = tomllib.loads(path.read_text())
+            self.assertEqual(source.read_bytes(), raw)
+            self.assertEqual(profile["paper_profile"].encode(), raw)
+            self.assertEqual([record["id"] for record in profile["backpacks"]], [19, 2147483647])
+            self.assertEqual(len(profile["paper_profile_issues"]), 5)
+            first, last = profile["backpacks"]
+            self.assertEqual(len(first["paper_item_issues"]), 6)
+            self.assertEqual([item["slot"] for item in first["paper_items"]], [26])
+            self.assertEqual([item["slot"] for item in last["paper_items"]], [8])
+            self.assertEqual(last["paper_items"][0]["count"], 3)
+
+    def test_universal_inventory_slot_aliases_do_not_move_or_replace_items(self):
+        stack = ("{==: org.bukkit.inventory.ItemStack, schema_version: 1, "
+                 "DataVersion: 4903, id: minecraft:diamond, count: 3}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            menus = root / "universal-inventories"
+            menus.mkdir()
+            file = menus / "TEST.sfi"
+            for invalid in ("023", "+19", "0x13", "19.0", "'019'", "-1", "54", "unknown"):
+                with self.subTest(invalid=invalid):
+                    raw = (f"preset: TEST\r\n{invalid}: {stack}\r\n'0': null\r\n"
+                           f"1: {stack}\r\n'1': null\r\n53: {stack}\r\n")
+                    file.write_bytes(raw.encode())
+                    row = IMPORT.collect_universal(root)["TEST"]
+                    self.assertEqual(row["inventory"], raw)
+                    self.assertEqual(row["paper_slots"], [0, 53])
+                    self.assertEqual([item["slot"] for item in row["paper_items"]], [53])
+                    self.assertEqual(len(row["paper_item_issues"]), 2)
+            file.write_text("preset: OTHER\n")
+            self.assertTrue(IMPORT.collect_universal(root)["TEST"]["paper_item_issues"])
+            file.write_text("preset: OTHER\npreset: TEST\n")
+            with self.assertRaisesRegex(ValueError, "Duplicate YAML storage key"):
+                IMPORT.collect_universal(root)
 
     def test_machine_and_cargo_primitive_metadata_from_paper_zip(self):
         with tempfile.TemporaryDirectory() as tmp:

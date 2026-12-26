@@ -16,10 +16,25 @@ import yaml
 # Keep this metadata separate from namespaced unlocks and numeric aliases.
 GUIDE_ISSUED = "pm-guide-issued=true"
 GUIDE_PENDING = "pm-guide-issued=false"
+GUIDE_UNKNOWN = "pm-guide-issued=unknown"
+MAX_RESEARCHES = 16_384
+
+
+def valid_research_key(key):
+    return (isinstance(key, str) and len(key) <= 512
+            and re.fullmatch(r"[a-z0-9._-]+:[a-z0-9/._-]+", key) is not None)
 
 
 class ProfileLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
+        # Integer.valueOf uses decimal. Refuse ambiguous YAML 1.1 numbers
+        # before SafeLoader can turn an unquoted 023 into research 19.
+        for field, values in node.value:
+            if field.value == "researches" and isinstance(values, yaml.MappingNode):
+                for key, _ in values.value:
+                    if (key.tag == "tag:yaml.org,2002:int"
+                            and not re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)", key.value)):
+                        raise ValueError(f"Ambiguous Paper research ID {key.value!r}.")
         mapping = super().construct_mapping(node, deep=deep)
         if len(mapping) != len(node.value):
             raise ValueError(f"Duplicate YAML key near line {node.start_mark.line + 1}.")
@@ -50,6 +65,8 @@ def read_research_ids(path):
     keys = defaultdict(set)
     for research in catalog["researches"]:
         identifier = research["id"]
+        if not valid_research_key(identifier):
+            raise ValueError(f"Invalid research key in {path.name}.")
         aliases = keys[research_number(research["legacy_id"], path.name)]
         if identifier.startswith("slimefun:"):
             aliases.add(identifier)
@@ -59,7 +76,6 @@ def read_research_ids(path):
 def collect(players, keys):
     exports = {}
     unknown = set()
-    namespaced = {key for aliases in keys.values() for key in aliases}
     # Paper omits disabled topics from its live catalog. A previously earned
     # explicit key still names its topic. A bare number needs the receiving
     # server's registered topics, since several stock topics share numbers.
@@ -91,14 +107,15 @@ def collect(players, keys):
             raise ValueError(f"{source.name} must contain research IDs as a mapping.")
 
         unlocked = set()
-        if "pm-research-keys" in profile or "pm-guide-issued" in profile:
+        normalized = "pm-research-keys" in profile or "pm-guide-issued" in profile
+        if normalized:
             revision = profile.get("pm-snapshot-revision")
             keys_in_snapshot = profile.get("pm-research-keys")
             guide_issued = profile.get("pm-guide-issued", False)
             if (type(revision) is not int or revision < 1 or not isinstance(keys_in_snapshot, list)
                     or type(guide_issued) is not bool
-                    or any(not isinstance(key, str) or re.fullmatch(r"[a-z0-9._-]+:[a-z0-9/._-]+", key) is None
-                           for key in keys_in_snapshot)
+                    or max(len(keys_in_snapshot), len(researches)) > MAX_RESEARCHES
+                    or any(not valid_research_key(key) for key in keys_in_snapshot)
                     or len(set(keys_in_snapshot)) != len(keys_in_snapshot)):
                 raise ValueError(f"{source.name} contains invalid PM-Sync research metadata.")
             # Explicit false requests the first network initialization, even
@@ -106,10 +123,7 @@ def collect(players, keys):
             if "pm-guide-issued" in profile:
                 unlocked.add(GUIDE_ISSUED if guide_issued else GUIDE_PENDING)
             for identifier in keys_in_snapshot:
-                if identifier in namespaced or identifier in stock:
-                    unlocked.add(identifier)
-                elif identifier.startswith("slimefun:"):
-                    raise ValueError(f"The Paper catalog is missing research {identifier} in {source.name}.")
+                unlocked.add(identifier if identifier in stock else f"pm-key={identifier}")
         numbers = set()
         for legacy_id, stored in researches.items():
             key = research_number(legacy_id, source.name)
@@ -119,11 +133,18 @@ def collect(players, keys):
             # LegacyStorage checks key presence rather than the stored Boolean value.
             if stored is None:
                 continue
-            if keys.get(key):
-                unlocked.update(keys[key])
+            aliases = keys.get(key, set())
+            if normalized:
+                aliases = aliases.intersection(stock)
+            if aliases:
+                unlocked.update(aliases)
             elif key not in keys and key in stock_numbers:
                 unlocked.add(f"legacy:{key}")
+            elif normalized and key not in stock_numbers:
+                unlocked.add(f"pm-id={key}")
             else:
+                # A stock number assigned exclusively to an addon must
+                # never be replayed as SFP1, where it would unlock stock.
                 unknown.add(key)
         if not unlocked:
             continue
@@ -136,15 +157,21 @@ def write_imports(path, exports):
     rows = {}
     for player_id, ids in exports.items():
         guide = ids.intersection({GUIDE_ISSUED, GUIDE_PENDING})
-        if guide:
-            if len(guide) != 1:
-                raise ValueError(f"Conflicting PM-Sync guide state for {player_id}.")
+        if len(guide) > 1:
+            raise ValueError(f"Conflicting PM-Sync guide state for {player_id}.")
+        if any(key.startswith(("pm-key=", "pm-id=")) for key in ids):
+            version = 4
+            lines = [next(iter(guide), GUIDE_UNKNOWN), *sorted(ids - guide)]
+        elif guide:
             version = 3
             lines = [*guide, *sorted(ids - guide)]
         else:
             version = 2 if any(key.startswith("legacy:") for key in ids) else 1
             lines = sorted(ids)
-        rows[f"{player_id}.txt"] = "\n".join([f"slimefun-research-import-v{version}", player_id, *lines, ""])
+        text = "\n".join([f"slimefun-research-import-v{version}", player_id, *lines, ""])
+        if len(text.encode("utf-8")) > 64 * 1024:
+            raise ValueError(f"Research import for {player_id} exceeds the 64 KiB runtime limit.")
+        rows[f"{player_id}.txt"] = text
     for filename, text in rows.items():
         destination = path / filename
         if destination.is_symlink() or (destination.exists() and destination.read_text(encoding="utf-8") != text):
