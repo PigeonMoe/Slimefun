@@ -1,6 +1,13 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.92` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.93` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.93 更新
+
+- 继续使用 [Horizon `4b42c2e0e`](https://github.com/PigeonMoe/horizon/commit/4b42c2e0e55fa70662ed3ee2d51b741925c97535) 的 26.4.1 服务端和配套 WASM 标准库，可选用 PurtmarsArea `.38`。升级前请停服备份世界、玩家和插件数据。
+- 普通和高级工业矿机在预热取料、续燃及存入每次产物前，重新请求使用矿机正上方的箱格。即使燃料还有余量，也要先通过箱子检查。若被拒绝，矿机停止并释放区块票，本次不再扣料、返桶、存入矿物或移除矿石。已完成的预热和采矿保持有效。
+- 与 PurtmarsArea `.38` 或更新的兼容版同载时，矿机按启动玩家的 UUID、矿机所在维度和实际箱子位置检查容器权限。中途撤权后要重新授权并再次启动。单独安装 Slimefun 时仍可使用矿机。仅升级其中一个插件无法增加这项运行中保护。
+- **旧基座升级注意事项。** dev.86 及更早版本没有保存基座库存恢复记录。已经拆除的旧基座无法追溯是否取过祭品。请从快照副本中排除已使用过的基座库存，避免再次导入。
 
 ## dev.92 更新
 
@@ -935,6 +942,8 @@ geo-environment = "normal"
 运行 `horizon/tools/import-block-storage.py` 时可加 `--resources-config <Paper 的 resources.yml>`。将导出目录中 `settings-geo.toml` 的 `[geo-resources]` 节合并到服务端 `slimefun-server.toml` 后重启。此节支持 `oil`、`nether_ice`、`uranium` 和 `salt` 四个布尔开关，默认开启。关闭的资源从扫描结果和采矿候选中移除，历史储量继续保留。关闭 `oil` 时抽油泵暂停。
 
 工业采矿机以高炉为底、箱子为上层，在左右两侧各放一个朝上的活塞，活塞下方使用铁块。高级型把铁块换成钻石块。用 `/sf research industrial_miner` 或 `/sf research advanced_industrial_miner` 解锁，在箱中放入燃料后右击高炉。普通型使用煤炭等固体燃料，搜索下方 7×7 范围并产出原矿等材料。高级型使用岩浆桶、原油桶或燃料桶，在 11×11 范围原样采出矿石，并退回空桶。采矿时按启动者的 UUID 检查每个位置的破坏权限。`[industrial-miner]` 和 `[advanced-industrial-miner]` 可分别设置 `can-mine-deepslate-ores` 和 `can-mine-ancient-debris`。
+
+运行时的箱子检查会向 `mod_action_pre` 发送 `slimefun:industrial_miner_chest`。载荷中 `player` 是启动者的带连字符 UUID，`dimension` 是矿机所在的维度 ID，`position` 是高炉正上方箱子的整数坐标数组。大箱子仅使用正上方的半箱。监听器可以取消这次操作，矿点的破坏权限仍单独检查。
 
 自动繁殖机和动物生长加速器均提供七个饲料槽，货运可向这些槽送料。放入食品加工机产出的有机食物并接通电源。繁殖机每次消耗一份食物和 60 J，使附近符合繁殖条件的成年动物进入求爱状态。生长加速器每次消耗一份食物和 14 J，让附近的幼体最多提前 2000 游戏刻成长。可用 `/sf storage restore-inventory` 恢复这两种设备的 Paper 饲料槽。
 

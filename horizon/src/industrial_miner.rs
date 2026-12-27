@@ -587,9 +587,24 @@ impl Job {
         Ok(())
     }
 
+    // A player may leave or lose access between ignition and any later
+    // deposit. Authorize the physical half before opening the transaction.
+    fn chest(&self, host: &mut dyn ServerHost) -> Result<MinerChest, Stopped> {
+        let position = add(self.origin, UP);
+        let dimension = self.level.dimension().id(host).ok_or(Stopped::Denied)?;
+        let payload = serde_json::json!({
+            "player": crate::pm_profile::uuid_string(self.owner),
+            "dimension": dimension,
+            "position": position,
+        });
+        if host.mod_action_cancelled("slimefun:industrial_miner_chest", &payload.to_string()) {
+            return Err(Stopped::Denied);
+        }
+        MinerChest::at(host, self.level, position)
+    }
+
     fn refuel(&mut self, host: &mut dyn ServerHost) -> Result<(), Stopped> {
-        self.fuel = MinerChest::at(host, self.level, add(self.origin, UP))?
-            .consume_fuel(host, self.advanced)?;
+        self.fuel = self.chest(host)?.consume_fuel(host, self.advanced)?;
         Ok(())
     }
 
@@ -627,7 +642,7 @@ impl Job {
             let id = Identifier::parse(material).map_err(|_| Stopped::Destroyed)?;
             let key = host.item_key(&id).ok_or(Stopped::Destroyed)?;
             let product = ItemStack::new(key, count).ok_or(Stopped::Destroyed)?;
-            let chest = MinerChest::at(host, self.level, add(self.origin, UP))?;
+            let chest = self.chest(host)?;
             let air = default_state(host, "minecraft:air").ok_or(Stopped::Destroyed)?;
             self.fuel = chest.mine(host, self.advanced, self.fuel, &product, |host| {
                 if !self.level.allow_device_breaking(host, self.owner, pos) {
@@ -813,6 +828,9 @@ pub(crate) fn recipe_description(id: &str) -> Option<String> {
         "{name} | Set a chest on a blast furnace and flank the chest with upward-facing pistons on {base} blocks. Place {fuel} in the chest and use the furnace. Mines {area}."
     ))
 }
+
+#[cfg(test)]
+mod access_tests;
 
 #[cfg(test)]
 mod tests {
