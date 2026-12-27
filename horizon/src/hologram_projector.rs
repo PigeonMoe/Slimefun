@@ -619,7 +619,13 @@ fn button(
 }
 
 pub(crate) fn colored_lore(label: &str) -> Tag {
-    let extras = formatted_runs(label)
+    let runs = formatted_runs(label);
+    // Empty lines are valid lore. The vanilla text codec requires a nonempty
+    // list when the optional "extra" field is present.
+    if runs.is_empty() {
+        return Tag::compound([("text", Tag::String("".into())), ("italic", Tag::Byte(0))]);
+    }
+    let extras = runs
         .into_iter()
         .map(|(value, style)| {
             let mut tag = Compound::from([("text".into(), Tag::String(value.as_str().into()))]);
@@ -757,6 +763,17 @@ mod restore_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_guide_lines_are_literals_without_empty_siblings() {
+        for label in ["", "&a", "§r&l"] {
+            let line = colored_lore(label);
+            assert_eq!(line.get("text"), Some(&Tag::String("".into())));
+            assert_eq!(line.get("italic"), Some(&Tag::Byte(0)));
+            assert!(line.get("extra").is_none());
+        }
+        assert!(matches!(colored_lore("&aA&bB").get("extra"), Some(Tag::List(runs)) if runs.len() == 2));
+    }
 
     #[test]
     fn legacy_text_keeps_color_boundaries_and_treats_unknown_codes_as_text() {

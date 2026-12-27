@@ -1,6 +1,12 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.100` 是适配 Horizon 26.4.1 的服务端 WebAssembly 候选版。当前覆盖范围和待验证项见[覆盖范围](#覆盖范围)。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.101` 是适配 Horizon 26.4.1 的服务端 WebAssembly 候选版。当前覆盖范围和待验证项见[覆盖范围](#覆盖范围)。
+
+## dev.101 可选指南样式
+
+启用 [PigeonMoe 26.4.1 可选资源包](https://github.com/PigeonMoe/horizon/releases/tag/pigeonmoe-server-pack-547e6726) 后，远古工艺指南按实际行数加载面板，保留原有语言、搜索结果和标题颜色。未加载时装饰组件回退为空，玩家照常使用原版容器。沿用实体书和无书指南各自的权限检查，无需其他插件或客户端模组。
+
+生成新指南和其他带分行说明的物品时，空白行保留为空文字，省略无效的空 `extra` 列表。旧物品若已存有这种列表，原版客户端可能在接收背包时断开。旧服可同时使用 [Horizon 26.4.1 兼容修复](https://github.com/PigeonMoe/horizon/commit/fd28a5909ffeba9f7129b624cd91864a0a698783)，让服务端在发包和核对点击时兼容原有物品，无需改写存档或重新发书。这项修复与是否接受资源包无关。
 
 ## dev.100 更新
 

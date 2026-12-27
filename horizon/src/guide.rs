@@ -962,6 +962,7 @@ impl Guide {
             _ => colored_label(language.message("title.main")),
         };
         let rows = menu.rows();
+        let title = menu_frame(title, rows);
         let vanilla_rotation = vanilla::Rotation::new(menu.vanilla_choices, &menu.slots);
         if let Ok(Some(window)) =
             host.open_menu(player.uuid(), rows, title, menu.slots, MenuReplace::CloseFirst)
@@ -1572,6 +1573,31 @@ pub(crate) fn strip_colors(input: &str) -> String {
         }
     }
     plain
+}
+
+// The decoration translates to an empty string on a client without the pack.
+// Keep the ordinary title outside the font style so it works in both cases.
+fn menu_frame(title: Text, rows: u8) -> Text {
+    let key = format!("pigeonmoe.ui.v1.guide.{rows}");
+    let mut frame = Text::translate_with_fallback(key, "", Vec::new());
+    frame.style.font = Some("pigeonmoe:menu_v1".into());
+    frame.style.color = Some("white".into());
+    frame.style.shadow_color = Some(0);
+    Text::literal("").append(frame).append(title)
+}
+
+#[cfg(test)]
+#[test]
+fn optional_frame_preserves_the_vanilla_title() {
+    let mut label = Text::literal("远古工艺");
+    label.style.color = Some("gold".into());
+    for rows in 1..=6 {
+        let menu = menu_frame(label.clone(), rows);
+        assert_eq!(menu.plain(), "远古工艺");
+        assert_eq!(menu.children[0].plain(), "");
+        assert_eq!(menu.children[0].style.shadow_color, Some(0));
+        assert_eq!(menu.children[1], label);
+    }
 }
 
 fn search_title(query: &str, language: Language) -> Text {
