@@ -14,7 +14,7 @@
 
 每个 Minecraft 版本独立维护。不要把新版本的世界降级，也不要在现有生产存档上直接测试开发构建。支持范围与验收记录见 [兼容性记录](docs/COMPATIBILITY.md)。
 
-Horizon 分支的安装、构建与当前覆盖范围见 [Horizon 移植预览](horizon/README.md)。[下载 dev.100](https://github.com/PigeonMoe/Slimefun/releases/tag/horizon-v0.1.0-dev.100) 后请配套使用 [26.4.1 服务端](https://github.com/PigeonMoe/horizon/commit/7861c3e5b940790aaec1242b05d1519e8cc157b2) 和同次发布的 WASM 标准库。若要核对旧档，可查阅 [26.3 源码](https://github.com/PigeonMoe/Slimefun/tree/76ae29ad807582e2afd0036b01f6fcbc0a7cd51e) 和含 `dev.33` 独立插件示例的 [26.4.1 原始交付目录](horizon/distribution/26.4.1/README.md)。
+Horizon 分支的安装、构建与当前覆盖范围见 [Horizon 移植预览](horizon/README.md)。[下载 dev.100](https://github.com/PigeonMoe/Slimefun/releases/tag/horizon-v0.1.0-dev.100) 后请配套使用 [26.4.1 服务端](https://github.com/PigeonMoe/horizon/commit/c8b7d8257aa9cdf587b5e12afa2b4fe3428c4f66) 和同次发布的 WASM 标准库。若要核对旧档，可查阅 [26.3 源码](https://github.com/PigeonMoe/Slimefun/tree/76ae29ad807582e2afd0036b01f6fcbc0a7cd51e) 和含 `dev.33` 独立插件示例的 [26.4.1 原始交付目录](horizon/distribution/26.4.1/README.md)。
 
 ## 玩家档案同步
 

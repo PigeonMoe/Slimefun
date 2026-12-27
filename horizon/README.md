@@ -4,12 +4,17 @@
 
 ## dev.100 更新
 
-- 使用 [Horizon 26.4.1 `7861c3e5b`](https://github.com/PigeonMoe/horizon/commit/7861c3e5b940790aaec1242b05d1519e8cc157b2) 的 SDK 和本次发布的 WASM 标准库。整合包默认加载 Slimefun，可同时启用 [PurtmarsArea .39](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.39)。升级前停服，备份世界、玩家、插件数据和交接档案。各后端同步更新，沿用 dev.99 的旧档注意事项。
+- 使用 [Horizon 26.4.1 `c8b7d8257`](https://github.com/PigeonMoe/horizon/commit/c8b7d8257aa9cdf587b5e12afa2b4fe3428c4f66) 的 SDK 和本次发布的 WASM 标准库。整合包默认加载 Slimefun，可同时启用 [PurtmarsArea .40](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.40)。升级前停服，备份世界、玩家、插件数据和交接档案。各后端同步更新，沿用 dev.99 的旧档注意事项。
+- 合并两条 dev.99 的更新。指南与主菜单均使用原版容器，同时保留旧档交接和冷藏箱回滚修复。
 - 管理员可在 Panel 的「运行配置」或游戏内的 `/sf settings` 核对已生效的研究、机器、网络、货运及输出箱设置。按钮只读，配置仍由服务端加载。
 - 打开另一个容器菜单会结束先前的远古工艺聊天输入请求，防止航点或机器编辑器误收下一条普通聊天或领地成员输入。
 - 新增 Paper 研究对照测试。核对 258 项研究的键、旧编号、标题、等级消耗，以及 555 个物品中哪些需要研究和具体归属。保留屠夫机器人按注册顺序覆盖、二阶护符延后绑定的行为。另有 424 张九宫格和 43 张冶炼配方快照。
 
-## dev.99 更新
+## dev.99 纯服务端指南
+
+主菜单和命令入口与普通远古工艺之书共用原版容器界面。去除旧生活技能客户端识别的标题标记，保留原有的权限检查、翻页历史和手持书切换模式。玩家不需要安装界面扩展或下载资源包。配套采用 PigeonMoe Horizon 26.4.1 的 `f060b04ff` 或包含该版本的兼容提交。
+
+## dev.99 档案和冷藏箱
 
 - 继续使用 [Horizon `f060b04ff`](https://github.com/PigeonMoe/horizon/commit/f060b04ffd7947b9eeb44e6fefac334251e51dad) 的 26.4.1 服务端及配套 WASM 标准库，可同时启用 PurtmarsArea `.38`。升级前停服并备份世界、配置、玩家和交接档案，所有后端一起升级。
 - 登录时若无法读取或保存旧研究档案，本次会话暂停首次跨服导出和新手指南发放。先修复文件或存储问题，再请玩家重新登录。严格同步模式在放行前再次核对玩家数据与指南状态，初始化失败时中止登录。
@@ -603,7 +608,7 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 
 ### 26.4.1 隔离服验收
 
-dev.100 可用配套引擎的 [回环测试工具](https://github.com/PigeonMoe/horizon/blob/7861c3e5b940790aaec1242b05d1519e8cc157b2/docs/pigeonauth.md#验证范围) 复测。使用自己的 26.4.1 资源和已接受条款的测试实例文件。`--plugins slimefun` 检查默认配置，`--multiplayer --regions` 会额外启用 PurtmarsArea，检查双人授权与撤权、主副手指南、跨领地祭坛以及重启后背包中的符文。测试需要能查询官方名称服务。
+dev.100 可用配套引擎的 [回环测试工具](https://github.com/PigeonMoe/horizon/blob/c8b7d8257aa9cdf587b5e12afa2b4fe3428c4f66/docs/pigeonauth.md#验证范围) 复测。使用自己的 26.4.1 资源和已接受条款的测试实例文件。`--plugins slimefun` 检查默认配置，`--multiplayer --regions` 会额外启用 PurtmarsArea，检查双人授权与撤权、主副手指南、跨领地祭坛以及重启后背包中的符文。测试需要能查询官方名称服务。
 
 #### 历史记录 · dev.58
 
@@ -624,7 +629,7 @@ python3 horizon/tools/check-worlds.py --engine ../horizon --suite regions --reso
 python3 horizon/tools/check-worlds.py --engine ../horizon --suite auth
 ```
 
-dev.100 配套的引擎提交 `7861c3e5b` 共列出 324 项检查。
+dev.100 配套的引擎提交 `c8b7d8257` 共列出 324 项检查。
 
 - `plugins` 的 292 项覆盖插件事件、操作权限、菜单替换和回滚、物品消耗、未知物品的库存恢复和存档乘客传送。
 - `regions` 的 15 项覆盖跨区交接、断线、命令树转发、方块事件和玩家重连时的珍珠归属。
@@ -883,7 +888,7 @@ ORDER BY player_uuid;
 
 ### 同一快照迁移玩家与 Slimefun
 
-在 Slimefun 源码根目录执行以下命令。用 [Horizon 26.4.1 的配套源码](https://github.com/PigeonMoe/horizon/commit/7861c3e5b940790aaec1242b05d1519e8cc157b2) 和已准备的资源，替换示例路径。工具只读上面导出的 TSV、资源和**已停服的目标世界备份**。该世界需保留完整的 `level.horizon.dat` 或 `level.dat`，以及每名玩家相同 UUID 的 `players/data/<uuid>.dat`（DataVersion 5141）。新世界需先有经过核对的角色基底。请使用可信备份并限制目录访问权限。
+在 Slimefun 源码根目录执行以下命令。用 [Horizon 26.4.1 的配套源码](https://github.com/PigeonMoe/horizon/commit/c8b7d8257aa9cdf587b5e12afa2b4fe3428c4f66) 和已准备的资源，替换示例路径。工具只读上面导出的 TSV、资源和**已停服的目标世界备份**。该世界需保留完整的 `level.horizon.dat` 或 `level.dat`，以及每名玩家相同 UUID 的 `players/data/<uuid>.dat`（DataVersion 5141）。新世界需先有经过核对的角色基底。请使用可信备份并限制目录访问权限。
 
 ```bash
 export HORIZON_TEST_RESOURCES="/path/to/26.4.1"
