@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Extract crafting grids and smeltery registrations from the Paper checkout for Rust tests."""
+"""Extract crafting, smelting and research registrations from Paper for Rust tests."""
 import argparse
 import re
 from pathlib import Path
@@ -15,11 +15,41 @@ RECIPES = re.compile(
 )
 
 
-def extract(items, setup):
+def registry_names(items):
     # Field names and registry IDs can differ (e.g. TRASH_CAN and TRASH_CAN_BLOCK).
-    names = dict(re.findall(
+    return dict(re.findall(
         r'SlimefunItemStack\s+(\w+)\s*=\s*new SlimefunItemStack\("([A-Z_\d]+)"', items
     ))
+
+
+def research_rows(items, setup):
+    names = registry_names(items)
+    rows = re.findall(
+        r'^\s*register\("(\w+)", (\d+), "([^"]+)", (\d+),\s*(.*?)\);',
+        setup, re.MULTILINE | re.DOTALL,
+    )
+    keys = {key for key, *_ in rows}
+    if (len(keys) != 258 or len(rows) != len(re.findall(r'^\s*register\("', setup, re.MULTILINE))
+            or len(keys) != len(rows)):
+        raise ValueError("Review changed Paper research declarations")
+    archived = (PROJECT / "src/knowledge_researches.tsv").read_text(encoding="utf-8")
+    if sorted(archived.splitlines()) != sorted("\t".join((key, name, number)) for key, number, name, *_ in rows):
+        raise ValueError("Archived research names or numbers disagree with Paper")
+    yield "# Paper ResearchSetup.java. Level cost, research key and item IDs in registration order."
+    for key, _, _, cost, arguments in rows:
+        fields = [cost, key]
+        for item in map(str.strip, arguments.split(",")):
+            if match := re.fullmatch(r"SlimefunItems\.(\w+)", item):
+                fields.append(names[match[1]])
+            elif match := re.fullmatch(r'"([A-Z_\d]+)"', item):
+                fields.append(match[1])
+            elif (key, item) != ("ender_talismans", "new String[0]"):
+                raise ValueError(f"Unrecognized research item {item!r}")
+        yield "\t".join(fields)
+
+
+def extract(items, setup):
+    names = registry_names(items)
 
     def ingredient(cell):
         if cell == "null":
@@ -156,32 +186,32 @@ def extract(items, setup):
         yield "\t".join(["SMELTERY", names[field], count, *inputs])
 
 
-def verify_file(path, lines, minimum, check):
+def verify_file(path, lines, minimum, check, kind="recipes"):
     text = "\n".join(lines) + "\n"
     outputs = [line.split("\t")[1] for line in lines if not line.startswith("#")]
     if len(outputs) < minimum or len(set(outputs)) != len(outputs):
         raise SystemExit(f"Review missing or duplicate outputs in {path.name}")
     if check:
         if text != path.read_text(encoding="utf-8"):
-            raise SystemExit(f"Paper recipes changed. Regenerate and review {path.name}.")
+            raise SystemExit(f"Paper {kind} changed. Regenerate and review {path.name}.")
     else:
         path.write_text(text, encoding="utf-8")
-    print(f"Verified {len(outputs)} Paper recipes in {path.name}")
+    print(f"Verified {len(outputs)} Paper {kind} in {path.name}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Compare without updating the fixture")
     args = parser.parse_args()
-    lines = list(extract(
-        (JAVA / "SlimefunItems.java").read_text(encoding="utf-8"),
-        (JAVA / "setup/SlimefunItemSetup.java").read_text(encoding="utf-8"),
-    ))
+    items = (JAVA / "SlimefunItems.java").read_text(encoding="utf-8")
+    lines = list(extract(items, (JAVA / "setup/SlimefunItemSetup.java").read_text(encoding="utf-8")))
+    research = list(research_rows(items, (JAVA / "setup/ResearchSetup.java").read_text(encoding="utf-8")))
     grids = [line for line in lines if not line.startswith("SMELTERY\t")]
     melting = ["# Station, output ID, count and ingredients in Paper registration order."]
     melting.extend(line for line in lines if line.startswith("SMELTERY\t"))
     verify_file(FIXTURE, grids, 424, args.check)
     verify_file(FIXTURE.with_name("paper-smelting.tsv"), melting, 43, args.check)
+    verify_file(FIXTURE.with_name("paper-research.tsv"), research, 258, args.check, "research topics")
 
 
 if __name__ == "__main__":

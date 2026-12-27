@@ -40,7 +40,7 @@ AUTH = tuple("lan::pigeon_auth::tests::" + name for name in (
     "a_busy_observer_pool_defers_the_dialog_until_a_slot_and_world_are_ready",
     "premium_setup_recovers_after_a_long_outage_without_rejoining",
     "timeout_and_denial_never_release_the_existing_players_slot",
-    "configuration_keep_alives_require_matching_replies_and_never_renew_login",
+    "waiting_room_keep_alives_require_matching_replies_and_never_renew_login",
     "malformed_or_substituted_registration_id_is_not_accepted",
     "neither_five_failed_submissions_nor_a_service_limit_allows_world_entry",
     "offline_player_stays_out_of_the_world_until_register_then_login",

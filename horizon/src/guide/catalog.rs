@@ -960,6 +960,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paper_research_costs_and_item_assignments_match_the_live_registry() {
+        let mut costs = BTreeMap::new();
+        let mut assigned = BTreeMap::new();
+        for line in include_str!("../../tools/fixtures/paper-research.tsv")
+            .lines()
+            .filter(|row| !row.starts_with('#'))
+        {
+            let mut fields = line.split('\t');
+            let cost = fields.next().unwrap().parse::<i32>().unwrap();
+            let key = fields.next().unwrap();
+            assert!(costs.insert(key, cost).is_none(), "{key}");
+            for item in fields {
+                // Research.addItems calls setResearch. Butcher Android has two
+                // declarations, so the last registration wins.
+                assigned.insert(item, key);
+            }
+        }
+        assert_eq!(costs.len(), 258);
+        assert_eq!(assigned.len(), 490);
+        // Paper binds the tier II talismans later, in Talisman.loadEnderTalisman.
+        for item in stock_items().filter(|item| item.group == "ender_talismans") {
+            assigned.insert(item.id, "ender_talismans");
+        }
+        assert_eq!(assigned.len(), 506);
+        let mut differences = Vec::new();
+        let mut live = BTreeMap::new();
+        for topic in recipes::researches().chain(research_topics()).filter(|topic| !topic.id.is_empty()) {
+            if costs.get(topic.id) != Some(&topic.cost) {
+                differences.push(format!("{} cost {} expected {:?}", topic.id, topic.cost, costs.get(topic.id)));
+            }
+            live.insert(topic.id, topic.cost);
+        }
+        for key in costs.keys().filter(|key| !live.contains_key(*key)) {
+            differences.push(format!("Missing topic {key}"));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut groups = std::collections::BTreeSet::new();
+        for item in stock_items() {
+            assert!(ids.insert(item.id), "Duplicate stock item {}", item.id);
+            groups.insert(item.group);
+            let expected = assigned.remove(item.id);
+            let Some(entry) = lookup(item.id) else {
+                differences.push(format!("Missing item {}", item.id));
+                continue;
+            };
+            let actual = entry.research.map(|topic| topic.id);
+            if actual != expected {
+                differences.push(format!("{} has {actual:?} expected {expected:?}", item.id));
+            }
+        }
+        assert_eq!(ids.len(), 555);
+        assert_eq!(groups.len(), 24);
+        assert!(assigned.is_empty(), "Unregistered items {assigned:?}");
+        differences.sort();
+        differences.dedup();
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
     fn paper_lists_every_stock_guide_item_except_its_two_hidden_items() {
         let hidden: Vec<_> = stock_items().filter(|item| item.hidden).map(|item| item.id).collect();
         assert_eq!(hidden, ["RESTORED_BACKPACK", "FILLED_FLASK_OF_KNOWLEDGE"]);

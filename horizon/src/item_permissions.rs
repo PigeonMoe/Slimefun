@@ -767,6 +767,7 @@ pub(crate) mod tests {
                 ),
                 ("charge", &[], "slimefun.command.charge"),
                 ("versions", &[], "slimefun.command.versions"),
+                ("settings", &[], "slimefun.command.versions"),
                 ("timings", &[], "slimefun.command.timings"),
                 ("teleporter", &[], "slimefun.command.teleporter"),
                 ("debug", &[], "slimefun.command.debug"),
@@ -790,6 +791,7 @@ pub(crate) mod tests {
                         | "backpack"
                         | "teleporter"
                         | "versions"
+                        | "settings"
                 ) {
                     assert_eq!(world.commands.feedback, [denied.clone()]);
                 }

@@ -1501,6 +1501,8 @@ impl Hooks for Slimefun {
             Command::new("sf stats <target:word>"),
             Command::new("slimefun versions"),
             Command::new("sf versions"),
+            Command::new("slimefun settings"),
+            Command::new("sf settings"),
             Command::new("slimefun teleporter [target:word]"),
             Command::new("sf teleporter [target:word]"),
             Command::new("slimefun timings [flags:text]"),
@@ -1670,16 +1672,19 @@ impl Hooks for Slimefun {
                 let interval = self.settings.lock().unwrap().block_ticker_delay;
                 self.profiler.report(host, event.source, event.command, interval)
             }
-            Some("versions") => {
+            Some(action @ ("versions" | "settings")) => {
                 let allowed = match *event.source {
                     CommandSource::Player { player, .. } => command_permissions::allowed(host, player, command_permissions::VERSIONS),
                     _ => event.source.permission().level() > 0,
                 };
-                if allowed {
+                if allowed && action == "versions" {
                     self.versions.report(host);
                     return Flow::Cancel;
                 }
-                if matches!(event.source, CommandSource::Player { .. }) {
+                if allowed {
+                    let settings = *self.settings.lock().unwrap();
+                    settings.panel_report()
+                } else if matches!(event.source, CommandSource::Player { .. }) {
                     let language = self.guide.command_language(host, event.source);
                     self.guide.command_feedback(
                         host,
@@ -1687,9 +1692,10 @@ impl Hooks for Slimefun {
                         language.command_message("no-permission"),
                     );
                     return Flow::Cancel;
+                } else {
+                    // Keep the console response stable for the panel's installation probe.
+                    vec!["你没有权限使用此命令。".into()]
                 }
-                // Keep the panel's console response stable for its installation probe.
-                vec!["你没有权限使用此命令。".into()]
             }
             Some("teleporter") => {
                 if let Err(message) =
@@ -2717,10 +2723,20 @@ impl Hooks for Slimefun {
         host: &mut dyn ServerHost,
         event: &mut mod_api::PlayerContainerOpenEvent<'_>,
     ) {
+        // Another menu, including a claim's member editor, can request its own
+        // private reply. Never apply a later chat line to an abandoned editor.
+        let abandoned = self.guide.take_prompt(event.player).is_some();
         if player_sync::blocked(host, event.player)
             && let Some(menu) = host.player(event.player).and_then(|player| player.container_menu(host))
         {
             let _ = menu.close_container(host);
+        } else if abandoned && let Some(player) = host.player(event.player) {
+            let message = if self.guide.player_language(host, player) == guide::Language::CHINESE {
+                "已取消上一次远古工艺聊天输入。"
+            } else {
+                "Your previous Slimefun chat prompt has been cancelled."
+            };
+            let _ = player.tell(host, self.guide.prefixed_message(message));
         }
     }
 

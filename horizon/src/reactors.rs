@@ -1157,23 +1157,20 @@ fn prepare_saved_melt(
     ) else {
         return;
     };
-    let marker = SavedBlockEntityMarker {
-        carrier: endpoint.carrier,
-        marker: endpoint.marker,
-        expected: endpoint.expected,
-    };
+    let marker =
+        SavedBlockEntityMarker::new(endpoint.carrier, endpoint.marker, endpoint.expected);
     let Some(attachment) = crate::network_runtime::reactor_account_attachment(host, level, pos)
     else {
         return;
     };
-    let server_guard = SavedServerAttachmentGuard {
+    let server_guard = SavedServerAttachmentGuard::new(
         attachment,
-        expected_fields: Compound::from([
+        Compound::from([
             ("id".into(), Tag::String(effect.reactor.item.id().into())),
             ("generation".into(), Tag::Long(effect.generation)),
         ]),
-        absent_fields: vec!["retired".into()],
-    };
+        vec!["retired".into()],
+    );
     let action = if effect.wither {
         let Some(wither) = host.effect_key("minecraft:wither") else {
             return;

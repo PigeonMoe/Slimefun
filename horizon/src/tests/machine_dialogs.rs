@@ -161,6 +161,20 @@ fn chat_only_answers_the_latest_prompt_and_never_replays_a_previous_edit() {
     assert_eq!(plugin.server_chat(&mut host, &mut event), Flow::Cancel);
     assert_eq!(event.replies.len(), 1);
     assert_eq!(plugin.server_chat(&mut host, &mut event), Flow::Continue);
+    plugin.guide.prompt(1, waypoint());
+    plugin.player_container_open(
+        &mut host,
+        &mut mod_api::PlayerContainerOpenEvent {
+            player: 1,
+            name: "owner",
+            dimension: "minecraft:overworld",
+            menu: "minecraft:generic_9x1",
+            pos: None,
+        },
+    );
+    // A member name typed for a different plugin must not create a GPS point.
+    assert_eq!(plugin.server_chat(&mut host, &mut event), Flow::Continue);
+    assert_eq!(event.replies.len(), 1);
     assert!(matches!(
         plugin.guide.take_prompt(2),
         Some(ChatInput::Waypoint(_))

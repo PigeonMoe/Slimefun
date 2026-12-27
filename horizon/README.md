@@ -1,6 +1,13 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.99` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.100` 是适配 Horizon 26.4.1 的服务端 WebAssembly 候选版。当前覆盖范围和待验证项见[覆盖范围](#覆盖范围)。
+
+## dev.100 更新
+
+- 使用 [Horizon 26.4.1 `7861c3e5b`](https://github.com/PigeonMoe/horizon/commit/7861c3e5b940790aaec1242b05d1519e8cc157b2) 的 SDK 和本次发布的 WASM 标准库。整合包默认加载 Slimefun，可同时启用 [PurtmarsArea .39](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.39)。升级前停服，备份世界、玩家、插件数据和交接档案。各后端同步更新，沿用 dev.99 的旧档注意事项。
+- 管理员可在 Panel 的「运行配置」或游戏内的 `/sf settings` 核对已生效的研究、机器、网络、货运及输出箱设置。按钮只读，配置仍由服务端加载。
+- 打开另一个容器菜单会结束先前的远古工艺聊天输入请求，防止航点或机器编辑器误收下一条普通聊天或领地成员输入。
+- 新增 Paper 研究对照测试。核对 258 项研究的键、旧编号、标题、等级消耗，以及 555 个物品中哪些需要研究和具体归属。保留屠夫机器人按注册顺序覆盖、二阶护符延后绑定的行为。另有 424 张九宫格和 43 张冶炼配方快照。
 
 ## dev.99 更新
 
@@ -464,7 +471,7 @@
 
 1. 使用同一构建产出的 `slimefun.hmod` 和 `horizon-wasm-std.wasm`，核对交付目录中的 `SHA256SUMS`。使用下方锁定的 PigeonMoe Horizon 引擎，将配套的 `horizon-wasm-std.wasm` 放在游戏引擎可执行文件旁。
 2. 将 `slimefun.hmod` 放进服务端游戏目录的 `horizon-mods/`，在该游戏目录的 `horizon-mods.txt` 添加 `mod.slimefun:true`，然后重启。
-3. 如使用 PigeonMoe Horizon Panel，将 [slimefun.toml](panel-plugins/slimefun.toml) 放进服务端实例目录的 `panel-plugins/`。启用面板后，可在插件页查看运行状态与已加载的附属插件。两个按钮分别调用 `slimefun status` 和 `slimefun versions`。
+3. 如使用 PigeonMoe Horizon Panel，将 [slimefun.toml](panel-plugins/slimefun.toml) 放进服务端实例目录的 `panel-plugins/`。插件页在运行时确认加载后提供状态、版本与附属插件、运行配置三项操作，分别调用 `slimefun status`、`slimefun versions` 和 `slimefun settings`。
 
 ## 游戏内
 
@@ -501,7 +508,7 @@
 | 跳过普通机器、发电机、反应堆、访问端口、垃圾桶、堆肥机和坩埚的二次交互检查 | `slimefun.inventory.bypass` | OP |
 | `teleporter` | `slimefun.command.teleporter` | OP |
 | `timings` | `slimefun.command.timings` | OP |
-| `versions` | `slimefun.command.versions` | OP |
+| `versions`、`settings` | `slimefun.command.versions` | OP |
 | `debug` | `slimefun.command.debug` | OP |
 | `debug_fish` 领取与使用调试鱼 | `slimefun.debugging` | OP |
 
@@ -596,6 +603,10 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 
 ### 26.4.1 隔离服验收
 
+dev.100 可用配套引擎的 [回环测试工具](https://github.com/PigeonMoe/horizon/blob/7861c3e5b940790aaec1242b05d1519e8cc157b2/docs/pigeonauth.md#验证范围) 复测。使用自己的 26.4.1 资源和已接受条款的测试实例文件。`--plugins slimefun` 检查默认配置，`--multiplayer --regions` 会额外启用 PurtmarsArea，检查双人授权与撤权、主副手指南、跨领地祭坛以及重启后背包中的符文。测试需要能查询官方名称服务。
+
+#### 历史记录 · dev.58
+
 在 macOS arm64 上使用引擎 `56aab962b`、Slimefun `0.1.0-dev.58`、PurtmarsArea `2.1.1-horizon.33` 和 PigeonAuth `0.1.5` 启动了仅监听本机的临时服。协议 779 自动化客户端完成了以下检查。真人客户端、正版账号改名和公网访问仍待验证。
 
 - 临时离线玩家先注册再登录。登录前未收到游戏阶段和背包数据。首登获赠一本生存指南，重连后没有重复发放。主动执行 `/sf guide` 获得的第二本指南也能随背包保存。
@@ -604,7 +615,7 @@ Horizon 的直接 JAR 引用只加载资源和数据。完整 Java 附属插件�
 
 ### 26.4.1 引擎回归
 
-从插件仓库根目录使用配套引擎的 `Horizon` 分支复跑以下 Rust 测试。这些测试独立于上述 dev.58 联机验收，无法确认 dev.76 的实际客户端表现。`auth` 使用临时认证后端，无需游戏资源或真实账号。其他三组使用已准备的 26.4.1 资源，省略 `--resources` 时读取 `HORIZON_TEST_RESOURCES`。追加 `--list-only` 只列出计划。
+从插件仓库根目录使用配套引擎的 `Horizon` 分支复跑以下 Rust 测试。这些用例检查引擎行为，客户端与插件联机请另行运行回环工具。`auth` 使用临时认证后端，无需游戏资源或真实账号。其他三组使用已准备的 26.4.1 资源，省略 `--resources` 时读取 `HORIZON_TEST_RESOURCES`。追加 `--list-only` 只列出计划。
 
 ```sh
 python3 horizon/tools/check-worlds.py --engine ../horizon --suite pearls --resources ../horizon/.local/horizon-client/26.4.1
@@ -613,9 +624,9 @@ python3 horizon/tools/check-worlds.py --engine ../horizon --suite regions --reso
 python3 horizon/tools/check-worlds.py --engine ../horizon --suite auth
 ```
 
-dev.76 配套的测试清单共 313 项。整合包的引擎提交 `7c07c9397` 有两项死亡掉落测试的准备步骤会失败，复跑时请使用已修正这两项测试的 `Horizon` 分支。修正仅涉及测试，游戏运行逻辑不变。
+dev.100 配套的引擎提交 `7861c3e5b` 共列出 324 项检查。
 
-- `plugins` 的 281 项覆盖插件事件、操作权限、菜单替换和回滚、物品消耗、未知物品的库存恢复和存档乘客传送。
+- `plugins` 的 292 项覆盖插件事件、操作权限、菜单替换和回滚、物品消耗、未知物品的库存恢复和存档乘客传送。
 - `regions` 的 15 项覆盖跨区交接、断线、命令树转发、方块事件和玩家重连时的珍珠归属。
 - `pearls` 的 5 项检查末影珍珠跨区和跨维度传送。
 - `auth` 的 12 项检查离线注册后再登录、认证超时、拒绝入服、正版设密提示和服务恢复。
@@ -632,7 +643,7 @@ dev.76 配套的测试清单共 313 项。整合包的引擎提交 `7c07c9397` �
 rustup toolchain install "$(cat ../horizon/tools/ci/rust-version)" --profile minimal --component rust-src --target wasm32-unknown-unknown
 ```
 
-从同一目录运行测试并打包。测试已包含 `horizon/tools/fixtures/` 下的九格与冶炼配方快照，独立源码包无需 Java 环境。完整仓库可用 `python3 horizon/tools/import-paper-recipes.py --check` 核对 Paper 源码，去掉 `--check` 可重新生成快照。提取器读取 `SlimefunItemSetup.java`、物品定义、护身符和冶炼炉等构造器及其注册模板。其他机器、附属插件和自定义配方需另行验证。
+从同一目录运行测试并打包。测试已包含 `horizon/tools/fixtures/` 下的研究、九宫格与冶炼配方快照，独立源码包无需 Java 环境。完整仓库可用 `python3 horizon/tools/import-paper-recipes.py --check` 核对 Paper 源码，去掉 `--check` 可重新生成快照。提取器读取 `ResearchSetup.java`、`SlimefunItemSetup.java`、物品定义、护身符和冶炼炉等构造器及其注册模板。其他机器、附属插件和自定义配方需另行验证。
 
 ```sh
 ./horizon/build.sh ../horizon test
@@ -872,7 +883,7 @@ ORDER BY player_uuid;
 
 ### 同一快照迁移玩家与 Slimefun
 
-在 Slimefun 源码根目录执行以下命令。用 [Horizon 26.4.1 的配套源码](https://github.com/PigeonMoe/horizon/commit/f060b04ffd7947b9eeb44e6fefac334251e51dad) 和已准备的资源，替换示例路径。工具只读上面导出的 TSV、资源和**已停服的目标世界备份**。该世界需保留完整的 `level.horizon.dat` 或 `level.dat`，以及每名玩家相同 UUID 的 `players/data/<uuid>.dat`（DataVersion 5141）。新世界需先有经过核对的角色基底。请使用可信备份并限制目录访问权限。
+在 Slimefun 源码根目录执行以下命令。用 [Horizon 26.4.1 的配套源码](https://github.com/PigeonMoe/horizon/commit/7861c3e5b940790aaec1242b05d1519e8cc157b2) 和已准备的资源，替换示例路径。工具只读上面导出的 TSV、资源和**已停服的目标世界备份**。该世界需保留完整的 `level.horizon.dat` 或 `level.dat`，以及每名玩家相同 UUID 的 `players/data/<uuid>.dat`（DataVersion 5141）。新世界需先有经过核对的角色基底。请使用可信备份并限制目录访问权限。
 
 ```bash
 export HORIZON_TEST_RESOURCES="/path/to/26.4.1"

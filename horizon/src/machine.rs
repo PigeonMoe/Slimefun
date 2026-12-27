@@ -101,6 +101,27 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn panel_report(self) -> Vec<String> {
+        let state = |flag| if flag { "开启" } else { "关闭" };
+        vec![
+            format!(
+                "机器计时 {}，间隔 {} 刻，双倍矿石 {}，输出箱 {}，研究 {}",
+                state(crate::ticker_policy::Tickers::current().enabled()),
+                self.block_ticker_delay,
+                state(self.double_ores),
+                state(crate::output_chest::globally_enabled()),
+                state(crate::research::policy::enabled()),
+            ),
+            format!(
+                "网络上限 {}，货运延迟 {}，网络可视化 {}，清除多余物品 {}",
+                self.network_discovery_budget,
+                self.cargo_tick_delay,
+                state(self.cargo_visualizer),
+                state(self.cargo_delete_excess_items),
+            ),
+        ]
+    }
+
     pub(crate) fn update_networks(&mut self, config: Option<&toml::Value>) {
         let defaults = Self::default();
         let option = |setting| config.and_then(|section| section.get(setting));
@@ -1214,6 +1235,24 @@ pub(crate) fn deposit_into(
 mod tests {
     use super::*;
     use crate::items::Kind;
+
+    #[test]
+    fn panel_report_uses_effective_settings_and_restores_defaults_on_reload() {
+        let mut settings = super::Settings {
+            double_ores: false,
+            block_ticker_delay: 18,
+            ..Default::default()
+        };
+        let networks = "max-size = 0\ncargo-ticker-delay = 4\ndelete-excess-items = true"
+            .parse::<toml::Table>()
+            .unwrap();
+        settings.update_networks(Some(&toml::Value::Table(networks)));
+        let report = settings.panel_report();
+        assert!(report[0].contains("间隔 18 刻，双倍矿石 关闭"));
+        assert_eq!(report[1], "网络上限 1，货运延迟 4，网络可视化 开启，清除多余物品 开启");
+        settings.update_networks(None);
+        assert_eq!(settings.panel_report()[1], "网络上限 200，货运延迟 0，网络可视化 开启，清除多余物品 关闭");
+    }
 
     #[test]
     fn removing_network_overrides_on_reload_restores_the_paper_defaults() {
