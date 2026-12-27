@@ -616,10 +616,9 @@ pub(crate) fn stage_replacement(
     Ok(replacement)
 }
 
-pub(crate) fn update_capture(
-    data: &Compound,
-    profile: &mut crate::pm_profile::Profile<'_>,
-) -> Result<(), &'static str> {
+/// SFP1 carries unlocks, not a study in progress. An unreadable record
+/// can still represent a payment, so check for the key before decoding it.
+pub(crate) fn transferable_saved(data: &Compound) -> Result<Option<&Compound>, &'static str> {
     let saved = match data.get(&PERSISTED.into()) {
         Some(Tag::Compound(saved)) => Some(saved),
         Some(_) => return Err(UPDATE_ERROR),
@@ -628,6 +627,14 @@ pub(crate) fn update_capture(
     if saved.is_some_and(|saved| saved.contains_key(&PENDING.into())) {
         return Err("正在进行已付费的研究，暂时无法同步档案。");
     }
+    Ok(saved)
+}
+
+pub(crate) fn update_capture(
+    data: &Compound,
+    profile: &mut crate::pm_profile::Profile<'_>,
+) -> Result<(), &'static str> {
+    let saved = transferable_saved(data)?;
     let projection = match saved.and_then(|saved| saved.get(&SYNC_RESEARCH_PROJECTION.into())) {
         Some(Tag::Compound(entries)) if has_synchronized_replacement(data) => Some(entries),
         Some(_) => return Err(UPDATE_ERROR),

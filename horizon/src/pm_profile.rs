@@ -428,6 +428,9 @@ pub(crate) fn stage_received_profile(
         return Err("不支持此 Slimefun 同步档案版本。".into());
     }
     crate::talismans::anvil::transfer_ready(candidate)?;
+    // A partial import keeps the destination's paid experience balance.
+    // Do not replace its pending study with the incoming unlocks.
+    research::transferable_saved(candidate)?;
     let mut projected = stage_apply(host, owner, candidate, payload)?.player_data;
     match projected.remove(&"PlayerPersisted".into()) {
         Some(Tag::Compound(entries)) => Ok(entries),
@@ -619,7 +622,7 @@ mod tests {
         backpacks::{Backpack, BackpackId, BackpackStore, GlobalBackpacks},
         items::Kind,
     };
-    use mod_api::{HostTransaction, Identifier, Tag, testing::FakeHost};
+    use mod_api::{HostTransaction, Identifier, Tag, prelude::PlayersHost, testing::FakeHost};
 
     const OWNER: u128 = 0x8c0e7dd0005e48a59d4928afb237bc91;
     const PAPER_PROFILE: &[u8] =
@@ -685,6 +688,60 @@ mod tests {
         assert!(capture_prepared(&host, OWNER, &SECTION, 1)
             .unwrap_err()
             .contains("铁砧护身符"));
+    }
+
+    #[test]
+    fn paid_study_survives_rejected_arrival_until_settled_and_recaptured() {
+        let mut host = FakeHost::new();
+        let level = host.level.level();
+        let candidate = Compound::from([(
+            "PlayerPersisted".into(),
+            Tag::compound([(
+                "slimefun:pending_research",
+                Tag::compound([("id", Tag::String("lumps".into())), ("step", Tag::Byte(2))]),
+            )]),
+        )]);
+        host.players.join(OWNER, 1, level).persistent_data = candidate.clone();
+        let incoming = checksummed(empty_payload());
+        host.transfer_profiles
+            .insert((OWNER, (*SECTION).clone()), (41, incoming.clone()));
+        assert!(
+            stage_received_profile(&host, OWNER, &SECTION, 1, &candidate, &incoming)
+                .unwrap_err()
+                .contains("已付费")
+        );
+        assert!(
+            capture_prepared(&host, OWNER, &SECTION, 1)
+                .unwrap_err()
+                .contains("已付费")
+        );
+        let player = host.player(OWNER).unwrap();
+        assert_eq!(player.persistent_data(&host).unwrap(), candidate);
+        assert_eq!(research::pending(&candidate), Some(("lumps".into(), 2)));
+
+        // Finish the original study and retry with the current authoritative profile.
+        assert!(research::advance(&mut host, player, &crate::recipes::LUMPS, 2, None).unwrap());
+        let candidate = player.persistent_data(&host).unwrap();
+        let fresh = capture_prepared(&host, OWNER, &SECTION, 1).unwrap();
+        let staged = stage_received_profile(&host, OWNER, &SECTION, 1, &candidate, &fresh).unwrap();
+        assert_eq!(staged.get(&"slimefun:lumps".into()), Some(&Tag::Byte(1)));
+        assert!(!staged.contains_key(&"slimefun:pending_research".into()));
+    }
+
+    #[test]
+    fn malformed_paid_study_cannot_be_discarded_by_an_arrival() {
+        let host = FakeHost::new();
+        let candidate = Compound::from([(
+            "PlayerPersisted".into(),
+            Tag::compound([("slimefun:pending_research", Tag::Int(0))]),
+        )]);
+        assert!(research::pending(&candidate).is_none());
+        let incoming = checksummed(empty_payload());
+        assert!(
+            stage_received_profile(&host, OWNER, &SECTION, 1, &candidate, &incoming)
+                .unwrap_err()
+                .contains("已付费")
+        );
     }
 
     #[test]

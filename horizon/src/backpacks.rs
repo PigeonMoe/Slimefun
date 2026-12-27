@@ -1163,42 +1163,71 @@ pub(crate) fn visit_snapshot_bags(
     Ok(())
 }
 
+const BAG_LIMIT: &str = "Slimefun 同步档案的背包数量已达上限，无法创建新背包。";
+
 /// Paper assigns the next ID after the last backpack in the owner's profile.
 fn next_number(
     host: &mut dyn ServerHost,
     owner: u128,
-    archived: Option<u32>,
+    archived: Option<&[u32]>,
 ) -> Result<u32, String> {
-    let mut maximum = archived;
-    if let Some(generation) = crate::pm_profile::committed_generation(host, owner)? {
-        use crate::pm_profile::{MAX_BACKPACKS, with_committed_profile};
+    use crate::pm_profile::{MAX_BACKPACKS, with_committed_profile};
 
+    let maximum = if let Some(generation) = crate::pm_profile::committed_generation(host, owner)? {
         // Match export's union of sparse IDs. An edited or emptied incoming
         // bag still occupies exactly one entry in this generation's profile.
         let live = live_bag_records(host, owner, Some(generation), MAX_BACKPACKS)?;
-        maximum = with_committed_profile(host, owner, generation, |profile| {
+        with_committed_profile(host, owner, generation, |profile| {
             let incoming = &profile.backpacks;
             let added = live.keys().filter(|id| !incoming.contains_key(id)).count();
             if incoming.len() + added >= MAX_BACKPACKS {
-                return Err("Slimefun 同步档案的背包数量已达上限，无法创建新背包。".into());
+                return Err(BAG_LIMIT.into());
             }
             let last = incoming.keys().next_back().max(live.keys().next_back());
             Ok(last.copied())
-        })?;
-    } else if let Some(records) = RECORDS
-        .get_existing(host, Holder::Server)
-        .map_err(|_| "The global backpack store is unavailable.")?
-    {
+        })?
+    } else {
+        // A standalone player with no import keeps Paper's unrestricted local
+        // allocation. An explicit empty archive still represents a sync profile.
+        let mut maximum = archived.and_then(|ids| ids.last().copied());
+        let mut count = archived.map_or(0, <[u32]>::len);
+        if count >= MAX_BACKPACKS {
+            return Err(BAG_LIMIT.into());
+        }
         let prefix = storage_prefix(owner, None);
-        for key in records.keys() {
-            let Ok(key) = key.to_string() else { continue };
-            if let Some(suffix) = key.strip_prefix(&prefix) {
+        let mut scan = |records: &Compound| -> Result<(), String> {
+            for key in records.keys() {
+                let Ok(key) = key.to_string() else { continue };
+                let Some(suffix) = key.strip_prefix(&prefix) else {
+                    continue;
+                };
                 let current = number(suffix)
                     .ok_or("The owner already has an invalid live backpack number.")?;
                 maximum = maximum.max(Some(current));
+                if archived.is_some_and(|ids| ids.binary_search(&current).is_err()) {
+                    count += 1;
+                    if count >= MAX_BACKPACKS {
+                        return Err(BAG_LIMIT.into());
+                    }
+                }
             }
+            Ok(())
+        };
+        // Only IDs are needed. Borrow the decoded store instead of cloning
+        // every player's items just to check the next number.
+        let decoded = RECORDS
+            .with_decoded(host, Holder::Server, |data| data.map(&mut scan))
+            .map_err(|_| "The global backpack store is unavailable.")?;
+        if let Some(result) = decoded {
+            result?;
+        } else if let Some(records) = RECORDS
+            .get_existing(host, Holder::Server)
+            .map_err(|_| "The global backpack store is unavailable.")?
+        {
+            scan(&records)?;
         }
-    }
+        maximum
+    };
     match maximum {
         None => Ok(0),
         Some(last) if last < i32::MAX as u32 => Ok(last + 1),
@@ -1206,27 +1235,21 @@ fn next_number(
     }
 }
 
-fn archived_max(host: &dyn ServerHost, owner: u128) -> Result<Option<u32>, String> {
-    if let Some(generation) = crate::pm_profile::committed_generation(host, owner)? {
-        return crate::pm_profile::with_committed_profile(host, owner, generation, |profile| {
-            Ok(profile
-                .backpacks
-                .last_key_value()
-                .map(|(&number, _)| number))
-        });
+// Keep only sorted IDs. Local checkpoints may shadow any of the sparse
+// entries before the first transfer. Match the archive order in capture_state.
+fn archived_ids(host: &dyn ServerHost, owner: u128) -> Result<Option<Vec<u32>>, String> {
+    if crate::pm_profile::committed_generation(host, owner)?.is_some() {
+        // next_number reads this generation under the item transaction.
+        return Ok(None);
     }
-    let Some(profile) = read_profile(host, owner)? else {
-        return Ok(crate::pm_profile::with_archive(host, owner, |profile| {
-            Ok(profile
-                .backpacks
-                .last_key_value()
-                .map(|(&number, _)| number))
-        })?
-        .flatten());
-    };
-    Ok(archived_records(&profile, owner)?
-        .last_key_value()
-        .map(|(&number, _)| number))
+    if let Some(profile) = read_profile(host, owner)? {
+        return Ok(Some(
+            archived_records(&profile, owner)?.into_keys().collect(),
+        ));
+    }
+    crate::pm_profile::with_archive(host, owner, |profile| {
+        Ok(profile.backpacks.into_keys().collect())
+    })
 }
 
 fn create_record(
@@ -1234,7 +1257,7 @@ fn create_record(
     tx: &Transaction,
     owner: u128,
     size: u32,
-    reserved: Option<u32>,
+    reserved: Option<&[u32]>,
 ) -> Result<BackpackId, String> {
     let id = BackpackId {
         owner,
@@ -1257,7 +1280,7 @@ fn initialize_held(
     host: &mut dyn ServerHost,
     place: &ItemPlace,
     owner: u128,
-    reserved: Option<u32>,
+    reserved: Option<&[u32]>,
 ) -> Result<(BackpackId, u32), String> {
     let stack = place
         .stack(host)
@@ -1273,7 +1296,7 @@ fn initialize_blank(
     host: &mut dyn ServerHost,
     place: &ItemPlace,
     owner: u128,
-    reserved: Option<u32>,
+    reserved: Option<&[u32]>,
     stack: &ItemStack,
     size: u32,
 ) -> Result<BackpackId, String> {
@@ -1390,9 +1413,9 @@ pub(crate) fn prepare_craft(
     let (id, craft) = if let Some((id, old_size)) = source {
         (id, upgrade_bound(host, tx, id, old_size, size)?)
     } else {
-        let reserved = archived_max(host, player.uuid())?;
+        let reserved = archived_ids(host, player.uuid())?;
         (
-            create_record(host, tx, player.uuid(), size, reserved)?,
+            create_record(host, tx, player.uuid(), size, reserved.as_deref())?,
             NumberedCraft { views: Vec::new() },
         )
     };
@@ -2163,8 +2186,8 @@ impl BackpackMenus {
                     let id = match binding {
                         Binding::Named(id) => id,
                         Binding::Blank => {
-                            let reserved = archived_max(host, player.uuid())?;
-                            initialize_held(host, &place, player.uuid(), reserved)?.0
+                            let reserved = archived_ids(host, player.uuid())?;
+                            initialize_held(host, &place, player.uuid(), reserved.as_deref())?.0
                         }
                     };
                     live_bag(host, id, size)?.ok_or(MISSING_BACKPACK)?;
@@ -2825,6 +2848,165 @@ mod tests {
     }
 
     #[test]
+    fn standalone_allocation_keeps_paper_semantics_until_an_archive_is_present() {
+        use crate::pm_profile::MAX_BACKPACKS;
+
+        let mut host = fixture();
+        let empty = Backpack {
+            size: 9,
+            slots: BTreeMap::new(),
+            paper: false,
+        }
+        .to_nbt(&host)
+        .unwrap();
+        let records = (0..MAX_BACKPACKS as u32)
+            .map(|number| {
+                let key = BackpackId {
+                    owner: OWNER,
+                    number,
+                }
+                .storage_key();
+                (key.as_str().into(), Tag::Compound(empty.clone()))
+            })
+            .collect();
+        RECORDS
+            .set(&mut host.attachments, Holder::Server, records)
+            .unwrap();
+        assert_eq!(
+            next_number(&mut host, OWNER, None),
+            Ok(MAX_BACKPACKS as u32)
+        );
+        assert!(next_number(&mut host, OWNER, Some(&[])).is_err());
+        assert_eq!(next_number(&mut host, RECIPIENT, Some(&[])), Ok(0));
+    }
+
+    #[test]
+    fn offline_bag_limit_counts_only_distinct_ids_and_preserves_existing_bags() {
+        use crate::pm_profile::{MAX_BACKPACKS, Profile};
+        use mod_api::{ConfigEntry, ConfigFiles, ConfigStat, TransferProfileReadError};
+
+        struct Archive {
+            sfp1: Vec<u8>,
+            paper: Option<Vec<u8>>,
+        }
+        impl Host for Archive {
+            fn backend(&self) -> Option<mod_api::BackendRef<'_>> {
+                None
+            }
+        }
+        impl ServerHost for Archive {}
+        mod_api::impl_host_areas!(Archive);
+        mod_api::impl_server_host_areas!(Archive, except(config, players));
+        impl mod_api::prelude::PlayersServerHost for Archive {
+            fn player_transfer_profile_generation(
+                &self,
+                _: u128,
+                _: &Identifier,
+            ) -> Result<Option<u128>, TransferProfileReadError> {
+                Ok(None)
+            }
+        }
+        impl mod_api::prelude::ConfigServerHost for Archive {
+            fn world_data_files(&self) -> &dyn ConfigFiles {
+                self
+            }
+        }
+        impl ConfigFiles for Archive {
+            fn read(&self, path: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
+                if path.as_str() == format!("storage-import/backpacks/{OWNER:032x}.toml") {
+                    self.paper.clone().ok_or(ConfigFileError::NotFound)
+                } else {
+                    assert_eq!(path.as_str(), format!("pm-sync-import/{OWNER:032x}.sfp1"));
+                    Ok(self.sfp1.clone())
+                }
+            }
+            fn write(&self, _: &ConfigPath, _: &[u8]) -> Result<(), ConfigFileError> {
+                unreachable!()
+            }
+            fn delete(&self, _: &ConfigPath) -> Result<(), ConfigFileError> {
+                unreachable!()
+            }
+            fn list(
+                &self,
+                _: &ConfigPath,
+                _: Option<&str>,
+                _: u32,
+            ) -> Result<Vec<ConfigEntry>, ConfigFileError> {
+                unreachable!()
+            }
+            fn stat(&self, _: &ConfigPath) -> Result<Option<ConfigStat>, ConfigFileError> {
+                unreachable!()
+            }
+        }
+
+        let mut profile = Profile {
+            backpacks: (0..MAX_BACKPACKS as u32 - 1)
+                .map(|i| (2 * i, vec![Default::default(); 9]))
+                .collect(),
+            ..Default::default()
+        };
+        let last = *profile.backpacks.last_key_value().unwrap().0;
+        let mut paper = format!("format = 1\nplayer = \"{OWNER:032x}\"\npaper_profile = \"old\"\n");
+        for id in profile.backpacks.keys() {
+            paper.push_str(&format!("[[backpacks]]\nid = {id}\nsize = 9\n"));
+        }
+        let sfp1 = profile.encode(OWNER).unwrap();
+        profile
+            .backpacks
+            .insert(last + 10, vec![Default::default(); 9]);
+        let full = profile.encode(OWNER).unwrap();
+        for source in [
+            Archive { sfp1, paper: None },
+            // A normalized archive replaces the older, already full SFP1.
+            Archive {
+                sfp1: full.clone(),
+                paper: Some(paper.into_bytes()),
+            },
+        ] {
+            let mut host = fixture();
+            let blank = SMALL_BACKPACK.stack(&host, 1).unwrap();
+            let hand = ItemPlace::PlayerHand {
+                player: OWNER,
+                hand: Hand::Main,
+            };
+            host.join(OWNER, 6).slots.insert(0, blank.clone());
+            let first = BackpackId {
+                owner: OWNER,
+                number: 0,
+            };
+            let existing = Backpack {
+                size: 9,
+                paper: true,
+                slots: BTreeMap::from([(8, material(&host, "minecraft:diamond", 7))]),
+            };
+            let checkpoint = existing.to_nbt(&host).unwrap();
+            host.transaction(|host, tx| GlobalBackpacks.save(host, tx, first, checkpoint))
+                .unwrap();
+            let reserved = archived_ids(&source, OWNER).unwrap();
+            let (new, _) = initialize_held(&mut host, &hand, OWNER, reserved.as_deref()).unwrap();
+            assert_eq!(new.number, last + 1);
+            host.players
+                .get_mut(OWNER)
+                .unwrap()
+                .slots
+                .insert(0, blank.clone());
+            let before = host.attachments.to_nbt();
+            assert!(initialize_held(&mut host, &hand, OWNER, reserved.as_deref()).is_err());
+            assert_eq!(hand.stack(&mut host), Some(blank));
+            assert_eq!(host.attachments.to_nbt(), before);
+            assert_eq!(load_bag(&mut host, first).unwrap(), Some(existing));
+            assert_eq!(live_bag(&mut host, new, 9).unwrap().unwrap().size, 9);
+        }
+        let mut host = fixture();
+        let source = Archive {
+            sfp1: full,
+            paper: None,
+        };
+        let reserved = archived_ids(&source, OWNER).unwrap();
+        assert!(next_number(&mut host, OWNER, reserved.as_deref()).is_err());
+    }
+
+    #[test]
     fn transferred_bag_limit_counts_distinct_ids_and_keeps_a_full_profile_exportable() {
         use crate::pm_profile::{MAX_BACKPACKS, Profile, SECTION, capture_prepared};
 
@@ -2850,8 +3032,8 @@ mod tests {
         let first = BackpackId { owner, number: 0 };
         host.transaction(|host, tx| upgrade_bound(host, tx, first, 9, 18))
             .unwrap();
-        let reserved = archived_max(&host, owner).unwrap();
-        let (new, _) = initialize_held(&mut host, &hand, owner, reserved).unwrap();
+        let reserved = archived_ids(&host, owner).unwrap();
+        let (new, _) = initialize_held(&mut host, &hand, owner, reserved.as_deref()).unwrap();
         assert_eq!(new.number, last + 1);
 
         host.players
@@ -2860,7 +3042,7 @@ mod tests {
             .slots
             .insert(0, blank.clone());
         let before = host.attachments.to_nbt();
-        assert!(initialize_held(&mut host, &hand, owner, reserved).is_err());
+        assert!(initialize_held(&mut host, &hand, owner, reserved.as_deref()).is_err());
         assert_eq!(hand.stack(&mut host), Some(blank.clone()));
         assert_eq!(host.attachments.to_nbt(), before);
         host.transaction(|host, tx| upgrade_bound(host, tx, first, 18, 27))
@@ -2884,7 +3066,7 @@ mod tests {
         assert_eq!(output, blank);
         host.transfer_profiles
             .insert(key, (803, incoming.encode(owner).unwrap()));
-        let (reused, _) = initialize_held(&mut host, &hand, owner, reserved).unwrap();
+        let (reused, _) = initialize_held(&mut host, &hand, owner, reserved.as_deref()).unwrap();
         assert_eq!(reused, new);
         assert_eq!(load_bag(&mut host, first).unwrap().unwrap().size, 9);
     }
@@ -2954,7 +3136,7 @@ mod tests {
             .insert((OWNER, section.clone()), (41, snapshot(&[ID.number, 14])));
         assert_eq!(old_handle.size(&mut host), 0);
         assert!(load_bag(&mut host, ID).unwrap().unwrap().slots.is_empty());
-        assert_eq!(next_number(&mut host, OWNER, Some(14)).unwrap(), 15);
+        assert_eq!(next_number(&mut host, OWNER, Some(&[14])).unwrap(), 15);
         let missing = BackpackId { number: 70, ..ID };
         assert!(load_bag(&mut host, missing).unwrap().is_none());
         assert!(
@@ -3013,7 +3195,10 @@ mod tests {
             .insert((OWNER, section), (42, snapshot(&[ID.number])));
         assert_eq!(active.size(&mut host), 0);
         assert!(load_bag(&mut host, ID).unwrap().unwrap().slots.is_empty());
-        assert_eq!(next_number(&mut host, OWNER, Some(ID.number)).unwrap(), 4);
+        assert_eq!(
+            next_number(&mut host, OWNER, Some(&[ID.number])).unwrap(),
+            4
+        );
         assert_eq!(
             GlobalBackpacks.load(&mut host, unrelated).unwrap(),
             Some(record.clone())
@@ -3186,7 +3371,7 @@ mod tests {
             hand: Hand::Main,
         };
         host.join(OWNER, 6).slots.insert(0, blank);
-        let (first, size) = initialize_held(&mut host, &place, OWNER, Some(11)).unwrap();
+        let (first, size) = initialize_held(&mut host, &place, OWNER, Some(&[11])).unwrap();
         assert_eq!(size, 9);
         assert_eq!(
             first,
@@ -3204,9 +3389,9 @@ mod tests {
                 .slots
                 .is_empty()
         );
-        assert!(initialize_held(&mut host, &place, OWNER, Some(11)).is_err());
-        assert_eq!(next_number(&mut host, OWNER, Some(11)), Ok(13));
-        assert!(next_number(&mut host, OWNER, Some(i32::MAX as u32)).is_err());
+        assert!(initialize_held(&mut host, &place, OWNER, Some(&[11])).is_err());
+        assert_eq!(next_number(&mut host, OWNER, Some(&[11])), Ok(13));
+        assert!(next_number(&mut host, OWNER, Some(&[i32::MAX as u32])).is_err());
 
         // Dropping or handing over the physical item leaves the original ID valid.
         host.players.get_mut(OWNER).unwrap().slots.remove(&0);
@@ -3629,7 +3814,7 @@ mod tests {
         };
         host.join(OWNER, 6).slots.insert(0, blank);
         assert_eq!(
-            initialize_held(&mut host, &hand, OWNER, Some(2)),
+            initialize_held(&mut host, &hand, OWNER, Some(&[2])),
             Ok((ID, 9))
         );
         let first = hand.stack(&mut host).unwrap();

@@ -143,8 +143,15 @@ impl BackpackMenus {
         let result = (|| -> Result<_, String> {
             let id = match marker {
                 Binding::Blank => {
-                    let reserved = archived_max(host, player.uuid())?;
-                    initialize_blank(host, &place, player.uuid(), reserved, paid, capacity)?
+                    let reserved = archived_ids(host, player.uuid())?;
+                    initialize_blank(
+                        host,
+                        &place,
+                        player.uuid(),
+                        reserved.as_deref(),
+                        paid,
+                        capacity,
+                    )?
                 }
                 Binding::Named(id) => id,
             };

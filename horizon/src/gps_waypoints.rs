@@ -679,6 +679,37 @@ mod tests {
     }
 
     #[test]
+    fn paper_uuid_survives_first_import_into_a_different_overworld() {
+        let mut host = WaypointHost::default();
+        host.game.level.world_uuid = Some(8);
+        host.archive = Some(
+            br#"format = 1
+owner = "0000000000000000000000000000001f"
+[[waypoints]]
+id = "HOME"
+name = "Home"
+dimension = "minecraft:overworld"
+position = [12.5, 64.0, 4.0]
+rotation = [0.0, 0.0]
+world_uuid = "00000000-0000-0000-0000-000000000007"
+"#
+            .to_vec(),
+        );
+        import(&host, 31).unwrap();
+        let points = load(&host, 31).unwrap();
+        assert!(points.imported && points.entries.is_empty());
+        assert_eq!(points.world_uuid("HOME"), Some(7));
+
+        host.archive = None;
+        host.game.level.world_uuid = Some(7);
+        let restored = load(&host, 31).unwrap();
+        assert_eq!(
+            restored.entries["HOME"].location.position,
+            [12.5, 64.0, 4.0]
+        );
+    }
+
+    #[test]
     fn legacy_points_bind_on_write_and_never_retarget_a_recreated_world() {
         let mut host = WaypointHost::default();
         let mut legacy = Waypoints::default();
