@@ -53,7 +53,6 @@ pub(crate) fn knows_vanilla_recipes(
 
 const DEFAULT_CHAT_PREFIX: &str = "&a&lSlimefun 5&7> ";
 
-const DASHBOARD_STYLE: &str = "pigeonmoe:life_skills_menu";
 const BOOK_LORE: &[&str] = &[
     "",
     "&e右键 &8⇨ &7浏览物品",
@@ -327,7 +326,6 @@ impl Page {
 enum Presentation {
     Book,
     HeldBook(u32),
-    Dashboard,
 }
 
 #[derive(Clone)]
@@ -716,8 +714,7 @@ impl Guide {
     }
 
     pub(crate) fn open_dashboard(&self, host: &mut dyn ServerHost, player: PlayerRef) {
-        let path = self.last_path(player.uuid());
-        self.show(host, player, path, Presentation::Dashboard);
+        self.open(host, player);
     }
 
     pub(crate) fn search(&self, host: &mut dyn ServerHost, player: PlayerRef, query: &str) {
@@ -879,7 +876,7 @@ impl Guide {
                 let held_book = match presentation {
                     Presentation::HeldBook(slot) => book_in_slot(host, player, slot)
                         .map(|stack| (slot, book_mode(host, &stack) == Some(CHEAT))),
-                    Presentation::Book | Presentation::Dashboard => None,
+                    Presentation::Book => None,
                 };
                 let is_cheat = held_book.is_some_and(|(_, cheat)| cheat);
                 let survival_mode = language.message("modes.SURVIVAL_MODE");
@@ -958,15 +955,12 @@ impl Guide {
                 Some(Action::Back),
             );
         }
-        let mut title = match page {
+        let title = match page {
             Page::Languages => colored_label(language.message("title.languages")),
             Page::Info => colored_label(language.message("title.settings")),
             Page::Search(query) => search_title(query, language),
             _ => colored_label(language.message("title.main")),
         };
-        if matches!(presentation, Presentation::Dashboard) {
-            title.style.insertion = Some(DASHBOARD_STYLE.into());
-        }
         let rows = menu.rows();
         let vanilla_rotation = vanilla::Rotation::new(menu.vanilla_choices, &menu.slots);
         if let Ok(Some(window)) =
