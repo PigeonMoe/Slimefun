@@ -286,16 +286,22 @@ pub(crate) fn command(
             | "restore-output"
             | "restore-network"
             | "restore-inventory"
+            | "restore-projector"
             | "restore-placed-product"),
         ) => {
             let Some((level, pos)) = dimension_and_position(event) else {
                 return vec!["Specify a loaded dimension and block position.".into()];
             };
-            let product = match event.command.argument("product") {
+            let argument = if action == "restore-projector" {
+                "stand"
+            } else {
+                "product"
+            };
+            let confirmation = match event.command.argument(argument) {
                 Some(CommandArgumentValue::String(id)) => Some(id.as_str()),
                 _ => None,
             };
-            at(host, level, pos, action, product, networks)
+            at(host, level, pos, action, confirmation, networks)
         }
         Some(action @ ("restore-geo" | "restore-oil")) => {
             let Some((level, pos)) = dimension_and_position(event) else {
@@ -385,7 +391,7 @@ fn at(
     level: LevelRef,
     pos: [i32; 3],
     action: &str,
-    product: Option<&str>,
+    confirmation: Option<&str>,
     networks: &Mutex<Networks>,
 ) -> Result<Vec<String>, String> {
     let dimension_id = level
@@ -400,14 +406,27 @@ fn at(
         .copied()
         .ok_or("No Paper Slimefun block record exists at that position.")?;
     let id = record_id(row).unwrap_or("(inventory only)");
-    if action == "restore-placed-product" {
-        if product != Some(id) || !food_machines::is_placed_product(id) {
-            return Err(
-                "Specify the exact Organic Food or Fertilizer ID from the Paper record.".into(),
-            );
-        }
-        // --duplicate-blocks first keeps just one ID in the chunk file. Without
-        // a skull PDC we cannot tell which source owned this coordinate.
+    if matches!(action, "restore-placed-product" | "restore-projector") {
+        let stand = if action == "restore-projector" {
+            if id != crate::network_recipes::HOLOGRAM_PROJECTOR.id() {
+                return Err("That Paper record does not identify a Hologram Projector.".into());
+            }
+            check_menu(row, id)?;
+            let uuid = confirmation
+                .and_then(crate::network_runtime::parse_uuid)
+                .filter(|uuid| confirmation == Some(crate::pm_profile::uuid_string(*uuid).as_str()))
+                .ok_or("Specify the exact armor stand UUID shown by restore-network.")?;
+            Some(uuid)
+        } else {
+            if confirmation != Some(id) || !food_machines::is_placed_product(id) {
+                return Err(
+                    "Specify the exact Organic Food or Fertilizer ID from the Paper record.".into(),
+                );
+            }
+            None
+        };
+        // --duplicate-blocks first keeps just one ID in the chunk file. An
+        // unmarked entity or skull cannot disambiguate the source records.
         let report = ConfigPath::new("storage-import/duplicate-blocks.json")
             .map_err(|_| "Invalid duplicate report path.")?;
         if host
@@ -416,17 +435,15 @@ fn at(
             .map_err(|_| "Could not check for duplicate Paper records.")?
             .is_some()
         {
-            return Err("Resolve duplicate blocks in a snapshot copy and reimport before confirming an unmarked skull.".into());
+            return Err("Resolve duplicate blocks in a snapshot copy and reimport before confirming an unmarked object.".into());
         }
-        if networks
-            .lock()
-            .unwrap()
-            .registered_at(host, dimension, pos)?
-        {
-            return Err("A Slimefun network device is registered at this position.".into());
-        }
-        return food_machines::restore_placed_product(host, level, pos, id, row)
-            .map(|message| vec![message]);
+        check_network_position(host, networks, dimension, pos)?;
+        let message = if stand.is_some() {
+            crate::hologram_projector::restore_paper(host, level, pos, row, stand)?
+        } else {
+            food_machines::restore_placed_product(host, level, pos, id, row)?
+        };
+        return Ok(vec![message]);
     }
     if matches!(
         action,
@@ -646,6 +663,44 @@ fn restore_orphan_inventory(
     })
 }
 
+fn check_network_position(
+    host: &dyn ServerHost,
+    networks: &Mutex<Networks>,
+    dimension: &str,
+    pos: [i32; 3],
+) -> Result<(), String> {
+    if networks
+        .lock()
+        .unwrap()
+        .registered_at(host, dimension, pos)?
+    {
+        return Err("A Slimefun network device is registered at this position.".into());
+    }
+    Ok(())
+}
+
+fn check_menu(row: &toml::Table, id: &str) -> Result<(), String> {
+    if !has_restorable_menu(Component::for_item(id))
+        && ([
+            "paper_inventory",
+            "inventory_preset",
+            "paper_items",
+            "paper_item_issues",
+        ]
+        .iter()
+        .any(|key| row.contains_key(*key))
+            || !matches!(
+                row.get("inventory_slots"),
+                None | Some(toml::Value::Integer(0))
+            ))
+    {
+        return Err(format!(
+            "{id} has no restorable Paper menu. Check the archived .sfi at this position."
+        ));
+    }
+    Ok(())
+}
+
 // Keep single-position and batch imports on the same validation path. A stale
 // .sfi may belong to an entirely different device that used to occupy this spot.
 fn restore_record(
@@ -665,26 +720,14 @@ fn restore_record(
     if id == block_placer::BLOCK_PLACER.id() {
         return block_placer::restore_paper(host, level, pos, row);
     }
-    if !has_restorable_menu(Component::for_item(id))
-        && ([
-            "paper_inventory",
-            "inventory_preset",
-            "paper_items",
-            "paper_item_issues",
-        ]
-        .iter()
-        .any(|key| row.contains_key(*key))
-            || !matches!(
-                row.get("inventory_slots"),
-                None | Some(toml::Value::Integer(0))
-            ))
-    {
-        return Err(format!(
-            "{id} has no restorable Paper menu. Check the archived .sfi at this position."
-        ));
-    }
+    check_menu(row, id)?;
     if id == crate::network_recipes::HOLOGRAM_PROJECTOR.id() {
-        crate::hologram_projector::restore_paper(host, level, pos, row)
+        let dimension = level
+            .dimension()
+            .id(host)
+            .ok_or("Unknown Horizon dimension.")?;
+        check_network_position(host, networks, &dimension, pos)?;
+        crate::hologram_projector::restore_paper(host, level, pos, row, None)
     } else if food_machines::is_placed_product(id) {
         food_machines::restore_paper(host, level, pos, id, row)
     } else if id == crate::spawner_repair::REINFORCED_SPAWNER.id() {

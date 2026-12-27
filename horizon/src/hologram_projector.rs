@@ -322,27 +322,47 @@ pub(crate) fn tick(host: &mut dyn ServerHost, level: LevelRef) {
         .filter_map(|(id, pos)| (id == &dimension).then_some(*pos))
         .collect::<Vec<_>>();
     for pos in retired {
-        if level.is_loaded(host, pos) && save(host, pos, None) {
-            remove_projection(host, level, pos);
+        if level.should_tick_blocks_at(host, pos) == Some(true)
+            && remove_projection(host, level, pos)
+            && save(host, pos, None)
+        {
             RETIRED.lock().unwrap().remove(&(dimension.clone(), pos));
         }
     }
 }
 
-pub(crate) fn remove_projection(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) {
-    if let Some(entity) = projection(host, level, pos) {
-        entity.remove(host, RemovalReason::Discarded);
+pub(crate) fn remove_projection(host: &mut dyn ServerHost, level: LevelRef, pos: Pos) -> bool {
+    match projection(host, level, pos) {
+        Ok(Some(entity)) => entity.remove(host, RemovalReason::Discarded),
+        Ok(None) => true,
+        Err(()) => false,
     }
 }
 
-fn projection(host: &dyn Host, level: LevelRef, pos: Pos) -> Option<EntityRef> {
-    level.all_entities(host)?.into_iter().find(|&entity| {
-        entity
-            .tags(host)
-            .and_then(|tags| tagged_anchor(&tags))
-            == Some(pos)
-            && projection_stand(host, entity)
-    })
+// An incomplete lookup or ambiguous anchor must not cause a second summon
+// or the removal of an arbitrary stand. Retired projections retry next tick.
+fn projection(host: &dyn Host, level: LevelRef, pos: Pos) -> Result<Option<EntityRef>, ()> {
+    let mut found = None;
+    let anchor = tag(pos);
+    for entity in level.all_entities(host).ok_or(())? {
+        if !entity
+            .kind(host)
+            .is_some_and(|kind| kind.id(host) == "minecraft:armor_stand")
+        {
+            continue;
+        }
+        let tags = entity.tags(host).ok_or(())?;
+        if !tags.contains(&anchor) {
+            continue;
+        }
+        if tagged_anchor(&tags) != Some(pos)
+            || !projection_stand(host, entity)
+            || found.replace(entity).is_some()
+        {
+            return Err(());
+        }
+    }
+    Ok(found)
 }
 
 fn projection_properties(pos: Pos) -> Compound {
@@ -367,7 +387,13 @@ fn projection_properties(pos: Pos) -> Compound {
 fn sync_projection(host: &mut dyn ServerHost, level: LevelRef, pos: Pos, state: &Projector) {
     let desired = state.location(pos);
     let name = colored_label(&state.label);
-    let entity = projection(host, level, pos).or_else(|| {
+    let Ok(current) = projection(host, level, pos) else {
+        return;
+    };
+    let entity = current.or_else(|| {
+        if level.should_tick_blocks_at(host, pos) != Some(true) {
+            return None;
+        }
         let dimension = level.dimension().id(host)?;
         host.summon(
             &dimension,
@@ -722,71 +748,11 @@ fn formatted_runs(label: &str) -> Vec<(String, LegacyStyle)> {
     result
 }
 
-pub(crate) fn restore_paper(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    pos: Pos,
-    row: &toml::Table,
-) -> Result<String, String> {
-    if !level.in_place(host)
-        || level
-            .block(host, pos)
-            .is_none_or(|block| block.id(host) != CARRIER)
-    {
-        return Err("Load the original quartz slab in the active dimension first.".into());
-    }
-    if state(host, level, pos).is_some() {
-        return Ok("This Hologram Projector is already restored.".into());
-    }
-    let metadata = row
-        .get("metadata")
-        .and_then(toml::Value::as_table)
-        .ok_or("The Paper Hologram Projector is missing metadata.")?;
-    let field = |key| metadata.get(key).and_then(toml::Value::as_str);
-    let owner = field("owner")
-        .and_then(network_runtime::parse_uuid)
-        .ok_or("The Paper Hologram Projector has no valid owner.")?;
-    let label = field("text").unwrap_or(DEFAULT_LABEL);
-    let offset = field("offset")
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|number| number.is_finite())
-        .map_or(DEFAULT_OFFSET, |number| (number * 100.0).round() as i64);
-    let record = Projector::new(
-        owner,
-        label.to_owned(),
-        offset,
-        level.game_time(host).unwrap_or_default(),
-    );
-    if !save(host, pos, Some(&record)) {
-        return Err("Slimefun could not write the projector marker.".into());
-    }
-    let plain = formatted_runs(label)
-        .into_iter()
-        .map(|(text, _)| text)
-        .collect::<String>();
-    let desired = record.location(pos);
-    if let Some(entity) = level
-        .all_entities(host)
-        .into_iter()
-        .flatten()
-        .find(|&entity| {
-            projection_stand(host, entity)
-                && entity.custom_name_visible(host) == Some(true)
-                && entity.name(host).as_deref() == Some(plain.as_str())
-                && entity
-                    .position(host)
-                    .is_some_and(|here| near_projection(here, desired))
-                && entity.nbt(host).is_some_and(|data| {
-                    matches!(data.get(&"BukkitValues".into()), Some(Tag::Compound(values))
-                        if network_runtime::paper_hologram_id(values, pos))
-                })
-        })
-    {
-        entity.add_tag(host, &tag(pos));
-    }
-    sync_projection(host, level, pos, &record);
-    Ok("Restored the Paper Hologram Projector.".into())
-}
+mod restore;
+pub(crate) use restore::restore_paper;
+
+#[cfg(test)]
+mod restore_tests;
 
 #[cfg(test)]
 mod tests {

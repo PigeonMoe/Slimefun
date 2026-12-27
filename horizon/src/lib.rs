@@ -1539,6 +1539,14 @@ impl Hooks for Slimefun {
                 2,
             ),
             Command::op(
+                "slimefun storage restore-projector <dimension:dimension> <pos:block_pos> <stand:word>",
+                2,
+            ),
+            Command::op(
+                "sf storage restore-projector <dimension:dimension> <pos:block_pos> <stand:word>",
+                2,
+            ),
+            Command::op(
                 "slimefun storage restore-placed-product <dimension:dimension> <pos:block_pos> <product:word>",
                 2,
             ),
@@ -3992,6 +4000,9 @@ mod tests {
                 self.block_key(material)
             }
 
+            fn level_should_tick_blocks_at(&self, level: LevelRef, pos: [i32; 3]) -> Option<bool> {
+                Some(self.level_is_loaded(level, pos))
+            }
             fn level_is_loaded(&self, level: LevelRef, pos: [i32; 3]) -> bool {
                 self.level == level && self.blocks.iter().any(|(at, _)| *at == pos)
             }
