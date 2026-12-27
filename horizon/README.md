@@ -1,6 +1,13 @@
 # Slimefun for Horizon 26.4.1
 
-本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.93` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+本分支从 PigeonMoe Slimefun 5.0.1 的 `26.2` 分支（`f6d16b6`）移植，保留原有 GPLv3 许可证。此分支的 `0.1.0-dev.94` 是服务端 WebAssembly 候选版，依赖适配 26.4.1 的 PigeonMoe 引擎。仍有功能待移植和联机验证。
+
+## dev.94 更新
+
+- 继续使用 [Horizon `4b42c2e0e`](https://github.com/PigeonMoe/horizon/commit/4b42c2e0e55fa70662ed3ee2d51b741925c97535) 的 26.4.1 服务端和配套 WASM 标准库，可选用 PurtmarsArea `.38`。升级前请停服备份世界、玩家和插件数据。
+- 从 Paper 恢复机器和背包时，货运节点白名单按钮等名称中与彩色文字混排的普通文字、空格和空行都能读回。潜影盒、收纳袋和弩内物品的名称与说明也会按相同规则读取。菜单按钮仍需通过原有的材质、槽位和文本检查。
+- 如果 dev.93 已经生成 TOML，恢复时只因上述文字格式失败，升级后可直接用原快照重试。保留原始文件和已恢复记录，避免重复导入已取走的物品。
+- **旧基座升级注意事项。** dev.86 及更早版本没有保存基座库存恢复记录。已经拆除的旧基座无法追溯是否取过祭品。请从快照副本中排除已使用过的基座库存，避免再次导入。
 
 ## dev.93 更新
 
@@ -780,6 +787,8 @@ python3 horizon/tools/import-block-storage.py \
 ```
 
 工具默认识别 `world`、`world_nether` 和 `world_the_end`。使用 `--map-world survival=minecraft:overworld` 指定其他世界名。也可以直接传入 Paper `block-backups` 生成的 ZIP，或压缩完整导出目录的内容，让 `Players/`、`stored-blocks/` 等位于 ZIP 根目录。完整快照中的玩家档案按 UUID 文件名读取，显式指定 `--player-profiles` 时只使用指定来源。原始 ZIP、`.sfb` 和 `.sfi` 保持原样。导入目录已有不同数据时，工具会保留该目录并报错。使用旧版工具生成的目录需要先备份，再用新版工具重新生成。
+
+Paper 的 `minecraft:lore` 列表，以及物品名称和说明中的 `extra` 列表，有时会把普通文字存成 `{"":"文字"}`。恢复时只解开这类单一空键的字符串，保留颜色、转义符和其他组件。只沿 `minecraft:container`、`minecraft:bundle_contents` 和 `minecraft:charged_projectiles` 进入内层物品。不要在存档中批量替换空键。额外字段、重复包装或自定义数据中的空键仍会让该份库存恢复失败。
 
 两个 `.sfb` 文件指向同一位置时，默认停止导入。若要按 Paper 先读到的记录优先处理，添加 `--duplicate-blocks first`。工具按文件名排序，顺序可能与原服文件系统不同。请在恢复前核对 `duplicate-blocks.json` 中的坐标、保留文件、忽略文件及原始记录。不同世界映射到同一位置、重复 YAML 键、损坏的元数据或冲突位置的菜单预设与首条不符时，仍会停止。若同一位置有多种机器 ID，且旧库存文件没有标明菜单预设，工具也会停止。请在快照副本中核实库存归属并移除错误的方块记录后重试。将原 `config.yml` 传给 `--server-config` 后，`URID.info-delay` 控制各世界的进度提示间隔，单位为毫秒，默认 3000。`options.log-duplicate-block-entries` 控制逐条提示，关闭后仍写冲突报告。这两个选项只用于导入。
 

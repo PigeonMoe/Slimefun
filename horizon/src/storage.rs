@@ -135,10 +135,8 @@ pub(crate) fn decode_archived_slots(
             .collect::<Option<Vec<_>>>()
             .ok_or_else(error)?;
         for (name, value) in &mut components {
-            if name == "minecraft:lore"
-                && let Some(lore) = unwrap_lore_strings(value)
-            {
-                *value = lore;
+            if let Some(normalized) = paper_text::normalize(name, value) {
+                *value = normalized;
             }
         }
         let stack = host
@@ -151,81 +149,7 @@ pub(crate) fn decode_archived_slots(
     Ok(stacks)
 }
 
-// NbtOps encodes strings alongside styled lines as {"":"..."}. The host
-// rejects empty SNBT keys. Keep the exact quoted payload and let the host
-// parse it, including all escapes. Only direct lore list elements qualify.
-fn unwrap_lore_strings(lore: &str) -> Option<String> {
-    fn quoted(text: &str) -> Option<(&str, &str)> {
-        let mut chars = text.char_indices();
-        let (_, quote @ ('\'' | '"')) = chars.next()? else {
-            return None;
-        };
-        while let Some((offset, ch)) = chars.next() {
-            if ch == quote {
-                return Some(text.split_at(offset + 1));
-            }
-            if ch == '\\' {
-                chars.next()?;
-            }
-        }
-        None
-    }
-
-    fn wrapped(text: &str) -> Option<(&str, &str)> {
-        let key = text.strip_prefix('{')?.trim_ascii_start();
-        let rest = key
-            .strip_prefix("\"\"")
-            .or_else(|| key.strip_prefix("''"))?;
-        let value = rest
-            .trim_ascii_start()
-            .strip_prefix(':')?
-            .trim_ascii_start();
-        let (line, rest) = quoted(value)?;
-        let tail = rest.trim_ascii_start().strip_prefix('}')?;
-        tail.trim_ascii_start()
-            .starts_with([',', ']'])
-            .then_some((line, tail))
-    }
-
-    if !lore.contains("\"\"") && !lore.contains("''") {
-        return None;
-    }
-    let mut text = lore.trim_ascii_start().strip_prefix('[')?;
-    let mut remaining = lore;
-    let mut output = String::new();
-    let mut depth = 0usize;
-    let mut start = true;
-    while !text.is_empty() {
-        if start {
-            text = text.trim_ascii_start();
-            if let Some((line, tail)) = wrapped(text) {
-                output.push_str(&remaining[..remaining.len() - text.len()]);
-                output.push_str(line);
-                remaining = tail;
-                text = tail;
-            }
-            start = false;
-        }
-        let ch = text.chars().next()?;
-        match ch {
-            '\'' | '"' => {
-                text = quoted(text)?.1;
-                continue;
-            }
-            '[' | '{' => depth += 1,
-            ']' if depth == 0 => break,
-            ']' | '}' => depth = depth.checked_sub(1)?,
-            ',' if depth == 0 => start = true,
-            _ => {}
-        }
-        text = &text[ch.len_utf8()..];
-    }
-    if output.is_empty() {
-        return None;
-    }
-    output.push_str(remaining);
-    Some(output)
-}
+mod paper_text;
 
 pub(crate) fn validate_inventory_preset(row: &toml::Table, id: &str) -> Result<(), String> {
     match row.get("inventory_preset") {

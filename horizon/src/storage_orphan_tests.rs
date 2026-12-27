@@ -1475,6 +1475,7 @@ fn ambiguous_product_archives_and_nonempty_skulls_require_review() {
 
 #[test]
 fn blank_lore_compatibility_is_limited_to_single_key_string_wrappers() {
+    let unwrap_lore_strings = |value| paper_text::normalize("minecraft:lore", value);
     assert_eq!(
         unwrap_lore_strings(r#"[ { "" : '' },{text:"中,{\"\":\"\"}",color:yellow},{'':''} ]"#)
             .unwrap(),
@@ -1485,7 +1486,7 @@ fn blank_lore_compatibility_is_limited_to_single_key_string_wrappers() {
             r#"[{"":"x"},{"":" "},{'':'it\'s }, {'},{"":"\"中\\\""}, {text:"{,}",extra:[{"":""}]}]"#
         )
         .unwrap(),
-        r#"["x"," ",'it\'s }, {',"\"中\\\"", {text:"{,}",extra:[{"":""}]}]"#
+        r#"["x"," ",'it\'s }, {',"\"中\\\"", {text:"{,}",extra:[""]}]"#
     );
     for unchanged in [
         r#"[{"":"","data":1}]"#,
@@ -1497,7 +1498,7 @@ fn blank_lore_compatibility_is_limited_to_single_key_string_wrappers() {
         r#"[{"": ["x"]}]"#,
         r#"[{"":{"":""}}]"#,
         r#"[{"":1}]"#,
-        r#"[{text:'{"":""}',extra:[{"":""}]}]"#,
+        r#"[{text:'{"":""}',unrelated:[{"":""}]}]"#,
         r#"[["",{"":""}]]"#,
         r#"[{"text":""}]"#,
         r#"["",{"text":"X"}]"#,
@@ -1610,4 +1611,78 @@ fn wrapped_material_lore_is_inventory_and_still_counts_toward_the_receipt() {
     let changed = archived_material(r#"[{"":""},"§eChanged"]"#);
     assert!(restore_record(&mut host, level, POSITION, &changed, &networks).is_err());
     assert_eq!(host.0.attachments.to_nbt(), saved);
+}
+
+#[test]
+fn mixed_text_in_paper_controls_and_nested_stacks_keeps_the_other_fields_verbatim() {
+    let title = r#"{text:"",extra:[{text:"Type: ",color:"gray"},{"":"Whitelist"}]}"#;
+    let expected = r#"{text:"",extra:[{text:"Type: ",color:"gray"},"Whitelist"]}"#;
+    assert_eq!(
+        paper_text::normalize("minecraft:custom_name", title).as_deref(),
+        Some(expected)
+    );
+
+    let contents = r#"[
+        {slot:0,item:{id:"minecraft:bundle",count:1,components:{
+            'minecraft:bundle_contents':[{id:"minecraft:gravel",count:3,"components":{
+                "minecraft:lore":[{"":" "},{text:"物品",extra:[{'':'it\'s ，},{'}]}],
+                "minecraft:custom_data":{note:'{"":""}',flags:[I;1,2]}
+            }}]
+        }}},
+        {slot:4,item:{id:"minecraft:crossbow",components:{
+            "minecraft:charged_projectiles":[{id:"minecraft:arrow",components:{
+                "minecraft:custom_name":{text:"",extra:[{"":"箭"}]}
+            }}]
+        }}}
+    ]"#;
+    let expected = contents
+        .replace(r#"{"":" "}"#, r#"" ""#)
+        .replace(r#"{'':'it\'s ，},{'}"#, r#"'it\'s ，},{'"#)
+        .replace(r#"{"":"箭"}"#, r#""箭""#);
+    let normalized = paper_text::normalize("minecraft:container", contents).unwrap();
+    assert_eq!(normalized, expected);
+    assert_eq!(
+        paper_text::normalize("minecraft:container", &normalized),
+        None
+    );
+}
+
+#[test]
+fn paper_text_wrappers_are_only_unpacked_on_item_and_text_paths() {
+    for (name, value) in [
+        ("minecraft:lore", r#"[{"":"x"}] trailing"#),
+        ("minecraft:lore", r#"[{"":"x"},{text:"foo"]"#),
+        ("minecraft:custom_name", r#"{"":"Title"}"#),
+        (
+            "minecraft:custom_name",
+            r#"{text:"",extra:[{"":"x",click_event:{}}]}"#,
+        ),
+        (
+            "minecraft:custom_name",
+            r#"{text:"",extra:[{"":{"":"x"}}]}"#,
+        ),
+        (
+            "minecraft:custom_name",
+            r#"{text:"",hover_event:{extra:[{"":"x"}]}}"#,
+        ),
+        ("minecraft:custom_data", r#"{extra:[{"":"x"}]}"#),
+        (
+            "minecraft:container",
+            r#"[{components:{"minecraft:lore":[{"":"x"}]}}]"#,
+        ),
+        (
+            "minecraft:bundle_contents",
+            r#"[{id:"minecraft:stone",components:{"minecraft:custom_data":{"minecraft:lore":[{"":"x"}]}}}]"#,
+        ),
+        (
+            "minecraft:bundle_contents",
+            r#"[{components:{"minecraft:custom_name":{"":"x"}}}]"#,
+        ),
+        (
+            "minecraft:charged_projectiles",
+            r#"[{components:{"minecraft:lore":[{"":"x",extra:1}]}}]"#,
+        ),
+    ] {
+        assert_eq!(paper_text::normalize(name, value), None, "{name}: {value}");
+    }
 }
