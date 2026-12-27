@@ -148,6 +148,7 @@ static FLAGS: LazyLock<Vec<Identifier>> = LazyLock::new(|| {
         .keys()
         .map(String::as_str)
         .chain([research::SKIP_LEGACY_IMPORT])
+        .chain(research::SHARED_NUMBER_FLAGS.values().map(String::as_str))
         .map(|key| Identifier::parse(key).expect("an authored Slimefun player data key"))
         .collect()
 });
@@ -165,23 +166,27 @@ fn owner_flags(host: &dyn ServerHost, uuid: u128) -> Result<BTreeSet<String>, &'
             PlayerFlagReadError::Corrupt => "The original owner's saved research data is damaged.",
             _ => "The original owner's research is unavailable.",
         })?;
-    let skip_legacy = stored.iter().flatten().any(|id| id.to_string() == research::SKIP_LEGACY_IMPORT);
-    let imported = if online || skip_legacy {
-        None
-    } else {
-        research::legacy_research_flags(host, uuid)?
-    };
-    if stored.is_none() && imported.is_none() {
-        return Err("The original owner's research has not been saved or imported.");
-    }
-    Ok(stored
+    let missing = stored.is_none();
+    let mut flags: BTreeSet<_> = stored
         .into_iter()
         .flatten()
         .map(|id| id.to_string())
-        .chain(imported.into_iter().flatten())
-        .filter(|id| TOPICS.contains_key(id)
-            && id.strip_prefix("slimefun:").is_some_and(research::policy::required))
-        .collect())
+        .collect();
+    if !online
+        && !flags.contains(research::SKIP_LEGACY_IMPORT)
+        && let Some(imported) = research::legacy_research_flags(host, uuid, &flags)?
+    {
+        flags.extend(imported);
+    } else if missing {
+        return Err("The original owner's research has not been saved or imported.");
+    }
+    flags.retain(|id| {
+        TOPICS.contains_key(id)
+            && id
+                .strip_prefix("slimefun:")
+                .is_some_and(research::policy::required)
+    });
+    Ok(flags)
 }
 
 fn use_tome(

@@ -148,8 +148,8 @@ fn pending(data: &Compound) -> Option<&Tag> {
     saved.get(&PENDING.into())
 }
 
-pub(crate) fn transfer_ready(data: &Compound) -> Result<(), &'static str> {
-    if pending(data).is_some() {
+pub(crate) fn transfer_ready(entries: Option<&Tag>) -> Result<(), &'static str> {
+    if entries.is_some_and(|saved| saved.get(PENDING).is_some()) {
         return Err("铁砧护身符正在返还装备，请留出背包空位后重试换服。");
     }
     Ok(())
@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(host.slots[&40], snapshot);
         assert_eq!(host.slots[&0].count(), 1);
         assert_eq!(host.slots.len(), 2);
-        assert!(transfer_ready(&host.saved).is_ok());
+        assert!(transfer_ready(host.saved.get(&"PlayerPersisted".into())).is_ok());
     }
 
     #[test]
@@ -752,7 +752,7 @@ mod tests {
             Inventory::from([(0, hidden), (1, displaced), (38, snapshot)])
         );
         assert_eq!(host.ender[&1].count(), 1);
-        assert!(transfer_ready(&host.saved).is_ok());
+        assert!(transfer_ready(host.saved.get(&"PlayerPersisted".into())).is_ok());
     }
 
     #[test]

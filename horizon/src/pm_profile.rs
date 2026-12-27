@@ -427,10 +427,13 @@ pub(crate) fn stage_received_profile(
     if id != &*SECTION || schema != 1 {
         return Err("不支持此 Slimefun 同步档案版本。".into());
     }
-    crate::talismans::anvil::transfer_ready(candidate)?;
-    // A partial import keeps the destination's paid experience balance.
-    // Do not replace its pending study with the incoming unlocks.
-    research::transferable_saved(candidate)?;
+    // Only PlayerPersisted contributes to the projection. On a whole import
+    // the held player's local entries can separately veto losing paid work.
+    for key in ["PlayerPersisted", "DisplacedPlayerPersisted"] {
+        let entries = candidate.get(&key.into());
+        crate::talismans::anvil::transfer_ready(entries)?;
+        research::transferable_entries(entries)?;
+    }
     let mut projected = stage_apply(host, owner, candidate, payload)?.player_data;
     match projected.remove(&"PlayerPersisted".into()) {
         Some(Tag::Compound(entries)) => Ok(entries),
@@ -524,7 +527,7 @@ pub(crate) fn capture_prepared(
     let data = player
         .persistent_data(host)
         .ok_or("无法读取当前玩家的研究档案。")?;
-    crate::talismans::anvil::transfer_ready(&data)?;
+    crate::talismans::anvil::transfer_ready(data.get(&"PlayerPersisted".into()))?;
     let generation = committed_generation(host, owner)?;
     if let Some(generation) = generation {
         let profile = refresh_committed_profile(host, owner, generation)?;
@@ -666,6 +669,49 @@ mod tests {
         assert_eq!(entries.get(&"unrelated_root".into()), None);
         assert!(stage_received_profile(&host, OWNER, &SECTION, 2, &candidate, &bytes).is_err());
         assert!(stage_received_profile(&host, OWNER + 1, &SECTION, 1, &candidate, &bytes).is_err());
+    }
+
+    #[test]
+    fn full_import_refuses_unsettled_destination_without_merging_old_player_data() {
+        let host = FakeHost::new();
+        let incoming = checksummed(empty_payload());
+        let source = Tag::compound([("slimefun:pref", Tag::Int(9))]);
+        let stage = |displaced: Tag| {
+            let candidate = Compound::from([
+                ("PlayerPersisted".into(), source.clone()),
+                ("DisplacedPlayerPersisted".into(), displaced),
+            ]);
+            stage_received_profile(&host, OWNER, &SECTION, 1, &candidate, &incoming)
+        };
+        let study = Tag::compound([("id", Tag::String("lumps".into())), ("step", Tag::Byte(2))]);
+        let repairs = Tag::compound([("0", Tag::compound([("slot", Tag::Int(4))]))]);
+        for (key, record, error) in [
+            ("slimefun:pending_research", study, "已付费"),
+            ("slimefun:pending_anvil_repairs", repairs, "铁砧护身符"),
+        ] {
+            for value in [record, Tag::Int(0)] {
+                let reason = stage(Tag::compound([(key, value)])).unwrap_err();
+                assert!(reason.contains(error), "{reason}");
+            }
+        }
+        assert!(stage(Tag::Int(0)).is_err());
+
+        // The old destination can veto a replacement but cannot contribute
+        // unlocks or settings to an otherwise authoritative source snapshot.
+        let result = stage(Tag::compound([
+            ("slimefun:pref", Tag::Int(2)),
+            ("slimefun:lumps", Tag::Byte(1)),
+            ("slimefun:old_only", Tag::Byte(1)),
+        ]))
+        .unwrap();
+        let ordinary = Compound::from([("PlayerPersisted".into(), source)]);
+        assert_eq!(
+            result,
+            stage_received_profile(&host, OWNER, &SECTION, 1, &ordinary, &incoming).unwrap()
+        );
+        assert_eq!(result.get(&"slimefun:pref".into()), Some(&Tag::Int(9)));
+        assert!(!result.contains_key(&"slimefun:lumps".into()));
+        assert!(!result.contains_key(&"slimefun:old_only".into()));
     }
 
     #[test]

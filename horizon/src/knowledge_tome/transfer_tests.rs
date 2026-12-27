@@ -30,6 +30,7 @@ struct TomeHost {
     journal: FakeJournal<PlayerState>,
     donor: Result<Option<Vec<Identifier>>, PlayerFlagReadError>,
     legacy: Option<String>,
+    archive: Option<Vec<u8>>,
     mode: GameMode,
     hand: Hand,
     sneaking: bool,
@@ -92,6 +93,7 @@ impl PlayersServerHost for TomeHost {
     ) -> Result<Option<Vec<Identifier>>, PlayerFlagReadError> {
         assert_eq!(uuid, DONOR);
         assert!(keys.contains(&Identifier::parse(GRIND_STONE).unwrap()));
+        assert!(keys.len() <= 512);
         self.donor.clone()
     }
 }
@@ -183,7 +185,7 @@ impl ConfigServerHost for TomeHost {
 impl ConfigFiles for TomeHost {
     fn read(&self, path: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
         if String::from(path) == format!("pm-sync-import/{DONOR:032x}.sfp1") {
-            return Err(ConfigFileError::NotFound);
+            return self.archive.clone().ok_or(ConfigFileError::NotFound);
         }
         assert_eq!(
             String::from(path),
@@ -269,6 +271,7 @@ fn fixture() -> (TomeHost, PlayerRef, PlayerRef, ItemStack) {
         legacy: Some(format!(
             "slimefun-research-import-v1\n{DONOR:032x}\n{TABLE_SAW}\n"
         )),
+        archive: None,
         mode: GameMode::Creative,
         hand: Hand::Main,
         sneaking: false,
@@ -277,6 +280,118 @@ fn fixture() -> (TomeHost, PlayerRef, PlayerRef, ItemStack) {
         messages: Vec::new(),
     };
     (host, giver, reader, blank)
+}
+
+fn saved_donor_flags(data: &Compound) -> Vec<Identifier> {
+    FLAGS
+        .iter()
+        .filter(|key| research::learned_key(data, &key.to_string()))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn offline_tome_does_not_expand_a_consumed_number_again_after_reload() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    const BIO: &str = "slimefun:bio_reactor";
+    const COAL: &str = "slimefun:coal_generator";
+    let mut replayed = Vec::new();
+    for raw in [false, true] {
+        let (mut host, giver, reader, blank) = fixture();
+        let bound = bind(&blank, DONOR, "Owner").unwrap();
+        let recipient = std::mem::take(&mut host.state.1);
+        // The donor resolved 173 into Bio-Reactor only. Lumps (8) is still
+        // unresolved and the explicit Table Saw key must remain independent.
+        research::policy::configure(Some(&toml::Value::Table(
+            "slimefun.coal_generator.enabled=false\nslimefun.lumps.enabled=false\n\
+             slimefun.table_saw.enabled=false"
+                .parse()
+                .unwrap(),
+        )));
+        if raw {
+            host.legacy = None;
+            host.archive = Some(
+                crate::pm_profile::Profile {
+                    researches: BTreeSet::from([TABLE_SAW.into()]),
+                    legacy_researches: BTreeSet::from([8, 173]),
+                    ..Default::default()
+                }
+                .encode(DONOR)
+                .unwrap(),
+            );
+            research::import_synchronized_profile(&mut host, giver);
+        } else {
+            host.legacy = Some(format!(
+                "slimefun-research-import-v4\n{DONOR:032x}\npm-guide-issued=true\nlegacy:8\nlegacy:173\n{TABLE_SAW}\n"
+            ));
+            research::import_legacy(&mut host, giver);
+        }
+        assert!(research::learned_key(&host.state.1, BIO));
+        assert!(!research::learned_key(&host.state.1, COAL));
+        assert!(!research::learned_key(&host.state.1, "slimefun:lumps"));
+        host.donor = Ok(Some(saved_donor_flags(&host.state.1)));
+        host.identity.players = Default::default();
+        host.identity.join(RECIPIENT, 102);
+        host.mode = GameMode::Survival;
+        host.state = (Some(bound.clone()), recipient);
+        research::policy::configure(None);
+        use_tome(&mut host, reader, Hand::Main, &bound, &Guide::default()).unwrap();
+        assert!(host.state.0.is_none());
+        for key in [BIO, TABLE_SAW, "slimefun:lumps"] {
+            assert!(research::learned_key(&host.state.1, key), "{key} raw={raw}");
+        }
+        if research::learned_key(&host.state.1, COAL) {
+            replayed.push(if raw { "SFP1" } else { "v4" });
+        }
+        // An explicit key in another archive is independent of the consumed number.
+        host.legacy = Some(format!(
+            "slimefun-research-import-v2\n{DONOR:032x}\n{COAL}\n"
+        ));
+        assert!(owner_flags(&host, DONOR).unwrap().contains(COAL));
+    }
+    assert!(
+        replayed.is_empty(),
+        "extra coal_generator from {replayed:?}"
+    );
+}
+
+#[test]
+fn offline_tome_keeps_aliases_for_unresolved_or_unprojected_donors() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    let (mut host, giver, _, _) = fixture();
+    host.legacy = Some(format!(
+        "slimefun-research-import-v2\n{DONOR:032x}\nlegacy:173\n"
+    ));
+    host.state.1.clear();
+    research::policy::configure(Some(&toml::Value::Table(
+        "slimefun.coal_generator.enabled=false\nslimefun.bio_reactor.enabled=false"
+            .parse()
+            .unwrap(),
+    )));
+    research::import_legacy(&mut host, giver);
+    research::policy::configure(None);
+    host.identity.players = Default::default();
+    let expected = BTreeSet::from([
+        "slimefun:bio_reactor".to_owned(),
+        "slimefun:coal_generator".to_owned(),
+    ]);
+    let stored = saved_donor_flags(&host.state.1);
+    for donor in [
+        None,
+        Some(stored),
+        Some(vec![Identifier::parse("slimefun:bio_reactor").unwrap()]),
+    ] {
+        host.donor = Ok(donor);
+        assert_eq!(owner_flags(&host, DONOR).unwrap(), expected);
+    }
+    host.donor = Ok(Some(vec![
+        Identifier::parse(research::SKIP_LEGACY_IMPORT).unwrap(),
+    ]));
+    assert!(owner_flags(&host, DONOR).unwrap().is_empty());
 }
 
 #[test]

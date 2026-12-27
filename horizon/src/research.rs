@@ -361,17 +361,26 @@ fn read_legacy(host: &dyn ServerHost, uuid: &str) -> Result<Option<String>, &'st
 pub(crate) fn legacy_research_flags(
     host: &dyn ServerHost,
     uuid: u128,
+    stored: &BTreeSet<String>,
 ) -> Result<Option<Vec<String>>, &'static str> {
+    let consumed: Vec<_> = SHARED_NUMBER_FLAGS
+        .iter()
+        .filter_map(|(&number, key)| stored.contains(key).then_some(number))
+        .collect();
     let owner = format!("{uuid:032x}");
     let mut flags = read_legacy(host, &owner)?
         .map(|text| {
-            legacy_research_ids(&owner, &text)
+            legacy_research_ids(&owner, &text, &consumed)
                 .ok_or("The saved Paper research archive is invalid.")
         })
         .transpose()?;
-    let synchronized =
-        crate::pm_profile::with_archive(host, uuid, |profile| Ok(profile.slimefun_researches()))
-            .map_err(|_| "The saved Slimefun sync archive is invalid.")?;
+    let synchronized = crate::pm_profile::with_archive(host, uuid, |mut profile| {
+        for number in &consumed {
+            profile.legacy_researches.remove(number);
+        }
+        Ok(profile.slimefun_researches())
+    })
+    .map_err(|_| "The saved Slimefun sync archive is invalid.")?;
     if let Some(synchronized) = synchronized {
         flags.get_or_insert_with(Vec::new).extend(synchronized);
     }
@@ -486,6 +495,17 @@ fn save_local_projection(saved: &mut Compound, numbers: BTreeMap<i32, bool>) {
     saved.insert(LOCAL_RESEARCH_PROJECTION.into(), Tag::Compound(entries));
 }
 
+// Offline tomes can read true flags only. Mirror consumed numbers with
+// multiple aliases so an offline donor grants exactly the aliases they learned.
+// A singleton can never expand into another unlock and needs no extra flag.
+pub(crate) static SHARED_NUMBER_FLAGS: LazyLock<BTreeMap<i32, String>> = LazyLock::new(|| {
+    let mut seen = BTreeSet::new();
+    crate::pm_profile::paper_researches()
+        .filter(|&(_, number)| !seen.insert(number))
+        .map(|(_, number)| (number, format!("slimefun:consumed_legacy_{number}")))
+        .collect()
+});
+
 fn merge_local_profile(
     mut data: Compound,
     guide_issued: Option<bool>,
@@ -528,6 +548,14 @@ fn merge_local_profile(
                     aliases.push(format!("slimefun:{id}"));
                     projection.insert(number, true);
                 }
+            }
+        }
+        // Backfill the offline flags even when an older projection is unchanged.
+        for (number, key) in SHARED_NUMBER_FLAGS.iter() {
+            if projection.get(number) == Some(&true) {
+                changed |= saved.insert(key.as_str().into(), Tag::Byte(1)) != Some(Tag::Byte(1));
+            } else {
+                changed |= saved.remove(&key.as_str().into()).is_some();
             }
         }
         // A pre-upgrade reset has no projection. Keep the live flags
@@ -603,6 +631,9 @@ pub(crate) fn stage_replacement(
     // An empty projection supersedes the previous generation, too.
     saved.insert(SYNC_RESEARCH_PROJECTION.into(), Tag::Compound(projection));
     saved.remove(&LOCAL_RESEARCH_PROJECTION.into());
+    for key in SHARED_NUMBER_FLAGS.values() {
+        saved.remove(&key.as_str().into());
+    }
     saved.remove(&PENDING.into());
     // The coordinator publishes these flags with the authoritative replacement.
     // A local import must not restore research or guide state from an older archive.
@@ -618,8 +649,10 @@ pub(crate) fn stage_replacement(
 
 /// SFP1 carries unlocks, not a study in progress. An unreadable record
 /// can still represent a payment, so check for the key before decoding it.
-pub(crate) fn transferable_saved(data: &Compound) -> Result<Option<&Compound>, &'static str> {
-    let saved = match data.get(&PERSISTED.into()) {
+pub(crate) fn transferable_entries(
+    entries: Option<&Tag>,
+) -> Result<Option<&Compound>, &'static str> {
+    let saved = match entries {
         Some(Tag::Compound(saved)) => Some(saved),
         Some(_) => return Err(UPDATE_ERROR),
         None => None,
@@ -634,7 +667,7 @@ pub(crate) fn update_capture(
     data: &Compound,
     profile: &mut crate::pm_profile::Profile<'_>,
 ) -> Result<(), &'static str> {
-    let saved = transferable_saved(data)?;
+    let saved = transferable_entries(data.get(&PERSISTED.into()))?;
     let projection = match saved.and_then(|saved| saved.get(&SYNC_RESEARCH_PROJECTION.into())) {
         Some(Tag::Compound(entries)) if has_synchronized_replacement(data) => Some(entries),
         Some(_) => return Err(UPDATE_ERROR),
@@ -679,8 +712,11 @@ pub(crate) fn update_capture(
     Ok(())
 }
 
-fn legacy_research_ids(uuid: &str, text: &str) -> Option<Vec<String>> {
+fn legacy_research_ids(uuid: &str, text: &str, consumed: &[i32]) -> Option<Vec<String>> {
     let mut import = parse_legacy_import(uuid, text)?;
+    for number in consumed {
+        import.numbers.remove(number);
+    }
     for (id, legacy) in crate::pm_profile::paper_researches() {
         if import.numbers.contains(&legacy) && policy::registered(id) {
             import.keys.push(format!("slimefun:{id}"));
@@ -988,7 +1024,7 @@ mod tests {
     fn an_unissued_normalized_guide_initializes_once_for_a_returning_player() {
         let archive = format!("slimefun-research-import-v3\n{ID}\npm-guide-issued=false\n");
         check_unissued_guide(|data| merge_import(data, ID, &archive));
-        assert!(legacy_research_ids(ID, &archive).unwrap().is_empty());
+        assert!(legacy_research_ids(ID, &archive, &[]).unwrap().is_empty());
         assert!(merge_import(Compound::new(), "different", &archive).is_none());
         let replacement = stage_replacement(&Compound::new(), &BTreeSet::new(), false).unwrap();
         assert!(merge_import(replacement, ID, &archive).is_none());
@@ -1056,12 +1092,13 @@ mod tests {
         let header = format!("slimefun-research-import-v3\n{ID}\n");
         let guide = format!("{header}pm-guide-issued=true\n");
         let mixed = format!("{guide}slimefun:lumps\nlegacy:269\n");
-        assert!(legacy_research_ids(ID, &guide).unwrap().is_empty());
+        assert!(legacy_research_ids(ID, &guide, &[]).unwrap().is_empty());
         assert_eq!(
-            legacy_research_ids(ID, &mixed),
+            legacy_research_ids(ID, &mixed, &[]),
             legacy_research_ids(
                 ID,
-                &format!("slimefun-research-import-v2\n{ID}\nslimefun:lumps\nlegacy:269\n")
+                &format!("slimefun-research-import-v2\n{ID}\nslimefun:lumps\nlegacy:269\n"),
+                &[],
             )
         );
         let imported = merge_import(Compound::new(), ID, &guide).unwrap();
@@ -1097,7 +1134,10 @@ mod tests {
              pm-key=addon:research\npm-key={SYNC_PROFILE_REPLACED}\npm-key={PENDING}\n\
              pm-id=-2147483648\npm-id=2147483647\n"
         );
-        assert_eq!(legacy_research_ids(ID, &archive).unwrap(), ["slimefun:lumps"]);
+        assert_eq!(
+            legacy_research_ids(ID, &archive, &[]).unwrap(),
+            ["slimefun:lumps"]
+        );
         let mut data = merge_import(Compound::new(), ID, &archive).unwrap();
         assert!(unlocked(&data, &LUMPS));
         assert_eq!(
@@ -1348,9 +1388,12 @@ mod tests {
         }
         let (number, expected) = aliases.into_iter().find(|(_, keys)| keys.len() > 1).unwrap();
         let header = format!("slimefun-research-import-v2\n{ID}\n");
-        assert_eq!(legacy_research_ids(ID, &format!("{header}legacy:{number}\n")).unwrap(), expected);
-        assert!(legacy_research_ids(ID, &format!("{header}legacy:+{number}\n")).is_none());
-        assert!(legacy_research_ids(ID, &format!("{IMPORT}legacy:{number}\n")).is_none());
+        assert_eq!(
+            legacy_research_ids(ID, &format!("{header}legacy:{number}\n"), &[]).unwrap(),
+            expected
+        );
+        assert!(legacy_research_ids(ID, &format!("{header}legacy:+{number}\n"), &[]).is_none());
+        assert!(legacy_research_ids(ID, &format!("{IMPORT}legacy:{number}\n"), &[]).is_none());
     }
 
     #[test]
@@ -1624,6 +1667,29 @@ mod tests {
             assert!(archive.legacy_researches.is_empty());
             assert!(!archive.guide_issued);
         }
+    }
+
+    #[test]
+    fn consumed_number_flags_are_local_to_the_donor_and_backfilled_on_login() {
+        use crate::pm_profile::Profile;
+        let marker = &SHARED_NUMBER_FLAGS[&173];
+        let archive = format!("{NORMALIZED_PM}\n{ID}\npm-guide-issued=true\nlegacy:173\n");
+        let mut data = merge_import(Compound::new(), ID, &archive).unwrap();
+        assert!(learned_key(&data, marker));
+        // An older player file has the numeric projection but no byte flag.
+        saved_data(&mut data)
+            .unwrap()
+            .remove(&marker.as_str().into());
+        let current = merge_import(data, ID, &archive).unwrap();
+        assert!(learned_key(&current, marker));
+        assert!(merge_import(current.clone(), ID, &archive).is_none());
+        let mut profile = Profile::default();
+        update_capture(&current, &mut profile).unwrap();
+        assert!(!profile.researches.contains(marker));
+        // Even a foreign opaque key with the same name cannot set this flag.
+        profile.researches.insert(marker.clone());
+        let received = stage_profile(&current, &profile);
+        assert!(!learned_key(&received, marker));
     }
 
     #[test]
