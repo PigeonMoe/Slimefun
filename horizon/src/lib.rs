@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 
 use mod_api::{
     BlockDropsEvent, Command, CommandArgumentValue, CommandSource, Config, ConfigFile, ConfigKind,
@@ -182,6 +185,7 @@ struct Slimefun {
     networks: Arc<Mutex<network_runtime::Networks>>,
     gps: gps_controls::Controls,
     guide: Arc<guide::Guide>,
+    incomplete_imports: Mutex<BTreeSet<u128>>,
     debug_fish: debug_fish::Fish,
     research_ranks: admin_commands::ResearchRanks,
     versions: versions::Versions,
@@ -237,6 +241,7 @@ impl Default for Slimefun {
             networks: Arc::default(),
             gps: gps_controls::Controls::default(),
             guide,
+            incomplete_imports: Mutex::default(),
             debug_fish: debug_fish::Fish::default(),
             research_ranks: admin_commands::ResearchRanks::default(),
             versions: versions::Versions::default(),
@@ -2420,6 +2425,10 @@ impl Hooks for Slimefun {
             *event.reply = Some(Err(player_sync::NOT_READY.into()));
             return;
         }
+        if self.incomplete_imports.lock().unwrap().contains(&event.owner) {
+            *event.reply = Some(Err(research::IMPORT_INCOMPLETE.into()));
+            return;
+        }
         *event.reply = Some(pm_profile::capture_prepared(
             host,
             event.owner,
@@ -2463,10 +2472,21 @@ impl Hooks for Slimefun {
             developer_commands::log(developer_commands::PLAYER_PROFILE_DATA, || {
                 format!("Getting PlayerProfile for {:032x}", player.uuid())
             });
-            research::import_legacy(host, player);
-            research::import_synchronized_profile(host, player);
+            // Never replay an archive at export time. A failed import is a
+            // session condition, not a permanent flag in the player's save.
+            self.incomplete_imports.lock().unwrap().insert(event.player);
+            let imported = research::import_legacy(host, player)
+                && research::import_synchronized_profile(host, player);
+            if !imported {
+                if generation.is_some() {
+                    let _ = player.disconnect(host, Text::literal(player_sync::NOT_READY));
+                    return;
+                }
+                let _ = player.tell(host, Text::literal(research::IMPORT_INCOMPLETE));
+            }
             match gps_waypoints::import(host, event.player) {
-                Ok(()) => profile_load::loaded(host, player),
+                Ok(()) if imported => profile_load::loaded(host, player),
+                Ok(()) => {}
                 Err(_) if generation.is_some() => {
                     let _ = player.disconnect(host, Text::literal(player_sync::NOT_READY));
                     return;
@@ -2475,9 +2495,16 @@ impl Hooks for Slimefun {
                     let _ = player.tell(host, Text::literal(error));
                 }
             }
-            if let Err(error) = self.guide.initialize_transferred_guide(host, player) {
-                let _ = player.disconnect(host, Text::literal(error));
-                return;
+            if imported {
+                if let Err(error) = self.guide.initialize_transferred_guide(host, player) {
+                    let _ = player.disconnect(host, Text::literal(error));
+                    return;
+                }
+                if generation.is_some() && !research::sync_guide_already_issued(host, player) {
+                    let _ = player.disconnect(host, Text::literal(player_sync::NOT_READY));
+                    return;
+                }
+                self.incomplete_imports.lock().unwrap().remove(&event.player);
             }
             self.guide.logged_in(host, player);
             if let Some(generation) = generation {
@@ -2489,8 +2516,8 @@ impl Hooks for Slimefun {
     }
 
     fn player_first_join(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerFirstJoinEvent<'_>) {
-        if player_sync::strict() {
-            // Only the transferred profile may issue the first network guide.
+        if player_sync::strict() || self.incomplete_imports.lock().unwrap().contains(&event.player) {
+            // Never issue a second guide before the archive's state is known.
             return;
         }
         let issued = host.player(event.player).is_some_and(|player| {
@@ -2508,6 +2535,7 @@ impl Hooks for Slimefun {
         event: &mut mod_api::PlayerLoggedOutEvent<'_>,
     ) {
         player_sync::forget(event.player);
+        self.incomplete_imports.lock().unwrap().remove(&event.player);
         self.guide.item_permissions.forget_reactions(event.player);
         self.item_clicks.logout(event.player);
         self.block_event_clicks.forget(event.player);
@@ -3240,6 +3268,7 @@ impl Hooks for Slimefun {
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _: &mut ServerStoppingEvent) {
         player_sync::clear();
+        self.incomplete_imports.lock().unwrap().clear();
         self.guide.item_permissions.clear_reactions();
         network_runtime::flush_retired_energy(host);
         network_runtime::clear_energy_removals();

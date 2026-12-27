@@ -38,6 +38,16 @@ struct PendingDrink {
     cooler: ItemStack,
 }
 
+impl PendingDrink {
+    fn current(&self, host: &dyn ServerHost) -> Result<bool, String> {
+        Ok(host.player(self.player.uuid()) == Some(self.player)
+            && accessible_generation(host, self.player.uuid(), self.id.owner)? == self.generation
+            && LivingRef::new(self.player.entity())
+                .health(host)
+                .is_some_and(|health| health > 0.0))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CoolerFeed(Mutex<BTreeMap<TaskId, PendingDrink>>);
 
@@ -168,7 +178,7 @@ fn take_drink(
     host: &mut dyn ServerHost,
     id: BackpackId,
     select: impl FnOnce(&mut dyn ServerHost, u32, &ItemStack) -> Option<ItemStack>,
-) -> Result<Option<Vec<ActiveEffect>>, String> {
+) -> Result<Option<(u32, ItemStack)>, String> {
     let Some(before) = live_bag(host, id, SIZE)? else {
         return Ok(None);
     };
@@ -187,13 +197,12 @@ fn take_drink(
         if bag.slots.get(&slot) != Some(stack) {
             return Ok(None);
         }
-        let effects = custom_effects(host, &drink);
         // This is an inventory slot removal in Paper, including stacks saved
         // before the item restrictions were added. No bottle is returned.
         bag.slots.remove(&slot);
         let data = bag.to_nbt(host)?;
         GlobalBackpacks.save(host, tx, id, data)?;
-        Ok(Some(effects))
+        Ok(Some((slot, drink)))
     })
 }
 
@@ -218,38 +227,43 @@ fn selected_drink(
 }
 
 fn drink(host: &mut dyn ServerHost, pending: &PendingDrink) -> Result<bool, String> {
-    let player = pending.player;
-    if accessible_generation(host, player.uuid(), pending.id.owner)? != pending.generation {
+    // Effects and saturation cannot be rolled back with an enclosing transaction.
+    if host.transaction_current().is_some() || !pending.current(host)? {
         return Ok(false);
     }
-    let living = LivingRef::new(player.entity());
-    if living.health(host).is_none_or(|health| health <= 0.0) {
-        return Ok(false);
-    }
-    let effects = take_drink(host, pending.id, |host, slot, stack| {
+    let Some((slot, drink)) = take_drink(host, pending.id, |host, slot, stack| {
         let drink = selected_drink(host, pending, slot, stack)?;
-        (host.player(player.uuid()) == Some(player)
-            && accessible_generation(host, player.uuid(), pending.id.owner)
-                == Ok(pending.generation)
-            && living.health(host).is_some_and(|health| health > 0.0))
-        .then_some(drink)
-    })?;
-    if let Some(effects) = effects {
-        for effect in effects {
-            let _ = living.add_effect(host, &effect);
-        }
-        let _ = player.set_saturation(host, 6.0);
-        let _ = player.play_sound(
-            host,
-            "minecraft:entity.generic.drink",
-            SoundSource::Players,
-            1.0,
-            1.0,
-        );
-        return Ok(true);
+        pending.current(host).ok()?.then_some(drink)
+    })?
+    else {
+        return Ok(false);
+    };
+    // A backed menu listener can veto the root commit after the closure returned Ok.
+    // Confirm the removal in the same owner's live record before granting anything.
+    if !pending.current(host)?
+        || live_bag(host, pending.id, SIZE)?.is_none_or(|bag| bag.slots.contains_key(&slot))
+    {
+        return Ok(false);
     }
-    Ok(false)
+    let player = pending.player;
+    let living = LivingRef::new(player.entity());
+    for effect in custom_effects(host, &drink) {
+        let _ = living.add_effect(host, &effect);
+    }
+    let _ = player.set_saturation(host, 6.0);
+    let _ = player.play_sound(
+        host,
+        "minecraft:entity.generic.drink",
+        SoundSource::Players,
+        1.0,
+        1.0,
+    );
+    Ok(true)
 }
+
+#[cfg(test)]
+#[path = "cooler_transaction_tests.rs"]
+mod transaction_tests;
 
 #[cfg(test)]
 mod tests {
@@ -260,7 +274,7 @@ mod tests {
         Compound, Hand, Identifier, ItemPlace, ItemResource, ResourceHandler, testing::FakeHost,
     };
 
-    fn fixture() -> FakeHost {
+    pub(super) fn fixture() -> FakeHost {
         let mut host = FakeHost::new();
         host.registries
             .resolve_items(
@@ -387,7 +401,7 @@ mod tests {
                 Some(splash.clone())
             })
             .unwrap(),
-            Some(Vec::new())
+            Some((2, splash.clone()))
         );
         let saved = live_bag(&mut host, id, SIZE).unwrap().unwrap();
         assert_eq!(

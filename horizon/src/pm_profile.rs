@@ -593,28 +593,40 @@ fn capture_state(
         // over the SFP1 archive for bags, and live records win for both formats.
         profile.backpacks.clear();
     }
-    // Cached SFP1 slots own their bytes, just like freshly encoded items.
-    // Only a live replacement (including an empty bag) supersedes a baseline.
     let mut inherited = std::mem::take(&mut profile.backpacks);
     let mut encoded_bytes = 0;
     backpacks::visit_snapshot_bags(host, owner, bags, MAX_BACKPACKS, |host, id, bag| {
+        // A checkpoint covers the whole bag, even when only one slot changed.
+        // Start empty so removals and resizes cannot bring old contents back.
+        let mut previous = inherited.remove(&id).unwrap_or_default();
         let mut slots = vec![Cow::Borrowed(&[][..]); bag.size as usize];
         for (slot, item) in bag.slots {
-            // A local checkpoint can carry the owning server's stack and
-            // child IDs. Only the vanilla item value belongs in SFP1.
-            let bytes = item
-                .to_nbt(host)
-                .and_then(|nbt| ItemStack::from_nbt(host, &nbt))
-                .and_then(|portable| encode_item(host, &portable))
-                .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_ITEM_BYTES)
-                .ok_or_else(|| format!("无法编码背包 {id} 的第 {slot} 槽。"))?;
+            let slot = slot as usize;
+            let old = previous
+                .get_mut(slot)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            // Compare the upgraded item value, including count and components.
+            // Re-encoding would stamp an unchanged Paper item with this server's
+            // DataVersion. An unreadable old item cannot override a live repair.
+            let bytes = if !old.is_empty() && decode_item(host, &old).as_ref() == Some(&item) {
+                old
+            } else {
+                // Stack and child IDs belong to this server only.
+                let encoded = item
+                    .to_nbt(host)
+                    .and_then(|nbt| ItemStack::from_nbt(host, &nbt))
+                    .and_then(|portable| encode_item(host, &portable))
+                    .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_ITEM_BYTES)
+                    .ok_or_else(|| format!("无法编码背包 {id} 的第 {slot} 槽。"))?;
+                Cow::Owned(encoded)
+            };
             encoded_bytes += bytes.len();
             if encoded_bytes > MAX_PROFILE_BYTES {
                 return Err(OVERSIZE.into());
             }
-            slots[slot as usize] = Cow::Owned(bytes);
+            slots[slot] = bytes;
         }
-        inherited.remove(&id);
         profile.backpacks.insert(id, slots);
         if profile.backpacks.len() + inherited.len() > MAX_BACKPACKS {
             return Err(INVALID_DATA.into());
@@ -1432,6 +1444,81 @@ mod tests {
             profile.researches,
             BTreeSet::from(["addon:research".into()])
         );
+    }
+
+    #[test]
+    fn capture_keeps_original_bytes_only_for_unchanged_slots_in_the_same_bag() {
+        let mut host = FakeHost::new();
+        host.join(OWNER, 1);
+        host.registries
+            .resolve_items([Identifier::parse("minecraft:diamond").unwrap()])
+            .unwrap();
+        let original = Kind::Vanilla("minecraft:diamond").stack(&host, 3).unwrap();
+        let mut tagged = original.clone();
+        tagged
+            .set_components(Compound::from([(
+                "minecraft:custom_data".into(),
+                Tag::compound([("edition", Tag::Int(9))]),
+            )]))
+            .unwrap();
+        let mut reduced = original.clone();
+        reduced.set_count(2).unwrap();
+        let live_items = Compound::from([
+            ("0".into(), Tag::Compound(reduced.to_nbt(&host).unwrap())),
+            ("1".into(), Tag::Compound(tagged.to_nbt(&host).unwrap())),
+            ("3".into(), Tag::Compound(original.to_nbt(&host).unwrap())),
+            ("6".into(), Tag::Compound(original.to_nbt(&host).unwrap())),
+            ("7".into(), Tag::Compound(original.to_nbt(&host).unwrap())),
+        ]);
+        let mut source = Profile::decode(OWNER, PAPER_PROFILE).unwrap();
+        let paper = source.backpacks[&14][7].clone();
+        for slot in [0, 1, 2] {
+            source.backpacks.get_mut(&14).unwrap()[slot] = paper.clone();
+        }
+        // An independently repaired slot can replace an unreadable prior item.
+        source.backpacks.get_mut(&14).unwrap()[3] = Cow::Borrowed(b"broken");
+        for mode in [CaptureBags::Legacy(None), CaptureBags::Committed(41)] {
+            if matches!(mode, CaptureBags::Committed(_)) {
+                host.transfer_profiles.insert(
+                    (OWNER, (*SECTION).clone()),
+                    (41, source.encode(OWNER).unwrap()),
+                );
+            }
+            remember_live_bag(&mut host, OWNER, 14, live_items.clone());
+            let capture = || {
+                capture_state(
+                    &host,
+                    OWNER,
+                    &Compound::new(),
+                    source.clone(),
+                    mode,
+                    |_, bytes| (bytes == paper.as_ref()).then(|| original.clone()),
+                    |_, stack| {
+                        if stack == &reduced {
+                            Some(b"reduced".to_vec())
+                        } else if stack == &tagged {
+                            Some(b"tagged".to_vec())
+                        } else {
+                            (stack == &original).then(|| b"current".to_vec())
+                        }
+                    },
+                )
+                .unwrap()
+            };
+            let output = capture();
+            assert_eq!(capture(), output);
+            let profile = Profile::decode(OWNER, &output).unwrap();
+            let slots = &profile.backpacks[&14];
+            assert_eq!(slots[0].as_ref(), b"reduced");
+            assert_eq!(slots[1].as_ref(), b"tagged");
+            assert!(slots[2].is_empty(), "removed items stay removed");
+            assert_eq!(slots[3].as_ref(), b"current");
+            assert_eq!(slots[6].as_ref(), b"current");
+            assert_eq!(
+                slots[7], paper,
+                "an unrelated edit rewrote an unchanged Paper item"
+            );
+        }
     }
 
     #[test]

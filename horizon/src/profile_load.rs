@@ -212,16 +212,21 @@ mod tests {
 mod dispatch_tests {
     use super::*;
     use mod_api::{
+        __private::game::BackendMutRefOf,
         BackendMutRef, BackendRef, ConfigEntry, ConfigFileError, ConfigFiles, ConfigPath,
         ConfigStat, Host, Transaction, TransactionSeal,
         prelude::{ConfigServerHost, ModStateServerHost, PlayersHost},
         testing::FakeHost,
     };
-    use std::sync::Mutex;
+    use std::{cell::Cell, sync::Mutex};
 
+    #[derive(Default)]
     struct Listener {
         game: FakeHost,
         waypoints: Mutex<Option<Vec<u8>>>,
+        archives: BTreeMap<String, Vec<u8>>,
+        lose_data_after_placement: Option<Cell<bool>>,
+        disconnected: Vec<u128>,
         refuse: bool,
         corrupt_profile: bool,
         snapshots: Vec<Profile>,
@@ -230,12 +235,51 @@ mod dispatch_tests {
 
     impl Host for Listener {
         fn backend(&self) -> Option<BackendRef<'_>> {
+            if self
+                .lose_data_after_placement
+                .as_ref()
+                .is_some_and(Cell::get)
+            {
+                return None;
+            }
             self.game.backend()
         }
     }
     impl ServerHost for Listener {
         fn backend_mut(&mut self) -> Option<BackendMutRef<'_>> {
-            self.game.backend_mut()
+            if self.archives.is_empty() && self.lose_data_after_placement.is_none() {
+                self.game.backend_mut()
+            } else {
+                Some(BackendMutRef::of(self))
+            }
+        }
+    }
+    mod_api::impl_backend_areas!(Listener);
+    mod_api::impl_backend_mut_areas!(Listener, except(players));
+    impl mod_api::Backend for Listener {}
+    impl mod_api::BackendMut for Listener {}
+    impl mod_api::prelude::PlayersBackendMut for Listener {
+        fn player_set_persistent_data(
+            &mut self,
+            player: PlayerRef,
+            data: Compound,
+        ) -> Result<(), mod_api::PlayerDataRefusal> {
+            self.game.player_set_persistent_data(player, data)
+        }
+        fn player_tell(
+            &mut self,
+            _: PlayerRef,
+            _: mod_api::Text,
+        ) -> Result<bool, mod_api::TextFormError> {
+            Ok(true)
+        }
+        fn player_disconnect(
+            &mut self,
+            player: PlayerRef,
+            _: mod_api::Text,
+        ) -> Result<bool, mod_api::TextFormError> {
+            self.disconnected.push(player.uuid());
+            Ok(true)
         }
     }
     mod_api::impl_host_areas!(Listener, except(entities, mod_state, players));
@@ -325,6 +369,9 @@ mod dispatch_tests {
             if self.corrupt_profile {
                 return Err(mod_api::TransferProfileReadError::Corrupt);
             }
+            if let Some(lost) = &self.lose_data_after_placement {
+                lost.set(true);
+            }
             self.game
                 .player_transfer_profile_payload(owner, id, generation)
         }
@@ -338,6 +385,13 @@ mod dispatch_tests {
 
     impl ConfigFiles for Listener {
         fn read(&self, path: &ConfigPath) -> Result<Vec<u8>, ConfigFileError> {
+            if let Some(bytes) = self.archives.get(path.as_str()) {
+                return if self.refuse {
+                    Err(ConfigFileError::Io("temporary read failure".into()))
+                } else {
+                    Ok(bytes.clone())
+                };
+            }
             if !path.as_str().starts_with("waypoints/") {
                 return Err(ConfigFileError::NotFound);
             }
@@ -415,6 +469,9 @@ mod dispatch_tests {
                 edited.player
             );
             self.snapshots.push(serde_json::from_str(proposal).unwrap());
+            if !self.archives.is_empty() {
+                return None;
+            }
             edited
                 .backpacks
                 .as_mut()
@@ -446,11 +503,8 @@ mod dispatch_tests {
         let player = game.player(42).unwrap();
         let mut host = Listener {
             game,
-            waypoints: Mutex::new(None),
             refuse: true,
-            corrupt_profile: false,
-            snapshots: Vec::new(),
-            closed: Vec::new(),
+            ..Default::default()
         };
         let key = "slimefun:walking_sticks";
         loaded(&mut host, player);
@@ -480,6 +534,191 @@ mod dispatch_tests {
     }
 
     #[test]
+    fn first_transfer_blocks_unreadable_sfp1_until_relogin() {
+        failed_import(true, true);
+    }
+
+    #[test]
+    fn first_transfer_blocks_unstored_sfp1_until_relogin() {
+        failed_import(true, false);
+    }
+
+    #[test]
+    fn first_transfer_blocks_unreadable_v4_until_relogin() {
+        failed_import(false, true);
+    }
+
+    #[test]
+    fn first_transfer_blocks_unstored_v4_until_relogin() {
+        failed_import(false, false);
+    }
+
+    fn failed_import(raw: bool, read_error: bool) {
+        use mod_api::{
+            Hooks, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerTransferProfileCaptureEvent,
+        };
+        if !crate::player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = crate::Slimefun::default();
+        let owner = 42;
+        let archive = if raw {
+            let source = pm_profile::Profile {
+                guide_issued: false,
+                researches: BTreeSet::from(["slimefun:lumps".into(), "addon:opaque".into()]),
+                legacy_researches: BTreeSet::from([173]),
+                ..Default::default()
+            };
+            (
+                format!("pm-sync-import/{owner:032x}.sfp1"),
+                source.encode(owner).unwrap(),
+            )
+        } else {
+            let source = format!(
+                "slimefun-research-import-v4\n{owner:032x}\npm-guide-issued=false\n\
+                 slimefun:lumps\nlegacy:173\npm-key=addon:opaque\n"
+            );
+            (
+                format!("research-import/{owner:032x}.txt"),
+                source.into_bytes(),
+            )
+        };
+        let mut host = Listener {
+            archives: BTreeMap::from([archive]),
+            refuse: read_error,
+            ..Default::default()
+        };
+        let login = |host: &mut Listener| {
+            plugin.player_logged_in(
+                host,
+                &mut PlayerLoggedInEvent {
+                    player: owner,
+                    name: "Learner",
+                },
+            );
+        };
+        let relog = |host: &mut Listener| {
+            plugin.player_logged_out(
+                host,
+                &mut PlayerLoggedOutEvent {
+                    player: owner,
+                    name: "Learner",
+                },
+            );
+            login(host);
+        };
+        let capture = |host: &Listener| {
+            let mut reply = None;
+            plugin.player_transfer_profile_capture(
+                host,
+                &mut PlayerTransferProfileCaptureEvent {
+                    mod_id: "slimefun",
+                    owner,
+                    id: &pm_profile::SECTION,
+                    schema: 1,
+                    reply: &mut reply,
+                },
+            );
+            reply.unwrap()
+        };
+
+        host.game.join(owner, 100);
+        let player = host.player(owner).unwrap();
+        if !read_error {
+            host.game.frozen_player_handovers.insert(owner, 7);
+        }
+        login(&mut host);
+        host.refuse = false;
+        host.game.frozen_player_handovers.clear();
+        assert!(!research::sync_guide_already_issued(&host, player));
+        assert!(
+            capture(&host).is_err(),
+            "must not publish a failed import as an empty profile"
+        );
+        assert!(host.snapshots.is_empty());
+        assert!(host.disconnected.is_empty());
+        plugin.player_first_join(
+            &mut host,
+            &mut mod_api::PlayerFirstJoinEvent {
+                player: owner,
+                name: "Learner",
+            },
+        );
+        assert!(host.game.players.get(owner).unwrap().slots.is_empty());
+
+        plugin.guide.configure(
+            Some(&toml::from_str("receive-on-first-join=false").unwrap()),
+            None,
+        );
+        relog(&mut host);
+        assert!(research::sync_guide_already_issued(&host, player));
+        let exported = capture(&host).unwrap();
+        let recovered = pm_profile::Profile::decode(owner, &exported).unwrap();
+        assert!(recovered.guide_issued);
+        for id in [
+            "slimefun:lumps",
+            "slimefun:bio_reactor",
+            "slimefun:coal_generator",
+            "addon:opaque",
+        ] {
+            assert!(recovered.researches.contains(id), "{id}");
+        }
+        assert!(recovered.legacy_researches.is_empty());
+        assert_eq!(
+            research::bulk_change(&mut host, player, research::BulkChange::Clear),
+            Ok(3)
+        );
+        relog(&mut host);
+        let exported = capture(&host).unwrap();
+        let cleared = pm_profile::Profile::decode(owner, &exported).unwrap();
+        assert!(cleared.guide_issued);
+        assert_eq!(cleared.researches, BTreeSet::from(["addon:opaque".into()]));
+        assert!(cleared.legacy_researches.is_empty());
+    }
+
+    #[test]
+    fn strict_profile_losing_player_data_after_placement_never_becomes_ready() {
+        use crate::player_sync;
+        use mod_api::{Hooks, PlayerLoggedInEvent};
+        if !player_sync::isolated_test() {
+            return;
+        }
+        mod_api::__private::initialize().unwrap();
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let plugin = crate::Slimefun::default();
+        let mut host = Listener {
+            lose_data_after_placement: Some(Cell::new(false)),
+            ..Default::default()
+        };
+        let owner = 42;
+        let key = (owner, (*pm_profile::SECTION).clone());
+        let profile = pm_profile::Profile {
+            guide_issued: true,
+            ..Default::default()
+        };
+        host.game
+            .transfer_profiles
+            .insert(key.clone(), (11, profile.encode(owner).unwrap()));
+        host.game.expected_transfer_profiles.insert(key, 1);
+        host.game.join(owner, 100).persistent_data =
+            research::stage_replacement(&Compound::new(), &BTreeSet::new(), true).unwrap();
+        player_sync::configure(Some(&toml::from_str("enabled=true").unwrap()));
+        plugin.player_logged_in(
+            &mut host,
+            &mut PlayerLoggedInEvent {
+                player: owner,
+                name: "Learner",
+            },
+        );
+        assert!(host.lose_data_after_placement.as_ref().unwrap().get());
+        assert!(player_sync::physical_blocked(owner));
+        assert_eq!(host.disconnected, [owner]);
+        assert!(host.snapshots.is_empty());
+    }
+
+    #[test]
     fn strict_profile_requires_current_proxy_admission_and_a_live_committed_session() {
         use crate::{Slimefun, player_sync};
         use mod_api::{
@@ -493,14 +732,7 @@ mod dispatch_tests {
         mod_api::__private::initialize().unwrap();
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
         let plugin = Slimefun::default();
-        let mut host = Listener {
-            game: FakeHost::new(),
-            waypoints: Mutex::new(None),
-            snapshots: Vec::new(),
-            closed: Vec::new(),
-            refuse: false,
-            corrupt_profile: false,
-        };
+        let mut host = Listener::default();
         let owner = 42;
         let id = (*pm_profile::SECTION).clone();
         let key = (owner, id.clone());

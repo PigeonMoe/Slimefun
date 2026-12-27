@@ -387,32 +387,43 @@ pub(crate) fn legacy_research_flags(
     Ok(flags)
 }
 
-/// Import canonical research IDs prepared from a Paper legacy profile when its UUID joins.
-pub(crate) fn import_legacy(host: &mut dyn ServerHost, player: PlayerRef) {
+pub(crate) const IMPORT_INCOMPLETE: &str =
+    "Slimefun 旧档未能完整载入，暂时无法跨服。请重新登录后再试。";
+
+/// No file and an unchanged merge are both successful. A failed read or write
+/// must not let a subsequent capture interpret absent flags as a manual reset.
+pub(crate) fn import_legacy(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
     let uuid = format!("{:032x}", player.uuid());
     let Some(data) = player.persistent_data(host) else {
-        return;
+        return false;
     };
     if has_synchronized_replacement(&data) {
-        return;
+        return true;
     }
-    let Ok(Some(text)) = read_legacy(host, &uuid) else {
-        return;
+    let text = match read_legacy(host, &uuid) {
+        Ok(Some(text)) => text,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
-    if let Some(merged) = merge_import(data, &uuid, &text) {
+    let Some(import) = parse_legacy_import(&uuid, &text) else {
+        return false;
+    };
+    if let Some(merged) = merge_parsed_import(data, import) {
         let stored = player.set_persistent_data(host, merged).is_ok();
         crate::developer_commands::log(crate::developer_commands::PLAYER_PROFILE_DATA, || {
             format!("Imported Paper research for {uuid}: stored={stored}")
         });
+        return stored;
     }
+    true
 }
 
-pub(crate) fn import_synchronized_profile(host: &mut dyn ServerHost, player: PlayerRef) {
+pub(crate) fn import_synchronized_profile(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
     let Some(data) = player.persistent_data(host) else {
-        return;
+        return false;
     };
     if has_synchronized_replacement(&data) {
-        return;
+        return true;
     }
     let merged = crate::pm_profile::with_archive(host, player.uuid(), |profile| {
         Ok(merge_sfp1(data, &profile))
@@ -426,10 +437,12 @@ pub(crate) fn import_synchronized_profile(host: &mut dyn ServerHost, player: Pla
                     player.uuid()
                 )
             });
+            stored
         }
-        Ok(_) => {}
+        Ok(_) => true,
         Err(error) => {
             let _ = player.tell(host, mod_api::Text::literal(error));
+            false
         }
     }
 }
@@ -863,8 +876,12 @@ fn include_import_unknowns(
     Ok(())
 }
 
+#[cfg(test)]
 fn merge_import(data: Compound, uuid: &str, text: &str) -> Option<Compound> {
-    let import = parse_legacy_import(uuid, text)?;
+    merge_parsed_import(data, parse_legacy_import(uuid, text)?)
+}
+
+fn merge_parsed_import(data: Compound, import: LegacyImport) -> Option<Compound> {
     // Use the same owner-local merge as SFP1. A manual research reset leaves
     // guide initialization intact, while a committed transfer owns both.
     merge_local_profile(
