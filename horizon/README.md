@@ -4,6 +4,7 @@
 
 ## dev.100 更新
 
+- 对齐 Paper `plugin.yml` 中的 18 个权限节点和默认值。补充声明 `slimefun.android.upload-script` 供权限服务与物品配置查询，默认仅管理员持有。与 Paper 一致，机器人脚本库的上传按钮不额外检查此节点。
 - 使用 [Horizon 26.4.1 `c8b7d8257`](https://github.com/PigeonMoe/horizon/commit/c8b7d8257aa9cdf587b5e12afa2b4fe3428c4f66) 的 SDK 和本次发布的 WASM 标准库。整合包默认加载 Slimefun，可同时启用 [PurtmarsArea .40](https://github.com/PigeonMoe/PurtmarsArea/releases/tag/v2.1.1-horizon.40)。升级前停服，备份世界、玩家、插件数据和交接档案。各后端同步更新，沿用 dev.99 的旧档注意事项。
 - 合并两条 dev.99 的更新。指南与主菜单均使用原版容器，同时保留旧档交接和冷藏箱回滚修复。
 - 管理员可在 Panel 的「运行配置」或游戏内的 `/sf settings` 核对已生效的研究、机器、网络、货运及输出箱设置。按钮只读，配置仍由服务端加载。

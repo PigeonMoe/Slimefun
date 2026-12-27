@@ -9,6 +9,9 @@ pub(crate) const OPEN_GUIDE: &str = "slimefun.command.open_guide";
 pub(crate) const CHEAT_ITEMS: &str = "slimefun.cheat.items";
 pub(crate) const CHEAT_RESEARCHES: &str = "slimefun.cheat.researches";
 pub(crate) const STATS_OTHERS: &str = "slimefun.stats.others";
+// Paper's plugin.yml declares this for policy lookups. ProgrammableAndroid
+// itself does not check it when the owner uploads from slot 48.
+pub(crate) const ANDROID_UPLOAD_SCRIPT: &str = "slimefun.android.upload-script";
 pub(crate) const TIMINGS: &str = "slimefun.command.timings";
 pub(crate) const TELEPORTER: &str = "slimefun.command.teleporter";
 pub(crate) const VERSIONS: &str = "slimefun.command.versions";
@@ -28,6 +31,7 @@ pub(crate) const NODES: &[&str] = &[
     CHEAT_ITEMS,
     CHEAT_RESEARCHES,
     STATS_OTHERS,
+    ANDROID_UPLOAD_SCRIPT,
     TIMINGS,
     TELEPORTER,
     VERSIONS,

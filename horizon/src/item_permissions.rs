@@ -528,7 +528,12 @@ pub(crate) mod tests {
         );
         let mut declarations = Vec::new();
         rules.register(&mut declarations);
-        assert_eq!(declarations.len(), 17);
+        assert_eq!(declarations.len(), 18);
+        assert!(
+            declarations
+                .iter()
+                .any(|entry| entry.node.name == "slimefun.android.upload-script")
+        );
         let mut world = World {
             service: registered(&rules, None),
             ..Default::default()
