@@ -63,8 +63,26 @@ pub(crate) fn committed_generation(
     host: &dyn ServerHost,
     owner: u128,
 ) -> Result<Option<u128>, String> {
-    host.player_transfer_profile_generation(owner, &SECTION)
-        .map_err(committed_profile_error)
+    let generation = host
+        .player_transfer_profile_generation(owner, &SECTION)
+        .map_err(committed_profile_error)?;
+    if generation.is_some() {
+        return Ok(generation);
+    }
+
+    // A committed transfer atomically publishes this flag with its section.
+    // If the section alone went missing, the pre-transfer world inventory and
+    // offline archives may contain items already withdrawn on another server.
+    static REPLACED: LazyLock<Identifier> = LazyLock::new(|| {
+        Identifier::parse(research::SYNC_PROFILE_REPLACED).expect("Slimefun replacement key")
+    });
+    let flags = host
+        .player_saved_true_flags(owner, std::slice::from_ref(&*REPLACED))
+        .map_err(|_| "无法核对玩家的 Slimefun 交接记录。")?;
+    if flags.is_some_and(|flags| !flags.is_empty()) {
+        return Err("已接管的 Slimefun 同步档案缺失，请核对玩家与交接存档。".into());
+    }
+    Ok(None)
 }
 
 pub(crate) fn with_committed_profile<T>(
@@ -669,6 +687,44 @@ mod tests {
         assert_eq!(entries.get(&"unrelated_root".into()), None);
         assert!(stage_received_profile(&host, OWNER, &SECTION, 2, &candidate, &bytes).is_err());
         assert!(stage_received_profile(&host, OWNER + 1, &SECTION, 1, &candidate, &bytes).is_err());
+    }
+
+    #[test]
+    fn offline_owners_with_a_replacement_or_unreadable_flags_cannot_use_old_bags() {
+        use mod_api::{PlayerFlagReadError, prelude::PlayersServerHost};
+
+        struct Offline(Result<Option<Vec<Identifier>>, PlayerFlagReadError>);
+        impl Host for Offline {}
+        impl ServerHost for Offline {}
+        mod_api::impl_host_areas!(Offline);
+        mod_api::impl_server_host_areas!(Offline, except(players));
+        impl PlayersServerHost for Offline {
+            fn player_transfer_profile_generation(
+                &self,
+                _: u128,
+                _: &Identifier,
+            ) -> Result<Option<u128>, TransferProfileReadError> {
+                Ok(None)
+            }
+
+            fn player_saved_true_flags(
+                &self,
+                owner: u128,
+                keys: &[Identifier],
+            ) -> Result<Option<Vec<Identifier>>, PlayerFlagReadError> {
+                assert_eq!(owner, OWNER);
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys[0].to_string(), "slimefun:sync_profile_replaced");
+                self.0.clone()
+            }
+        }
+        let generation = |flags| committed_generation(&Offline(flags), OWNER);
+        assert_eq!(generation(Ok(None)), Ok(None));
+        assert_eq!(generation(Ok(Some(Vec::new()))), Ok(None));
+        let marker = Identifier::parse("slimefun:sync_profile_replaced").unwrap();
+        assert!(generation(Ok(Some(vec![marker]))).is_err());
+        assert!(generation(Err(PlayerFlagReadError::Corrupt)).is_err());
+        assert!(generation(Err(PlayerFlagReadError::Unavailable)).is_err());
     }
 
     #[test]

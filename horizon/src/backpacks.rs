@@ -2905,6 +2905,13 @@ mod tests {
             ) -> Result<Option<u128>, TransferProfileReadError> {
                 Ok(None)
             }
+            fn player_saved_true_flags(
+                &self,
+                _: u128,
+                _: &[Identifier],
+            ) -> Result<Option<Vec<Identifier>>, mod_api::PlayerFlagReadError> {
+                Ok(None)
+            }
         }
         impl mod_api::prelude::ConfigServerHost for Archive {
             fn world_data_files(&self) -> &dyn ConfigFiles {
@@ -3069,6 +3076,79 @@ mod tests {
         let (reused, _) = initialize_held(&mut host, &hand, owner, reserved.as_deref()).unwrap();
         assert_eq!(reused, new);
         assert_eq!(load_bag(&mut host, first).unwrap().unwrap().size, 9);
+    }
+
+    #[test]
+    fn missing_committed_bags_never_revive_a_standalone_inventory() {
+        use crate::pm_profile::{Profile, SECTION, capture_prepared, stage_received_profile};
+        let mut host = fixture();
+        // Neither offline guide import nor an admin research reset takes
+        // ownership of the backpack store.
+        host.join(OWNER, 7).persistent_data = Compound::from([(
+            "PlayerPersisted".into(),
+            Tag::compound([
+                ("slimefun:sync_guide_issued", Tag::Byte(1)),
+                ("slimefun:skip_legacy_research_import", Tag::Byte(1)),
+            ]),
+        )]);
+        let old = Backpack {
+            size: 9,
+            slots: BTreeMap::from([(8, material(&host, "minecraft:diamond", 2))]),
+            paper: true,
+        };
+        let saved = old.to_nbt(&host).unwrap();
+        host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, saved))
+            .unwrap();
+        assert_eq!(load_bag(&mut host, ID).unwrap(), Some(old));
+
+        // A completed transfer has an empty bag with the same number.
+        let incoming = Profile {
+            backpacks: BTreeMap::from([(ID.number, vec![Default::default(); 9])]),
+            ..Default::default()
+        }
+        .encode(OWNER)
+        .unwrap();
+        let entries =
+            stage_received_profile(&host, OWNER, &SECTION, 1, &Compound::new(), &incoming).unwrap();
+        host.players.get_mut(OWNER).unwrap().persistent_data =
+            Compound::from([("PlayerPersisted".into(), Tag::Compound(entries))]);
+        let key = (OWNER, SECTION.clone());
+        host.transfer_profiles.insert(key.clone(), (54, incoming));
+        assert!(load_bag(&mut host, ID).unwrap().unwrap().slots.is_empty());
+        let fresh = capture_prepared(&host, OWNER, &SECTION, 1).unwrap();
+
+        // An incomplete restore has kept PlayerPersisted but lost the section.
+        let committed = host.transfer_profiles.remove(&key).unwrap();
+        let before = host.attachments.to_nbt();
+        let load = load_bag(&mut host, ID);
+        assert!(
+            load.is_err(),
+            "old contents returned after transfer: {load:?}"
+        );
+        assert!(next_number(&mut host, OWNER, None).is_err());
+        assert!(
+            capture_prepared(&host, OWNER, &SECTION, 1)
+                .unwrap_err()
+                .contains("已接管")
+        );
+        assert!(
+            host.transaction(|host, tx| GlobalBackpacks.save(host, tx, ID, Compound::new()))
+                .is_err()
+        );
+        assert_eq!(host.attachments.to_nbt(), before);
+        let mut offline = fixture();
+        offline.attachments = mod_api::Attachments::from_nbt(before);
+        offline.join(RECIPIENT, 8);
+        assert_eq!(accessible_generation(&offline, RECIPIENT, OWNER), Ok(None));
+        offline.offline_persistent_data.insert(
+            OWNER,
+            host.players.get(OWNER).unwrap().persistent_data.clone(),
+        );
+        assert!(accessible_generation(&offline, RECIPIENT, OWNER).is_err());
+        assert!(load_bag(&mut offline, ID).is_err());
+        host.transfer_profiles.insert(key, committed);
+        assert!(load_bag(&mut host, ID).unwrap().unwrap().slots.is_empty());
+        assert_eq!(capture_prepared(&host, OWNER, &SECTION, 1).unwrap(), fresh);
     }
 
     #[test]
@@ -3554,6 +3634,13 @@ mod tests {
                 _: &Identifier,
             ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
                 Ok(None)
+            }
+            fn player_saved_true_flags(
+                &self,
+                owner: u128,
+                keys: &[Identifier],
+            ) -> Result<Option<Vec<Identifier>>, mod_api::PlayerFlagReadError> {
+                self.game.player_saved_true_flags(owner, keys)
             }
             fn player_frozen_handover(&self, _: u128) -> Option<u128> {
                 None

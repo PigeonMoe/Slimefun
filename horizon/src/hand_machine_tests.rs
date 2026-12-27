@@ -304,6 +304,13 @@ impl PlayersServerHost for CraftHost {
     ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
         self.game.player_transfer_profile_generation(owner, id)
     }
+    fn player_saved_true_flags(
+        &self,
+        owner: u128,
+        keys: &[Identifier],
+    ) -> Result<Option<Vec<Identifier>>, mod_api::PlayerFlagReadError> {
+        self.game.player_saved_true_flags(owner, keys)
+    }
 }
 
 impl PlayersBackend for CraftHost {

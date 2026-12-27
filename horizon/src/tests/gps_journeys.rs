@@ -355,6 +355,96 @@ fn teleporter_pages_keep_the_target_owner_and_reject_old_windows_or_movement() {
     assert_eq!(host.gps.moves.len(), 1);
 }
 
+fn admit(host: &mut Fixture, owner: u128, generation: u128) {
+    use crate::{player_sync, pm_profile};
+
+    host.game.join(owner, owner as u32);
+    let data = pm_profile::Profile::default().encode(owner).unwrap();
+    host.game
+        .transfer_profiles
+        .insert((owner, (*pm_profile::SECTION).clone()), (generation, data));
+    player_sync::ready(host.player(owner).unwrap(), generation);
+    assert!(!player_sync::blocked(host, owner));
+}
+
+#[test]
+fn strict_teleporter_leaves_the_owners_archive_for_their_login() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host) = setup();
+    let owner = 9;
+    point(&host, owner, WORLD);
+    let path = format!("waypoints/{owner:032x}.toml");
+    let archive = format!("waypoints-import/{owner:032x}.toml");
+    {
+        let mut files = host.gps.files.lock().unwrap();
+        let bytes = files.remove(&path).unwrap();
+        files.insert(archive, bytes);
+    }
+    crate::player_sync::configure(Some(&toml::Value::Table("enabled = true".parse().unwrap())));
+    admit(&mut host, 1, 5);
+    let player = host.player(1).unwrap();
+    for online in [false, true] {
+        if online {
+            host.game.join(owner, 9);
+        }
+        host.next_window = Some(61);
+        let _ = plugin
+            .transport
+            .open_admin(&plugin.guide, &mut host, player, owner);
+        assert!(!host.gps.files.lock().unwrap().contains_key(&path));
+        assert!(host.active_window.is_none());
+    }
+    // The owner's own login imports the local file before signalling readiness.
+    gps_waypoints::import(&host, owner).unwrap();
+    admit(&mut host, owner, 7);
+    open(&plugin, &mut host, owner, 62);
+    assert_eq!(button(&host, 19), "§aHome");
+}
+
+#[test]
+fn strict_teleporter_rechecks_the_target_on_page_changes_and_destination_clicks() {
+    if !crate::player_sync::isolated_test() {
+        return;
+    }
+    mod_api::__private::initialize().unwrap();
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let (plugin, mut host) = setup();
+    let owner = 9;
+    merge_twenty_into_two(&host, owner);
+    crate::player_sync::configure(Some(&toml::Value::Table("enabled = true".parse().unwrap())));
+    admit(&mut host, 1, 5);
+    admit(&mut host, owner, 7);
+
+    open(&plugin, &mut host, owner, 71);
+    host.game.frozen_player_handovers.insert(owner, 11);
+    host.next_window = Some(72);
+    plugin.menu_clicked(&mut host, &mut click(71, 51, 0, 0));
+    assert_eq!(host.active_window, None);
+    host.game.frozen_player_handovers.remove(&owner);
+    open(&plugin, &mut host, owner, 73);
+    // A replacement can have identical waypoint IDs, names and coordinates.
+    admit(&mut host, owner, 8);
+    plugin.menu_clicked(&mut host, &mut click(73, 19, 0, 0));
+    host.gps.result = Some(Ok(PlayerTeleportStatus::Moved));
+    tick(&plugin, &mut host, 10);
+    assert!(host.gps.moves.is_empty());
+
+    open(&plugin, &mut host, owner, 74);
+    host.next_window = Some(75);
+    plugin.menu_clicked(&mut host, &mut click(74, 51, 0, 0));
+    assert_eq!(host.active_window, Some(75));
+    plugin.menu_clicked(&mut host, &mut click(75, 19, 0, 0));
+    tick(&plugin, &mut host, 20);
+    assert_eq!(
+        host.gps.moves,
+        [(WORLD.into(), [21.0, 65.0, 3.0], [45.0, 0.0])]
+    );
+}
+
 #[test]
 fn stacked_portable_teleporters_pay_once_on_open_even_when_travel_is_interrupted() {
     use crate::{factory::charging_bench, gps_transport::PORTABLE_TELEPORTER};

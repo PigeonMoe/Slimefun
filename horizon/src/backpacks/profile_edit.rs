@@ -202,6 +202,13 @@ mod tests {
             ) -> Result<Option<u128>, TransferProfileReadError> {
                 Ok(None)
             }
+            fn player_saved_true_flags(
+                &self,
+                _: u128,
+                _: &[Identifier],
+            ) -> Result<Option<Vec<Identifier>>, mod_api::PlayerFlagReadError> {
+                Ok(None)
+            }
         }
         impl mod_api::prelude::ModStateServerHost for Archive {
             fn server_attachment_entries(

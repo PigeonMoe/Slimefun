@@ -98,6 +98,37 @@ pub fn validate_bag_item(bytes: &[u8], items: &Items) -> Result<()> {
     {
         return Err("unavailable item or changed count".into());
     }
+    // Match backpacks::allowed_contents on the upgraded stack. Both item and
+    // component names may omit "minecraft:" in the original Paper NBT.
+    if stack
+        .item
+        .strip_prefix("minecraft:")
+        .is_some_and(|name| name == "shulker_box" || name.ends_with("_shulker_box"))
+    {
+        return Err(format!("prohibited shulker box: {}", stack.item).into());
+    }
+    // Slimefun's storage_backpack_id follows the PDC marker, regardless of
+    // the carrier. ENDER_BACKPACK merely opens the player's ender chest.
+    if let Some(Tag::String(id)) = stack
+        .custom_data()
+        .and_then(|data| data.get(&"PublicBukkitValues".into()))
+        .and_then(|values| values.get("slimefun:slimefun_item"))
+        && let Ok(id) = id.to_string()
+        && matches!(
+            id.as_str(),
+            "SMALL_BACKPACK"
+                | "MEDIUM_BACKPACK"
+                | "LARGE_BACKPACK"
+                | "WOVEN_BACKPACK"
+                | "GILDED_BACKPACK"
+                | "RADIANT_BACKPACK"
+                | "BOUND_BACKPACK"
+                | "RESTORED_BACKPACK"
+                | "COOLER"
+        )
+    {
+        return Err(format!("prohibited nested Slimefun backpack: {id}").into());
+    }
     Ok(())
 }
 

@@ -26,7 +26,8 @@ const MAX_HEALTH: &str = "minecraft:max_health";
 const OPERATIONS: [&str; 3] = ["add_value", "add_multiplied_base", "add_multiplied_total"];
 
 /// Replace the effect list, overlay attributes by ID (including the entire
-/// modifier list), and overlay BukkitValues by top-level persistent data key.
+/// modifier list), and merge BukkitValues. The Slimefun character fields
+/// below follow the snapshot even when a cleared value is absent.
 pub fn apply(
     tag: &mut Compound,
     snapshot: &PackedSnapshot,
@@ -80,7 +81,8 @@ pub fn apply(
             staged.insert(key.into(), Tag::List(list));
         }
     }
-    if !bukkit.is_empty() {
+    retire_local_overrides(tag, &mut staged)?;
+    if !bukkit.is_empty() || tag.contains_key(&"BukkitValues".into()) {
         staged.insert("BukkitValues".into(), Tag::Compound(bukkit));
     }
     let root = NamedTag {
@@ -132,6 +134,71 @@ fn effects(snapshot: &PackedSnapshot) -> Result<Vec<Tag>, String> {
     Ok(entries)
 }
 
+const PREFERENCES: [&str; 3] = [
+    "slimefun:language",
+    "slimefun:research_fireworks",
+    "slimefun:research_learning_animation",
+];
+const RADIATION: &str = "slimefun:radiation";
+
+// Paper stores these in BukkitValues. The Horizon plugin consults local
+// selections and the saved exposure *before* falling back to those values.
+// Only retire overrides for the four fields owned by the incoming character.
+// Keep this in the validated patch, so an error cannot change the base.
+fn retire_local_overrides(base: &Compound, staged: &mut Compound) -> Result<(), String> {
+    for (root, namespace, fields) in [
+        ("NeoForgeData", "PlayerPersisted", PREFERENCES.as_slice()),
+        ("horizon:attachments", "slimefun", &["radiation"][..]),
+    ] {
+        let Some(old) = base.get(&root.into()) else {
+            continue;
+        };
+        let Tag::Compound(mut updated) = nbt::clone_tag(old) else {
+            return Err(format!("invalid destination {root}"));
+        };
+        let Some(nested) = updated.get_mut(&namespace.into()) else {
+            continue;
+        };
+        let Tag::Compound(local) = nested else {
+            return Err(format!("invalid destination {root}.{namespace}"));
+        };
+        let original_len = local.len();
+        for field in fields {
+            local.remove(&(*field).into());
+        }
+        if local.len() != original_len {
+            staged.insert(root.into(), Tag::Compound(updated));
+        }
+    }
+    Ok(())
+}
+
+fn check_slimefun_values(values: &Compound) -> Result<(), String> {
+    if let Some(v) = values.get(&PREFERENCES[0].into())
+        && !matches!(v, Tag::String(_))
+    {
+        return Err("invalid Slimefun language in BukkitValues".into());
+    }
+    for key in &PREFERENCES[1..] {
+        if let Some(value) = values.get(&(*key).into())
+            && !matches!(value, Tag::Byte(0 | 1))
+        {
+            return Err(format!("invalid {key} in BukkitValues"));
+        }
+    }
+    if let Some(raw) = values.get(&RADIATION.into()) {
+        let valid = text(Some(raw)).is_some_and(|s| {
+            s.split_once(';').is_some_and(|(level, stamp)| {
+                level.parse::<u8>().is_ok_and(|n| n <= 100) && stamp.parse::<i64>().is_ok()
+            })
+        });
+        if !valid {
+            return Err("invalid slimefun:radiation in BukkitValues".into());
+        }
+    }
+    Ok(())
+}
+
 fn bukkit_values(tag: &Compound, snapshot: &PackedSnapshot) -> Result<Compound, String> {
     let raw = snapshot
         .data()
@@ -171,11 +238,21 @@ fn bukkit_values(tag: &Compound, snapshot: &PackedSnapshot) -> Result<Compound, 
     if keys != values.len() + values.values().map(nested_keys).sum::<usize>() {
         return Err("duplicate BukkitValues key".into());
     }
+    check_slimefun_values(&values)?;
     if let Some(existing) = tag.get(&"BukkitValues".into()) {
         let Tag::Compound(existing) = existing else {
             return Err("invalid destination BukkitValues".into());
         };
         for (key, value) in existing {
+            // Absence in a full snapshot restores the Paper default. It must
+            // not resurrect a cleared language or exposure from the base.
+            if PREFERENCES
+                .iter()
+                .chain([&RADIATION])
+                .any(|name| key == &(*name).into())
+            {
+                continue;
+            }
             values
                 .entry(key.clone())
                 .or_insert_with(|| nbt::clone_tag(value));
@@ -482,6 +559,177 @@ mod tests {
             let mut tag = destination();
             assert!(apply(&mut tag, &snapshot(input), dir.path()).is_err());
             assert_eq!(tag, destination());
+        }
+    }
+
+    fn with_slimefun_state() -> Compound {
+        let mut tag = destination();
+        tag.insert(
+            "NeoForgeData".into(),
+            Tag::compound([
+                (
+                    "PlayerPersisted",
+                    Tag::compound([
+                        ("slimefun:language", Tag::String("en".into())),
+                        ("slimefun:research_fireworks", Tag::Byte(1)),
+                        ("slimefun:research_learning_animation", Tag::Byte(0)),
+                        ("slimefun:sync_guide_issued", Tag::Byte(1)),
+                        ("other:local", Tag::Int(8)),
+                    ]),
+                ),
+                ("other", Tag::Int(27)),
+            ]),
+        );
+        tag.insert(
+            "horizon:attachments".into(),
+            Tag::compound([
+                (
+                    "slimefun",
+                    Tag::compound([
+                        (
+                            "radiation",
+                            Tag::compound([
+                                ("copy_on_death", Tag::Byte(1)),
+                                ("value", Tag::compound([("level", Tag::Byte(81))])),
+                            ]),
+                        ),
+                        ("other", Tag::Int(19)),
+                    ]),
+                ),
+                ("custom", Tag::Int(28)),
+            ]),
+        );
+        let Some(Tag::Compound(old)) = tag.get_mut(&"BukkitValues".into()) else {
+            unreachable!()
+        };
+        old.insert("slimefun:radiation".into(), Tag::String("81;0".into()));
+        old.insert("slimefun:language".into(), Tag::String("en".into()));
+        old.insert("slimefun:research_fireworks".into(), Tag::Byte(0));
+        old.insert("slimefun:research_learning_animation".into(), Tag::Byte(0));
+        old.insert("slimefun:other".into(), Tag::Byte(1));
+        tag
+    }
+
+    #[test]
+    fn full_snapshot_supersedes_local_guide_preferences_and_exposure() {
+        let mut values = fields();
+        values["persistent_data"] = json!(
+            r#"{"slimefun:language":"zh-CN","slimefun:research_fireworks":0b,"slimefun:research_learning_animation":1b,"slimefun:radiation":"13;0"}"#
+        );
+        let mut tag = with_slimefun_state();
+        let data = snapshot(values);
+        apply(&mut tag, &data, resources().path()).unwrap();
+        let first = tag.clone();
+        apply(&mut tag, &data, resources().path()).unwrap();
+        assert_eq!(tag, first);
+        let root = Tag::Compound(tag);
+        let neo = root.get("NeoForgeData").unwrap();
+        let player = neo.get("PlayerPersisted").unwrap();
+        for field in [
+            "slimefun:language",
+            "slimefun:research_fireworks",
+            "slimefun:research_learning_animation",
+        ] {
+            assert!(player.get(field).is_none(), "local override hides {field}");
+        }
+        let attachments = root.get("horizon:attachments").unwrap();
+        let sf = attachments.get("slimefun").unwrap();
+        assert!(sf.get("radiation").is_none());
+        let pdc = root.get("BukkitValues").unwrap();
+        assert_eq!(
+            pdc.get("slimefun:language"),
+            Some(&Tag::String("zh-CN".into()))
+        );
+        assert_eq!(pdc.get("slimefun:research_fireworks"), Some(&Tag::Byte(0)));
+        assert_eq!(
+            pdc.get("slimefun:research_learning_animation"),
+            Some(&Tag::Byte(1))
+        );
+        assert_eq!(
+            pdc.get("slimefun:radiation"),
+            Some(&Tag::String("13;0".into()))
+        );
+        assert_eq!(neo.get("other"), Some(&Tag::Int(27)));
+        assert_eq!(
+            player.get("slimefun:sync_guide_issued"),
+            Some(&Tag::Byte(1))
+        );
+        assert_eq!(player.get("other:local"), Some(&Tag::Int(8)));
+        assert_eq!(sf.get("other"), Some(&Tag::Int(19)));
+        assert_eq!(attachments.get("custom"), Some(&Tag::Int(28)));
+        assert_eq!(pdc.get("slimefun:other"), Some(&Tag::Byte(1)));
+    }
+
+    #[test]
+    fn absent_paper_selections_do_not_restore_an_old_language_or_radiation() {
+        let mut values = fields();
+        values["persistent_data"] = json!("{}");
+        let mut tag = with_slimefun_state();
+        apply(&mut tag, &snapshot(values), resources().path()).unwrap();
+        let root = Tag::Compound(tag);
+        let pdc = root.get("BukkitValues").unwrap();
+        for key in [
+            "slimefun:language",
+            "slimefun:research_fireworks",
+            "slimefun:research_learning_animation",
+            "slimefun:radiation",
+        ] {
+            assert!(pdc.get(key).is_none(), "restored stale Paper value {key}");
+        }
+        assert_eq!(pdc.get("local:untouched"), Some(&Tag::Int(42)));
+        assert!(
+            root.get("NeoForgeData")
+                .unwrap()
+                .get("PlayerPersisted")
+                .unwrap()
+                .get("slimefun:language")
+                .is_none()
+        );
+        assert!(
+            root.get("horizon:attachments")
+                .unwrap()
+                .get("slimefun")
+                .unwrap()
+                .get("radiation")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn damaged_preferences_or_attachment_namespaces_do_not_partially_change_the_character() {
+        for bad in [
+            r#"{"slimefun:language":8}"#,
+            r#"{"slimefun:radiation":"121;0"}"#,
+            r#"{"slimefun:radiation":"0;broken"}"#,
+            r#"{"slimefun:research_fireworks":1}"#,
+            r#"{"slimefun:research_learning_animation":4b}"#,
+        ] {
+            let mut values = fields();
+            values["persistent_data"] = json!(bad);
+            let mut tag = with_slimefun_state();
+            let original = tag.clone();
+            assert!(
+                apply(&mut tag, &snapshot(values), resources().path()).is_err(),
+                "{bad}"
+            );
+            assert_eq!(tag, original);
+        }
+        for (key, broken) in [
+            ("horizon:attachments", Tag::Int(0)),
+            (
+                "horizon:attachments",
+                Tag::compound([("slimefun", Tag::Byte(0))]),
+            ),
+            (
+                "NeoForgeData",
+                Tag::compound([("PlayerPersisted", Tag::Int(1))]),
+            ),
+        ] {
+            let mut tag = with_slimefun_state();
+            tag.insert(key.into(), broken);
+            let original = tag.clone();
+            assert!(apply(&mut tag, &snapshot(fields()), resources().path()).is_err());
+            assert_eq!(tag, original);
         }
     }
 }

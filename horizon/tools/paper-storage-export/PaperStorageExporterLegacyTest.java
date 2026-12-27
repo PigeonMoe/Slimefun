@@ -22,12 +22,16 @@ import net.minecraft.server.permissions.LevelBasedPermissionSet;
 import net.minecraft.util.Util;
 import net.minecraft.world.level.WorldDataConfiguration;
 import org.bukkit.Bukkit;
+import org.bukkit.Material;
+import org.bukkit.NamespacedKey;
 import org.bukkit.Server;
 import org.bukkit.configuration.serialization.ConfigurationSerialization;
 import org.bukkit.craftbukkit.CraftRegistry;
 import org.bukkit.craftbukkit.inventory.CraftItemFactory;
 import org.bukkit.craftbukkit.inventory.SerializableMeta;
 import org.bukkit.craftbukkit.util.CraftMagicNumbers;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
 import org.yaml.snakeyaml.Yaml;
 
 public final class PaperStorageExporterLegacyTest {
@@ -153,6 +157,71 @@ public final class PaperStorageExporterLegacyTest {
                 || !TagParser.parseCompoundFully((String) components.get("minecraft:custom_data")).equals(
                         TagParser.parseCompoundFully("{PublicBukkitValues:{\"migration_fixture:original\":\"saved\"}}"))) {
             throw new AssertionError("Native Paper ItemStack bytes lost their count or persistent data.");
+        }
+        verifyBackpackContents(row, wrong);
+    }
+
+    private static void verifyBackpackContents(String validRow, UUID owner) throws Exception {
+        // The first row stages both output files before the second row can fail.
+        Path source = Path.of("backpack-rows.tsv");
+        NamespacedKey key = new NamespacedKey("slimefun", "slimefun_item");
+        record Sample(Material material, String marker, boolean allowed) {}
+        var unexpectedlyAccepted = new java.util.ArrayList<Sample>();
+        int index = 0;
+        for (Sample test : List.of(
+                new Sample(Material.PLAYER_HEAD, "ENDER_BACKPACK", true),
+                new Sample(Material.PLAYER_HEAD, "ADDON_BACKPACK", true),
+                new Sample(Material.PLAYER_HEAD, "small_backpack", true),
+                new Sample(Material.SHULKER_BOX, null, false),
+                new Sample(Material.RED_SHULKER_BOX, "ENDER_BACKPACK", false),
+                new Sample(Material.PLAYER_HEAD, "SMALL_BACKPACK", false),
+                new Sample(Material.PLAYER_HEAD, "MEDIUM_BACKPACK", false),
+                new Sample(Material.PLAYER_HEAD, "LARGE_BACKPACK", false),
+                new Sample(Material.PLAYER_HEAD, "WOVEN_BACKPACK", false),
+                new Sample(Material.PLAYER_HEAD, "GILDED_BACKPACK", false),
+                new Sample(Material.PLAYER_HEAD, "RADIANT_BACKPACK", false),
+                new Sample(Material.PLAYER_HEAD, "BOUND_BACKPACK", false),
+                new Sample(Material.PLAYER_HEAD, "RESTORED_BACKPACK", false),
+                new Sample(Material.PLAYER_HEAD, "COOLER", false))) {
+            ItemStack item = new ItemStack(test.material());
+            if (test.marker() != null) {
+                item.editPersistentDataContainer(data -> data.set(key, PersistentDataType.STRING, test.marker()));
+            }
+            byte[] section = PaperSyncedProfilesFixture.section(owner, item.serializeAsBytes());
+            String rows = validRow + sqlRow(owner, PaperSyncedProfilesFixture.envelope(section));
+            Files.writeString(source, rows);
+            Path output = Path.of("bag-export-" + index++);
+            try {
+                PaperStorageExporter.exportSyncedProfiles(source, output);
+            } catch (IOException error) {
+                try (var files = Files.list(Path.of("."))) {
+                    if (test.allowed() || !error.getMessage().startsWith("PM-Sync row 2: Backpack 14 slot 7")
+                            || !error.getMessage().contains("prohibited") || Files.exists(output)
+                            || !rows.equals(Files.readString(source))
+                            || files.anyMatch(path -> path.getFileName().toString().startsWith(".paper-storage-export-"))) {
+                        throw new AssertionError("Wrong failure or incomplete PM-Sync rollback for " + test, error);
+                    }
+                }
+                continue;
+            }
+            if (!test.allowed()) {
+                unexpectedlyAccepted.add(test);
+                continue;
+            }
+            Path raw = output.resolve("SFP1").resolve(owner.toString().replace("-", "") + ".sfp1");
+            Path player = output.resolve("Players").resolve(owner + ".yml");
+            Map<?, ?> exported = new Yaml().load(Files.readString(player));
+            Map<?, ?> bag = (Map<?, ?>) ((Map<?, ?>) exported.get("backpacks")).get("14");
+            Map<?, ?> slot = (Map<?, ?>) ((Map<?, ?>) bag.get("contents")).get("7");
+            Map<?, ?> components = (Map<?, ?>) slot.get("components");
+            var custom = TagParser.parseCompoundFully((String) components.get("minecraft:custom_data"));
+            if (!rows.equals(Files.readString(source)) || !Arrays.equals(section, Files.readAllBytes(raw))
+                    || !test.marker().equals(custom.getCompoundOrEmpty("PublicBukkitValues").getStringOr(key.toString(), ""))) {
+                throw new AssertionError("An allowed backpack item changed during export: " + test);
+            }
+        }
+        if (!unexpectedlyAccepted.isEmpty()) {
+            throw new AssertionError("PM-Sync published prohibited backpack contents: " + unexpectedlyAccepted);
         }
     }
 

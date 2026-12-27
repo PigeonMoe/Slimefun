@@ -79,7 +79,7 @@ pub(crate) fn unlock(host: &mut dyn ServerHost, player: PlayerRef, research: &Re
 
 const PENDING: &str = "slimefun:pending_research";
 const SYNC_GUIDE_ISSUED: &str = "slimefun:sync_guide_issued";
-const SYNC_PROFILE_REPLACED: &str = "slimefun:sync_profile_replaced";
+pub(crate) const SYNC_PROFILE_REPLACED: &str = "slimefun:sync_profile_replaced";
 const SYNC_RESEARCH_PROJECTION: &str = "slimefun:sync_research_projection";
 const LOCAL_RESEARCH_PROJECTION: &str = "slimefun:local_research_projection";
 pub(crate) const SKIP_LEGACY_IMPORT: &str = "slimefun:skip_legacy_research_import";

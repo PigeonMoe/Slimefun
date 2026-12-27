@@ -23,13 +23,20 @@ import java.util.Set;
 import java.util.UUID;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
+import org.bukkit.NamespacedKey;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
 import org.yaml.snakeyaml.Yaml;
 
 public final class PaperSyncedProfiles {
     // PM-Sync SnapshotEnvelope v2. The inner SFP1 schema is shared with PlayerSyncService.
     private static final int PMS_V2 = 0x504d5302;
     private static final int MAX_SNAPSHOT = 64 << 20;
+
+    private static final NamespacedKey SLIMEFUN_ITEM = new NamespacedKey("slimefun", "slimefun_item");
+    private static final Set<String> STORAGE_BACKPACKS = Set.of(
+            "SMALL_BACKPACK", "MEDIUM_BACKPACK", "LARGE_BACKPACK", "WOVEN_BACKPACK", "GILDED_BACKPACK",
+            "RADIANT_BACKPACK", "BOUND_BACKPACK", "RESTORED_BACKPACK", "COOLER");
 
     private PaperSyncedProfiles() {}
 
@@ -163,6 +170,19 @@ public final class PaperSyncedProfiles {
         return count;
     }
 
+    // Apply the same storage rule as Horizon after Paper has upgraded the item.
+    // ENDER_BACKPACK opens the player's ender chest and has no nested storage.
+    private static boolean prohibitedBackpackItem(ItemStack item) {
+        NamespacedKey type = item.getType().getKey();
+        if (type.getNamespace().equals("minecraft")
+                && (type.getKey().equals("shulker_box") || type.getKey().endsWith("_shulker_box"))) {
+            return true;
+        }
+        var data = item.getPersistentDataContainer();
+        return data.has(SLIMEFUN_ITEM, PersistentDataType.STRING)
+                && STORAGE_BACKPACKS.contains(data.get(SLIMEFUN_ITEM, PersistentDataType.STRING));
+    }
+
     private static Map<String, Object> profileMap(ProfileSnapshot profile, long revision) throws IOException {
         Map<String, Object> record = new LinkedHashMap<>();
         record.put("pm-snapshot-revision", revision);
@@ -180,21 +200,30 @@ public final class PaperSyncedProfiles {
                 if (encoded.length == 0) {
                     continue;
                 }
+                String position = "Backpack " + bag.id() + " slot " + slot;
+                ItemStack item;
                 try {
                     // Check decompressed size before Paper performs DataFixer conversion.
                     NbtIo.readCompressed(new ByteArrayInputStream(encoded), NbtAccounter.create(16 << 20));
-                    ItemStack item = ItemStack.deserializeBytes(encoded);
+                    item = ItemStack.deserializeBytes(encoded);
                     if (item == null || item.getType().isAir() || item.getAmount() <= 0) {
                         throw new IOException("A nonempty Paper slot decoded as empty.");
                     }
+                } catch (IOException | RuntimeException error) {
+                    throw new IOException(position + " failed Paper decoding.", error);
+                }
+                if (prohibitedBackpackItem(item)) {
+                    throw new IOException(position + " contains a prohibited shulker box or storage backpack.");
+                }
+                try {
                     Map<String, Object> stack = new LinkedHashMap<>(item.serialize());
                     if (!Integer.valueOf(1).equals(stack.get("schema_version"))) {
-                        throw new IOException("Paper did not serialize this item with components.");
+                        throw new IOException(position + " did not serialize with Paper components.");
                     }
                     stack.put("==", "org.bukkit.inventory.ItemStack");
                     contents.put(Integer.toString(slot), stack);
-                } catch (IOException | RuntimeException error) {
-                    throw new IOException("Backpack " + bag.id() + " slot " + slot + " failed Paper decoding.", error);
+                } catch (RuntimeException error) {
+                    throw new IOException(position + " failed Paper serialization.", error);
                 }
             }
             Map<String, Object> entry = new LinkedHashMap<>();

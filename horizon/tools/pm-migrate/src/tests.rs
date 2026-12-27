@@ -427,3 +427,100 @@ fn live_backpack_records_take_precedence_over_archive() -> Result<()> {
     assert_eq!(player::backpack_owners(world)?, BTreeSet::from([compact]));
     Ok(())
 }
+
+// Replace the Paper fixture's single occupied slot and refresh the SFP1 checksum.
+// with_profile supplies the outer PM-Sync envelope and checksum.
+fn with_bag_item(material: &str, component: &str, id: &str) -> Result<Vec<u8>> {
+    use flate2::{Compression, read::GzEncoder};
+    use horizon_core::nbt::{Limits, write_named_strict};
+
+    let values = Tag::compound([("slimefun:slimefun_item", Tag::String(id.into()))]);
+    let custom = Tag::compound([("PublicBukkitValues", values)]);
+    let stack = NamedTag {
+        name: Default::default(),
+        tag: Tag::compound([
+            ("DataVersion", Tag::Int(DATA_VERSION)),
+            ("id", Tag::String(material.into())),
+            ("count", Tag::Int(1)),
+            ("components", Tag::compound([(component, custom)])),
+        ]),
+    };
+    let nbt = write_named_strict(&stack, Limits::saved())?;
+    let mut item = Vec::new();
+    GzEncoder::new(nbt.as_slice(), Compression::default()).read_to_end(&mut item)?;
+    let offset = SFP.windows(3).position(|b| b == [31, 139, 8]).unwrap();
+    let size = u32::from_be_bytes(SFP[offset - 4..offset].try_into()?) as usize;
+    let mut profile = SFP[..offset - 4].to_vec();
+    profile.extend((item.len() as u32).to_be_bytes());
+    profile.extend(item);
+    profile.extend(&SFP[offset + size..SFP.len() - 32]);
+    profile.extend(Sha256::digest(&profile));
+    Ok(profile)
+}
+
+#[test]
+#[ignore = "requires HORIZON_TEST_RESOURCES for 26.4.1"]
+fn only_restorable_backpack_contents_are_published_in_both_modes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let world = dir.path().join("base");
+    fs::create_dir_all(world.join("players/data"))?;
+    let file = world.join(format!("players/data/{OWNER}.dat"));
+    player::store(&file, &base())?;
+    player::store(&world.join("level.dat"), &level())?;
+    let original = fs::read(&file)?;
+    let resources = PathBuf::from(env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    let mut import = Import::new(&world, &resources, Codec::Json, false)?;
+    let input = dir.path().join("rows.tsv");
+    let husk = serde_json::to_vec(&full())?;
+    let custom = "minecraft:custom_data";
+    let mut unexpectedly_accepted = vec![];
+    for mode in [false, true] {
+        import.full = mode;
+        for (material, component, id, allowed) in [
+            ("minecraft:player_head", custom, "ENDER_BACKPACK", true),
+            ("player_head", custom, "ADDON_BACKPACK", true),
+            ("player_head", custom, "small_backpack", true),
+            ("shulker_box", custom, "ENDER_BACKPACK", false),
+            ("minecraft:red_shulker_box", custom, "OTHER", false),
+            ("player_head", "custom_data", "SMALL_BACKPACK", false),
+            ("minecraft:player_head", custom, "MEDIUM_BACKPACK", false),
+            ("player_head", custom, "LARGE_BACKPACK", false),
+            ("player_head", custom, "WOVEN_BACKPACK", false),
+            ("player_head", custom, "GILDED_BACKPACK", false),
+            ("player_head", custom, "RADIANT_BACKPACK", false),
+            ("player_head", custom, "RESTORED_BACKPACK", false),
+            ("player_head", custom, "BOUND_BACKPACK", false),
+            ("player_head", custom, "COOLER", false),
+        ] {
+            let profile = with_bag_item(material, component, id)?;
+            fs::write(&input, with_profile(&husk, &profile))?;
+            let output = dir.path().join(format!("{mode}-{id}-{allowed}"));
+            let result = import.run(&input, &output);
+            if allowed {
+                assert_eq!(result?, 1);
+                let path = format!("{}.sfp1", OWNER.replace('-', ""));
+                assert_eq!(
+                    fs::read(output.join("world").join(PROFILE).join(path))?,
+                    profile
+                );
+            } else {
+                let Err(error) = result else {
+                    unexpectedly_accepted.push((mode, material, id));
+                    continue;
+                };
+                let error = error.to_string();
+                assert!(
+                    error.contains("backpack 14, slot 7: prohibited"),
+                    "{material} {id}: {error}"
+                );
+                assert!(!output.exists());
+            }
+        }
+    }
+    assert!(
+        unexpectedly_accepted.is_empty(),
+        "published unrestorable backpacks: {unexpectedly_accepted:?}"
+    );
+    assert_eq!(fs::read(file)?, original);
+    Ok(())
+}

@@ -319,6 +319,13 @@ impl PlayersServerHost for MenuHost {
     ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
         self.game.player_transfer_profile_generation(owner, id)
     }
+    fn player_saved_true_flags(
+        &self,
+        owner: u128,
+        keys: &[Identifier],
+    ) -> Result<Option<Vec<Identifier>>, mod_api::PlayerFlagReadError> {
+        self.game.player_saved_true_flags(owner, keys)
+    }
 }
 impl ItemsHost for MenuHost {
     fn item_key(&self, id: &Identifier) -> Option<mod_api::ItemKey> {
@@ -647,7 +654,7 @@ fn with_backpack_parts(test: impl FnOnce()) {
     }
     mod_api::__private::initialize().unwrap();
     mod_api::__private::part_tests::install_parts_fixture(&[mod_api::ModEntry::new(
-        "backpack_fixture",
+        "slimefun",
         Box::new(BackpackParts),
     )])
     .unwrap();

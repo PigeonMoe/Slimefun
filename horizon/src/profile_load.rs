@@ -287,6 +287,13 @@ mod dispatch_tests {
         ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
             self.game.player_transfer_profile_generation(owner, id)
         }
+        fn player_saved_true_flags(
+            &self,
+            owner: u128,
+            keys: &[mod_api::Identifier],
+        ) -> Result<Option<Vec<mod_api::Identifier>>, mod_api::PlayerFlagReadError> {
+            self.game.player_saved_true_flags(owner, keys)
+        }
         fn player_transfer_profile_entries(
             &self,
             owner: u128,

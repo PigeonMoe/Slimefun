@@ -28,6 +28,7 @@ use crate::{
     },
     network_recipes::{BLISTERING_INGOT_3, MEDIUM_CAPACITOR},
     network_runtime::{self, Networks},
+    player_sync,
     recipes::{CraftingRecipe, Research, Stack},
     research,
 };
@@ -252,8 +253,27 @@ impl Source {
 struct View {
     window: i32,
     source: Source,
+    owner_profile: OwnerProfile,
     dimension: String,
     page: WaypointPage,
+}
+
+// Paper's PlayerProfile.fromUUID only resolves a READY session under PM-Sync.
+// Local waypoints still belong to this server, even for a different visitor.
+#[derive(Clone, Copy, PartialEq)]
+enum OwnerProfile {
+    Local,
+    Synced(PlayerRef, u128),
+}
+
+impl OwnerProfile {
+    fn current(host: &dyn ServerHost, owner: u128) -> Option<Self> {
+        if !player_sync::strict() {
+            return Some(Self::Local);
+        }
+        let generation = player_sync::active_generation(host, owner).ok()??;
+        Some(Self::Synced(host.player(owner)?, generation))
+    }
 }
 
 #[derive(Clone)]
@@ -486,15 +506,25 @@ impl Transport {
         requested: usize,
     ) {
         let uuid = player.uuid();
-        if self.active(uuid) {
+        if self.active(uuid) || (source.owner != uuid && player_sync::blocked(host, uuid)) {
             return;
         }
         let Some(dimension) = source.level.dimension().id(host) else {
             return;
         };
-        let points = match gps_waypoints::import(host, source.owner)
-            .and_then(|()| gps_waypoints::load(host, source.owner))
+        let Some(owner_profile) = OwnerProfile::current(host, source.owner) else {
+            cancelled(guide, host, player);
+            return;
+        };
+        // A synchronized owner's login performs the import before admission.
+        // Only standalone servers may initialize an offline target on demand.
+        if owner_profile == OwnerProfile::Local
+            && let Err(error) = gps_waypoints::import(host, source.owner)
         {
+            tell(host, player, error);
+            return;
+        }
+        let points = match gps_waypoints::load(host, source.owner) {
             Ok(waypoints) => waypoints,
             Err(error) => {
                 tell(host, player, error);
@@ -557,6 +587,7 @@ impl Transport {
                     window,
                     dimension,
                     source,
+                    owner_profile,
                     page,
                 },
             );
@@ -601,6 +632,11 @@ impl Transport {
             && self.activate(host, player, source.level, plate, guide)
                 != Some((source.owner, source.origin))
         {
+            cancelled(guide, host, player);
+            return;
+        }
+        // A menu can outlive its owner's connection or transfer generation.
+        if OwnerProfile::current(host, source.owner) != Some(view.owner_profile) {
             cancelled(guide, host, player);
             return;
         }
@@ -1105,6 +1141,7 @@ mod tests {
             11,
             View {
                 window: 5,
+                owner_profile: OwnerProfile::Local,
                 source: Source {
                     owner: 12,
                     level,

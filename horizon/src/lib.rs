@@ -3814,6 +3814,13 @@ mod tests {
             }
         }
         impl mod_api::prelude::PlayersServerHost for Fixture {
+            fn player_transfer_profile_generation(
+                &self,
+                owner: u128,
+                id: &mod_api::Identifier,
+            ) -> Result<Option<u128>, mod_api::TransferProfileReadError> {
+                self.game.player_transfer_profile_generation(owner, id)
+            }
             fn player_inventory_slot_empty(&self, player: PlayerRef, slot: u32) -> Option<bool> {
                 self.game.player_inventory_slot_empty(player, slot)
             }
